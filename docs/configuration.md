@@ -177,19 +177,6 @@ KICAD_EXTENSIONS = {
 }
 ```
 
-### DRC History Configuration
-
-The server stores DRC history to track changes over time. By default, history is stored in:
-
-- macOS/Linux: `~/.kcaa/drc_history/`
-- Windows: `%APPDATA%\kcaa\drc_history\`
-
-You can modify this in `kcaa/utils/drc_history.py` if needed.
-
-### Python Path for KiCad Modules
-
-The server attempts to locate and add KiCad's Python modules to the Python path automatically. If this fails, you can modify the search paths in `kcaa/utils/python_path.py`.
-
 ## Platform-Specific Configuration
 
 ### macOS

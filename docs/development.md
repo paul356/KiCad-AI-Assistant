@@ -29,26 +29,36 @@ This guide provides detailed information for developers who want to modify or ex
 The KiCad MCP Server follows a modular architecture:
 
 ```
-kcaa/
-├── main.py                         # Entry point
-├── kcaa/                      # Main package
-│   ├── __init__.py
-│   ├── server.py                   # Server creation and setup
-│   ├── config.py                   # Configuration settings
-│   ├── context.py                  # Lifespan context management
-│   ├── tools/                      # Tool handlers
-│   │   ├── __init__.py
-│   │   ├── project_tools.py        # Project management tools
-│   │   ├── analysis_tools.py       # Design analysis tools
-│   │   ├── drc_tools.py            # DRC check tools
-│   │   ├── export_tools.py         # Export and thumbnail tools
-│   │   └── bom_tools.py            # BOM management tools
-│   └── utils/                      # Utility functions
-│       ├── __init__.py
-│       ├── file_utils.py           # File handling utilities
-│       ├── kicad_utils.py          # KiCad-specific functions
-│       ├── python_path.py          # Python path setup for KiCad modules
-│       └── env.py                  # Environment variable handling
+.
+├── main.py                     # Entry point
+└── kcaa/                       # Main package
+    ├── __init__.py
+    ├── server.py               # Server creation and setup
+    ├── context.py              # Lifespan context management
+    ├── tools/                  # Tool handlers
+    │   ├── __init__.py
+    │   ├── project_tools.py    # Project management tools
+    │   ├── analysis_tools.py   # Design analysis tools
+    │   ├── drc_tools.py        # DRC check tools
+    │   ├── export_tools.py     # Export and thumbnail tools
+    │   ├── bom_tools.py        # BOM management tools
+    │   ├── erc_tools.py        # ERC check tools
+    │   ├── netlist_tools.py    # Netlist extraction and analysis
+    │   ├── pcb_query_tools.py  # Read-only PCB inspection
+    │   ├── pcb_routing_tools.py # Track and via editing
+    │   ├── render_board_tools.py # Board rendering
+    │   ├── sheet_tools.py      # Schematic sheet CRUD
+    │   ├── symbol_tools.py     # Symbol lookup and placement
+    │   └── ...                 # other tool modules
+    └── utils/                  # Utility functions
+        ├── __init__.py
+        ├── file_utils.py       # Project file discovery
+        ├── kicad_utils.py      # KiCad-specific functions
+        ├── netlist_parser.py   # S-expression netlist extraction
+        ├── sexp_utils.py       # S-expression helpers
+        ├── project_resolution.py # Project path resolution
+        ├── version_manager.py  # KiCad version handling
+        └── ...                 # other utility modules
 ```
 
 ## Adding New Features
