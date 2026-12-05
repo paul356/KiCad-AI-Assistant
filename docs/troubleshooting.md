@@ -83,9 +83,9 @@ This guide helps you troubleshoot common issues with the KiCad MCP Server.
      {
          "mcpServers": {
              "kicad": {
-                 "command": "/ABSOLUTE/PATH/TO/YOUR/PROJECT/kcaa/venv/bin/python",
+                 "command": "/ABSOLUTE/PATH/TO/YOUR/PROJECT/.venv/bin/python",
                  "args": [
-                     "/ABSOLUTE/PATH/TO/YOUR/PROJECT/kcaa/main.py"
+                     "/ABSOLUTE/PATH/TO/YOUR/PROJECT/main.py"
                  ]
              }
          }
@@ -135,9 +135,6 @@ This guide helps you troubleshoot common issues with the KiCad MCP Server.
      KICAD_APP_PATH=/path/to/KiCad/KiCad.app
      ```
 
-3. **Python Path Issues**
-   - **Problem:** KiCad Python modules not in Python path
-   - **Solution:** Check server logs for Python path setup errors
 
 ### Unable to Open KiCad Projects
 

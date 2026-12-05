@@ -52,6 +52,7 @@ The KiCad MCP Server follows a modular architecture:
     │   └── ...                 # other tool modules
     └── utils/                  # Utility functions
         ├── __init__.py
+        ├── config.py           # Config singleton and KiCad paths
         ├── file_utils.py       # Project file discovery
         ├── kicad_utils.py      # KiCad-specific functions
         ├── netlist_parser.py   # S-expression netlist extraction

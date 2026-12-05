@@ -1,83 +1,88 @@
 # DRC IPC Integration & FreeRouting Constraint Design
 
-> **Status: ✅ Phases 0–2 and 3.1/3.3 complete; 3.2 (DRC violation history) is not implemented.**
-> See [Implementation Notes](#implementation-notes) for deviations.
+> **Status: ✅ Implemented — Phase 1 rule tools, 0.3 tests, 3.1 (backup snapshots), 3.3 (docs).**
+> **Not implemented: 0.1/0.2 DRC result readback (only the dialog trigger exists),
+> 2.1 wiring, 2.2, 2.3, 3.2 (violation history).** See [Implementation Notes](#implementation-notes).
 
 ## Background
 
-The project currently has no IPC-based DRC pathway:
+DRC runs over kipy IPC today, but only as a dialog trigger:
 
 - **`kicad-cli pcb drc`** was the legacy CLI approach — it required KiCad CLI installed,
   worked only on saved files, and was incompatible with live-plugin workflows.
   **That path has been removed** in favor of IPC; no CLI DRC module remains in the codebase.
-- **kipy IPC** (`kcaa/tools/kipy_tools.py`): Already connects to running KiCad for save/reload.
-  KiCad 9+ exposes the **KiCad API** (protobuf over IPC socket) with full access to board design
-  rules, custom rules, and DRC markers — but none of this is used for DRC today.
+- **kipy IPC** (`kcaa/tools/kipy_tools.py`): connects to running KiCad for save/reload and
+  can trigger KiCad actions. `run_drc_check` uses it to open the DRC dialog
+  (`kcaa/utils/ipc_drc.py`); violations are shown in that dialog and are not read back
+  into the tool response.
 
-FreeRouting (`kicad_plugin/autorouter.py`) exports `SpecctraDSN` → routes → imports `SpecctraSES`
-with **zero constraint awareness** — clearance, track width, and custom rules are ignored.
+FreeRouting (`kicad_plugin/autorouter.py`) exports `SpecctraDSN` → routes → imports `SpecctraSES`.
+Its runner accepts a design-rule clearance flag (`-dr`, `autorouter.py:228-231`), but the only
+call site (`kicad_plugin/ui/panel.py:3669`, `start_freerouting_thread(...)`) does not pass
+`clearance_mm`, so routing uses the DSN-embedded clearance; the panel only turns the current
+rules into a hint line (`panel.py:3492-3530`).
 
 This document specifies a two-pronged design:
-- **A**: Run DRC and read violations purely via IPC — in both plugin and standalone MCP modes.
-- **B**: Pipe board constraints into FreeRouting and validate results post-route.
+- **A**: Trigger DRC via IPC and surface the results in the tool response — currently only
+  the trigger half exists.
+- **B**: Pipe board constraints into FreeRouting and validate results post-route — not wired.
 
 ---
 
 ## Design Goals
 
-1. Both plugin (`kicad_plugin/`) and standalone MCP server use kipy IPC exclusively for DRC
+1. Both plugin (`kicad_plugin/`) and standalone MCP server use kipy IPC for DRC
    execution — no `kicad-cli` fallback anywhere.
 2. Board design rules (constraints, custom rules) are readable/writable through
-   S-expression file parsing of `.kicad_pcb`, with typed Python wrappers in
-   `pcb_design_rules.py`. When kipy's `board_rules` proto wrappers mature, this
-   can be migrated to IPC.
+   file parsing, with typed Python wrappers in `pcb_design_rules.py`. When kipy's
+   `board_rules` proto wrappers mature, this can be migrated to IPC.
 3. FreeRouting receives relevant constraint values before routing, and results are
-   DRC-validated automatically.
+   DRC-validated automatically. *(Goal — not wired yet, see Phase 2.)*
 4. All new tools follow the existing registration pattern (`register_*_tools(mcp)`).
-5. The legacy `cli_drc.py` path is deprecated (no longer imported by `drc_tools.py`).
 
 ---
 
-## Architecture (actual implementation)
+## Architecture (as implemented)
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                    MCP Tools (kcaa/tools/)                       │
+│                    MCP Tools (kcaa/tools/drc_tools.py)           │
 │                                                                  │
-│  run_drc_check() ─── runs DRC (kipy) + reads markers (pcbnew)  │
-│  get_design_rules() ─── parses .kicad_pcb S-expression file     │
-│  set_design_rules() ─── updates .kicad_pcb S-expression file    │
-│  list_custom_rules() ─── reads (custom_rules ...) from file     │
-│  add_custom_rule() ─── appends custom rule to file              │
-│  run_autoroute() ─── enhanced with constraint passing + DRC      │
+│  run_drc_check() ─── triggers the KiCad DRC dialog (kipy)        │
+│  get_effective_design_rules() ─── reads rules/netclasses/custom  │
+│  set_design_rules() ─── updates .kicad_pro                       │
+│  set_net_class_rules()/assign_nets_to_class()/… ── .kicad_pro    │
+│  add_custom_rule()/del_custom_rule() ─── writes .kicad_dru       │
 └───────────────────────────┬─────────────────────────────────────┘
                             │
           ┌─────────────────┴─────────────────┐
           ▼                                   ▼
 ┌─────────────────────────┐    ┌──────────────────────────────┐
-│  kipy IPC               │    │  S-expression file parsing   │
-│                          │    │  (sexpdata library)          │
-│  run_action("runDRC")   │    │                              │
-│  run_action("clear")    │    │  pcb_design_rules.py reads   │
-│  board.refill_zones()   │    │  and writes (setup            │
-│                          │    │  (design_rules ...)          │
-│  pcbnew.GetBoard()      │    │  (custom_rules ...))         │
-│    .GetMarkers()        │    │  directly in .kicad_pcb      │
-│  → parse PCB_MARKER     │    │  → no KiCad process needed   │
-│                          │    │  → .bak snapshots for       │
-│  Requires: KiCad running │    │    rollback                  │
+│  kipy IPC               │    │  File parsing (sexpdata /    │
+│                          │    │  json)                       │
+│  run_action(            │    │                              │
+│    "pcbnew.DRCTool.     │    │  pcb_design_rules.py:        │
+│     runDRC")            │    │    rules/net classes from    │
+│                          │    │    .kicad_pro, custom rules │
+│  Opens the DRC dialog;   │    │    from .kicad_dru          │
+│  KiCad shows violations  │    │  net_settings.py: net       │
+│  in that dialog. The     │    │    classes in .kicad_pro    │
+│  response carries only   │    │  → no KiCad process needed  │
+│  {"success", "pcb_file"} │    │  → .bak snapshot before     │
+│                          │    │    every write              │
+│  Requires: KiCad running │    │                              │
 └─────────────────────────┘    └──────────────────────────────┘
 ```
 
 **Rationale for the dual-path approach**:
 
-- **DRC execution** uses kipy IPC (`run_action` → `pcbnew.GetMarkers()`) because DRC
-  markers are runtime artifacts that only exist inside a running KiCad process.
-- **Design rules** use S-expression file parsing because kipy v9.1.0's `board_rules`
+- **DRC execution** uses kipy IPC because the DRC dialog lives in the running KiCad
+  process. Only the trigger is remote today: violations stay in the dialog
+  (`kcaa/utils/ipc_drc.py:13-49`) and are not read back.
+- **Design rules** use file parsing because kipy v9.1.0's `board_rules`
   module does not provide full wrapper classes for `GetBoardDesignRules` /
-  `UpdateBoardDesignRules` protobuf operations. Reading/writing the `.kicad_pcb`
-  file directly via `sexpdata` is process-independent, CI-testable, and operates on
-  the same native KiCad format.
+  `UpdateBoardDesignRules` protobuf operations. Reading/writing the rule files
+  directly via `sexpdata`/`json` is process-independent and CI-testable.
 
 This replaces the original plan's single-IPC approach (both DRC and design rules
 via kipy protobuf) with a pragmatic hybrid that avoids depending on kipy proto
@@ -109,22 +114,24 @@ See [Implementation Notes](#implementation-notes) for the chosen workaround.
 
 | Action | Effect |
 |--------|--------|
-| `"pcbnew.InspectionTool.runDRC"` | Triggers DRC in KiCad GUI, populates board markers |
-| `"pcbnew.InspectionTool.clearMarkers"` | Removes all DRC markers from the board |
-| `"pcbnew.InspectionTool.listUnconnected"` | Lists unconnected pads (separate from DRC) |
+| `"pcbnew.DRCTool.runDRC"` | Opens the DRC dialog in the KiCad GUI — the only action `kcaa` uses today (`kcaa/utils/ipc_drc.py:35`) |
+
+The following actions are **not used** by `kcaa` (no call sites; presence/behavior
+in kipy is UNVERIFIED): `"pcbnew.InspectionTool.clearMarkers"`,
+`"pcbnew.InspectionTool.listUnconnected"`.
 
 ### Available via `board` object methods
 
 | Method | Effect |
 |--------|--------|
-| `board.refill_zones(block=True)` | Refills all zones, blocks until complete (uses `RefillZones` proto). Already implemented in `kcaa/tools/pcb_zone_tools.py`. |
+| `board.refill_zones(block=True, max_poll_seconds=…)` | Refills all zones, blocks until complete (uses `RefillZones` proto). Already implemented in `kcaa/tools/pcb_zone_tools.py:480`. |
 
 ### kipy Limitations (as of v9.1.0)
 
 | Gap | Why | Resolution |
 |-----|-----|------------|
-| Cannot read `PCB_MARKER` items | No wrapper class in kipy `_proto_to_object` | Use `pcbnew` board API (`board.GetMarkers()`) in the KiCad process |
-| Design rules proto commands not fully wrapped | `kipy.board_rules` types exist but `GetBoardDesignRules`/`UpdateBoardDesignRules` send path not exposed | Read/write `.kicad_pcb` S-expression file directly via `sexpdata` |
+| Cannot read `PCB_MARKER` items | No wrapper class in kipy `_proto_to_object` | Unresolved: `run_drc_check` opens the dialog and returns only `{"success", "pcb_file"}`; the user reads violations in the dialog |
+| Design rules proto commands not fully wrapped | `kipy.board_rules` types exist but `GetBoardDesignRules`/`UpdateBoardDesignRules` send path not exposed | Read rules/net classes from `.kicad_pro` (JSON), custom rules from `.kicad_dru` (S-expression) |
 | No `refill_zones` via `run_action` | KiCad action toolbar doesn't expose it as a named action | Use kipy's `board.refill_zones()` proto wrapper (already available) |
 
 ---
@@ -135,119 +142,105 @@ See [Implementation Notes](#implementation-notes) for the chosen workaround.
 
 > **Goal**: Build IPC DRC runner and replace the CLI-based `run_drc_check` with it.
 
-- [x] **0.1 Create `kcaa/utils/ipc_drc.py`**
-  - `async def run_drc_via_ipc(board, ctx) -> dict`:
-    1. Call `kipy.KiCad.run_action("pcbnew.InspectionTool.clearMarkers")` to clear old markers.
-    2. Call `kipy.KiCad.run_action("pcbnew.InspectionTool.runDRC")` to trigger DRC.
-    3. Wait briefly (DRC is synchronous on the KiCad side, but markers may need a frame).
-    4. Read markers via `pcbnew` board API (the KiCad native Python module):
-       ```python
-       import pcbnew
-       for marker in board.GetMarkers():
-           # marker: PCB_MARKER with .GetDescription(), .GetPosition(), .GetSeverity()
-       ```
-    5. Parse each marker into `{"message": ..., "severity": ..., "location": {"x": ..., "y": ...}, "items": [...]}`.
-    6. Return `{"success": True, "total_violations": N, "violations": [...], "violation_categories": {...}}`.
-  - Handle: KiCad not running, no board open, pcbnew import failure.
+- [ ] **0.1 Create `kcaa/utils/ipc_drc.py`** — partially implemented (trigger only)
+  - `async def run_drc_via_ipc(pcb_file, ctx) -> dict` (`ipc_drc.py:13`):
+    1. Connect via the `_connect()` helper from `kcaa/tools/kipy_tools.py`.
+    2. `kicad.run_action("pcbnew.DRCTool.runDRC")` (`ipc_drc.py:35`).
+    3. Return `{"success": True, "pcb_file": ...}`; on connection error an
+       `{"success": False, "error": ..., "pcb_file": ...}` dict.
+  - **Marker readback from this plan is not implemented**: no marker parsing, no
+    `violations`, no `violation_categories`.
+  - Handles: KiCad not running, no board open.
 
-- [x] **0.2 Replace `run_drc_check` in `kcaa/tools/drc_tools.py`**
-  - `run_drc_check()` currently hardcodes the CLI path via `run_drc_via_cli()`.
-  - Replace with `run_drc_via_ipc()` — single code path, no dispatch.
-  - kipy connection is obtained the same way as in `kipy_tools.py` (`_connect()` helper).
-  - Standalone MCP server connects to a running KiCad instance via the same IPC socket.
-  - If KiCad is not running → return clear error message prompting user to open KiCad.
-  - Result format stays consistent (`{"success", "violations", "total_violations", "violation_categories"}`).
+- [ ] **0.2 Replace `run_drc_check` in `kcaa/tools/drc_tools.py`** — partially implemented
+  - `run_drc_check()` (`drc_tools.py:38-59`) resolves the PCB via
+    `get_project_files()` and awaits `run_drc_via_ipc(files["pcb"], ctx)` —
+    single IPC code path, no CLI dispatch.
+  - Returns `{"success": True, "pcb_file": ...}`, or
+    `{"success": False, "error": ...}` when the project/PCB is missing or
+    KiCad is unreachable.
 
 - [x] **0.3 Write tests for IPC DRC**
-  - `tests/unit/tools/test_ipc_drc.py`:
-    - Mock `kipy.KiCad.run_action`, `board.get_items`.
-    - Test marker parsing (error + warning + exclusion severities).
-    - Test edge cases: zero violations, KiCad not running, empty board.
-    - CI-safe: no actual kipy connection needed (all mocked).
+  - `tests/unit/tools/test_ipc_drc.py` — tests exist and are CI-safe (all
+    connection attempts mocked).
 
 ### Phase 1 — Design Rules Read/Write ✅
 
 > **Goal**: LLM can inspect and modify board design rules through typed MCP tools.
 
 - [x] **1.1 Create `kcaa/utils/pcb_design_rules.py`**
-  - `get_design_rules_from_file(pcb_file) -> dict`:
-    Parses the `.kicad_pcb` S-expression file via `sexpdata`, reads the
-    `(setup (design_rules ...))` section. Returns all minimum-constraint
-    values (clearance, track width, via size, etc.) as a flat dict.
-  - `update_design_rules_in_file(pcb_file, updates) -> dict`:
-    Partial update — only specified fields are changed. Creates `.bak`
-    backup automatically, reports what was changed.
-  - `get_custom_rules_from_file(pcb_file) -> dict`:
-    Reads the `(setup (custom_rules ...))` section and returns each
-    `(rule ...)` as a dict with condition + constraints.
-  - `add_custom_rule_to_file(pcb_file, name, condition, ...) -> dict`:
-    Appends one custom rule to the board file. Creates `.bak` backup.
-  - `restore_design_rules_from_backup(pcb_file, backup_path) -> dict`:
-    Restores a `.bak` snapshot.
-  - **Design deviation**: Uses S-expression file parsing instead of kipy
-    protobuf, because kipy v9.1.0's `board_rules` module does not fully
-    expose `GetBoardDesignRules`/`UpdateBoardDesignRules`.
+  - `get_effective_design_rules_from_file(pcb_file) -> dict` (`:143`):
+    unified view of `design_rules` (from `board.design_settings.rules` in the
+    owning `.kicad_pro`), `net_classes` (from `net_settings.classes` in the
+    same `.kicad_pro`), and `custom_rules` (from the `.kicad_dru` sexp
+    section next to the board).
+  - `update_design_rules_in_file(pro_file, updates) -> dict` (`:243`):
+    partial update of `board.design_settings.rules` in the `.kicad_pro` file;
+    takes a `.kicad_pro.bak` backup and reports `updated` + `backup_path`.
+  - `get_custom_rules_from_file(pcb_file) -> dict` (`:313`):
+    reads the `.kicad_dru` rules as dicts.
+  - `add_custom_rule_to_file(pcb_file, ...) -> dict` (`:347`):
+    appends one custom rule to the `.kicad_dru` file (creates it with a
+    `(version 1)` header when missing); `.kicad_dru.bak` backup.
+  - `remove_custom_rule_from_file(pcb_file, rule_name) -> dict` (`:421`):
+    removes a rule from `.kicad_dru`; `.kicad_dru.bak` backup.
+  - **Design deviation**: file parsing instead of kipy protobuf, because kipy
+    v9.1.0's `board_rules` module does not fully expose
+    `GetBoardDesignRules`/`UpdateBoardDesignRules`.
 
 - [x] **1.2 Register MCP tools in `kcaa/tools/drc_tools.py`**
-  - `get_design_rules(project_path: str) -> dict`:
-    Returns all minimum-constraint values as a flat dict.
-    Returns custom rules list.
-  - `set_design_rules(project_path: str, rules: dict) -> dict`:
-    Partial update — only specified fields changed. Validates field names.
-    Reports back what was changed and backup path.
-  - `list_custom_rules(project_path: str) -> dict`:
-    Lists all custom rules from the board.
-  - `add_custom_rule(project_path: str, name: str, condition: str,
-    constraint_type: str, value: dict, severity: str) -> dict`:
-    Appends one custom rule. Basic condition syntax validation.
+  - `get_effective_design_rules(project_path)` (`:62`): `design_rules`,
+    `net_classes`, `custom_rules`.
+  - `set_design_rules(project_path, rules)` (`:95`): partial update of the
+    `.kicad_pro` design rules; returns `updated` and `backup_path`.
+  - `set_net_class_rules` / `assign_nets_to_class` / `remove_nets_from_class` /
+    `delete_net_class` (`:117`–`:219`): net-class edits in `.kicad_pro` via
+    `kcaa/utils/net_settings.py`.
+  - `add_custom_rule(project_path, ...)` (`:244`), `del_custom_rule(...)` (`:286`):
+    custom-rule edits in `.kicad_dru`.
 
 - [x] **1.3 Test design rules tools**
-  - `tests/unit/tools/test_pcb_design_rules.py`:
-    Tests against real/constructed `.kicad_pcb` S-expression content.
-    Tests read: all constraint fields present in output dict.
-    Tests write: only specified fields changed, backup created.
-    Tests custom rule: proper condition + constraint serialization.
-    Tests rollback: restore from backup verified.
-  - All tests are CI-safe (no KiCad process needed).
+  - `tests/unit/tools/test_pcb_design_rules.py` — CI-safe (no KiCad process).
 
-### Phase 2 — FreeRouting Constraint Integration ✅
+### Phase 2 — FreeRouting Constraint Integration
 
 > **Goal**: FreeRouting respects board design rules, and routed result is automatically DRC-checked.
 
-- [x] **2.1 Pre-routing constraint extraction**
-  - In `kicad_plugin/autorouter.py`, before DSN export:
-    1. Call `get_design_rules_from_file()` to read current board constraints.
-    2. Extract `min_clearance`, `min_track_width`, `copper_edge_clearance` values.
-    3. Add `-dr <clearance_nm>` FreeRouting CLI flag (converts mm to FreeRouting's unit).
-    4. Constraint values are logged in the autoroute output for transparency.
+- [ ] **2.1 Pre-routing constraint extraction** — not wired
+  - `kicad_plugin/autorouter.py` already supports a `clearance_mm` parameter
+    that adds the `-dr` flag (`autorouter.py:228-231`).
+  - The only call site, `start_freerouting_thread(...)` at
+    `kicad_plugin/ui/panel.py:3669`, does not pass `clearance_mm`; the panel
+    (`panel.py:3492-3530`) reads rules via
+    `get_effective_design_rules_from_file` only to build a hint line, not to
+    feed the router.
 
-- [x] **2.2 Post-routing DRC validation**
-  - In `_on_autoroute_done()`, after `ImportSpecctraSES`:
-    1. Call `board.refill_zones()` via kipy to rebuild zone fills.
-    2. Run `run_drc_via_ipc()` (Phase 0).
-    3. If new violations found compared to pre-route DRC snapshot:
-       - Append a summary entry to the conversation log: "Auto Route introduced N new violations: ..."
-       - Offer to fix the violations or roll back.
-    4. If violations decreased or unchanged → log success.
+- [ ] **2.2 Post-routing DRC validation** — not implemented
+  - `_on_autoroute_done()` (`kicad_plugin/ui/panel.py:3681`) imports the SES
+    and saves the board, but no DRC run follows; no call site invokes
+    `run_drc_via_ipc` from the plugin. The panel only appends a hint entry
+    suggesting the user run DRC (`panel.py:3732-3738`).
 
-- [x] **2.3 Autoroute constraint UI hint**
-  - Before the "Skip Nets" dialog, show a one-line summary of current constraints:
-    "Current rules: clearance=0.2mm, track_width=0.25mm"
-  - Add checkbox: "☐ Re-run DRC after routing (recommended)" — default ON.
+- [ ] **2.3 Autoroute constraint UI hint** — partially implemented
+  - The constraint summary line exists (`panel.py:3505-3530`: "Board
+    constraints: Clearance: … mm, Min Track: … mm, Edge Clearance: … mm").
+  - The "Re-run DRC after routing" checkbox does not exist.
 
 - [ ] **2.4 Test FreeRouting integration**
   - Unit test: `test_autoroute_constraint_extraction` — mock kipy, verify `-dr` flag in CLI.
   - Unit test: `test_autoroute_post_drc` — mock run_drc returning violations, verify conversation entry.
   - Integration test: with a real KiCad board (manual) — route, verify DRC results appear in chat.
 
-### Phase 3 — Polish & Rollback ✅
+### Phase 3 — Polish & Rollback
 
 > **Goal**: Safe DRC change tracking and rollback.
 
 - [x] **3.1 DRC rule change rollback**
-  - Rule writes (`set_design_rules()`, `add_custom_rule()`, `del_custom_rule()`, and the
-    net-class tools) go through `pcb_design_rules.py`, which copies the current rules
-    file to `<file>.bak` before writing and returns `backup_path`.
+  - Every rule write takes a `<file>.bak` snapshot before modifying and reports
+    `backup_path`: design rules in `pcb_design_rules.py` write `.kicad_pro` /
+    `.kicad_dru` (backup via `atomic_write_text(create_backup=True)`); the
+    net-class tools write `.kicad_pro` through `kcaa/utils/net_settings.py`
+    (same `atomic_write_text` backup).
   - No restore tool is registered: rolling back means copying the `.bak` file back
     manually.
 
@@ -270,17 +263,17 @@ See [Implementation Notes](#implementation-notes) for the chosen workaround.
 
 | New File | Purpose |
 |----------|---------|
-| `kcaa/utils/ipc_drc.py` | IPC-based DRC runner (kipy trigger + pcbnew marker reading) |
-| `kcaa/utils/pcb_design_rules.py` | S-expression file-based design rules get/set/restore |
-| `tests/unit/tools/test_ipc_drc.py` | Tests for IPC DRC (mocked pcbnew) |
+| `kcaa/utils/ipc_drc.py` | Opens the KiCad DRC dialog via kipy `run_action` |
+| `kcaa/utils/pcb_design_rules.py` | File-based design rules / net classes (.kicad_pro) and custom rules (.kicad_dru) |
+| `tests/unit/tools/test_ipc_drc.py` | Tests for the IPC DRC trigger (connection mocked) |
 | `tests/unit/tools/test_pcb_design_rules.py` | Tests for design rules file operations (CI-safe) |
 | `tests/integration/test_drc_integration.py` | Integration tests for the DRC pipeline |
 
 | Modified File | Change |
 |---------------|--------|
-| `kcaa/tools/drc_tools.py` | Registered `get_design_rules`, `set_design_rules`, `list_custom_rules`, `add_custom_rule` tools; replaced CLI runner with IPC |
-| `kicad_plugin/autorouter.py` | Pre-route constraint extraction + CLI flag injection + post-route DRC |
-| `kicad_plugin/ui/panel.py` | Post-route DRC check + constraint summary + rollback UI |
+| `kcaa/tools/drc_tools.py` | Registered `run_drc_check`, `get_effective_design_rules`, `set_design_rules`, net-class and custom-rule tools; replaced CLI runner with IPC |
+| `kicad_plugin/autorouter.py` | FreeRouting runner gained `-dr` / `clearance_mm` support (not yet passed by the panel) |
+| `kicad_plugin/ui/panel.py` | Pre-route constraint hint line + post-route DRC hint text (no automated DRC run) |
 
 ---
 
@@ -288,40 +281,40 @@ See [Implementation Notes](#implementation-notes) for the chosen workaround.
 
 | Risk | Mitigation |
 |------|-----------|
-| `pcbnew` import unavailable (standalone mode, KiCad not installed) | Raise clear error: "DRC requires KiCad running with a board open" |
+| KiCad not running / no board open | `run_drc_via_ipc` returns `{"success": False, "error": ...}` naming the connection failure |
 | KiCad 9 vs 10 IPC API differences | Version-check `kicad.get_api_version()` and degrade gracefully |
 | FreeRouting `-dr` flag may conflict with DSN-embedded rules | Test empirically, prefer DSN preprocessing if CLI flag causes issues |
-| `run_action("runDRC")` is synchronous but doesn't return results | Read markers via `pcbnew` board API after action returns |
 | Custom rules can't be round-tripped perfectly | Only expose the stable subset (name + condition + single constraint), warn on complex rules |
 
 ---
 
 ## Key Design Decisions
 
-1. **IPC-only, all modes** — Both plugin and standalone MCP server use kipy IPC for DRC.
-   The standalone server connects to a running KiCad instance just like the plugin does.
-   No `kicad-cli` involved.
+1. **IPC-only, all modes** — Both plugin and standalone MCP server use kipy IPC to
+   trigger DRC. The standalone server connects to a running KiCad instance just like
+   the plugin does. No `kicad-cli` involved.
 
-2. **Read markers via pcbnew** — After DRC runs via kipy `run_action`, violations are
-   live `PCB_MARKER` items on the board. We read them via `pcbnew.GetBoard().GetMarkers()`
-   rather than parsing a JSON dump. `pcbnew` is KiCad's native Python module, always
-   available inside the KiCad process.
+2. **Dialog trigger, not result readback** — `run_drc_check` opens KiCad's DRC dialog
+   and returns `{"success": True, "pcb_file": ...}`; the violation list lives in the
+   dialog. Reading markers back (the original plan's `pcbnew.GetMarkers()` path) is
+   not implemented.
 
-3. **S-expression file parsing for design rules** — kipy v9.1.0's `board_rules`
+3. **File parsing for design rules** — kipy v9.1.0's `board_rules`
    module has type definitions for `BoardDesignRules`, `CustomRule`, etc. but does not
    fully expose the protobuf wire commands (`GetBoardDesignRules` /
    `UpdateBoardDesignRules`) through its public API. Rather than using raw protobuf
-   sends (`kicad.client.send()`), we parse and write the `.kicad_pcb` S-expression
-   file directly via `sexpdata`. This is the same format KiCad uses, is
-   process-independent, and is fully CI-testable without a running KiCad instance.
+   sends (`kicad.client.send()`), we parse and write the rule files directly:
+   design rules and net classes as JSON in `.kicad_pro`, custom rules as
+   S-expressions in `.kicad_dru`. This is process-independent and fully
+   CI-testable without a running KiCad instance.
 
 4. **Custom rules as opaque text + typed helper** — Custom rules are stored in
-   KiCad's Lisp-like DSL in the `(custom_rules ...)` section. The LLM can generate
-   DSL condition text; basic validation is done on the structure.
+   KiCad's Lisp-like DSL. The LLM can generate DSL condition text; basic
+   validation is done on the structure.
 
-5. **Rollback via .bak snapshots** — Design rule writes create timestamped `.bak`
-   files before modifying. The `restore_design_rules` tool reads a `.bak` and writes
-   it back to `.kicad_pcb`.
+5. **Rollback via .bak snapshots** — every rule write copies the target file to
+   `<file>.bak` before modifying and reports `backup_path`. There is no restore
+   tool; recovering means copying the `.bak` back.
 
 ---
 
@@ -339,8 +332,8 @@ its public API.
 Raw protobuf sends via `kicad.client.send()` were considered but rejected because:
 - The protobuf message structure is internal and may change across KiCad/kipy versions.
 - Type safety is lost — no compile-time guarantees that the message is well-formed.
-- S-expression file parsing is simpler, more testable, and operates on the same
-  native `.kicad_pcb` format that KiCad uses.
+- S-expression/JSON file parsing is simpler, more testable, and operates on the same
+  native KiCad formats that KiCad uses (`.kicad_pro`, `.kicad_dru`).
 
 When kipy's `board_rules` module matures to fully support `GetBoardDesignRules` /
 `UpdateBoardDesignRules` in a future release, the file-based approach can be smoothly

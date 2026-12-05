@@ -56,7 +56,9 @@ Show me details about my KiCad project at /path/to/your/project.kicad_pro
 ```
 
 The tool returns a JSON object with:
-- Project name, path, and directory
+- Project name, `path` (echoes the argument you passed — a relative argument
+  stays relative), and `directory` (always the resolved absolute directory of
+  the project's files)
 - Associated files (project, schematic, PCB, plus any extra data files found)
 - `metadata` — the `meta` block copied from the `.kicad_pro` file, or `{}` when the file has none
 - `sheets` — the schematic sheet hierarchy as a nested tree of `{"path", "children"}` nodes (`children` is omitted for leaves)

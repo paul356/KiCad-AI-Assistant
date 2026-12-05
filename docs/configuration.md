@@ -8,7 +8,7 @@ The KiCad MCP Server can be configured in multiple ways:
 
 1. **Environment Variables**: Set directly when running the server
 2. **.env File**: Create a `.env` file in the project root (recommended)
-3. **Code Modifications**: Edit configuration constants in `kcaa/config.py`
+3. **Code Modifications**: Edit the `Config` class in `kcaa/utils/config.py`
 
 ## Core Configuration Options
 
@@ -117,9 +117,9 @@ To configure Claude Desktop to use the KiCad MCP Server:
    {
        "mcpServers": {
            "kicad": {
-               "command": "/ABSOLUTE/PATH/TO/YOUR/PROJECT/kcaa/venv/bin/python",
+               "command": "/ABSOLUTE/PATH/TO/YOUR/PROJECT/.venv/bin/python",
                "args": [
-                   "/ABSOLUTE/PATH/TO/YOUR/PROJECT/kcaa/main.py"
+                   "/ABSOLUTE/PATH/TO/YOUR/PROJECT/main.py"
                ]
            }
        }
@@ -131,9 +131,9 @@ To configure Claude Desktop to use the KiCad MCP Server:
    {
        "mcpServers": {
            "kicad": {
-               "command": "C:\\Path\\To\\Your\\Project\\kcaa\\venv\\Scripts\\python.exe",
+               "command": "C:\\Path\\To\\Your\\Project\\.venv\\Scripts\\python.exe",
                "args": [
-                   "C:\\Path\\To\\Your\\Project\\kcaa\\main.py"
+                   "C:\\Path\\To\\Your\\Project\\main.py"
                ]
            }
        }
@@ -148,9 +148,9 @@ You can also set environment variables directly in the client configuration:
 {
     "mcpServers": {
         "kicad": {
-            "command": "/ABSOLUTE/PATH/TO/YOUR/PROJECT/kcaa/venv/bin/python",
+            "command": "/ABSOLUTE/PATH/TO/YOUR/PROJECT/.venv/bin/python",
             "args": [
-                "/ABSOLUTE/PATH/TO/YOUR/PROJECT/kcaa/main.py"
+                "/ABSOLUTE/PATH/TO/YOUR/PROJECT/main.py"
             ],
             "env": {
                 "KICAD_SEARCH_PATHS": "/custom/path1,/custom/path2",
@@ -165,11 +165,13 @@ You can also set environment variables directly in the client configuration:
 
 ### Custom KiCad Extensions
 
-If you need to modify the recognized KiCad file extensions, you can edit `kcaa/config.py`:
+If you need to modify the recognized KiCad file extensions, edit the
+`_KICAD_EXTENSIONS` dict on the `Config` class in `kcaa/utils/config.py`
+(extensions are read through the `Config.kicad_extensions` property):
 
 ```python
-# File extensions
-KICAD_EXTENSIONS = {
+# kcaa/utils/config.py, class Config
+_KICAD_EXTENSIONS = {
     "project": ".kicad_pro",
     "pcb": ".kicad_pcb",
     "schematic": ".kicad_sch",

@@ -482,10 +482,9 @@ kcaa/
 ├── run_tests.py             # Test runner script
 ├── kcaa/                    # MCP server package
 │   ├── server.py            # Server setup and tool registration
-│   ├── config.py            # Configuration and KiCad path detection
 │   ├── context.py           # Request context management
 │   ├── tools/               # All MCP tool implementations
-│   └── utils/               # Utility functions
+│   └── utils/               # Utility functions (config.py: Config singleton and KiCad paths)
 ├── kicad_plugin/            # KiCad action plugin
 │   ├── __init__.py          # Plugin entry point (KiCadAIPlugin)
 │   ├── server_manager.py    # Start/stop the kcaa subprocess

@@ -476,10 +476,9 @@ kcaa/
 ├── run_tests.py             # 测试运行脚本
 ├── kcaa/                    # MCP 服务器包
 │   ├── server.py            # 服务器初始化和工具注册
-│   ├── config.py            # 配置和 KiCad 路径检测
 │   ├── context.py           # 请求上下文管理
 │   ├── tools/               # 所有 MCP 工具实现
-│   └── utils/               # 工具函数
+│   └── utils/               # 工具函数（config.py：Config 单例与 KiCad 路径）
 ├── kicad_plugin/            # KiCad 动作插件
 │   ├── __init__.py          # 插件入口（KiCadAIPlugin）
 │   ├── server_manager.py    # 启动/停止 kcaa 子进程
