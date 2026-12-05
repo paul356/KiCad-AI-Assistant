@@ -31,8 +31,8 @@ What components are in my schematic at /path/to/project.kicad_sch?
 
 This will provide:
 - A list of all components in the schematic
-- Component values and footprints
-- Connection information
+- Component references, values, and pin-to-net assignments from the netlist projection
+- Per-component `lib_id` and footprint details via `find_component_connections`
 - Basic schematic structure
 
 The tool returns structured data, which the assistant formats for you.

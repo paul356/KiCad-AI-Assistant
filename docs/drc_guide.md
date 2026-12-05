@@ -1,88 +1,101 @@
 # KiCad Design Rule Check (DRC) Guide
 
-This guide explains how to use the Design Rule Check (DRC) features in the KiCad MCP Server.
+This guide explains how the KiCad MCP Server interacts with KiCad's Design Rule
+Check and with board design rules.
 
-## Overview
+The server does **not** implement its own DRC engine. DRC is always run by KiCad;
+the server can open KiCad's DRC dialog and can read/write the rule files KiCad
+uses.
 
-The Design Rule Check (DRC) functionality allows you to:
+## How DRC Runs
 
-1. Run DRC checks on your KiCad PCB designs
-2. Get detailed reports of violations
-3. Track your progress over time as you fix issues
-4. Compare current results with previous checks
-
-It does this all by using the `kicad-cli` command-line tool to run DRC checks without requiring a running instance of KiCad.
-
-## Prerequisites
-
-For optimal DRC functionality with KiCad 9.0+, you should have:
-
-- KiCad 9.0 or newer installed
-- `kicad-cli` available in your system PATH (included with KiCad 9.0+)
-
-## Using DRC Features
-
-### Running a DRC Check
-
-To run a DRC check on your KiCad project:
-
-1. In Claude Desktop, select the KiCad MCP server from the tools dropdown
-2. Use the `run_drc_check` tool with your project path:
+`run_drc_check` takes a project path, confirms the project has a PCB file, and
+connects to a running KiCad over kipy IPC. It then asks KiCad to open the DRC
+dialog:
 
 ```
-Please run a DRC check on my project at /Users/username/Documents/KiCad/my_project/my_project.kicad_pro
+run_action("pcbnew.DRCTool.runDRC")
 ```
 
-The tool will:
-- Use the kicad CLI to run the DRC check
-- Analyze your PCB design for rule violations
-- Generate a comprehensive report
-- Save the results to your DRC history
-- Compare with previous runs (if available)
+The tool returns `{"success": true, "pcb_file": ...}` once the dialog is open (or
+`{"success": false, "error": ...}` if the project/board is missing or KiCad is
+unreachable). It does **not** return violations: the results are listed in
+KiCad's dialog and you read them there. Nothing is saved between runs, and there
+is no comparison against previous runs.
 
-## Understanding DRC Results
+`kicad-cli` is not involved.
 
-### Violation Categories
+## Running a DRC Check
 
-Common DRC violation categories include:
+With the project open in KiCad, ask the assistant:
 
-| Category | Description | Common Fixes |
-|----------|-------------|--------------|
-| Clearance | Items are too close together | Increase spacing, reroute traces |
-| Track Width | Traces are too narrow | Increase trace width, reconsider current requirements |
-| Annular Ring | Via rings are too small | Increase via size, adjust PCB manufacturing settings |
-| Drill Size | Holes are too small | Increase drill diameter, check manufacturing capabilities |
-| Silkscreen | Silkscreen conflicts with pads | Adjust silkscreen position, resize text |
-| Courtyard | Component courtyards overlap | Adjust component placement, reduce footprint sizes |
+```
+Run a DRC check on my project at /path/to/your/project.kicad_pro
+```
 
-### Progress Tracking
+The tool opens KiCad's Design Rules Checker dialog. Click **Run DRC** there if
+KiCad has not started the check automatically, then review the violation list.
 
-The DRC history feature tracks your progress over time, helping you:
+## Reading the Results
 
-- Identify if you're making progress (reducing violations)
-- Spot when new violations are introduced
-- Focus on resolving the most common issues
-- Document your design improvements
+The dialog groups violations by rule type — for example:
 
-## Advanced Usage
+| Category | Typical cause |
+|----------|---------------|
+| Clearance | Items are too close together |
+| Track Width | Traces are narrower than the design rules allow |
+| Annular Ring | Via rings are too small |
+| Drill Size | Holes are too small |
+| Silkscreen | Silkscreen overlaps pads or other silkscreen |
+| Courtyard | Component courtyards overlap |
 
-### Integrating with KiCad
+Selecting a violation in the dialog cross-probes to its location on the board.
+Fix the issue in KiCad, then open the DRC dialog again to re-check. Because the
+tool only triggers the dialog, re-running it reopens/re-runs the check in KiCad
+rather than returning a fresh report to the assistant.
 
-The DRC checks are designed to work alongside KiCad's built-in DRC tool:
+## Design-Rule Tools
 
-1. Run the MCP server's DRC check to get an overview and track progress
-2. Use KiCad's built-in DRC for interactive fixes (which highlight the exact location in the editor)
-3. Re-run the MCP server's DRC to verify your fixes and update the history
+The server can read and edit the rules KiCad stores in the project:
+
+| Tool | What it does | File it writes |
+|------|--------------|----------------|
+| `get_effective_design_rules` | Returns `design_rules` (board minimums), `net_classes`, and `custom_rules` | reads `.kicad_pro` and `.kicad_dru` |
+| `set_design_rules` | Updates board-level minimums (clearance, track width, via/drill sizes, …) | `.kicad_pro` (`board.design_settings.rules`) |
+| `set_net_class_rules` | Creates or updates a net class's working values | `.kicad_pro` (`net_settings.classes`) |
+| `assign_nets_to_class` | Adds nets to a net class (moving them if already assigned elsewhere) | `.kicad_pro` |
+| `remove_nets_from_class` | Removes nets from a class, reverting them to Default | `.kicad_pro` |
+| `delete_net_class` | Deletes a net class and its assignments (Default cannot be deleted) | `.kicad_pro` |
+| `add_custom_rule` | Appends a conditional rule (condition + single constraint + severity) | `.kicad_dru` |
+| `del_custom_rule` | Removes a conditional rule by name | `.kicad_dru` |
+
+Rules are checked in three layers during DRC: board-level minimums, per-net-class
+values, and conditional custom rules. Violating any layer is a DRC error.
+
+### Backups
+
+When a rule write overwrites an existing file, the previous contents are copied
+to `<file>.bak` and the tool response includes its path as `backup_path`. The
+first time a `.kicad_dru` is created there is no previous file to copy, so
+`backup_path` is `null`. There is no restore tool; roll back by copying the
+`.bak` file over the edited one.
+
+Changes to `.kicad_pro` take effect after reopening the project in KiCad; the
+tool response includes a `warning` saying so.
 
 ## Troubleshooting
 
-### DRC Check Fails
+### `run_drc_check` returns an error
 
-If the DRC check fails to run:
+- **`Project not found`** — the path passed to the tool does not exist. Use the
+  absolute path to a `.kicad_pro` file.
+- **`PCB file not found in project`** — no matching `.kicad_pcb` was found next
+  to the project file.
+- **`KiCad connection failed` / `No board is currently open in KiCad`** — start
+  KiCad and open the board before running the tool; DRC runs through the running
+  KiCad instance, not a standalone engine.
 
-1. Ensure your KiCad project exists at the specified path
-2. Verify that the project contains a PCB file (.kicad_pcb)
-3. Check your KiCad installation: Verify `kicad-cli` is in your PATH or in a standard installation location
-4. Try using the full absolute path to your project file
+### Rule changes do not show up
 
-If you continue to experience issues, check the server logs for more detailed error information.
+Reopen the project in KiCad. The tools edit the files on disk; an already-open
+KiCad window keeps the values it loaded until the project is reloaded.

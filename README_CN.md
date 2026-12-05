@@ -230,7 +230,7 @@ kcaa
 - **PCB 同步** — 通过 KiCad IPC 接口触发"从原理图更新 PCB"操作
 - **PCB 摆放** — 查询、移动、旋转、翻转、对齐、等间距分布封装；定义或清除板框
 - **设计规则** — 查看和修改板级设计规则、网络类以及自定义 DRC 规则
-- **DRC** — 直接从插件运行设计规则检查
+- **DRC** — 从插件打开 KiCad 的 DRC 对话框；检查结果显示在 KiCad 中
 - **上下文管理** — 当 LLM 上下文接近上限时自动压缩历史消息
 - **会话管理** — 保存、恢复、重置当前会话；保存快照以便回退修改
 - **技能系统** — 通过用户可定义的 Markdown 技能文件，为 LLM 提供按需工作流指导
@@ -476,10 +476,9 @@ kcaa/
 ├── run_tests.py             # 测试运行脚本
 ├── kcaa/                    # MCP 服务器包
 │   ├── server.py            # 服务器初始化和工具注册
-│   ├── config.py            # 配置和 KiCad 路径检测
 │   ├── context.py           # 请求上下文管理
 │   ├── tools/               # 所有 MCP 工具实现
-│   └── utils/               # 工具函数
+│   └── utils/               # 工具函数（config.py：Config 单例与 KiCad 路径）
 ├── kicad_plugin/            # KiCad 动作插件
 │   ├── __init__.py          # 插件入口（KiCadAIPlugin）
 │   ├── server_manager.py    # 启动/停止 kcaa 子进程

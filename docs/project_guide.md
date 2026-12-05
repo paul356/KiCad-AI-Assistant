@@ -55,26 +55,40 @@ To get detailed information about a specific project:
 Show me details about my KiCad project at /path/to/your/project.kicad_pro
 ```
 
-This will display:
-- Basic project information
-- Associated files (schematic, PCB, etc.)
-- Project settings
-- Metadata
+The tool returns a JSON object with:
+- Project name, `path` (echoes the argument you passed — a relative argument
+  stays relative), and `directory` (always the resolved absolute directory of
+  the project's files)
+- Associated files (project, schematic, PCB, plus any extra data files found)
+- `metadata` — the `meta` block copied from the `.kicad_pro` file, or `{}` when the file has none
+- `sheets` — the schematic sheet hierarchy as a nested tree of `{"path", "children"}` nodes (`children` is omitted for leaves)
+- `lib_tables` — project-local `sym-lib-table` / `fp-lib-table` paths, or `null` when absent
 
-Example output:
-```
-# Project: my_project
-
-## Project Files
-- **project**: /path/to/my_project.kicad_pro
-- **schematic**: /path/to/my_project.kicad_sch
-- **pcb**: /path/to/my_project.kicad_pcb
-- **netlist**: /path/to/my_project_netlist.net
-
-## Project Settings
-- **version**: 20210606
-- **generator**: pcbnew
-- **board_thickness**: 1.6
+Example output (shape, with placeholder paths):
+```json
+{
+  "name": "my_project",
+  "path": "/path/to/your/project.kicad_pro",
+  "directory": "/path/to/your",
+  "files": {
+    "project": "/path/to/your/project.kicad_pro",
+    "schematic": "/path/to/your/project.kicad_sch",
+    "pcb": "/path/to/your/project.kicad_pcb"
+  },
+  "metadata": {},
+  "sheets": [
+    {
+      "path": "/path/to/your/project.kicad_sch",
+      "children": [
+        {"path": "/path/to/your/power.kicad_sch"}
+      ]
+    }
+  ],
+  "lib_tables": {
+    "sym_lib_table": "/path/to/your/sym-lib-table",
+    "fp_lib_table": null
+  }
+}
 ```
 
 ### Opening Projects

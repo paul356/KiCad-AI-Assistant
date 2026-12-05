@@ -236,7 +236,7 @@ kcaa
 - **PCB synchronisation** — Trigger *Update PCB from Schematic* via KiCad's IPC API
 - **PCB placement** — Query, move, rotate, flip, align, and distribute footprints; define or clear the board outline
 - **Design rules** — View and modify board-level design rules, net classes, and custom DRC rules
-- **DRC** — Run design-rule checks directly from the plugin
+- **DRC** — Open KiCad's DRC dialog from the plugin; violations are shown in KiCad
 - **Context management** — Automatic compaction of the LLM context window when it approaches the limit
 - **Session management** — Save, restore, and reset the current conversation; save design snapshots for rollback
 - **Skill system** — On-demand workflow guidance for the LLM via user-definable Markdown skill files
@@ -482,10 +482,9 @@ kcaa/
 ├── run_tests.py             # Test runner script
 ├── kcaa/                    # MCP server package
 │   ├── server.py            # Server setup and tool registration
-│   ├── config.py            # Configuration and KiCad path detection
 │   ├── context.py           # Request context management
 │   ├── tools/               # All MCP tool implementations
-│   └── utils/               # Utility functions
+│   └── utils/               # Utility functions (config.py: Config singleton and KiCad paths)
 ├── kicad_plugin/            # KiCad action plugin
 │   ├── __init__.py          # Plugin entry point (KiCadAIPlugin)
 │   ├── server_manager.py    # Start/stop the kcaa subprocess
