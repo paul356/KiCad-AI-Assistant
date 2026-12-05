@@ -2,7 +2,8 @@
 
 > **Status: ✅ Implemented — Phase 1 rule tools, 0.3 tests, 3.1 (backup snapshots), 3.3 (docs).**
 > **Not implemented: 0.1/0.2 DRC result readback (only the dialog trigger exists),
-> 2.1 wiring, 2.2, 2.3, 3.2 (violation history).** See [Implementation Notes](#implementation-notes).
+> 2.1 wiring, 2.2, 2.3 (checkbox missing), 3.2 (violation history).**
+> See [Implementation Notes](#implementation-notes).
 
 ## Background
 
@@ -45,32 +46,31 @@ This document specifies a two-pronged design:
 ## Architecture (as implemented)
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                    MCP Tools (kcaa/tools/drc_tools.py)           │
+┌──────────────────────────────────────────────────────────────────┐
+│                MCP Tools (kcaa/tools/drc_tools.py)               │
 │                                                                  │
 │  run_drc_check() ─── triggers the KiCad DRC dialog (kipy)        │
 │  get_effective_design_rules() ─── reads rules/netclasses/custom  │
 │  set_design_rules() ─── updates .kicad_pro                       │
 │  set_net_class_rules()/assign_nets_to_class()/… ── .kicad_pro    │
 │  add_custom_rule()/del_custom_rule() ─── writes .kicad_dru       │
-└───────────────────────────┬─────────────────────────────────────┘
-                            │
-          ┌─────────────────┴─────────────────┐
-          ▼                                   ▼
-┌─────────────────────────┐    ┌──────────────────────────────┐
+└───────────────────────────────┬──────────────────────────────────┘
+                                │
+              ┌─────────────────┴─────────────────┐
+              ▼                                   ▼
 │  kipy IPC               │    │  File parsing (sexpdata /    │
-│                          │    │  json)                       │
+│                         │    │  json)                       │
 │  run_action(            │    │                              │
 │    "pcbnew.DRCTool.     │    │  pcb_design_rules.py:        │
 │     runDRC")            │    │    rules/net classes from    │
-│                          │    │    .kicad_pro, custom rules │
-│  Opens the DRC dialog;   │    │    from .kicad_dru          │
-│  KiCad shows violations  │    │  net_settings.py: net       │
-│  in that dialog. The     │    │    classes in .kicad_pro    │
-│  response carries only   │    │  → no KiCad process needed  │
-│  {"success", "pcb_file"} │    │  → .bak snapshot before     │
-│                          │    │    every write              │
-│  Requires: KiCad running │    │                              │
+│                         │    │    .kicad_pro, custom rules  │
+│  Opens the DRC dialog;  │    │    from .kicad_dru           │
+│  KiCad shows violations │    │  net_settings.py: net        │
+│  in that dialog. The    │    │    classes in .kicad_pro     │
+│  response carries only  │    │  -> no KiCad process needed  │
+│  {"success", "pcb_file"}│    │  -> .bak on overwrite only   │
+│                         │    │    (not on first create)     │
+│  Requires: KiCad running│    │                              │
 └─────────────────────────┘    └──────────────────────────────┘
 ```
 
@@ -181,9 +181,12 @@ in kipy is UNVERIFIED): `"pcbnew.InspectionTool.clearMarkers"`,
     reads the `.kicad_dru` rules as dicts.
   - `add_custom_rule_to_file(pcb_file, ...) -> dict` (`:347`):
     appends one custom rule to the `.kicad_dru` file (creates it with a
-    `(version 1)` header when missing); `.kicad_dru.bak` backup.
+    `(version 1)` header when missing). Overwriting an existing `.kicad_dru`
+    takes a `.kicad_dru.bak`; the first creation has nothing to back up, so
+    `backup_path` is `null`.
   - `remove_custom_rule_from_file(pcb_file, rule_name) -> dict` (`:421`):
-    removes a rule from `.kicad_dru`; `.kicad_dru.bak` backup.
+    removes a rule from `.kicad_dru`; `.kicad_dru.bak` backup (the file must
+    exist for the call to succeed).
   - **Design deviation**: file parsing instead of kipy protobuf, because kipy
     v9.1.0's `board_rules` module does not fully expose
     `GetBoardDesignRules`/`UpdateBoardDesignRules`.
@@ -194,7 +197,7 @@ in kipy is UNVERIFIED): `"pcbnew.InspectionTool.clearMarkers"`,
   - `set_design_rules(project_path, rules)` (`:95`): partial update of the
     `.kicad_pro` design rules; returns `updated` and `backup_path`.
   - `set_net_class_rules` / `assign_nets_to_class` / `remove_nets_from_class` /
-    `delete_net_class` (`:117`–`:219`): net-class edits in `.kicad_pro` via
+    `delete_net_class` (`:117`–`:241`): net-class edits in `.kicad_pro` via
     `kcaa/utils/net_settings.py`.
   - `add_custom_rule(project_path, ...)` (`:244`), `del_custom_rule(...)` (`:286`):
     custom-rule edits in `.kicad_dru`.
@@ -216,13 +219,13 @@ in kipy is UNVERIFIED): `"pcbnew.InspectionTool.clearMarkers"`,
     feed the router.
 
 - [ ] **2.2 Post-routing DRC validation** — not implemented
-  - `_on_autoroute_done()` (`kicad_plugin/ui/panel.py:3681`) imports the SES
+  - `_on_autoroute_done()` (`kicad_plugin/ui/panel.py:3677`) imports the SES
     and saves the board, but no DRC run follows; no call site invokes
     `run_drc_via_ipc` from the plugin. The panel only appends a hint entry
     suggesting the user run DRC (`panel.py:3732-3738`).
 
 - [ ] **2.3 Autoroute constraint UI hint** — partially implemented
-  - The constraint summary line exists (`panel.py:3505-3530`: "Board
+  - The constraint summary line exists (`panel.py:3508-3527`: "Board
     constraints: Clearance: … mm, Min Track: … mm, Edge Clearance: … mm").
   - The "Re-run DRC after routing" checkbox does not exist.
 
@@ -236,11 +239,14 @@ in kipy is UNVERIFIED): `"pcbnew.InspectionTool.clearMarkers"`,
 > **Goal**: Safe DRC change tracking and rollback.
 
 - [x] **3.1 DRC rule change rollback**
-  - Every rule write takes a `<file>.bak` snapshot before modifying and reports
-    `backup_path`: design rules in `pcb_design_rules.py` write `.kicad_pro` /
-    `.kicad_dru` (backup via `atomic_write_text(create_backup=True)`); the
-    net-class tools write `.kicad_pro` through `kcaa/utils/net_settings.py`
-    (same `atomic_write_text` backup).
+  - Rule writes snapshot the target file to `<file>.bak` **only when it already
+    exists** (`kcaa/utils/atomic_io.py:183` guards the copy with
+    `os.path.exists(path)`) and return its path as `backup_path`; when the
+    target is created for the first time (e.g. a project without `.kicad_dru`)
+    there is nothing to back up and `backup_path` is `null`
+    (`atomic_io.py:228` returns `bak_path if backed_up else None`).
+  - Targets: `.kicad_pro` for board rules (`pcb_design_rules.py`) and net
+    classes (`kcaa/utils/net_settings.py`); `.kicad_dru` for custom rules.
   - No restore tool is registered: rolling back means copying the `.bak` file back
     manually.
 
@@ -267,7 +273,7 @@ in kipy is UNVERIFIED): `"pcbnew.InspectionTool.clearMarkers"`,
 | `kcaa/utils/pcb_design_rules.py` | File-based design rules / net classes (.kicad_pro) and custom rules (.kicad_dru) |
 | `tests/unit/tools/test_ipc_drc.py` | Tests for the IPC DRC trigger (connection mocked) |
 | `tests/unit/tools/test_pcb_design_rules.py` | Tests for design rules file operations (CI-safe) |
-| `tests/integration/test_drc_integration.py` | Integration tests for the DRC pipeline |
+| `tests/integration/test_drc_integration.py` | Design-rule/net-class file round-trips, clearance→`-dr` extraction, and tool-registration tests |
 
 | Modified File | Change |
 |---------------|--------|
@@ -282,7 +288,6 @@ in kipy is UNVERIFIED): `"pcbnew.InspectionTool.clearMarkers"`,
 | Risk | Mitigation |
 |------|-----------|
 | KiCad not running / no board open | `run_drc_via_ipc` returns `{"success": False, "error": ...}` naming the connection failure |
-| KiCad 9 vs 10 IPC API differences | Version-check `kicad.get_api_version()` and degrade gracefully |
 | FreeRouting `-dr` flag may conflict with DSN-embedded rules | Test empirically, prefer DSN preprocessing if CLI flag causes issues |
 | Custom rules can't be round-tripped perfectly | Only expose the stable subset (name + condition + single constraint), warn on complex rules |
 
@@ -312,9 +317,11 @@ in kipy is UNVERIFIED): `"pcbnew.InspectionTool.clearMarkers"`,
    KiCad's Lisp-like DSL. The LLM can generate DSL condition text; basic
    validation is done on the structure.
 
-5. **Rollback via .bak snapshots** — every rule write copies the target file to
-   `<file>.bak` before modifying and reports `backup_path`. There is no restore
-   tool; recovering means copying the `.bak` back.
+5. **Rollback via .bak snapshots** — when a rule write overwrites an existing
+   file, it copies it to `<file>.bak` first and reports `backup_path`; creating a
+   rule file that does not exist yet produces no backup and a `null`
+   `backup_path`. There is no restore tool; recovering means copying the `.bak`
+   back.
 
 ---
 

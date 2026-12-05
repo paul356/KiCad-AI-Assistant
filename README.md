@@ -236,7 +236,7 @@ kcaa
 - **PCB synchronisation** — Trigger *Update PCB from Schematic* via KiCad's IPC API
 - **PCB placement** — Query, move, rotate, flip, align, and distribute footprints; define or clear the board outline
 - **Design rules** — View and modify board-level design rules, net classes, and custom DRC rules
-- **DRC** — Run design-rule checks directly from the plugin
+- **DRC** — Open KiCad's DRC dialog from the plugin; violations are shown in KiCad
 - **Context management** — Automatic compaction of the LLM context window when it approaches the limit
 - **Session management** — Save, restore, and reset the current conversation; save design snapshots for rollback
 - **Skill system** — On-demand workflow guidance for the LLM via user-definable Markdown skill files
