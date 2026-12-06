@@ -192,7 +192,7 @@ node counts are top-level S-expression nodes):
 | board | nodes | `load_pcb` | `save_pcb` | final hash |
 |---|---:|---|---|---|
 | test fixture (5 KB) | 13 | 1.8-7.4 ms | 28-69 ms | 0.05-0.10 ms |
-| real board (474 KB / 463 KiB) | 421 | 171-266 ms | 234-290 ms (ZFS) | 1.06-1.25 ms |
+| real board (474 KB / 463 KiB) | 421 | 171-266 ms | 234-266 ms (ZFS) | 1.06-1.25 ms |
 | synthetic (6.1 MB) | 70,013 | 3.33-3.48 s | 4.08-4.40 s | 14.7-15.3 ms |
 
 `save_pcb` is filesystem-sensitive: the 474 KB board measured 234-266 ms
