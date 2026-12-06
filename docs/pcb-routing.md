@@ -179,12 +179,12 @@ the loop.  Before writing, the handler re-checks a content fingerprint
 of the board (`size` + SHA-256 of the bytes); if the file changed while
 the route was computing it returns
 `{"error": "board changed during routing; nothing written"}` without
-writing and without a `.bak`.  The fingerprint costs ~1.2 ms on a
-531 KB board (~3.7 ms for the three checks of one write route) and
-catches same-size edits within one filesystem mtime tick (ZFS mtime
-granularity is milliseconds; `(mtime_ns, size)` missed 23/25 such edits
-in review).  This remains an upper bound: the final check and
-`save_pcb` are still separate operations (a millisecond-scale TOCTOU
+writing and without a `.bak`.  The fingerprint runs on a worker thread
+(chunked reads; one read+hash is ~1.6 ms on a 531 KB board and ~17 ms
+on a 5 MB board) and catches same-size edits within one filesystem
+mtime tick (ZFS mtime granularity is milliseconds; `(mtime_ns, size)`
+missed 23/25 such edits in review).  This remains an upper bound: the
+final check and `save_pcb` are still separate operations (a millisecond-scale TOCTOU
 window), and board-writing tools other than routing do not take the
 per-board lock, so a concurrent write in that window is not prevented.
 

@@ -264,7 +264,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             acquired = True
             # Snapshot identity only after the per-board lock is held: an
             # earlier route on this board may have written while we waited.
-            identity = _board_identity(pcb_path)
+            identity = await _identify_board(pcb_path)
             try:
                 # CPU-bound routing (and failure-evidence rendering) runs on
                 # a worker thread so a long route cannot stall the event
@@ -300,10 +300,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 # The route was computed against the snapshot read at
                 # request start.  Refuse to write if the file changed
                 # underneath us (another tool does not take our lock).
-                if _board_identity(pcb_path) != identity:
+                if await _identify_board(pcb_path) != identity:
                     return {"error": "board changed during routing; nothing written"}
                 data = load_pcb(pcb_path)
-                if _board_identity(pcb_path) != identity:
+                if await _identify_board(pcb_path) != identity:
                     return {"error": "board changed during routing; nothing written"}
                 for seg in result.segments:
                     data.append(_segment_to_sexp(seg))
@@ -1632,6 +1632,11 @@ class _RouteLockOwner:
             self._release_once()
 
 
+async def _identify_board(pcb_path: str) -> tuple[int, str] | None:
+    """Compute the board fingerprint off the event loop."""
+    return await asyncio.to_thread(_board_identity, pcb_path)
+
+
 def _board_identity(pcb_path: str) -> tuple[int, str] | None:
     """Content fingerprint for the board file: size + SHA-256.
 
@@ -1641,12 +1646,18 @@ def _board_identity(pcb_path: str) -> tuple[int, str] | None:
     check and ``save_pcb`` are still separate operations, and other
     board-writing tools do not take the routing lock.
     """
+    digest = hashlib.sha256()
+    size = 0
     try:
         with open(pcb_path, "rb") as fh:
-            data = fh.read()
+            # Chunked reads: a single multi-MB read holds the GIL long
+            # enough to stall the event loop even from a worker thread.
+            for chunk in iter(lambda: fh.read(256 * 1024), b""):
+                size += len(chunk)
+                digest.update(chunk)
     except OSError:
         return None
-    return (len(data), hashlib.sha256(data).hexdigest())
+    return (size, digest.hexdigest())
 
 
 def _consume_future_exception(future: Any) -> None:

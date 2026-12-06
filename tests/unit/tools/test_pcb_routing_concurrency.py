@@ -410,6 +410,15 @@ def test_cancelled_queued_worker_releases_lock(monkeypatch, tools, tmp_path):
     per-board lock, and the queued worker must stop at its first checkpoint."""
     import concurrent.futures
 
+    import kcaa.tools.pcb_routing_tools as routing_tools
+
+    # Keep the identity step off the executor so this test exercises the
+    # queued *route worker* (the shield path), not a queued identity hash.
+    async def fast_identity(path):
+        return routing_tools._board_identity(path)
+
+    monkeypatch.setattr(routing_tools, "_identify_board", fast_identity)
+
     board_a = str(tmp_path / "a.kicad_pcb")
     board_b = str(tmp_path / "b.kicad_pcb")
     shutil.copy(_FIXTURE, board_a)
@@ -495,4 +504,94 @@ def test_same_tick_same_size_edit_is_detected(monkeypatch, tools, board_copy):
     result = _payload(asyncio.run(_call(tools, board_copy, dry_run=False)))
     assert result.get("error") == "board changed during routing; nothing written"
     assert open(board_copy, "rb").read().count(b"(end 21 20)") == 1
+    assert set(glob.glob(board_copy + "*.bak")) == backups_before
+
+
+def test_identity_hash_runs_off_event_loop(monkeypatch, tools, tmp_path):
+    """The stale-snapshot SHA-256 must not run on the event loop.
+
+    An 8 MB board makes one synchronous read+hash >10 ms; the write route
+    hashes it three times.  If ``_board_identity`` is ever called inline
+    again, the ticker observes a stall of that size (this test fails).
+    """
+    import kcaa.tools.pcb_routing_tools as routing_tools
+
+    board = str(tmp_path / "big.kicad_pcb")
+    with open(board, "wb") as fh:
+        fh.write(b"x" * (8 * 1024 * 1024))
+
+    def fake(req, *, cancel=None):
+        return RouteResult()
+
+    _patch(monkeypatch, fake)
+    # The huge file is only there to make hashing expensive; parsing is
+    # irrelevant to this test, so keep the write path cheap.
+    monkeypatch.setattr(routing_tools, "load_pcb", lambda path: [])
+    # ``save_pcb`` copies the (large) file for its .bak and fsyncs; that is
+    # already documented as a write-path stall and is not under test here.
+    monkeypatch.setattr(routing_tools, "save_pcb", lambda path, data: None)
+
+    async def scenario():
+        gaps: list[float] = []
+        stop = asyncio.Event()
+
+        async def ticker():
+            last = asyncio.get_running_loop().time()
+            while not stop.is_set():
+                await asyncio.sleep(0.001)
+                now = asyncio.get_running_loop().time()
+                gaps.append(now - last)
+                last = now
+
+        tick = asyncio.create_task(ticker())
+        raw = await asyncio.wait_for(_call(tools, board, dry_run=False), 5.0)
+        stop.set()
+        await asyncio.wait_for(tick, 1.0)
+        return raw, gaps
+
+    raw, gaps = asyncio.run(scenario())
+    assert "error" not in _payload(raw)
+    max_gap = max(gaps)
+    assert max_gap < 0.010, f"event loop stalled {max_gap * 1000:.1f} ms during identity hashing"
+
+
+def test_cancel_during_identity_hash_releases_lock(monkeypatch, tools, board_copy):
+    """Cancellation at a write-phase identity await must release the lock."""
+    import kcaa.tools.pcb_routing_tools as routing_tools
+
+    real_identity = routing_tools._board_identity
+    started = threading.Event()
+    calls = {"n": 0}
+
+    def slow_first_identity(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            started.set()
+            time.sleep(0.3)
+        return real_identity(path)
+
+    monkeypatch.setattr(routing_tools, "_board_identity", slow_first_identity)
+
+    def fake(req, *, cancel=None):
+        return RouteResult()
+
+    _patch(monkeypatch, fake)
+    before = open(board_copy, "rb").read()
+    backups_before = set(glob.glob(board_copy + "*.bak"))
+
+    async def scenario():
+        task = asyncio.create_task(_call(tools, board_copy, dry_run=False))
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert started.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2.0)
+        # The lock must be free now; a second same-board call may hash fast.
+        return await asyncio.wait_for(_call(tools, board_copy, dry_run=True), 2.0)
+
+    assert "error" not in _payload(asyncio.run(scenario()))
+    assert open(board_copy, "rb").read() == before
     assert set(glob.glob(board_copy + "*.bak")) == backups_before
