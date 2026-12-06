@@ -90,6 +90,10 @@ def _collect_occupied_bboxes(
 
     # Symbol components (skip type="sheet" — already covered above).
     netlist = extract_netlist(schematic_path)
+    if "error" in netlist:
+        from kcaa.utils.netlist_parser import NetlistExportError
+
+        raise NetlistExportError(netlist["error"])
     for ref, comp in (netlist.get("components", {}) or {}).items():
         if ref in _exclude_refs:
             continue

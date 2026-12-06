@@ -229,6 +229,8 @@ def _find_free_area_impl(
     # Skip type="sheet" components — sheets are covered by _list_sheet_symbols_impl below
     # (avoiding double-counting and simplifying UUID-based exclusion).
     netlist = extract_netlist(schematic_path)
+    if "error" in netlist:
+        return {"error": netlist["error"]}
     components: dict[str, Any] = netlist.get("components", {}) or {}
 
     occupied: list[BBox] = []

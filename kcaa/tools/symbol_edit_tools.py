@@ -4295,6 +4295,8 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             netlist = extract_netlist(schematic_path)
         except Exception as exc:
             return {"error": f"Failed to read schematic netlist: {exc}"}
+        if "error" in netlist:
+            return {"error": netlist["error"]}
         comps = netlist.get("components", {}) or {}
         anchor = comps.get(anchor_reference)
         if anchor is None:
@@ -5709,6 +5711,8 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                     from kcaa.utils.netlist_parser import component_body_bbox, extract_netlist
 
                     netlist = extract_netlist(schematic_path)
+                    if "error" in netlist:
+                        return {"error": netlist["error"]}
                     comp_info = (netlist.get("components") or {}).get(reference)
                     bb_d = component_body_bbox(comp_info) if comp_info else None
                     if bb_d:

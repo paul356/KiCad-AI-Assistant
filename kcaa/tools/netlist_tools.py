@@ -44,6 +44,13 @@ def register_netlist_tools(mcp: FastMCP) -> None:
         For example, if R1/pin2, C1/pin1, and a GND power symbol are all joined
         by wires, they form one net named "GND".
 
+        Connectivity is KiCad's: membership and names come from
+        ``kicad-cli sch export netlist --format kicadsexpr``, so the tool
+        requires a working ``kicad-cli`` installation. Net names are used
+        verbatim (``/MID`` for a local label, ``unconnected-(R1-Pad1)`` for an
+        unconnected pin, sheet-path-qualified names in hierarchical designs).
+        There is no synthetic ``Net-(<ref>-Pin<n>)`` naming layer.
+
         This is the primary tool for spatial and connectivity reasoning. Each
         entry in ``components`` (keyed by reference) contains:
 
@@ -69,11 +76,11 @@ def register_netlist_tools(mcp: FastMCP) -> None:
         - ``pins``: **per-unit** list of
           ``{num, name, electrical, x, y, direction, net}``. ``net`` is the
           name of the net the pin belongs to; the key is always present and
-          an unconnected pin still gets a name (synthetic
-          ``Net-(<ref>-Pin<n>)`` when no label or power symbol supplies
-          one). The value is ``null`` only for pins the netlist builder does
-          not trace: pins of ``#``-prefixed references (power symbols,
-          flags) and pins without a number. ``x``/``y`` are world
+          an unconnected pin still gets KiCad's name,
+          ``unconnected-(<ref>-Pad<n>)``. The value is ``null`` only for
+          pins absent from KiCad's netlist export: pins of ``#``-prefixed
+          references (power symbols, flags), pins without a number, and
+          sub-sheet pins (see below). ``x``/``y`` are world
           coordinates already accounting for placement and rotation;
           ``direction`` is the screen-space exit direction
           (``"right"|"up"|"left"|"down"``). ``name`` is the pin name
@@ -85,12 +92,10 @@ def register_netlist_tools(mcp: FastMCP) -> None:
           raises ``KeyError``), ``num``, ``number``, and ``name`` all equal the
           sheet-pin name (sheet pins are addressed by name, never ``REF.N``),
           and the unit's ``position`` has no ``rotation`` (see ``units``
-          above). For sheet pins ``net`` follows the same untraced-pin rule
-          (``null`` for a ``#``-prefixed sheet reference or a pin with an
-          empty name); otherwise it is a string: an attached label names the
-          net, except that a power-net pin name (``GND``, ``VCC``, ``VDD``,
-          ``VSS``, ``VEE``) takes precedence, and with nothing attached the
-          sheet-pin name is used. When choosing which two pins to
+          above). KiCad's netlist export contains component pins only —
+          sheet symbols are not components — so a sub-sheet pin's ``net`` is
+          ``null`` unless its reference happens to name an exported component.
+          When choosing which two pins to
           wire, the **electrically correct pin** comes first — only fall
           back to "closest pin pair" geometry when both candidates are
           electrically interchangeable (e.g. the two leads of a non-polar

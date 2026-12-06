@@ -1,14 +1,27 @@
 """
 KiCad schematic netlist extraction utilities.
+
+Net **membership and names** come from ``kicad-cli sch export netlist
+--format kicadsexpr``.  The s-expression pass in this module supplies only
+geometry (per-unit placement, pin world coordinates, body bboxes, wires,
+buses, labels, junctions, power symbols) and the geometric ``point_to_net``
+table used for wire naming.
 """
 
-from collections import defaultdict
-from collections.abc import Iterator
+from collections import OrderedDict, defaultdict
+from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 import os
 import re
+import subprocess  # nosec B404 -- controlled command execution, no user input
+import tempfile
+import threading
 from typing import Any
 
+import sexpdata
+
+from kcaa.utils.kicad_cli import find_kicad_cli
+from kcaa.utils.sexp_utils import sym_str
 from kcaa.utils.skip_compat import safe_schematic
 from kcaa.utils.skip_helpers import sym_pin_world_coords
 from kcaa.utils.symbol_geometry import (
@@ -17,6 +30,209 @@ from kcaa.utils.symbol_geometry import (
     lib_bbox_to_world,
     union_bboxes,
 )
+
+#: Error text used by every CLI-backed tool when no KiCad installation is found.
+KICAD_CLI_NOT_FOUND = "kicad-cli not found; set KICAD_APP_PATH or install KiCad"
+
+#: Number of schematic exports kept in the in-process cache.
+_NETLIST_CACHE_MAX_ENTRIES = 8
+
+# (realpath, st_mtime_ns, st_size) -> parsed export.  Only the export is
+# cached: the geometry pass is cheap enough and keeps its existing behaviour.
+_netlist_export_cache: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
+_netlist_cache_lock = threading.Lock()
+
+
+class NetlistExportError(RuntimeError):
+    """Raised when the KiCad CLI netlist export cannot be produced or parsed."""
+
+
+def clear_netlist_cache() -> None:
+    """Drop every cached ``kicad-cli`` export.
+
+    Callers that rewrite a schematic in place must invalidate the cache;
+    tests call this between cases so payloads do not leak across modules.
+    """
+    with _netlist_cache_lock:
+        _netlist_export_cache.clear()
+
+
+def _sexp_child(node: Any, name: str) -> Any:
+    """Return the first child list of *node* whose head is *name*."""
+    if not isinstance(node, list):
+        return None
+    for child in node:
+        if isinstance(child, list) and child and sym_str(child[0]) == name:
+            return child
+    return None
+
+
+def _sexp_children(node: Any, name: str) -> list[Any]:
+    """Return every child list of *node* whose head is *name*."""
+    if not isinstance(node, list):
+        return []
+    return [
+        child for child in node if isinstance(child, list) and child and sym_str(child[0]) == name
+    ]
+
+
+def _sexp_atom(node: Any) -> str:
+    """Return the value of a ``(key "value")`` pair, or ``""``."""
+    if isinstance(node, list):
+        return sym_str(node[1]) if len(node) > 1 else ""
+    if node is None:
+        return ""
+    return sym_str(node)
+
+
+def parse_kicadsexpr_netlist(text: str) -> dict[str, Any]:
+    """Parse a ``kicad-cli sch export netlist --format kicadsexpr`` document.
+
+    Only the two sections the netlist consumer needs are read: the list of
+    component references and the ``(nets …)`` block.  Pin coordinates and
+    wires do not exist in this format.
+
+    Returns:
+        ``{"components": [ref, …], "nets": [{"name": str,
+        "nodes": [{"ref": str, "pin": str}, …]}, …]}``.
+
+    Raises:
+        ValueError: the text is not a KiCad netlist export.
+    """
+    try:
+        tree = sexpdata.loads(text)
+    except Exception as exc:  # sexpdata raises several unrelated types
+        raise ValueError(f"malformed s-expression: {exc}") from exc
+    if not isinstance(tree, list) or not tree or sym_str(tree[0]) != "export":
+        raise ValueError("not a KiCad netlist export (missing 'export' root)")
+
+    components_block = _sexp_child(tree, "components")
+    component_refs: list[str] = []
+    if components_block is not None:
+        for comp in _sexp_children(components_block, "comp"):
+            ref = _sexp_atom(_sexp_child(comp, "ref"))
+            if ref:
+                component_refs.append(ref)
+
+    nets_block = _sexp_child(tree, "nets")
+    if nets_block is None:
+        raise ValueError("netlist export has no '(nets …)' section")
+
+    nets: list[dict[str, Any]] = []
+    for net in _sexp_children(nets_block, "net"):
+        name = _sexp_atom(_sexp_child(net, "name"))
+        nodes: list[dict[str, str]] = []
+        for node in _sexp_children(net, "node"):
+            ref = _sexp_atom(_sexp_child(node, "ref"))
+            pin = _sexp_atom(_sexp_child(node, "pin"))
+            if ref and pin:
+                nodes.append({"ref": ref, "pin": pin})
+        nets.append({"name": name, "nodes": nodes})
+
+    return {"components": component_refs, "nets": nets}
+
+
+def _export_cache_key(schematic_path: str) -> tuple[str, int, int]:
+    """Return ``(realpath, st_mtime_ns, st_size)`` for the schematic."""
+    real_path = os.path.realpath(schematic_path)
+    stat = os.stat(real_path)
+    return (real_path, stat.st_mtime_ns, stat.st_size)
+
+
+def export_kicad_netlist(schematic_path: str) -> dict[str, Any]:
+    """Export *schematic_path* through KiCad and return its parsed netlist.
+
+    The export is cached per ``(realpath, mtime_ns, size)`` so repeated calls
+    on an unchanged file do not spawn ``kicad-cli`` again.  Any rewrite of the
+    file changes the key and forces a fresh export.
+
+    Raises:
+        NetlistExportError: no CLI, a non-zero exit, or an unparseable output.
+    """
+    abs_path = os.path.abspath(schematic_path)
+    try:
+        key = _export_cache_key(abs_path)
+    except OSError as exc:
+        raise NetlistExportError(f"Failed to inspect schematic: {exc}") from exc
+
+    with _netlist_cache_lock:
+        cached = _netlist_export_cache.get(key)
+        if cached is not None:
+            _netlist_export_cache.move_to_end(key)
+            return cached
+
+    cli = find_kicad_cli()
+    if not cli:
+        raise NetlistExportError(KICAD_CLI_NOT_FOUND)
+
+    handle, output_path = tempfile.mkstemp(prefix="kcaa-netlist-", suffix=".net")
+    os.close(handle)
+    try:
+        cmd = [
+            cli,
+            "sch",
+            "export",
+            "netlist",
+            "--format",
+            "kicadsexpr",
+            "-o",
+            output_path,
+            abs_path,
+        ]
+        try:
+            process = subprocess.run(  # nosec B603 -- controlled argv, no shell
+                cmd, capture_output=True, text=True, timeout=60
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise NetlistExportError(f"kicad-cli netlist export failed: {exc}") from exc
+
+        if process.returncode != 0:
+            detail = (process.stderr or process.stdout or "").strip()
+            suffix = f": {detail}" if detail else ""
+            raise NetlistExportError(
+                f"kicad-cli netlist export failed with exit code {process.returncode}{suffix}"
+            )
+
+        try:
+            with open(output_path, encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as exc:
+            raise NetlistExportError(f"Failed to read kicad-cli output: {exc}") from exc
+
+        try:
+            exported = parse_kicadsexpr_netlist(text)
+        except ValueError as exc:
+            raise NetlistExportError(f"Failed to parse kicad-cli netlist export: {exc}") from exc
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(output_path)
+
+    with _netlist_cache_lock:
+        _netlist_export_cache[key] = exported
+        while len(_netlist_export_cache) > _NETLIST_CACHE_MAX_ENTRIES:
+            _netlist_export_cache.popitem(last=False)
+    return exported
+
+
+def _nets_for_components(
+    exported: Mapping[str, Any], component_refs: Mapping[str, Any]
+) -> dict[str, list[dict[str, str]]]:
+    """Filter an export to this file's component references.
+
+    Hierarchical exports carry nodes belonging to other sheets; a node whose
+    reference is not in *component_refs* is dropped.  Nets left with no nodes
+    are dropped entirely.
+    """
+    nets: dict[str, list[dict[str, str]]] = {}
+    for net in exported.get("nets", []):
+        members = [
+            {"component": node["ref"], "pin": node["pin"]}
+            for node in net.get("nodes", [])
+            if node.get("ref") in component_refs and node.get("pin")
+        ]
+        if members:
+            nets[net.get("name", "")] = members
+    return nets
 
 
 def _angle_to_direction_screen(angle_deg: float) -> str:
@@ -153,11 +369,25 @@ class SchematicParser:
             raise
 
     def parse(self) -> dict[str, Any]:
-        """Parse the schematic to extract netlist information.
+        """Run the s-expression geometry pass.
+
+        Connectivity is deliberately not built here: ``nets`` and
+        ``point_to_net`` stay empty until :meth:`apply_nets` installs the
+        ``kicad-cli`` export.  ``extract_netlist`` is the public entry point
+        that does both.
 
         Returns:
-            Dictionary with parsed netlist information
+            Dictionary with the geometry payload (same schema as before).
         """
+        self._extract_geometry()
+        print(
+            f"Schematic parsing complete: found {len(self.component_info)} components and "
+            f"{len(self.wires)} wires"
+        )
+        return self.to_dict()
+
+    def _extract_geometry(self) -> None:
+        """Collect the geometry-only parts of the schematic."""
         print("Starting schematic parsing")
 
         self._extract_components()
@@ -168,9 +398,25 @@ class SchematicParser:
         self._extract_labels()
         self._extract_power_symbols()
         self._extract_no_connects()
-        self._build_netlist()
 
-        result = {
+    def apply_nets(self, nets: Mapping[str, Sequence[Mapping[str, str]]]) -> None:
+        """Install KiCad's nets and derive the geometric ``point_to_net`` table.
+
+        *nets* maps a KiCad net name to ``{component, pin}`` members.  The
+        geometric wire graph is still used to map coordinates (wire ends,
+        junction dots, label anchors) to a name, but it never changes which
+        pins share a net.
+        """
+        self.nets = defaultdict(list)
+        for name, members in nets.items():
+            self.nets[name].extend(
+                {"component": member["component"], "pin": member["pin"]} for member in members
+            )
+        self._build_point_to_net()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the parser payload in its public schema."""
+        return {
             "components": self.component_info,
             "nets": dict(self.nets),
             "labels": self.labels,
@@ -183,11 +429,6 @@ class SchematicParser:
             "point_to_net": self.point_to_net,
             "dangling_points": list(self._compute_dangling_points()),
         }
-
-        print(
-            f"Schematic parsing complete: found {len(self.component_info)} components and {len(self.nets)} nets"
-        )
-        return result
 
     def _extract_components(self) -> None:
         """Extract component information from schematic.
@@ -696,24 +937,34 @@ class SchematicParser:
             pass
         print(f"Extracted {len(self.no_connects)} no-connects")
 
-    def _build_netlist(self) -> None:
-        """Build the netlist by tracing wire connectivity between component pins.
+    def _build_point_to_net(self) -> None:
+        """Build the geometric ``point -> net name`` table for wire naming.
 
-        Uses the world pin coordinates computed by
-        :func:`~kcaa.utils.skip_helpers.sym_pin_world_coords` (already
-        rotation-corrected; skip's own ``SymbolPin.location`` is wrong for
-        90°/270° placements, see docs/skip_library_notes.md §6) together
-        with a union-find over wire endpoints to group connected pins into
-        nets.
+        Net membership is already fixed by KiCad (``self.nets``); this pass
+        only groups coordinates geometrically so wire endpoints, junction
+        dots and label anchors can report the net they belong to:
+
+        * wire endpoints are joined to each other;
+        * coincident pin tips are one group;
+        * an anchor (pin tip, label, power tip, sheet pin) lying anywhere on
+          a wire segment joins that wire;
+        * a junction dot joins every wire passing through it.
+
+        Each group takes its name from a member pin's KiCad net (pins are
+        visited in ``(reference, pin)`` order, so the choice is stable).  A
+        group whose pins carry no KiCad net falls back to a
+        local/global/hierarchical label, a sheet-pin name, or a power-symbol
+        value — this keeps pure label/power groups named even though they
+        contain no component pin.  Groups with neither produce no entries.
         """
-        print("Building netlist from schematic data")
+        print("Building point-to-net table from schematic geometry")
 
         ROUND = 4
 
         def pt(x: float, y: float) -> tuple[float, float]:
             return (round(float(x), ROUND), round(float(y), ROUND))
 
-        # --- Union-Find ---
+        # --- Union-Find over coordinates ---
         uf: dict[tuple, tuple] = {}
 
         def find(p: tuple) -> tuple:
@@ -731,21 +982,14 @@ class SchematicParser:
             if r1 != r2:
                 uf[r1] = r2
 
-        # Step 1: Wire connectivity
+        # Step 1: wire endpoints.
         for wire in self.wires:
             union(
                 pt(wire["start"]["x"], wire["start"]["y"]),
                 pt(wire["end"]["x"], wire["end"]["y"]),
             )
 
-        # Step 2: Register pin world positions (already rotation-corrected by skip).
-        # KiCad connectivity: a pin's connection point is its tip (world
-        # position). Two pins whose tips coincide are electrically connected
-        # with no wire required (and a pin tip touching a wire endpoint
-        # connects too). The union-find keys points by their rounded world
-        # coordinates, so coincident points share a root; the explicit union
-        # below makes the pin-tip-to-pin-tip rule a stated contract rather
-        # than a side effect of the shared key.
+        # Step 2: register every component pin's world tip.
         placed_pin_world: dict[tuple[str, str], tuple] = {}
         for ref, comp in self.component_info.items():
             if ref.startswith("#"):
@@ -755,21 +999,18 @@ class SchematicParser:
                 if not pin_number:
                     continue
                 world_pt = pt(pin_data["x"], pin_data["y"])
-                find(world_pt)  # register in uf
+                find(world_pt)
                 placed_pin_world[(ref, pin_number)] = world_pt
 
-        # Step 2b: Explicitly union coincident pin tips (pin-to-pin contact).
+        # Step 2b: coincident pin tips share one geometric group.
         first_at_pos: dict[tuple, tuple] = {}
-        for (_ref, _num), world_pt in placed_pin_world.items():
+        for world_pt in placed_pin_world.values():
             if world_pt in first_at_pos:
                 union(first_at_pos[world_pt], world_pt)
             else:
                 first_at_pos[world_pt] = world_pt
 
-        # Step 2c: KiCad connects point items whose anchor lands ANYWHERE on
-        # a wire segment — a label placed mid-wire (or a pin tip touching a
-        # wire body) joins that wire's net with no junction. Union such
-        # anchors into the wire net (its ends already share a root).
+        # Step 2c: attach point items that land anywhere on a wire segment.
         wire_segments = [
             (pt(w["start"]["x"], w["start"]["y"]), pt(w["end"]["x"], w["end"]["y"]))
             for w in self.wires
@@ -785,10 +1026,7 @@ class SchematicParser:
                 return False  # outside the segment bbox
             return True
 
-        # Every point item that must attach to whatever wire it sits on:
-        # pin tips, label anchors (local/global/hierarchical), power-symbol
-        # tips, and sheet-symbol pin positions.
-        anchor_points: set[tuple, tuple] = set(placed_pin_world.values())
+        anchor_points: set[tuple] = set(placed_pin_world.values())
         for label in self.labels + self.global_labels + self.hierarchical_labels:
             anchor_points.add(pt(label["position"]["x"], label["position"]["y"]))
         for pc in self._power_connections:
@@ -799,54 +1037,40 @@ class SchematicParser:
                     anchor_points.add(pt(pin_data["x"], pin_data["y"]))
 
         for p in anchor_points:
-            find(p)  # register
+            find(p)
             for seg in wire_segments:
-                # An anchor at a wire end already shares that end's
-                # union-find key (Step 1), so only interior hits need unioning.
                 if p == seg[0] or p == seg[1]:
                     continue
                 if _on_segment(p, seg):
                     union(p, seg[0])
                     break
 
-        # Step 2d: A junction dot unions EVERY wire passing through its
-        # point (through the segment body or at an endpoint) into one net.
-        # In KiCad the dot is what declares a wire-to-wire connection: two
-        # wires that merely cross or touch mid-segment without a dot stay
-        # separate nets. Coincident wire endpoints are already one net from
-        # Step 1 and are unchanged here. Zero hits: the dot is skipped
-        # entirely and creates no key. One hit: only the junction coordinate
-        # is registered (as a point_to_net entry) — no net changes.
-        # Buses are deliberately not part of this step: netlist
-        # connectivity never reads self.buses, so a dot on a bus — or on a
-        # wire touching a bus — unions wires only.
+        # Step 2d: a junction dot joins every wire through its point.
         for junc in self.junctions:
             jp = pt(junc["x"], junc["y"])
             hits = [seg for seg in wire_segments if _on_segment(jp, seg)]
             if not hits:
                 continue
             root = hits[0][0]
-            union(jp, root)  # expose the junction coordinate in point_to_net
+            union(jp, root)
             for seg in hits[1:]:
                 union(seg[0], root)
 
-        # Step 3: Assign net names from labels
-        point_net: dict[tuple, str] = {}
+        # Label/sheet-pin/power declarations, used only when a group has no
+        # component pin carrying a KiCad net name.
+        declared_names: dict[tuple, str] = {}
 
-        def name_point(p: tuple, name: str) -> None:
+        def declare_point(p: tuple, name: str) -> None:
             root = find(p)
-            if root not in point_net or name.upper() in ("GND", "VCC", "VDD", "VSS", "VEE"):
-                point_net[root] = name
+            if root not in declared_names or name.upper() in ("GND", "VCC", "VDD", "VSS", "VEE"):
+                declared_names[root] = name
 
         for label in self.labels:
-            name_point(pt(label["position"]["x"], label["position"]["y"]), label["text"])
-
+            declare_point(pt(label["position"]["x"], label["position"]["y"]), label["text"])
         for label in self.global_labels:
-            name_point(pt(label["position"]["x"], label["position"]["y"]), label["text"])
-
+            declare_point(pt(label["position"]["x"], label["position"]["y"]), label["text"])
         for label in self.hierarchical_labels:
-            name_point(pt(label["position"]["x"], label["position"]["y"]), label["text"])
-
+            declare_point(pt(label["position"]["x"], label["position"]["y"]), label["text"])
         for comp in self.component_info.values():
             if comp.get("type") != "sheet":
                 continue
@@ -855,57 +1079,41 @@ class SchematicParser:
                     pin_data.get("name") or pin_data.get("number") or pin_data.get("num")
                 )
                 if pin_name:
-                    name_point(pt(pin_data["x"], pin_data["y"]), pin_name)
-
-        # Power-symbol pin tips declare net names at their world positions.
-        # Connections are collected from EVERY power symbol (ref "#PWR?" or
-        # "power:" lib_id) in _extract_components, including custom and
-        # Altium-imported libraries. Each tip is a connection point: any
-        # component pin or wire endpoint at that coordinate joins the named
-        # net (KiCad: power symbols carry the net name in their Value).
+                    declare_point(pt(pin_data["x"], pin_data["y"]), pin_name)
         for pc in self._power_connections:
-            name_point(pt(pc["x"], pc["y"]), pc["name"])
+            declare_point(pt(pc["x"], pc["y"]), pc["name"])
 
-        # Step 4: Group component pins by union-find group -> net
-        group_pins: dict[tuple, list] = defaultdict(list)
-        for (ref, pin_num), world_pt in placed_pin_world.items():
-            group_pins[find(world_pt)].append({"component": ref, "pin": pin_num})
+        # Pin -> KiCad net name, straight from the export.
+        pin_net: dict[tuple[str, str], str] = {}
+        for net_name, members in self.nets.items():
+            for member in members:
+                pin_net[(member["component"], str(member["pin"]))] = net_name
 
-        net_counter = [1]
+        pins_by_root: dict[tuple, list[tuple[str, str]]] = defaultdict(list)
+        for ref_pin, world_pt in placed_pin_world.items():
+            pins_by_root[find(world_pt)].append(ref_pin)
 
-        def auto_net_name(root: tuple, pins: list) -> str:
-            if root in point_net:
-                return point_net[root]
-            if len(pins) == 1:
-                return f"Net-({pins[0]['component']}-Pin{pins[0]['pin']})"
-            name = f"Net-{net_counter[0]}"
-            net_counter[0] += 1
-            return name
+        root_names: dict[tuple, str] = {}
+        for root, ref_pins in pins_by_root.items():
+            name = next(
+                (pin_net[ref_pin] for ref_pin in sorted(ref_pins) if ref_pin in pin_net),
+                None,
+            )
+            if name is None:
+                name = declared_names.get(root)
+            if name is not None:
+                root_names[root] = name
+        # Pure label/power groups without any component pin.
+        for root, name in declared_names.items():
+            root_names.setdefault(root, name)
 
-        # Build root → net name for all groups (named and auto-generated).
-        root_to_name: dict[tuple, str] = {}
-        for root, pins in group_pins.items():
-            name = auto_net_name(root, pins)
-            root_to_name[root] = name
-            self.nets[name].extend(pins)
-
-        # Register named nets that carry no component pins
-        for root, net_name in point_net.items():
-            if net_name not in self.nets:
-                self.nets[net_name] = []
-            if root not in root_to_name:
-                root_to_name[root] = net_name
-
-        # Expose a flat point → net-name mapping for ALL connected points,
-        # including auto-named nets (previously only named/labeled nets were covered).
         for p in list(uf.keys()):
             root = find(p)
-            if root in root_to_name:
-                self.point_to_net[p] = root_to_name[root]
+            if root in root_names:
+                self.point_to_net[p] = root_names[root]
 
         print(
-            f"Built netlist: {len(self.nets)} nets, "
-            f"{sum(len(v) for v in self.nets.values())} pin connections"
+            f"Built point-to-net table: {len(root_names)} groups, {len(self.point_to_net)} points"
         )
 
     def _compute_dangling_points(self) -> set[tuple[float, float]]:
@@ -946,17 +1154,28 @@ class SchematicParser:
 
 
 def extract_netlist(schematic_path: str) -> dict[str, Any]:
-    """Extract netlist information from a KiCad schematic file.
+    """Extract geometry and KiCad's netlist from a schematic file.
+
+    Net membership and net names come from
+    ``kicad-cli sch export netlist --format kicadsexpr``; the s-expression
+    pass supplies the geometry (units, pin coordinates, wires, buses,
+    junctions, labels, power symbols) and the geometric ``point_to_net``
+    table.  ``kicad-cli`` is a hard dependency: when it is missing the
+    payload is an error dictionary, never a geometry-derived fallback.
 
     Args:
         schematic_path: Path to the KiCad schematic file (.kicad_sch)
 
     Returns:
-        Dictionary with netlist information
+        Dictionary with netlist information, or ``{"error": …}`` on failure.
     """
     try:
+        # Export first so a missing CLI fails before the geometry pass runs.
+        exported = export_kicad_netlist(schematic_path)
         parser = SchematicParser(schematic_path)
-        return parser.parse()
+        parser._extract_geometry()
+        parser.apply_nets(_nets_for_components(exported, parser.component_info))
+        return parser.to_dict()
     except Exception as e:
         print(f"Error extracting netlist: {str(e)}")
         return {"error": str(e), "components": {}, "nets": {}, "component_count": 0, "net_count": 0}

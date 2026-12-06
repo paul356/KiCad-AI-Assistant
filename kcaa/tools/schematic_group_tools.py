@@ -38,7 +38,7 @@ from kcaa.tools.symbol_edit_tools import (
     _raw_placement_unit_style,
     _reposition_symbol_fields,
 )
-from kcaa.utils.netlist_parser import extract_netlist
+from kcaa.utils.netlist_parser import NetlistExportError, extract_netlist
 from kcaa.utils.schematic_sexp_utils import save_schematic
 from kcaa.utils.skip_compat import safe_schematic
 
@@ -147,8 +147,8 @@ def _get_sym_at(sym: Any) -> tuple[float, float, float]:
         return (0.0, 0.0, 0.0)
 
 
-def _get_sym_body_bbox(sym: Any, schematic_path: str) -> dict[str, float] | None:
-    """Return the union body_bbox of a symbol's reference from the netlist.
+def _get_sym_body_bbox(sym: Any, netlist: dict[str, Any]) -> dict[str, float] | None:
+    """Return the union body_bbox of a symbol's reference from *netlist*.
 
     The netlist stores one body_bbox per unit; the union is the occupied
     region of the whole multi-unit symbol. Returns None if no unit has a
@@ -160,7 +160,6 @@ def _get_sym_body_bbox(sym: Any, schematic_path: str) -> dict[str, float] | None
         return None
     if not ref:
         return None
-    netlist = extract_netlist(schematic_path)
     comp = (netlist.get("components") or {}).get(ref)
     if comp:
         from kcaa.utils.netlist_parser import component_body_bbox
@@ -175,7 +174,15 @@ def _get_sym_body_bbox(sym: Any, schematic_path: str) -> dict[str, float] | None
 
 
 def _get_group_members(sch: Any, schematic_path: str, group_name: str) -> list[dict[str, Any]]:
-    """Return detailed info dicts for all symbols in *group_name*."""
+    """Return detailed info dicts for all symbols in *group_name*.
+
+    Raises:
+        NetlistExportError: the schematic has no usable ``kicad-cli`` export.
+    """
+    netlist = extract_netlist(schematic_path)
+    if "error" in netlist:
+        raise NetlistExportError(netlist["error"])
+
     members: list[dict[str, Any]] = []
 
     for sym in _iter_symbols(sch):
@@ -188,7 +195,7 @@ def _get_group_members(sch: Any, schematic_path: str, group_name: str) -> list[d
         value = _get_sym_property(sym, "Value") or ""
         x, y, rot = _get_sym_at(sym)
         pin_count = _get_sym_pin_count(sym)
-        body_bbox = _get_sym_body_bbox(sym, schematic_path)
+        body_bbox = _get_sym_body_bbox(sym, netlist)
 
         members.append(
             {
