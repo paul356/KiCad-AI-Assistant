@@ -189,8 +189,14 @@ routes on *different* boards run concurrently on separate worker
 threads, bounded by the asyncio default executor (`min(32, CPU+4)`
 threads).  The lock is keyed by the canonical real path of the
 `.kicad_pcb`.  If a route is cancelled, ownership of the lock passes to
-the worker: the worker releases it only when the abandoned route
-actually stops, so the next same-board route cannot start underneath it.
+the scheduled worker.  The worker future is shielded from the request
+cancellation, so even a route cancelled while its thread is still
+*queued* starts eventually, sees the already-set token at its first
+checkpoint, exits, and releases the lock from its `finally`.  The lock
+therefore stays held until that worker actually stops (never released
+under a still-running route), and a later same-board route cannot start
+underneath it.  If the executor is saturated the queued worker releases
+as soon as it gets a thread.
 
 **Cancellation.** A client disconnect or an MCP
 `CancelledNotification` cancels the request; the handler raises the
@@ -198,17 +204,32 @@ cancel token, and the worker stops at its next checkpoint.  Checkpoints
 cover candidate/via-pair retries, `build_world_model` (every 64
 processed items) and the same-net pad scan (per item), obstacle
 inflation, A* expansion (time-gated every ~10 ms), grid-map
-rasterisation and its board fence (time-gated per row), walkaround
-iterations, lane probing, shove rounds and shove internals, Dijkstra
+rasterisation (including the gx inner loop), its board fence, walkaround
+iterations, lane probing, shove rounds, shove track-chain merging
+(measured max gap 15.7 ms over a 3.4 s 1500-segment merge), Dijkstra
 heap pops, visibility-graph chunks, via checks, and every
-post-processing pass.  Measured worst checkpoint gap on a route across
-a board-sized (800×600 mm) grid bbox: about 54 ms (pre-fix: 407 ms;
-budget: 100 ms).  On a 1.4 M-cell A* search the total is ~22 s and a
-CPython dict/set rehash inside one expansion can still block for
-~0.6-0.7 s; that is an uncancellable container operation, not a missing
-checkpoint.  A cancelled route never writes the board and never creates
-a `.bak`; the client observes the request as cancelled (no tool
-payload arrives).  A cancellation that arrives while the handler waits
+post-processing pass.
+
+Checkpoint budget by path (same 4-core machine, under load):
+
+* Normal routes (coarse 0.5 mm hierarchy grids, fixture/postprocess
+  work): the board-sized budget route measured **53 ms** (pre-fix:
+  407 ms); the 100 ms headline applies here.
+* 0.1 mm grid build (800×600 mm, 48 M cells, bytearray): first
+  checkpoint 0 ms, adjacent max **11 ms**, cancellation delay
+  **11-12 ms** at 0.2 s / 1.0 s; total build 6.6 s.
+* Board-sized 0.1 mm `shortcut_path` / `snap_to_45_path_safe`: first
+  checkpoint 0 ms, adjacent max 6.7 / 6.6 ms.
+* A* search larger than ~1 M expanded states: a CPython dict/set resize
+  inside one expansion stalls a single iteration for up to ~184 ms
+  (measured); with several resizes the worst observed cancellation
+  delay is ~0.69-0.70 s (2040×1340, g_score/parent reaching 5.59 M
+  entries, ~22-24 s total).  This is an uncancellable container
+  operation; it is deliberately **not** fixed with preallocated arrays
+  (hundreds of MB) in this change.
+
+A cancelled route never writes the board and never creates a `.bak`;
+the client observes the request as cancelled (no tool payload arrives).  A cancellation that arrives while the handler waits
 for the per-board lock propagates immediately without leaking the
 lock.  A cancellation delivered while the handler awaits the route
 discards even a just-finished result and writes nothing.

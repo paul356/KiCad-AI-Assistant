@@ -272,7 +272,15 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 # takes milliseconds and keeping it there preserves the
                 # existing single-threaded serialization of every
                 # board-writing tool.
-                result, failure = await asyncio.to_thread(_route_with_lock, req, cancel, owner)
+                route_future = asyncio.ensure_future(
+                    asyncio.to_thread(_route_with_lock, req, cancel, owner)
+                )
+                # The worker may still be queued when the request is
+                # cancelled.  Shield keeps the inner future alive so the
+                # worker eventually starts, observes the token at its first
+                # checkpoint, and releases the lock in ``_route_with_lock``.
+                route_future.add_done_callback(_consume_future_exception)
+                result, failure = await asyncio.shield(route_future)
             except asyncio.CancelledError:
                 # Tell the worker to stop at its next checkpoint.  The lock
                 # is handed to the worker: its ``finally`` releases it only
@@ -1631,6 +1639,21 @@ def _board_identity(pcb_path: str) -> tuple[int, int] | None:
     except OSError:
         return None
     return (st.st_mtime_ns, st.st_size)
+
+
+def _consume_future_exception(future: Any) -> None:
+    """Retrieve a discarded worker future's exception.
+
+    A cancelled request stops awaiting the shielded future; without this
+    callback a worker that later raises ``RouteCancelled`` would log
+    "Future exception was never retrieved".
+    """
+    if future.cancelled():
+        return
+    try:
+        future.exception()
+    except BaseException:  # noqa: BLE001 - retrieval is the point
+        pass
 
 
 def _route_with_lock(

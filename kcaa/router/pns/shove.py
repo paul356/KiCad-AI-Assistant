@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 import math
+import time
 
 from shapely.geometry import LineString, Point, Polygon
 
@@ -234,6 +235,8 @@ def _merge_track_chain(
     hit: TrackObstacle,
     movable: Sequence[TrackObstacle],
     eps: float = 1e-6,
+    *,
+    cancel: CancelToken | None = None,
 ) -> tuple[TrackObstacle, list[TrackObstacle]]:
     """Merge ``hit`` with every connected segment of its physical track.
 
@@ -249,13 +252,23 @@ def _merge_track_chain(
     group: list[TrackObstacle] = []
     seen: set[int] = set()
     frontier: list[TrackObstacle] = [hit]
+    next_check = time.monotonic() + 0.01
     while frontier:
+        now = time.monotonic()
+        if now >= next_check:
+            next_check = now + 0.01
+            check_cancel(cancel, "shove-merge")
         cur = frontier.pop()
         if id(cur) in seen:
             continue
         seen.add(id(cur))
         group.append(cur)
-        for t in movable:
+        for ti, t in enumerate(movable):
+            if ti % 64 == 0:
+                now = time.monotonic()
+                if now >= next_check:
+                    next_check = now + 0.01
+                    check_cancel(cancel, "shove-merge")
             if id(t) in seen or t.net != cur.net:
                 continue
             if any(
@@ -264,7 +277,7 @@ def _merge_track_chain(
                 frontier.append(t)
     if len(group) == 1:
         return hit, group
-    pts = _order_track_chain(group, eps)
+    pts = _order_track_chain(group, eps, cancel=cancel)
     merged = TrackObstacle(
         points=tuple(pts),
         width=hit.width,
@@ -277,6 +290,8 @@ def _merge_track_chain(
 def _order_track_chain(
     group: list[TrackObstacle],
     eps: float = 1e-6,
+    *,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Order a connected segment group into one polyline chain.
 
@@ -299,8 +314,18 @@ def _order_track_chain(
                     out.append(a)
         return out
 
+    next_check = time.monotonic() + 0.01
     for i in range(n):
+        now = time.monotonic()
+        if now >= next_check:
+            next_check = now + 0.01
+            check_cancel(cancel, "shove-merge")
         for j in range(i + 1, n):
+            if j % 64 == 0:
+                now = time.monotonic()
+                if now >= next_check:
+                    next_check = now + 0.01
+                    check_cancel(cancel, "shove-merge")
             if group[i].net != group[j].net:
                 continue
             shared = _shared(i, j)
@@ -314,6 +339,7 @@ def _order_track_chain(
     # Start at a segment with a free endpoint (chain head), else any.
     start = 0
     for i in range(n):
+        check_cancel(cancel, "shove-merge")
         used = used_point(i)
         if any(
             not any(math.hypot(p[0] - s[0], p[1] - s[1]) <= eps for s in used)
@@ -327,6 +353,7 @@ def _order_track_chain(
     cur: int | None = start
     enter: tuple[float, float] | None = None  # point used to enter cur
     while cur is not None and cur not in visited:
+        check_cancel(cancel, "shove-merge")
         visited.add(cur)
         endpoints = list(group[cur].points)
         if enter is not None:
@@ -717,7 +744,7 @@ def shove_path(
         # SHOVE displaces the whole LINE, one segment alone would tear
         # the track.  Only the LINE ends are anchor-checked; the merged
         # chain's interior joints are free to move with the walk.
-        line_chain, chain_segments = _merge_track_chain(hit, remaining)
+        line_chain, chain_segments = _merge_track_chain(hit, remaining, cancel=cancel)
         if fixed_obstacles:
             keep_start = _endpoint_anchored(line_chain.start, fixed_obstacles)
             keep_end = _endpoint_anchored(line_chain.end, fixed_obstacles)

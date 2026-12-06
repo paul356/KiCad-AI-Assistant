@@ -98,7 +98,7 @@ class GridMap:
     resolution: float
     origin_x: float
     origin_y: float
-    blocked: list[bool]
+    blocked: bytearray
 
     # ``True`` for cells blocked because their centre lies outside the
     # board fence (``build_grid_map(fence_bbox=...)``), as opposed to
@@ -106,7 +106,7 @@ class GridMap:
     # ``grid_a_star`` relocates A* anchors that land on fence-blocked
     # cells (an edge-connector pad may straddle the outline) but keeps
     # obstacle-blocked anchors failing the search.
-    fence_blocked: list[bool] | None = None
+    fence_blocked: bytearray | None = None
 
     # ── coordinate helpers ──────────────────────────────────────────
 
@@ -207,10 +207,14 @@ def build_grid_map(
     width = max(1, int(math.ceil(span_x / resolution)))
     height = max(1, int(math.ceil(span_y / resolution)))
 
-    blocked = [False] * (width * height)
     # Time-gated checkpoints: on a board-sized grid a fixed row/pop count
     # can span hundreds of milliseconds, so gate on elapsed wall time.
     next_check = time.monotonic() + 0.01
+    # Check before and after the (large) allocation: bytearray keeps it to
+    # 1 byte/cell, but a 48M-cell grid still takes tens of ms.
+    check_cancel(cancel, "grid-map")
+    blocked = bytearray(width * height)
+    check_cancel(cancel, "grid-map")
 
     # Collect obstacle shapes.
     shapes = []
@@ -245,6 +249,11 @@ def build_grid_map(
                 check_cancel(cancel, "grid-map")
             cy = gy * resolution + origin_y + resolution / 2
             for gx in range(gx0, gx1 + 1):
+                if gx % 256 == 0:
+                    now = time.monotonic()
+                    if now >= next_check:
+                        next_check = now + 0.01
+                        check_cancel(cancel, "grid-map")
                 if blocked[gy * width + gx]:
                     continue
                 wx = gx * resolution + origin_x + resolution / 2
@@ -255,12 +264,14 @@ def build_grid_map(
                     cy + resolution / 2,
                 )
                 if shp.intersects(cell):
-                    blocked[gy * width + gx] = True
+                    blocked[gy * width + gx] = 1
 
     # Board fence: block every cell whose centre is outside fence_bbox.
-    fence_blocked: list[bool] | None = None
+    fence_blocked: bytearray | None = None
     if fence_bbox is not None:
-        fence_blocked = [False] * (width * height)
+        check_cancel(cancel, "grid-map")
+        fence_blocked = bytearray(width * height)
+        check_cancel(cancel, "grid-map")
         fmin_x, fmin_y, fmax_x, fmax_y = fence_bbox
         for gy in range(height):
             now = time.monotonic()
@@ -271,14 +282,14 @@ def build_grid_map(
             if cy < fmin_y or cy > fmax_y:
                 row = gy * width
                 for gx in range(width):
-                    blocked[row + gx] = True
-                    fence_blocked[row + gx] = True
+                    blocked[row + gx] = 1
+                    fence_blocked[row + gx] = 1
                 continue
             for gx in range(width):
                 wx = gx * resolution + origin_x + resolution / 2
                 if wx < fmin_x or wx > fmax_x:
-                    blocked[gy * width + gx] = True
-                    fence_blocked[gy * width + gx] = True
+                    blocked[gy * width + gx] = 1
+                    fence_blocked[gy * width + gx] = 1
 
     return GridMap(
         width=width,

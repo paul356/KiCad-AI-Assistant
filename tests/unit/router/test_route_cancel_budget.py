@@ -105,7 +105,7 @@ def test_board_sized_grid_route_respects_checkpoint_budget(tmp_path, monkeypatch
     max_gap = max(gaps)
     elapsed = end - t0
 
-    assert max_gap < 0.250, (
+    assert max_gap < 0.150, (
         f"max checkpoint gap {max_gap * 1000:.0f} ms over a board-sized grid "
         f"({elapsed * 1000:.0f} ms route)"
     )

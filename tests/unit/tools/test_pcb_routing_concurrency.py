@@ -229,6 +229,25 @@ def test_cancelled_lock_wait_does_not_leak_lock(monkeypatch, tools, board_copy):
     assert "error" not in _payload(asyncio.run(scenario()))
 
 
+def _run_with_deadline(coro, seconds: float = 4.0):
+    """Run ``coro`` in a daemon thread; fail fast if a regression hangs."""
+    box: dict = {}
+
+    def runner():
+        try:
+            box["value"] = asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
+            box["error"] = exc
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert not thread.is_alive(), f"scenario hung for {seconds}s (blocking lock wait?)"
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
 def test_lock_wait_keeps_event_loop_live(monkeypatch, tools, board_copy):
     """Waiting for the per-board lock must not stall the event loop.
 
@@ -282,7 +301,7 @@ def test_lock_wait_keeps_event_loop_live(monkeypatch, tools, board_copy):
         await asyncio.wait_for(holder, 3.0)
         return ticks, gaps
 
-    ticks, gaps = asyncio.run(scenario())
+    ticks, gaps = _run_with_deadline(scenario())
     max_gap = max(gaps)
     assert ticks >= 20, f"event loop starved during lock wait: {ticks} ticks"
     assert max_gap < 0.030, f"event loop stalled during lock wait: {max_gap * 1000:.1f} ms"
@@ -384,3 +403,67 @@ def test_second_same_board_route_after_write_is_not_stale(monkeypatch, tools, bo
     first, second = (_payload(raw) for raw in asyncio.run(scenario()))
     assert "error" not in first
     assert "error" not in second
+
+
+def test_cancelled_queued_worker_releases_lock(monkeypatch, tools, tmp_path):
+    """A route cancelled while its worker is still queued must not leak the
+    per-board lock, and the queued worker must stop at its first checkpoint."""
+    import concurrent.futures
+
+    board_a = str(tmp_path / "a.kicad_pcb")
+    board_b = str(tmp_path / "b.kicad_pcb")
+    shutil.copy(_FIXTURE, board_a)
+    shutil.copy(_FIXTURE, board_b)
+
+    entered = threading.Event()
+    events: list[tuple[str, str]] = []
+    events_lock = threading.Lock()
+
+    def queued_router(req, *, cancel=None):
+        with events_lock:
+            events.append(("enter", req.ref_a))
+        if req.ref_a == "A":
+            entered.set()
+            time.sleep(0.25)
+        elif req.ref_a == "B":
+            if cancel is not None and cancel.is_set():
+                with events_lock:
+                    events.append(("cancelled-first-checkpoint", req.ref_a))
+                raise RouteCancelled("queued")
+            time.sleep(0.05)
+        else:
+            time.sleep(0.01)
+        with events_lock:
+            events.append(("exit", req.ref_a))
+        return RouteResult()
+
+    _patch(monkeypatch, queued_router)
+
+    async def scenario():
+        asyncio.get_running_loop().set_default_executor(
+            concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        )
+        first = asyncio.create_task(_call(tools, board_a, ref_a="A"))
+        for _ in range(200):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert entered.is_set()
+        queued = asyncio.create_task(_call(tools, board_b, ref_a="B"))
+        await asyncio.sleep(0.05)  # B holds its lock; its worker is queued
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(queued, 2.0)
+        third = await asyncio.wait_for(_call(tools, board_b, ref_a="C"), 3.0)
+        await asyncio.wait_for(first, 3.0)
+        return third
+
+    assert "error" not in _payload(asyncio.run(scenario()))
+    assert events == [
+        ("enter", "A"),
+        ("exit", "A"),
+        ("enter", "B"),
+        ("cancelled-first-checkpoint", "B"),
+        ("enter", "C"),
+        ("exit", "C"),
+    ]
