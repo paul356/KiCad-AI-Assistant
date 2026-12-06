@@ -177,13 +177,16 @@ sub-second board load behind other sessions' long routes, and four slots
 cover concurrent loads/fingerprints without serialising write paths.  The
 handler has **no await** between the fingerprint comparison and
 `save_pcb`.  Thus another coroutine on the same event loop cannot insert
-a write in that interval.  Costs scale with board size: on a 5 MB board
-`load_pcb` is ~0.55 s and `save_pcb` ~47 ms (serialize + fsync + `.bak`
-copy); on the 8 KB fixture `save_pcb` measured 37/71/138 ms.  The loop
-stall during the write is the save/backup work plus GIL time from the
-parse — observed 0.29 s on a 531 KB board and 4.8 s on a 7 MB board
-(ZFS), so the earlier "tens to ~140 ms" figure applies to small boards
-only.
+a write in that interval.  Costs scale with the node count, not the file
+size alone: on the 519 KB real board `load_pcb` measures ~0.24 s and
+`save_pcb` ~0.34 s (serialize + `.bak` copy + fsync); a 5.7 MB synthetic
+board with 70k segments takes ~3.6 s and ~4.4 s.  `load_pcb` runs in the
+board-I/O pool and largely releases the GIL (the loop's longest gap while
+it parses a 5.7 MB board is ~0.19 s), but `save_pcb` still runs on the
+event loop, so a write blocks the loop for its full duration — ~0.34 s at
+519 KB and ~4.4 s at 5.7 MB.  That write stall is pre-existing (the write
+path has always serialized and saved on the loop) and is recorded here as
+a known limit for large boards rather than something this change fixes.
 
 Before writing, a pre-load fingerprint (after the per-board lock) and
 the load+hash worker compare the file with the snapshot taken when the
