@@ -180,32 +180,38 @@ The pre-load fingerprint awaits are **early-exit checks only**: another
 coroutine on the same loop may write the board while they wait.  The
 correctness guarantee is the **synchronous final check** on the event-loop
 thread, executed after the new copper is assembled and immediately before
-`save_pcb`, with no `await` between them.  A same-process writer therefore
-has no insertion point after that hash; a marker written during the load
-await makes the final digest differ and the route returns
+`save_pcb`, with no `await` between them.  A same-loop coroutine writer
+therefore has no insertion point after that hash; a marker written during
+the load await makes the final digest differ and the route returns
 `{"error": "board changed during routing; nothing written"}` with no
 `.bak`.
 
-Costs (3 runs each; node counts are top-level S-expression nodes):
+Costs (ranges across repeated runs, measured on a ZFS scratch directory;
+node counts are top-level S-expression nodes):
 
 | board | nodes | `load_pcb` | `save_pcb` | final hash |
 |---|---:|---|---|---|
-| test fixture (5 KB) | 13 | 1.8-7.4 ms | 43.8-60.9 ms | 0.03-0.06 ms |
-| real board (474 KB / 463 KiB) | 421 | 171-266 ms | 269-290 ms | 1.06-1.25 ms |
-| synthetic (6.1 MB) | 70,013 | 3.33-3.48 s | 4.08-4.33 s | 14.7-15.3 ms |
+| test fixture (5 KB) | 13 | 1.8-7.4 ms | 28-69 ms | 0.05-0.10 ms |
+| real board (474 KB / 463 KiB) | 421 | 171-266 ms | 234-290 ms (ZFS) | 1.06-1.25 ms |
+| synthetic (6.1 MB) | 70,013 | 3.33-3.48 s | 4.08-4.40 s | 14.7-15.3 ms |
 
-`load_pcb` runs in the board-I/O pool; `save_pcb` still runs on the event
-loop (pre-existing behaviour), and the final hash shares that synchronous
-segment, so the loop stall at the write is the final-hash time plus the
-save time — e.g. roughly 4.1-4.35 s for the 6.1 MB synthetic board, not a
-single fixed figure.  The loop can also see GIL time from the parse while
-the load worker runs.
+`save_pcb` is filesystem-sensitive: the 474 KB board measured 234-266 ms
+on ZFS and 322-342 ms on ext4; treat these as observed ranges, not fixed
+promises.  `load_pcb` runs in the board-I/O pool; `save_pcb` still runs on
+the event loop (pre-existing behaviour), and the final hash shares that
+synchronous segment, so the loop stall at the write is the final-hash time
+plus the save time — e.g. roughly 4.1-4.4 s for the 6.1 MB synthetic
+board.  The loop can also see GIL time from the parse while the load
+worker runs.
 
-Remaining TOCTOU window: another OS thread or process can write after the
-final hash and before `save_pcb` finishes (a few milliseconds to seconds
-depending on board size), and board-writing tools other than routing do
-not take the per-board lock.  This is an upper bound, not a complete
-multi-writer elimination.
+Remaining TOCTOU window: another OS thread or process can write during
+the final hash itself or after it and before `save_pcb` finishes (a few
+milliseconds to seconds depending on board size), and board-writing tools
+other than routing do not take the per-board lock.  In particular, an
+atomic `os.replace` can land after the final check's `open()` but before
+its read completes, so the check can still return the old digest; the
+window starts *during* the final read, not only after it returns.  This
+is an upper bound, not a complete multi-writer elimination.
 
 **Per-board serialization.** Two routes on the *same* board are
 serialized: the second waits until the first has finished computing

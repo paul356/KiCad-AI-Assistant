@@ -1687,17 +1687,18 @@ def _board_identity(pcb_path: str) -> tuple[int, str] | None:
     filesystem mtime tick (ZFS granularity can be milliseconds); hashing
     the bytes closes that gap.  This runs off-loop for early checks and
     synchronously on the event-loop thread as the final check immediately
-    before ``save_pcb``; same-process writers therefore cannot interleave
-    after that check.  Cross-process writers still have the hash-to-save
+    before ``save_pcb``; same-loop coroutine writers therefore cannot
+    interleave after that check.  Cross-process writers still have the hash-to-save
     window, and other board-writing tools do not take the routing lock.
     """
     digest = hashlib.sha256()
     size = 0
     try:
         with open(pcb_path, "rb") as fh:
-            # Chunked reads bound peak memory for large boards; hashlib
-            # and file reads release the GIL, so this is not a loop-stall
-            # fix (the whole hash runs off-loop anyway).
+            # Chunked reads bound peak memory for large boards.  The final
+            # check runs this on the event-loop thread (synchronously,
+            # immediately before save_pcb), so chunking does not make that
+            # check interruptible; only the early checks run off-loop.
             for chunk in iter(lambda: fh.read(256 * 1024), b""):
                 size += len(chunk)
                 digest.update(chunk)

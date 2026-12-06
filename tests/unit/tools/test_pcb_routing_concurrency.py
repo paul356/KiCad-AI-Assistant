@@ -563,7 +563,7 @@ def test_identity_hash_runs_off_event_loop(monkeypatch, tools, tmp_path):
     loop_ident, raw, gaps = asyncio.run(scenario())
     assert "error" not in _payload(raw)
     assert seen_threads, "identity was never computed"
-    assert any(ident != loop_ident for ident in seen_threads), (
+    assert all(ident != loop_ident for ident in seen_threads[:-1]), (
         "early identity checks ran on the event-loop thread"
     )
     assert seen_threads[-1] == loop_ident, "final check should be synchronous on the loop"
@@ -734,57 +734,31 @@ def test_final_sync_check_catches_write_during_load_await(monkeypatch, tools, bo
     assert set(glob.glob(board_copy + "*.bak")) == backups_before
 
 
-def test_final_check_has_no_await_insertion_point(monkeypatch, tools, board_copy):
-    """The final check must be synchronous: no second identify await.
+def test_final_check_catches_write_after_assembly(monkeypatch, tools, board_copy):
+    """A marker written at the post-assembly stage must be rejected.
 
-    ``_identify_board`` is called twice (snapshot + pre-check).  If the
-    final check is turned into ``await _identify_board``, a writer scheduled
-    at that third await can edit the file after the hash and be overwritten;
-    this test makes that third call observable and fails.
+    Production has no await between assembly and save, so the test hook
+    writes the marker synchronously at exactly that point (the strongest
+    same-loop interleaving possible there); only the final check sees it.
     """
     import kcaa.tools.pcb_routing_tools as routing_tools
 
-    real_identify = routing_tools._identify_board
-    calls = {"n": 0}
-    state: dict = {}
+    real_apply = routing_tools._apply_shoved_tracks
+    marker = b"\n; assembly marker\n"
 
-    async def watched_identify(path):
-        calls["n"] += 1
-        if calls["n"] <= 2:
-            return await real_identify(path)
-        digest = await real_identify(path)  # hash before yielding
-        state["final_entered"].set()
-        await state["resume"].wait()
-        return digest
+    def apply_then_write(data, moved_pairs):
+        real_apply(data, moved_pairs)
+        with open(board_copy, "ab") as fh:
+            fh.write(marker)
 
-    monkeypatch.setattr(routing_tools, "_identify_board", watched_identify)
+    monkeypatch.setattr(routing_tools, "_apply_shoved_tracks", apply_then_write)
 
     def fake(req, *, cancel=None):
         return RouteResult()
 
     _patch(monkeypatch, fake)
-
-    async def scenario():
-        state["final_entered"] = asyncio.Event()
-        state["resume"] = asyncio.Event()
-        state["wrote"] = False
-
-        async def writer():
-            try:
-                await asyncio.wait_for(state["final_entered"].wait(), 0.2)
-            except asyncio.TimeoutError:
-                return
-            with open(board_copy, "ab") as fh:
-                fh.write(b"\n; await-window marker\n")
-            state["wrote"] = True
-            state["resume"].set()
-
-        writer_task = asyncio.create_task(writer())
-        raw = await asyncio.wait_for(_call(tools, board_copy, dry_run=False), 3.0)
-        await asyncio.wait_for(writer_task, 1.0)
-        return raw
-
-    result = _payload(asyncio.run(scenario()))
-    assert "error" not in result
-    assert calls["n"] == 2, "final check must not await _identify_board"
-    assert state["wrote"] is False
+    backups_before = set(glob.glob(board_copy + "*.bak"))
+    result = _payload(asyncio.run(_call(tools, board_copy, dry_run=False)))
+    assert result.get("error") == "board changed during routing; nothing written"
+    assert marker in open(board_copy, "rb").read()
+    assert set(glob.glob(board_copy + "*.bak")) == backups_before
