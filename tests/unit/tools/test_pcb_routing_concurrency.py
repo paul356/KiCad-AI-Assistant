@@ -595,3 +595,45 @@ def test_cancel_during_identity_hash_releases_lock(monkeypatch, tools, board_cop
     assert "error" not in _payload(asyncio.run(scenario()))
     assert open(board_copy, "rb").read() == before
     assert set(glob.glob(board_copy + "*.bak")) == backups_before
+
+
+def test_identity_hash_does_not_wait_for_saturated_default_executor(monkeypatch, tools, board_copy):
+    """Fingerprints have their own pool; saturating the router pool must not
+    delay the write path (``to_thread`` for identity would queue and time out).
+    """
+    import kcaa.tools.pcb_routing_tools as routing_tools
+
+    real_to_thread = asyncio.to_thread
+
+    async def selective_to_thread(fn, *args, **kwargs):
+        # Run the route worker inline so only the *identity* step observes
+        # the saturated default executor.
+        if fn is routing_tools._route_with_lock:
+            return fn(*args, **kwargs)
+        return await real_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(routing_tools.asyncio, "to_thread", selective_to_thread)
+
+    def fake(req, *, cancel=None):
+        return RouteResult()
+
+    _patch(monkeypatch, fake)
+
+    workers = min(32, (os.cpu_count() or 1) + 4)
+
+    async def scenario():
+        gate = threading.Event()
+        loop = asyncio.get_running_loop()
+        blockers = [loop.run_in_executor(None, gate.wait, 10.0) for _ in range(workers)]
+        await asyncio.sleep(0.05)  # let the default executor saturate
+        try:
+            started = time.monotonic()
+            raw = await asyncio.wait_for(_call(tools, board_copy, dry_run=False), 1.0)
+            return raw, time.monotonic() - started
+        finally:
+            gate.set()
+            await asyncio.wait_for(asyncio.gather(*blockers), 5.0)
+
+    raw, elapsed = asyncio.run(scenario())
+    assert "error" not in _payload(raw)
+    assert elapsed < 1.0

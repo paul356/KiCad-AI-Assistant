@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import logging
@@ -50,6 +51,10 @@ from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
+
+# Fingerprints are millisecond work and must not queue behind second-long
+# routing jobs in the asyncio default executor.
+_IDENTITY_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="board-identity")
 
 
 def register_pcb_routing_tools(mcp: FastMCP) -> None:
@@ -1633,8 +1638,9 @@ class _RouteLockOwner:
 
 
 async def _identify_board(pcb_path: str) -> tuple[int, str] | None:
-    """Compute the board fingerprint off the event loop."""
-    return await asyncio.to_thread(_board_identity, pcb_path)
+    """Compute the board fingerprint in the dedicated identity pool."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_IDENTITY_EXECUTOR, _board_identity, pcb_path)
 
 
 def _board_identity(pcb_path: str) -> tuple[int, str] | None:
