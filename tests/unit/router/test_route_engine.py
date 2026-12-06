@@ -208,7 +208,7 @@ class TestWalkaroundSolids:
         # would flip between them forever (the pad<->track ping-pong).
         calls = {"n": 0}
 
-        def pingpong(pts, hull, *, cw):
+        def pingpong(pts, hull, *, cw, cancel=None):
             calls["n"] += 1
             if calls["n"] % 2:
                 return [(-8, 0), (0, 0.5), (8, 0)]

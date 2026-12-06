@@ -14,10 +14,14 @@ call with a different layer.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import logging
 import math
+import threading
 from typing import Any
 
 from fastmcp import Context, FastMCP
@@ -36,6 +40,8 @@ from kcaa.router.router import (
 from kcaa.router.via_check import ProposedVia, check_vias
 from kcaa.tools.render_board_tools import estimate_image_token_cost
 from kcaa.tools.render_route_state import render_route_attempt
+from kcaa.utils.board_locks import route_lock_for
+from kcaa.utils.cancellation import CancelToken
 from kcaa.utils.config import (
     model_supports_vision,
     render_route_png_enabled,
@@ -45,6 +51,16 @@ from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
+
+# Board I/O (load + fingerprint) must not queue behind second-long routing
+# jobs in the asyncio default executor.  Four slots cover a sub-second board
+# load plus millisecond fingerprints from concurrent sessions without
+# serialising several write paths behind one long parse.
+_BOARD_IO_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="board-io")
+
+# Module-level indirection so tests can intercept routing offloads without
+# replacing the global ``asyncio.to_thread``.
+_to_thread = asyncio.to_thread
 
 
 def register_pcb_routing_tools(mcp: FastMCP) -> None:
@@ -249,120 +265,163 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             waypoints=waypoints,
             dry_run=dry_run,
         )
+
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
+        acquired = False
         try:
-            result = auto_route_pair(req)
-        except RouteFailure as exc:
-            png_bytes = _route_failure_evidence(pcb_path, req)
-            payload: dict = {"error": str(exc)}
-            # The failed polyline rides back for inspection; it is never
-            # written to the board (the write path below is not reached).
-            if exc.last_path:
-                payload["failed_path"] = [{"x": x, "y": y} for x, y in exc.last_path]
-            return _route_payload(payload, png_bytes)
-        except (FileNotFoundError, ValueError) as exc:
-            png_bytes = _route_failure_evidence(pcb_path, req)
-            return _route_payload(
-                {"error": f"Routing input error: {exc}"},
-                png_bytes,
-            )
-
-        # ---- Write path: dry_run short-circuits before reloading
-        #      (auto_route_pair already parsed the board) and never
-        #      creates the .bak or mutates the file.
-        backup_path: str | None = None
-        if not dry_run:
-            data = load_pcb(pcb_path)
-            for seg in result.segments:
-                data.append(_segment_to_sexp(seg))
-            for arc in result.arcs:
-                data.append(_arc_to_sexp(arc))
-            for via in result.vias:
-                data.append(_via_to_sexp(via))
-            # Persist shoved-track displacements: delete the original
-            # file segment(s), append the displaced polyline as new
-            # segments (same width/layer/net).  Never touches the file
-            # under dry_run (short-circuited above).
-            _apply_shoved_tracks(data, result.moved_pairs)
+            await _acquire_route_lock(lock)
+            acquired = True
+            # Snapshot identity only after the per-board lock is held: an
+            # earlier route on this board may have written while we waited.
+            identity = await _identify_board(pcb_path)
             try:
-                backup_path = save_pcb(pcb_path, data)
-            except OSError as exc:
-                return {"error": f"Failed to write PCB file: {exc}"}
+                # CPU-bound routing (and failure-evidence rendering) runs on
+                # a worker thread so a long route cannot stall the event
+                # loop.  The write path below stays on the loop: it only
+                # takes milliseconds and keeping it there preserves the
+                # existing single-threaded serialization of every
+                # board-writing tool.
+                route_future = asyncio.ensure_future(
+                    _to_thread(_route_with_lock, req, cancel, owner)
+                )
+                # The worker may still be queued when the request is
+                # cancelled.  Shield keeps the inner future alive so the
+                # worker eventually starts, observes the token at its first
+                # checkpoint, and releases the lock in ``_route_with_lock``.
+                route_future.add_done_callback(_consume_future_exception)
+                result, failure = await asyncio.shield(route_future)
+            except asyncio.CancelledError:
+                # Tell the worker to stop at its next checkpoint.  The lock
+                # is handed to the worker: its ``finally`` releases it only
+                # when the abandoned route actually stops, so a second
+                # same-board route cannot start computing underneath it.
+                cancel.cancel()
+                owner.handoff_to_worker()
+                raise
+            if result is None:
+                return failure
 
-        resp = {
-            "segment_count": len(result.segments),
-            "segments": [
-                {
-                    "x1": s.x1,
-                    "y1": s.y1,
-                    "x2": s.x2,
-                    "y2": s.y2,
-                    "width": s.width,
-                    "layer": s.layer,
-                    "net": s.net,
-                }
-                for s in result.segments
-            ],
-            "arc_count": len(result.arcs),
-            "arcs": [
-                {
-                    "start": list(a.start),
-                    "mid": list(a.mid),
-                    "end": list(a.end),
-                    "width": a.width,
-                    "layer": a.layer,
-                    "net": a.net,
-                }
-                for a in result.arcs
-            ],
-            "shoved": [
-                {
-                    "net": disp.net,
-                    "layer": disp.layer,
-                    "width": disp.width,
-                    # The exact chain the write path persists (45-degree
-                    # family segments for the circular corners) — NOT the
-                    # dense walkaround polyline.  `source_points` keeps
-                    # the un-collapsed displacement for inspection.
-                    "points": [
-                        [float(x), float(y)] for x, y in _displaced_chain_points(orig, disp)
-                    ],
-                    "source_points": [list(pt) for pt in disp.points],
-                }
-                for orig, disp in result.moved_pairs
-            ],
-            "corner_mode": result.corner_mode,
-            "algorithm": result.algorithm,
-            "via_count": len(result.vias),
-            "vias": [
-                {
-                    "x": v.x,
-                    "y": v.y,
-                    "diameter": v.diameter,
-                    "drill": v.drill,
-                    "layers": [v.layers[0], v.layers[1]],
-                    "net": v.net,
-                }
-                for v in result.vias
-            ],
-            "layers_used": list(result.layers_used),
-            "start": list(result.start),
-            "end": list(result.end),
-            "via_sites": [
-                {
-                    "pos": list(site["pos"]),
-                    "to_layer": site["to_layer"],
-                }
-                for site in result.via_sites
-            ],
-            "waypoint_violated": result.waypoint_violated,
-            "violated_waypoints": [list(pt) for pt in result.violated_waypoints],
-            "strategy": result.strategy,
-            "backup_path": backup_path,
-            "pcb_path": pcb_path,
-            "dry_run": dry_run,
-        }
-        png_bytes = result.route_png
-        return _route_payload(resp, png_bytes)
+            # ---- Write path: dry_run short-circuits before reloading
+            #      (auto_route_pair already parsed the board) and never
+            #      creates the .bak or mutates the file.
+            backup_path: str | None = None
+            if not dry_run:
+                # The route was computed against the snapshot read at
+                # request start.  Refuse to write if the file changed
+                # underneath us (another tool does not take our lock).
+                if await _identify_board(pcb_path) != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                # These awaits are early-exit checks only.  Either one is a
+                # point where another coroutine on this loop may write the
+                # board; the load worker's digest can only reject edits it
+                # actually observes.  Correctness comes from the synchronous
+                # final check after assembly (below), immediately before
+                # ``save_pcb`` with no await in between.
+                data, digest = await _load_with_identity(pcb_path)
+                if digest != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                for seg in result.segments:
+                    data.append(_segment_to_sexp(seg))
+                for arc in result.arcs:
+                    data.append(_arc_to_sexp(arc))
+                for via in result.vias:
+                    data.append(_via_to_sexp(via))
+                # Persist shoved-track displacements: delete the original
+                # file segment(s), append the displaced polyline as new
+                # segments (same width/layer/net).  Never touches the file
+                # under dry_run (short-circuited above).
+                _apply_shoved_tracks(data, result.moved_pairs)
+                # Final check on the event-loop thread, in the same
+                # await-free segment as save_pcb: another coroutine on this
+                # loop cannot interleave a write after this hash.  Cross-
+                # process writers still have the hash-to-save window below.
+                if _board_identity(pcb_path) != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                try:
+                    backup_path = save_pcb(pcb_path, data)
+                except OSError as exc:
+                    return {"error": f"Failed to write PCB file: {exc}"}
+
+            resp = {
+                "segment_count": len(result.segments),
+                "segments": [
+                    {
+                        "x1": s.x1,
+                        "y1": s.y1,
+                        "x2": s.x2,
+                        "y2": s.y2,
+                        "width": s.width,
+                        "layer": s.layer,
+                        "net": s.net,
+                    }
+                    for s in result.segments
+                ],
+                "arc_count": len(result.arcs),
+                "arcs": [
+                    {
+                        "start": list(a.start),
+                        "mid": list(a.mid),
+                        "end": list(a.end),
+                        "width": a.width,
+                        "layer": a.layer,
+                        "net": a.net,
+                    }
+                    for a in result.arcs
+                ],
+                "shoved": [
+                    {
+                        "net": disp.net,
+                        "layer": disp.layer,
+                        "width": disp.width,
+                        # The exact chain the write path persists (45-degree
+                        # family segments for the circular corners) — NOT the
+                        # dense walkaround polyline.  `source_points` keeps
+                        # the un-collapsed displacement for inspection.
+                        "points": [
+                            [float(x), float(y)] for x, y in _displaced_chain_points(orig, disp)
+                        ],
+                        "source_points": [list(pt) for pt in disp.points],
+                    }
+                    for orig, disp in result.moved_pairs
+                ],
+                "corner_mode": result.corner_mode,
+                "algorithm": result.algorithm,
+                "via_count": len(result.vias),
+                "vias": [
+                    {
+                        "x": v.x,
+                        "y": v.y,
+                        "diameter": v.diameter,
+                        "drill": v.drill,
+                        "layers": [v.layers[0], v.layers[1]],
+                        "net": v.net,
+                    }
+                    for v in result.vias
+                ],
+                "layers_used": list(result.layers_used),
+                "start": list(result.start),
+                "end": list(result.end),
+                "via_sites": [
+                    {
+                        "pos": list(site["pos"]),
+                        "to_layer": site["to_layer"],
+                    }
+                    for site in result.via_sites
+                ],
+                "waypoint_violated": result.waypoint_violated,
+                "violated_waypoints": [list(pt) for pt in result.violated_waypoints],
+                "strategy": result.strategy,
+                "backup_path": backup_path,
+                "pcb_path": pcb_path,
+                "dry_run": dry_run,
+            }
+            png_bytes = result.route_png
+            return _route_payload(resp, png_bytes)
+        finally:
+            if acquired:
+                owner.release_from_loop()
 
     @mcp.tool()
     async def pcb_add_vias(
@@ -1404,9 +1463,12 @@ def _apply_shoved_tracks(
 
     For every ``(original, displaced)`` pair: remove every file segment
     identical to the original, then append the displaced polyline as new
-    segments.  Originals that are already gone from the file (e.g. a
-    track shoved twice in one multi-leg route) are simply not matched —
-    appending the displaced polyline is idempotent per final position.
+    segments.  A displacement whose original is **not present** in the
+    freshly loaded board is skipped: the user (or another tool) may have
+    deleted that track while the route was computing, and writing the
+    displaced polyline would resurrect deleted copper.  This makes the
+    function safe against a stale snapshot, not "idempotent per final
+    position" — it never re-adds a displacement whose original is gone.
 
     The same original re-shoved by several legs collapses to its LAST
     displacement (each original's file segment is deleted once; writing
@@ -1423,14 +1485,23 @@ def _apply_shoved_tracks(
     kept: list = []
     displaced_segs: list[list] = []
     written: set[tuple | None] = set()
+    present: set[tuple] = set()
     for node in data:
         fields = _segment_fields(node)
-        if fields is not None and any(
-            _track_matches_segment(orig, fields) for orig, _disp in moved_pairs
-        ):
-            continue  # original track: replaced by the displaced polyline
+        if fields is not None:
+            matched = None
+            for orig, _disp in moved_pairs:
+                if _track_matches_segment(orig, fields):
+                    matched = (orig.start, orig.end, orig.width, orig.layer, orig.net)
+                    break
+            if matched is not None:
+                present.add(matched)
+                continue  # original track: replaced by the displaced polyline
         kept.append(node)
     for orig, displaced in moved_pairs:
+        key = (orig.start, orig.end, orig.width, orig.layer, orig.net)
+        if key not in present:
+            continue  # original no longer in the board: do not resurrect it
         for seg in _displaced_to_segments(orig, displaced):
             fp = _node_fingerprint(seg)
             if fp in written:
@@ -1529,6 +1600,176 @@ def _route_failure_evidence(pcb_path: str, req: RouteRequest) -> bytes | None:
         return png_bytes
     except Exception:  # noqa: BLE001 - evidence must not mask the failure
         return None
+
+
+class _RouteLockOwner:
+    """Owns the per-board lock across the compute/write hand-off.
+
+    The event loop holds the lock through the write path.  On cancellation
+    ownership is handed to the worker, whose ``finally`` releases it when
+    the abandoned route actually stops — so the lock is never released
+    while the worker is still computing.
+    """
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self._lock = lock
+        self._guard = threading.Lock()
+        self._released = False
+        self._handed_off = False
+        self._worker_done = False
+
+    def _release_once(self) -> None:
+        self._lock.release()
+
+    def release_from_loop(self) -> None:
+        release = False
+        with self._guard:
+            if not self._handed_off and not self._released:
+                self._released = True
+                release = True
+        if release:
+            self._release_once()
+
+    def handoff_to_worker(self) -> None:
+        release = False
+        with self._guard:
+            if self._released or self._handed_off:
+                return
+            self._handed_off = True
+            if self._worker_done:
+                # The worker already returned; there is nobody left to
+                # release on our behalf.
+                self._released = True
+                release = True
+        if release:
+            self._release_once()
+
+    def worker_finished(self) -> None:
+        release = False
+        with self._guard:
+            self._worker_done = True
+            if self._handed_off and not self._released:
+                self._released = True
+                release = True
+        if release:
+            self._release_once()
+
+
+def _load_with_identity_sync(pcb_path: str) -> tuple[list, tuple[int, str] | None]:
+    """Load the board and fingerprint the file in the same worker call.
+
+    Order is load-then-hash on purpose: the hash must describe the bytes
+    that were parsed.  If the file changes after the load, the hash sees
+    the new bytes, mismatches the snapshot, and the route is rejected; a
+    hash-then-load order would instead accept stale geometry for a newer
+    file.  When the file does not change, both reads see identical bytes.
+    """
+    data = load_pcb(pcb_path)
+    return data, _board_identity(pcb_path)
+
+
+async def _load_with_identity(pcb_path: str) -> tuple[list, tuple[int, str] | None]:
+    """Run load+fingerprint in the dedicated board-I/O pool."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_BOARD_IO_EXECUTOR, _load_with_identity_sync, pcb_path)
+
+
+async def _identify_board(pcb_path: str) -> tuple[int, str] | None:
+    """Compute the board fingerprint in the dedicated identity pool."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_BOARD_IO_EXECUTOR, _board_identity, pcb_path)
+
+
+def _board_identity(pcb_path: str) -> tuple[int, str] | None:
+    """Content fingerprint for the board file: size + SHA-256.
+
+    Timestamp-based identities miss same-size edits written within one
+    filesystem mtime tick (ZFS granularity can be milliseconds); hashing
+    the bytes closes that gap.  This runs off-loop for early checks and
+    synchronously on the event-loop thread as the final check immediately
+    before ``save_pcb``; same-loop coroutine writers therefore cannot
+    interleave after that check.  Cross-process writers still have the hash-to-save
+    window, and other board-writing tools do not take the routing lock.
+    """
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with open(pcb_path, "rb") as fh:
+            # Chunked reads bound peak memory for large boards.  The final
+            # check runs this on the event-loop thread (synchronously,
+            # immediately before save_pcb), so chunking does not make that
+            # check interruptible; only the early checks run off-loop.
+            for chunk in iter(lambda: fh.read(256 * 1024), b""):
+                size += len(chunk)
+                digest.update(chunk)
+    except OSError:
+        return None
+    return (size, digest.hexdigest())
+
+
+def _consume_future_exception(future: Any) -> None:
+    """Retrieve a discarded worker future's exception.
+
+    A cancelled request stops awaiting the shielded future; without this
+    callback a worker that later raises ``RouteCancelled`` would log
+    "Future exception was never retrieved".
+    """
+    if future.cancelled():
+        return
+    try:
+        future.exception()
+    except BaseException:  # noqa: BLE001 - retrieval is the point
+        pass
+
+
+def _route_with_lock(
+    req: RouteRequest, cancel: CancelToken, owner: _RouteLockOwner
+) -> tuple[Any, Any]:
+    """Run ``_route_sync`` and release the lock when the worker stops."""
+    try:
+        return _route_sync(req, cancel)
+    finally:
+        owner.worker_finished()
+
+
+def _route_sync(req: RouteRequest, cancel: CancelToken) -> tuple[Any, Any]:
+    """Run one route plus failure-evidence rendering on a worker thread.
+
+    Returns ``(result, None)`` on success or ``(None, payload)`` for a
+    rendered failure.  ``RouteCancelled`` propagates: cancellation never
+    renders evidence and never touches the board.
+    """
+    try:
+        return auto_route_pair(req, cancel=cancel), None
+    except RouteFailure as exc:
+        png_bytes = _route_failure_evidence(req.pcb_path, req)
+        payload: dict = {"error": str(exc)}
+        # The failed polyline rides back for inspection; it is never
+        # written to the board (the write path is not reached).
+        if exc.last_path:
+            payload["failed_path"] = [{"x": x, "y": y} for x, y in exc.last_path]
+        return None, _route_payload(payload, png_bytes)
+    except (FileNotFoundError, ValueError) as exc:
+        png_bytes = _route_failure_evidence(req.pcb_path, req)
+        return None, _route_payload(
+            {"error": f"Routing input error: {exc}"},
+            png_bytes,
+        )
+
+
+async def _acquire_route_lock(lock: threading.Lock) -> None:
+    """Wait for ``lock`` without blocking the event loop or swallowing cancellation.
+
+    ``lock.acquire(blocking=False)`` never stalls the loop; the short
+    ``asyncio.sleep`` between polls keeps other requests (and cancellation)
+    flowing while the board is busy.  A cancellation lands in that sleep
+    after a poll returned False, so no lock is held and the cancellation
+    propagates; the caller's ``finally`` then releases nothing.
+    """
+    while not lock.acquire(blocking=False):
+        # acquire() returned False: nothing is held.  If the cancellation
+        # arrives at this await, propagate it.
+        await asyncio.sleep(0.005)
 
 
 # ---------------------------------------------------------------------------

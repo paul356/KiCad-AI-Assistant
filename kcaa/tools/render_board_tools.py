@@ -13,6 +13,7 @@ report machine-usable pad coordinates alongside the image.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import io
 import math
@@ -29,6 +30,7 @@ import matplotlib.patches as mpatches  # noqa: E402
 import matplotlib.patheffects as mpatheffects  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
+from kcaa.tools.render_lock import render_locked
 from kcaa.utils.config import model_supports_vision
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
@@ -1631,6 +1633,7 @@ def _validate_region(region: list[float] | None) -> tuple[float, float, float, f
     return (x_min, y_min, x_max, y_max)
 
 
+@render_locked
 def render_board(
     pcb_path: str,
     connect_pads: list[str] | None = None,
@@ -1946,7 +1949,10 @@ def register_render_board_tools(mcp: FastMCP) -> None:
             set by the plugin; a text-only model receives the report
             without the image).
         """
-        lines, png, report = render_board(
+        # Rendering is synchronous matplotlib work: keep it off the event
+        # loop (and let the process-wide render lock wait in the worker).
+        lines, png, report = await asyncio.to_thread(
+            render_board,
             pcb_path,
             connect_pads=connect_pads,
             layer=layer,

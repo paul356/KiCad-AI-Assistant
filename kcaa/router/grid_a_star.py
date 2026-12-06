@@ -32,8 +32,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import heapq
 import math
+import time
 
 from shapely.geometry import LineString, Point, box
+
+from kcaa.utils.cancellation import CancelToken, check_cancel
 
 # Grid resolution (mm per cell).
 # 0.1 mm is a good balance: it captures fine-pitch pin gaps (~0.5 mm → 5 cells)
@@ -95,7 +98,7 @@ class GridMap:
     resolution: float
     origin_x: float
     origin_y: float
-    blocked: list[bool]
+    blocked: bytearray
 
     # ``True`` for cells blocked because their centre lies outside the
     # board fence (``build_grid_map(fence_bbox=...)``), as opposed to
@@ -103,7 +106,7 @@ class GridMap:
     # ``grid_a_star`` relocates A* anchors that land on fence-blocked
     # cells (an edge-connector pad may straddle the outline) but keeps
     # obstacle-blocked anchors failing the search.
-    fence_blocked: list[bool] | None = None
+    fence_blocked: bytearray | None = None
 
     # ── coordinate helpers ──────────────────────────────────────────
 
@@ -159,6 +162,7 @@ def build_grid_map(
     resolution: float = GRID_RESOLUTION,
     margin: float = 2.0,
     fence_bbox: tuple[float, float, float, float] | None = None,
+    cancel: CancelToken | None = None,
 ) -> GridMap:
     """Rasterise *obstacles* onto a uniform grid.
 
@@ -203,11 +207,23 @@ def build_grid_map(
     width = max(1, int(math.ceil(span_x / resolution)))
     height = max(1, int(math.ceil(span_y / resolution)))
 
-    blocked = [False] * (width * height)
+    # Time-gated checkpoints: on a board-sized grid a fixed row/pop count
+    # can span hundreds of milliseconds, so gate on elapsed wall time.
+    next_check = time.monotonic() + 0.01
+    # Check before and after the (large) allocation: bytearray keeps it to
+    # 1 byte/cell, but a 48M-cell grid still takes tens of ms.
+    check_cancel(cancel, "grid-map")
+    blocked = bytearray(width * height)
+    check_cancel(cancel, "grid-map")
 
     # Collect obstacle shapes.
     shapes = []
-    for obs in obstacles:
+    for oi, obs in enumerate(obstacles):
+        if oi % 64 == 0:
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 0.01
+                check_cancel(cancel, "grid-map")
         s = getattr(obs, "shape", obs)
         if s is not None and not s.is_empty:
             shapes.append(s)
@@ -227,8 +243,17 @@ def build_grid_map(
         gy1 = min(height - 1, int(math.ceil((bymax - origin_y) / resolution)))
 
         for gy in range(gy0, gy1 + 1):
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 0.01
+                check_cancel(cancel, "grid-map")
             cy = gy * resolution + origin_y + resolution / 2
             for gx in range(gx0, gx1 + 1):
+                if gx % 256 == 0:
+                    now = time.monotonic()
+                    if now >= next_check:
+                        next_check = now + 0.01
+                        check_cancel(cancel, "grid-map")
                 if blocked[gy * width + gx]:
                     continue
                 wx = gx * resolution + origin_x + resolution / 2
@@ -239,26 +264,32 @@ def build_grid_map(
                     cy + resolution / 2,
                 )
                 if shp.intersects(cell):
-                    blocked[gy * width + gx] = True
+                    blocked[gy * width + gx] = 1
 
     # Board fence: block every cell whose centre is outside fence_bbox.
-    fence_blocked: list[bool] | None = None
+    fence_blocked: bytearray | None = None
     if fence_bbox is not None:
-        fence_blocked = [False] * (width * height)
+        check_cancel(cancel, "grid-map")
+        fence_blocked = bytearray(width * height)
+        check_cancel(cancel, "grid-map")
         fmin_x, fmin_y, fmax_x, fmax_y = fence_bbox
         for gy in range(height):
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 0.01
+                check_cancel(cancel, "grid-map")
             cy = gy * resolution + origin_y + resolution / 2
             if cy < fmin_y or cy > fmax_y:
                 row = gy * width
                 for gx in range(width):
-                    blocked[row + gx] = True
-                    fence_blocked[row + gx] = True
+                    blocked[row + gx] = 1
+                    fence_blocked[row + gx] = 1
                 continue
             for gx in range(width):
                 wx = gx * resolution + origin_x + resolution / 2
                 if wx < fmin_x or wx > fmax_x:
-                    blocked[gy * width + gx] = True
-                    fence_blocked[gy * width + gx] = True
+                    blocked[gy * width + gx] = 1
+                    fence_blocked[gy * width + gx] = 1
 
     return GridMap(
         width=width,
@@ -361,6 +392,7 @@ def grid_a_star(
     via_cost: float = _VIA_COST,
     via_forbidden_zones: list | None = None,
     turn_penalty: float = _TURN_PENALTY,
+    cancel: CancelToken | None = None,
 ) -> AStarResult:
     """Run A* on one or more walkability grids.
 
@@ -439,8 +471,15 @@ def grid_a_star(
     open_heap = [(_octile_dist(sx, sy, ex, ey), start_id)]
     closed: set[int] = set()
     visited = 0
+    # Time-gated cancellation: a fixed pop count can span hundreds of
+    # milliseconds on a million-cell grid, so check on elapsed time.
+    next_check = time.monotonic()
 
     while open_heap:
+        now = time.monotonic()
+        if now >= next_check:
+            next_check = now + 0.01
+            check_cancel(cancel, "astar")
         _, cur_id = heapq.heappop(open_heap)
         if cur_id in closed:
             continue
@@ -575,6 +614,7 @@ def hierarchical_a_star(
     route_bbox: tuple[float, float, float, float] | None = None,
     turn_penalty: float = _TURN_PENALTY,
     fence_bbox: tuple[float, float, float, float] | None = None,
+    cancel: CancelToken | None = None,
 ) -> AStarResult:
     """Run hierarchical A* with auto-detection of single-pass vs two-pass.
 
@@ -612,13 +652,21 @@ def hierarchical_a_star(
     bh = bbox[3] - bbox[1]
     fine_cells = int(math.ceil(bw / fine_resolution)) * int(math.ceil(bh / fine_resolution))
 
+    check_cancel(cancel, "astar")
     if fine_cells < _SINGLE_PASS_THRESHOLD:
-        grid = build_grid_map(obstacles, bbox, resolution=fine_resolution, fence_bbox=fence_bbox)
-        return grid_a_star([grid], start_world, end_world, turn_penalty=turn_penalty)
+        grid = build_grid_map(
+            obstacles, bbox, resolution=fine_resolution, fence_bbox=fence_bbox, cancel=cancel
+        )
+        return grid_a_star([grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel)
 
+    check_cancel(cancel, "astar")
     coarse_res = fine_resolution * COARSE_FACTOR
-    coarse_grid = build_grid_map(obstacles, bbox, resolution=coarse_res, fence_bbox=fence_bbox)
-    coarse_result = grid_a_star([coarse_grid], start_world, end_world, turn_penalty=turn_penalty)
+    coarse_grid = build_grid_map(
+        obstacles, bbox, resolution=coarse_res, fence_bbox=fence_bbox, cancel=cancel
+    )
+    coarse_result = grid_a_star(
+        [coarse_grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel
+    )
     if coarse_result.path is None:
         return AStarResult(path=None, cells_visited=coarse_result.cells_visited)
 
@@ -633,8 +681,13 @@ def hierarchical_a_star(
         min(bbox[3], band[3]),
     )
 
-    fine_grid = build_grid_map(obstacles, band, resolution=fine_resolution, fence_bbox=fence_bbox)
-    result = grid_a_star([fine_grid], start_world, end_world, turn_penalty=turn_penalty)
+    check_cancel(cancel, "astar")
+    fine_grid = build_grid_map(
+        obstacles, band, resolution=fine_resolution, fence_bbox=fence_bbox, cancel=cancel
+    )
+    result = grid_a_star(
+        [fine_grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel
+    )
     if result.path is not None:
         result.cells_visited += coarse_result.cells_visited
     else:
@@ -694,6 +747,7 @@ def multi_layer_a_star(
     via_forbidden_zones: list | None = None,
     turn_penalty: float = _TURN_PENALTY,
     fence_bbox: tuple[float, float, float, float] | None = None,
+    cancel: CancelToken | None = None,
 ) -> MultiLayerAStarResult:
     """Run A* across multiple copper layers.
 
@@ -724,9 +778,12 @@ def multi_layer_a_star(
     # Build one GridMap per layer.
     grids_list: list[GridMap] = []
     for layer in layers:
+        check_cancel(cancel, "astar")
         obs = obstacles_by_layer.get(layer, [])
         grids_list.append(
-            build_grid_map(obs, route_bbox, resolution=fine_resolution, fence_bbox=fence_bbox)
+            build_grid_map(
+                obs, route_bbox, resolution=fine_resolution, fence_bbox=fence_bbox, cancel=cancel
+            )
         )
 
     # Build via adjacency index.
@@ -747,6 +804,7 @@ def multi_layer_a_star(
         via_cost=via_cost,
         via_forbidden_zones=via_forbidden_zones,
         turn_penalty=turn_penalty,
+        cancel=cancel,
     )
     if result.path is None:
         return MultiLayerAStarResult(path=None, cells_visited=result.cells_visited)
@@ -859,6 +917,7 @@ def shortcut_path(
     obstacles: list,
     bbox: tuple[float, float, float, float],
     resolution: float = GRID_RESOLUTION,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Remove intermediate waypoints whose straight-line shortcut is clear.
 
@@ -873,10 +932,11 @@ def shortcut_path(
     if len(pts) <= 2:
         return list(pts)
 
-    grid = build_grid_map(obstacles, bbox, resolution=resolution)
+    grid = build_grid_map(obstacles, bbox, resolution=resolution, cancel=cancel)
     result = [pts[0]]
     i = 0
     while i < len(pts) - 1:
+        check_cancel(cancel, "postprocess")
         best_next = i + 1
         for k in range(len(pts) - 1, i, -1):
             if not _is_45_family(
@@ -906,6 +966,7 @@ def snap_to_45_path_safe(
     obstacles: list,
     bbox: tuple[float, float, float, float],
     resolution: float = GRID_RESOLUTION,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Ensure every segment is 0/45/90°, avoiding obstacle overlap.
 
@@ -926,10 +987,11 @@ def snap_to_45_path_safe(
     if len(pts) < 3:
         return list(pts)
 
-    grid = build_grid_map(obstacles, bbox, resolution=resolution)
+    grid = build_grid_map(obstacles, bbox, resolution=resolution, cancel=cancel)
     result: list[tuple[float, float]] = [pts[0]]
 
     for i in range(1, len(pts)):
+        check_cancel(cancel, "postprocess")
         x1, y1 = result[-1]
         x2, y2 = pts[i]
         dx = x2 - x1
@@ -995,6 +1057,7 @@ def validate_path_clear(
     obstacles: list,
     bbox: tuple[float, float, float, float],
     resolution: float = GRID_RESOLUTION,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Validate every segment against obstacles; repair via *ref_pts*.
 
@@ -1022,11 +1085,13 @@ def validate_path_clear(
     if len(pts) < 2:
         return list(pts)
 
-    grid = build_grid_map(obstacles, bbox, resolution=resolution)
+    grid = build_grid_map(obstacles, bbox, resolution=resolution, cancel=cancel)
 
     # ---- 1. Fix interior points that sit inside blocked cells ----
     result: list[tuple[float, float]] = [pts[0]]
-    for p in pts[1:-1]:
+    for i, p in enumerate(pts[1:-1]):
+        if i % 64 == 0:
+            check_cancel(cancel, "postprocess")
         gx, gy = grid.to_grid(p[0], p[1])
         gx = max(0, min(grid.width - 1, gx))
         gy = max(0, min(grid.height - 1, gy))
@@ -1044,6 +1109,8 @@ def validate_path_clear(
     # ---- 2. Fix segments that cross blocked cells ----
     i = 1
     while i < len(result):
+        if i % 64 == 0:
+            check_cancel(cancel, "postprocess")
         x1, y1 = result[i - 1]
         x2, y2 = result[i]
 

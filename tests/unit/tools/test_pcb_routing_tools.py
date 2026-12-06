@@ -1164,7 +1164,10 @@ class TestAlgorithmDefaultByVision:
             end=(60.0, 30.0),
             layers_used=["F.Cu"],
         )
-        monkeypatch.setattr("kcaa.tools.pcb_routing_tools.auto_route_pair", lambda _req: fake)
+        monkeypatch.setattr(
+            "kcaa.tools.pcb_routing_tools.auto_route_pair",
+            lambda _req, *, cancel=None: fake,
+        )
 
         result = self._route_vcc(tools, parallel_board)
         assert "error" not in result
@@ -1866,7 +1869,7 @@ class TestRouteFailurePayload:
         from kcaa.router.router import RouteFailure
         import kcaa.tools.pcb_routing_tools as routing_tools
 
-        def _fail(req):
+        def _fail(req, *, cancel=None):
             raise RouteFailure(
                 "Final DRC check failed: synthetic",
                 last_path=[(1.0, 2.0), (3.0, 4.0)],

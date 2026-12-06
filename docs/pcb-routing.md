@@ -157,6 +157,144 @@ untouched.  The error response includes a `violations` array with
 fields per violation, plus a single concatenated `error` string
 for the human-readable summary.
 
+## Concurrency, cancellation, and per-board serialization
+
+Routing is CPU-bound: a hard route can take tens of seconds.  The
+streamable-http server therefore runs the router on a worker thread
+(`asyncio.to_thread`), not on the event loop.  While a route computes,
+the same session (and other sessions) can keep calling fast tools —
+`get_ratsnest`, board queries, renders — and they answer normally.
+Failure-evidence rendering also runs in that worker, serialized with
+all other matplotlib renders (see below).
+
+The write path: reload the board (`load_pcb`), append
+segments/arcs/vias, apply shoves, and save with the usual `.bak`.
+`load_pcb` and the load-time fingerprint run together in the dedicated
+**board-I/O pool** (`board-io`, `max_workers=4`; `_load_with_identity`:
+load first, then hash the file).  This pool is separate from the routing
+default executor: a finished route must not queue its sub-second board
+load behind other sessions' long routes.  The per-board lock is held
+across the whole write path.
+
+The pre-load fingerprint awaits are **early-exit checks only**: another
+coroutine on the same loop may write the board while they wait.  The
+correctness guarantee is the **synchronous final check** on the event-loop
+thread, executed after the new copper is assembled and immediately before
+`save_pcb`, with no `await` between them.  A same-loop coroutine writer
+therefore has no insertion point after that hash; a marker written during
+the load await makes the final digest differ and the route returns
+`{"error": "board changed during routing; nothing written"}` with no
+`.bak`.
+
+Costs (ranges across repeated runs, measured on a ZFS scratch directory;
+node counts are top-level S-expression nodes):
+
+| board | nodes | `load_pcb` | `save_pcb` | final hash |
+|---|---:|---|---|---|
+| test fixture (5 KB) | 13 | 1.8-7.4 ms | 28-69 ms | 0.05-0.10 ms |
+| real board (474 KB / 463 KiB) | 421 | 171-266 ms | 234-266 ms (ZFS) | 1.06-1.25 ms |
+| synthetic (6.1 MB) | 70,013 | 3.33-3.48 s | 4.08-4.40 s | 14.7-15.3 ms |
+
+`save_pcb` is filesystem-sensitive: the 474 KB board measured 234-266 ms
+on ZFS and 322-342 ms on ext4; treat these as observed ranges, not fixed
+promises.  `load_pcb` runs in the board-I/O pool; `save_pcb` still runs on
+the event loop (pre-existing behaviour), and the final hash shares that
+synchronous segment, so the loop stall at the write is the final-hash time
+plus the save time — e.g. roughly 4.1-4.4 s for the 6.1 MB synthetic
+board.  The loop can also see GIL time from the parse while the load
+worker runs.
+
+Remaining TOCTOU window: another OS thread or process can write during
+the final hash itself or after it and before `save_pcb` finishes (a few
+milliseconds to seconds depending on board size), and board-writing tools
+other than routing do not take the per-board lock.  In particular, an
+atomic `os.replace` can land after the final check's `open()` but before
+its read completes, so the check can still return the old digest; the
+window starts *during* the final read, not only after it returns.  This
+is an upper bound, not a complete multi-writer elimination.
+
+**Per-board serialization.** Two routes on the *same* board are
+serialized: the second waits until the first has finished computing
+*and* written its copper, so it always routes against the file that
+contains the first route's tracks.  This is per process: two MCP server
+processes routing the same board still race with each other.  Two
+routes on *different* boards run concurrently on separate worker
+threads, bounded by the asyncio default executor (`min(32, CPU+4)`
+threads).  The lock is keyed by the canonical real path of the
+`.kicad_pcb`.  If a route is cancelled, ownership of the lock passes to
+the scheduled worker.  The worker future is shielded from the request
+cancellation, so even a route cancelled while its thread is still
+*queued* starts eventually, sees the already-set token at its first
+checkpoint, exits, and releases the lock from its `finally`.  The lock
+therefore stays held until that worker actually stops (never released
+under a still-running route), and a later same-board route cannot start
+underneath it.  If the executor is saturated the queued worker releases
+as soon as it gets a thread.
+
+**Cancellation.** A client disconnect or an MCP
+`CancelledNotification` cancels the request; the handler raises the
+cancel token, and the worker stops at its next checkpoint.  Checkpoints
+cover candidate/via-pair retries, `build_world_model` (every 64
+processed items) and the same-net pad scan (per item), obstacle
+inflation, A* expansion (time-gated every ~10 ms), grid-map
+rasterisation (including the gx inner loop), its board fence, walkaround
+iterations, lane probing, shove rounds, shove track-chain merging
+(measured max gap 15.7 ms over a 3.4 s 1500-segment merge), Dijkstra
+heap pops, visibility-graph chunks, via checks, and every
+post-processing pass.
+
+Checkpoint budget by path (same 4-core machine, under load):
+
+* Normal routes (coarse 0.5 mm hierarchy grids, fixture/postprocess
+  work): the board-sized budget route measured **53 ms** (pre-fix:
+  407 ms); the 100 ms headline applies here.
+* 0.1 mm grid build (800×600 mm, 48 M cells, bytearray): first
+  checkpoint 0 ms, adjacent max **11 ms**, cancellation delay
+  **11-12 ms** at 0.2 s / 1.0 s; total build 6.6 s.
+* Board-sized 0.1 mm `shortcut_path` / `snap_to_45_path_safe`: first
+  checkpoint 0 ms, adjacent max **19.4-20.4 ms** (measured with a
+  780 mm-long obstacle on the board-sized fixture; still <50 ms).
+* The 150 ms budget regression test covers an adjacent-pad route across
+  a board-sized bbox; it does **not** cover A*.
+* A* search larger than ~1 M expanded states: a CPython dict/set resize
+  inside one expansion stalls a single iteration for **~0.2 s
+  (measured 188-197 ms)**; with several resizes the worst observed
+  cancellation delay is **~0.65-0.70 s** (2040×1340, g_score/parent
+  reaching 5.59 M entries, ~22-24 s total).  This is an uncancellable
+  container operation; it is deliberately **not** fixed with
+  preallocated arrays (hundreds of MB) in this change.
+
+A cancelled route never writes the board and never creates a `.bak`;
+the client observes the request as cancelled (no tool payload
+arrives).  A cancellation that arrives while the handler waits for the
+per-board lock propagates immediately without leaking the lock.  A
+cancellation delivered while the handler awaits the route discards even
+a just-finished result and writes nothing.
+
+**Matplotlib renders are serialized process-wide.** pyplot's figure
+manager and rcParams are global, so `render_board`, `render_route_attempt`
+(including failure evidence from a routing worker) share one process-wide
+`RLock` for the whole figure lifetime.  `render_board` is itself called
+through `asyncio.to_thread` from `export_pcb_layer_image`, so waiting for
+that lock happens in a worker: a failure render blocks other renders,
+never the event loop.
+
+**Known limitation.** Only the routing tool takes the per-board lock;
+the other board-writing tools do not.  Editing the same board while a
+route is computing is therefore not serialized against it.  The stale
+snapshot check above refuses the write in that case.  A shove
+displacement whose original track is no longer present in the freshly
+loaded board is skipped, so a concurrent deletion cannot be resurrected.
+The route geometry itself is based on the board snapshot taken when the
+request started — a pad moved mid-route is not seen until the next
+routing call.
+
+**Transport coverage.** Cancellation is exercised end-to-end through a
+FastMCP in-memory session close (the analogue of a streamable-HTTP
+disconnect).  fastmcp's client does *not* send `notifications/cancelled`
+when a caller merely cancels its own task, so a client that keeps the
+connection open and walks away is not covered by any server-side signal.
+
 ## Failure modes
 
 | Failure | Meaning |

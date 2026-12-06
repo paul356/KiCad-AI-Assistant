@@ -25,11 +25,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 import math
+import time
 
 from shapely.geometry import LineString, Point, Polygon
 
 from kcaa.router.pns.walkaround import WalkFailure, walkaround_line
 from kcaa.router.world_model import Obstacle
+from kcaa.utils.cancellation import CancelToken, check_cancel
 
 # KiCad c_ENDPOINT_ON_HULL_THRESHOLD = 1000 nm (internal units are nm).
 ENDPOINT_ON_HULL_THRESHOLD_MM = 1000.0 * 1e-6
@@ -157,6 +159,7 @@ def _shove_line_to_hull_set(
     clockwise: bool,
     keep_start: bool = True,
     keep_end: bool = True,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]] | None:
     """Re-walk ``obstacle_line`` along the outside of the hull set.
 
@@ -183,10 +186,11 @@ def _shove_line_to_hull_set(
     # a route-crossing line to the DRC audit.
     max_walks = len(hulls) * 4 + 4
     for _ in range(max_walks):
+        check_cancel(cancel, "walkaround")
         changed = False
         for hull in hulls:
             try:
-                walked = walkaround_line(path, hull, cw=clockwise)
+                walked = walkaround_line(path, hull, cw=clockwise, cancel=cancel)
             except WalkFailure:
                 return None
             if len(walked) != len(path) or any(
@@ -231,6 +235,8 @@ def _merge_track_chain(
     hit: TrackObstacle,
     movable: Sequence[TrackObstacle],
     eps: float = 1e-6,
+    *,
+    cancel: CancelToken | None = None,
 ) -> tuple[TrackObstacle, list[TrackObstacle]]:
     """Merge ``hit`` with every connected segment of its physical track.
 
@@ -246,13 +252,23 @@ def _merge_track_chain(
     group: list[TrackObstacle] = []
     seen: set[int] = set()
     frontier: list[TrackObstacle] = [hit]
+    next_check = time.monotonic() + 0.01
     while frontier:
+        now = time.monotonic()
+        if now >= next_check:
+            next_check = now + 0.01
+            check_cancel(cancel, "shove-merge")
         cur = frontier.pop()
         if id(cur) in seen:
             continue
         seen.add(id(cur))
         group.append(cur)
-        for t in movable:
+        for ti, t in enumerate(movable):
+            if ti % 64 == 0:
+                now = time.monotonic()
+                if now >= next_check:
+                    next_check = now + 0.01
+                    check_cancel(cancel, "shove-merge")
             if id(t) in seen or t.net != cur.net:
                 continue
             if any(
@@ -261,7 +277,7 @@ def _merge_track_chain(
                 frontier.append(t)
     if len(group) == 1:
         return hit, group
-    pts = _order_track_chain(group, eps)
+    pts = _order_track_chain(group, eps, cancel=cancel)
     merged = TrackObstacle(
         points=tuple(pts),
         width=hit.width,
@@ -274,6 +290,8 @@ def _merge_track_chain(
 def _order_track_chain(
     group: list[TrackObstacle],
     eps: float = 1e-6,
+    *,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Order a connected segment group into one polyline chain.
 
@@ -296,8 +314,18 @@ def _order_track_chain(
                     out.append(a)
         return out
 
+    next_check = time.monotonic() + 0.01
     for i in range(n):
+        now = time.monotonic()
+        if now >= next_check:
+            next_check = now + 0.01
+            check_cancel(cancel, "shove-merge")
         for j in range(i + 1, n):
+            if j % 64 == 0:
+                now = time.monotonic()
+                if now >= next_check:
+                    next_check = now + 0.01
+                    check_cancel(cancel, "shove-merge")
             if group[i].net != group[j].net:
                 continue
             shared = _shared(i, j)
@@ -311,6 +339,7 @@ def _order_track_chain(
     # Start at a segment with a free endpoint (chain head), else any.
     start = 0
     for i in range(n):
+        check_cancel(cancel, "shove-merge")
         used = used_point(i)
         if any(
             not any(math.hypot(p[0] - s[0], p[1] - s[1]) <= eps for s in used)
@@ -324,6 +353,7 @@ def _order_track_chain(
     cur: int | None = start
     enter: tuple[float, float] | None = None  # point used to enter cur
     while cur is not None and cur not in visited:
+        check_cancel(cancel, "shove-merge")
         visited.add(cur)
         endpoints = list(group[cur].points)
         if enter is not None:
@@ -399,6 +429,7 @@ def _shove_clear_of_fixed(
     max_iter: int = 16,
     keep_start: bool = True,
     keep_end: bool = True,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]] | None:
     """Walk ``line_pts`` clear of every fixed solid with DRC margin.
 
@@ -434,7 +465,9 @@ def _shove_clear_of_fixed(
     pts = list(line_pts)
     first_pt = pts[0] if pts else None
     last_pt = pts[-1] if pts else None
-    for obs in fixed:
+    for oi, obs in enumerate(fixed):
+        if oi % 32 == 0:
+            check_cancel(cancel, "shove-round")
         if track_net is not None and obs.net is not None and obs.net == track_net:
             continue  # own-net anchor copper: no clearance required
         shape = obs.shape
@@ -491,6 +524,7 @@ def _shove_clear_of_fixed(
         return ok
 
     for _ in range(max_iter):
+        check_cancel(cancel, "shove-round")
         query = LineString(pts)
         hit: Polygon | None = None
         for h in hulls:
@@ -528,7 +562,7 @@ def _shove_clear_of_fixed(
         best: list[tuple[float, float]] | None = None
         for cw in (True, False):
             try:
-                walked = walkaround_line(pts, hit, cw=cw)
+                walked = walkaround_line(pts, hit, cw=cw, cancel=cancel)
             except WalkFailure:
                 continue
             if not pinned(walked):
@@ -548,6 +582,7 @@ def shove_obstacle_line(
     clearance: float,
     permit_moving_start: bool,
     permit_moving_end: bool,
+    cancel: CancelToken | None = None,
 ) -> TrackObstacle | None:
     """Push ``obstacle`` away from ``cur_line`` by the clearance distance.
 
@@ -560,6 +595,7 @@ def shove_obstacle_line(
     line = list(obstacle.points)
     extra = 0.0
     for attempt in range(3):
+        check_cancel(cancel, "shove-round")
         hulls = _hull_set(cur_line, width, clearance, obstacle.width, extra)
         if not hulls:
             return None
@@ -602,6 +638,7 @@ def shove_obstacle_line(
                     # unlocked (attempt >= 2).
                     keep_start=True if attempt < 2 else not permit_moving_start,
                     keep_end=True if attempt < 2 else not permit_moving_end,
+                    cancel=cancel,
                 )
                 if pushed_line is None:
                     continue
@@ -627,6 +664,7 @@ def shove_path(
     clearance: float,
     max_depth: int = MAX_SHOVE_DEPTH,
     fixed_obstacles: Sequence[Obstacle] = (),
+    cancel: CancelToken | None = None,
 ) -> ShoveResult:
     """Shove ``path`` clear of ``movable_tracks`` via chain propagation.
 
@@ -678,7 +716,9 @@ def shove_path(
         walkaround's normal placement — re-detecting it would loop the
         chain forever (A pushes B, B pushes A, ...)."""
         query = LineString(list(line_pts))
-        for t in remaining:
+        for ti, t in enumerate(remaining):
+            if ti % 32 == 0:
+                check_cancel(cancel, "shove")
             if t is self_track:
                 continue
             if any(t is m for m in moved):
@@ -695,6 +735,7 @@ def shove_path(
     moved_pairs: list[tuple[TrackObstacle, TrackObstacle]] = []
     depth = 0
     while chains and depth < max_depth:
+        check_cancel(cancel, "shove")
         cur_line, self_track = chains.pop()
         hit = colliding_with(cur_line, self_track)
         if hit is None:
@@ -703,7 +744,7 @@ def shove_path(
         # SHOVE displaces the whole LINE, one segment alone would tear
         # the track.  Only the LINE ends are anchor-checked; the merged
         # chain's interior joints are free to move with the walk.
-        line_chain, chain_segments = _merge_track_chain(hit, remaining)
+        line_chain, chain_segments = _merge_track_chain(hit, remaining, cancel=cancel)
         if fixed_obstacles:
             keep_start = _endpoint_anchored(line_chain.start, fixed_obstacles)
             keep_end = _endpoint_anchored(line_chain.end, fixed_obstacles)
@@ -718,6 +759,7 @@ def shove_path(
             clearance,
             permit_moving_start=not keep_start,
             permit_moving_end=not keep_end,
+            cancel=cancel,
         )
         if pushed is None:
             raise ShoveFailure(
@@ -738,6 +780,7 @@ def shove_path(
                 track_net=line_chain.net,
                 keep_start=keep_start,
                 keep_end=keep_end,
+                cancel=cancel,
             )
             if clean is None:
                 raise ShoveFailure(

@@ -27,6 +27,8 @@ import math
 
 from shapely.geometry import LineString, Point, Polygon
 
+from kcaa.utils.cancellation import CancelToken, check_cancel
+
 _EPS = 1e-9
 
 
@@ -108,6 +110,7 @@ def walkaround_line(
     path: Sequence[tuple[float, float]],
     hull: Polygon,
     cw: bool = True,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Walk ``path`` around ``hull``, returning the new polyline.
 
@@ -181,6 +184,7 @@ def walkaround_line(
 
     # Split the path at every intersection so hull/path vertices coincide
     # there (KiCad: pnew.Split / hnew.Split).  We rebuild the polyline.
+    check_cancel(cancel, "walkaround")
     pnew: list[tuple[float, float]] = []
     for p in path:
         pnew.append(p)
@@ -211,6 +215,8 @@ def walkaround_line(
 
     # Path adjacency (both directions).
     for i in range(len(vertices) - 1):
+        if i % 256 == 0:
+            check_cancel(cancel, "walkaround")
         vertices[i].neighbours.append(vertices[i + 1])
     for i in range(1, len(vertices)):
         vertices[i].neighbours.append(vertices[i - 1])

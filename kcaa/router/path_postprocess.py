@@ -44,6 +44,7 @@ import sexpdata
 
 from kcaa.router.grid_a_star import _line_crosses_obstacles
 from kcaa.router.visibility_graph import RouteNode
+from kcaa.utils.cancellation import CancelToken, check_cancel
 
 
 @dataclass
@@ -96,6 +97,7 @@ def postprocess(
     max_miter_mm: float = 1.0,
     _obstacles: list | None = None,
     _pad_rects: list | None = None,
+    cancel: CancelToken | None = None,
 ) -> list[OutputSegment]:
     """Convert an A\\* polyline into mitered OutputSegments.
 
@@ -124,12 +126,14 @@ def postprocess(
 
     out: list[OutputSegment] = []
     for i in range(len(pts) - 1):
+        if i % 64 == 0:
+            check_cancel(cancel, "postprocess")
         x1, y1 = pts[i]
         x2, y2 = pts[i + 1]
         out.append(OutputSegment(x1=x1, y1=y1, x2=x2, y2=y2, width=width, layer=layer, net=net))
 
     # Apply mitering in-place on the segments by splitting interior corners.
-    out = _apply_miters(out, max_miter_mm, _obstacles, _pad_rects)
+    out = _apply_miters(out, max_miter_mm, _obstacles, _pad_rects, cancel=cancel)
     return out
 
 
@@ -149,6 +153,7 @@ def postprocess_path(
     via_drill_mm: float = DEFAULT_VIA_DRILL_MM,
     _obstacles: list | None = None,
     _pad_rects: list | None = None,
+    cancel: CancelToken | None = None,
 ) -> tuple[list[OutputSegment], list[OutputVia]]:
     """Convert a multi-layer A\\* path into mitered segments and vias.
 
@@ -190,6 +195,8 @@ def postprocess_path(
     # the start node of the pair and start a new group on the new layer.
     group: list[RouteNode] = [path[0]]
     for i in range(1, len(path)):
+        if i % 64 == 0:
+            check_cancel(cancel, "postprocess")
         prev = path[i - 1]
         cur = path[i]
         if cur.layer != prev.layer:
@@ -203,6 +210,7 @@ def postprocess_path(
                     max_miter_mm=max_miter_mm,
                     _obstacles=_obstacles,
                     _pad_rects=_pad_rects,
+                    cancel=cancel,
                 )
             )
             # Emit the via at the transition point.
@@ -237,6 +245,7 @@ def postprocess_path(
                         max_miter_mm=max_miter_mm,
                         _obstacles=_obstacles,
                         _pad_rects=_pad_rects,
+                        cancel=cancel,
                     )
                 )
                 group = [cur]
@@ -255,6 +264,7 @@ def postprocess_path(
                 max_miter_mm=max_miter_mm,
                 _obstacles=_obstacles,
                 _pad_rects=_pad_rects,
+                cancel=cancel,
             )
         )
 
@@ -346,6 +356,7 @@ def _apply_miters(
     max_miter_mm: float,
     obstacles: list | None = None,
     pad_rects: list | None = None,
+    cancel: CancelToken | None = None,
 ) -> list[OutputSegment]:
     """At each interior join, insert a 45° miter between two axis-aligned segments.
 
@@ -371,6 +382,8 @@ def _apply_miters(
 
     out: list[OutputSegment] = []
     for i in range(len(segments) - 1):
+        if i % 64 == 0:
+            check_cancel(cancel, "postprocess")
         a = segments[i]
         b = segments[i + 1]
 

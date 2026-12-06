@@ -50,6 +50,7 @@ from shapely.geometry import Point
 
 from kcaa.router.world_model import Obstacle, WorldModel, build_world_model
 from kcaa.utils import project_resolution
+from kcaa.utils.cancellation import CancelToken, check_cancel
 
 
 def find_project_file(pcb_path: str) -> str | None:
@@ -84,7 +85,12 @@ class Violation:
     detail: dict[str, Any] = field(default_factory=dict)
 
 
-def check_vias(pcb_path: str, vias: list[ProposedVia]) -> list[Violation]:
+def check_vias(
+    pcb_path: str,
+    vias: list[ProposedVia],
+    *,
+    cancel: CancelToken | None = None,
+) -> list[Violation]:
     """Run all pre-flight checks.  Returns an empty list when everything's OK.
 
     Raises nothing on bad data — failures are returned as :class:`Violation`
@@ -146,7 +152,7 @@ def check_vias(pcb_path: str, vias: list[ProposedVia]) -> list[Violation]:
     # Position checks: build the world model once (without any of the new vias).
     # build_world_model already treats all existing tracks/vias as obstacles
     # except those on the via's own net — perfect for our needs.
-    world = build_world_model(pcb_path)
+    world = build_world_model(pcb_path, cancel=cancel)
 
     # Board DRC minimums (via size, drill, annular, clearance, hole-to-hole,
     # copper-edge clearance).  Empty dict if .kicad_pro is missing or the
@@ -154,7 +160,9 @@ def check_vias(pcb_path: str, vias: list[ProposedVia]) -> list[Violation]:
     board = _load_board_constraints(pcb_path)
 
     for i, via in enumerate(vias):
-        violations.extend(_check_position(i, via, world, board, vias))
+        if i % 64 == 0:
+            check_cancel(cancel, "via-check")
+        violations.extend(_check_position(i, via, world, board, vias, cancel=cancel))
 
     return violations
 
@@ -297,6 +305,8 @@ def _check_position(
     world: WorldModel,
     board: dict[str, float],
     batch: list[ProposedVia],
+    *,
+    cancel: CancelToken | None = None,
 ) -> list[Violation]:
     out: list[Violation] = []
 
@@ -356,7 +366,9 @@ def _check_position(
     if min_h2h is not None:
         threshold = float(min_h2h)
         # Existing vias in the board.
-        for obs in world.obstacles:
+        for oi, obs in enumerate(world.obstacles):
+            if oi % 64 == 0:
+                check_cancel(cancel, "via-check")
             if obs.kind != "via":
                 continue
             c = obs.shape.centroid
@@ -451,7 +463,9 @@ def _check_position(
     ring = Point(via.x, via.y).buffer(radius + min_clear)
     layers = set(via.layers)
 
-    for obs in world.obstacles:
+    for oi, obs in enumerate(world.obstacles):
+        if oi % 64 == 0:
+            check_cancel(cancel, "via-check")
         if not (layers & obs.layers):
             continue
         # Same-net existing track/via isn't a collision.
