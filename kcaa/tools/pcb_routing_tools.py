@@ -313,12 +313,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 # underneath us (another tool does not take our lock).
                 if await _identify_board(pcb_path) != identity:
                     return {"error": "board changed during routing; nothing written"}
-                # Load and fingerprint in ONE worker call, load first: the
-                # digest therefore covers the bytes ``load_pcb`` parsed.  A
-                # write between them changes the digest and rejects the
-                # route.  After this await returns there is no further await
-                # before ``save_pcb``, so another coroutine on this loop
-                # cannot interleave an edit that we then overwrite.
+                # These awaits are early-exit checks only.  Either one is a
+                # point where another coroutine on this loop may write the
+                # board; the load worker's digest can only reject edits it
+                # actually observes.  Correctness comes from the synchronous
+                # final check after assembly (below), immediately before
+                # ``save_pcb`` with no await in between.
                 data, digest = await _load_with_identity(pcb_path)
                 if digest != identity:
                     return {"error": "board changed during routing; nothing written"}
@@ -333,6 +333,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 # segments (same width/layer/net).  Never touches the file
                 # under dry_run (short-circuited above).
                 _apply_shoved_tracks(data, result.moved_pairs)
+                # Final check on the event-loop thread, in the same
+                # await-free segment as save_pcb: another coroutine on this
+                # loop cannot interleave a write after this hash.  Cross-
+                # process writers still have the hash-to-save window below.
+                if _board_identity(pcb_path) != identity:
+                    return {"error": "board changed during routing; nothing written"}
                 try:
                     backup_path = save_pcb(pcb_path, data)
                 except OSError as exc:
@@ -1679,9 +1685,11 @@ def _board_identity(pcb_path: str) -> tuple[int, str] | None:
 
     Timestamp-based identities miss same-size edits written within one
     filesystem mtime tick (ZFS granularity can be milliseconds); hashing
-    the bytes closes that gap.  Best-effort upper bound only: the final
-    check and ``save_pcb`` are still separate operations, and other
-    board-writing tools do not take the routing lock.
+    the bytes closes that gap.  This runs off-loop for early checks and
+    synchronously on the event-loop thread as the final check immediately
+    before ``save_pcb``; same-process writers therefore cannot interleave
+    after that check.  Cross-process writers still have the hash-to-save
+    window, and other board-writing tools do not take the routing lock.
     """
     digest = hashlib.sha256()
     size = 0

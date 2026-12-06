@@ -169,43 +169,43 @@ all other matplotlib renders (see below).
 
 The write path: reload the board (`load_pcb`), append
 segments/arcs/vias, apply shoves, and save with the usual `.bak`.
-`load_pcb` and the final fingerprint run together in one worker call in
-the dedicated **board-I/O pool** (`board-io`, `max_workers=4`; `_load_with_identity`:
-load first, then hash the file).  This pool is deliberately separate from
-the routing default executor: a finished route must not queue its
-sub-second board load behind other sessions' long routes, and four slots
-cover concurrent loads/fingerprints without serialising write paths.  The
-handler has **no await** between the fingerprint comparison and
-`save_pcb`.  Thus another coroutine on the same event loop cannot insert
-a write in that interval.  Costs scale with the node count, not the file
-size alone: on the 519 KB real board `load_pcb` measures ~0.24 s and
-`save_pcb` ~0.34 s (serialize + `.bak` copy + fsync); a 5.7 MB synthetic
-board with 70k segments takes ~3.6 s and ~4.4 s.  `load_pcb` runs in the
-board-I/O pool and largely releases the GIL (the loop's longest gap while
-it parses a 5.7 MB board is ~0.19 s), but `save_pcb` still runs on the
-event loop, so a write blocks the loop for its full duration — ~0.34 s at
-519 KB and ~4.4 s at 5.7 MB.  That write stall is pre-existing (the write
-path has always serialized and saved on the loop) and is recorded here as
-a known limit for large boards rather than something this change fixes.
+`load_pcb` and the load-time fingerprint run together in the dedicated
+**board-I/O pool** (`board-io`, `max_workers=4`; `_load_with_identity`:
+load first, then hash the file).  This pool is separate from the routing
+default executor: a finished route must not queue its sub-second board
+load behind other sessions' long routes.  The per-board lock is held
+across the whole write path.
 
-Before writing, a pre-load fingerprint (after the per-board lock) and
-the load+hash worker compare the file with the snapshot taken when the
-route started; a mismatch returns
-`{"error": "board changed during routing; nothing written"}` without
-writing and without a `.bak`.  A change between load and hash is caught
-because the hash runs last; a hash-first order would accept stale
-geometry for a newer file.  The fingerprint is ~1.3 ms on a 531 KB board
-and ~13 ms on 5 MB, runs on a worker thread, and uses chunked reads to
-bound peak memory (hashing itself is off-loop; chunking is not a
-loop-stall fix).  It catches same-size edits within one filesystem mtime
-tick (ZFS granularity is milliseconds; `(mtime_ns, size)` missed 23/25
-such edits in review).
+The pre-load fingerprint awaits are **early-exit checks only**: another
+coroutine on the same loop may write the board while they wait.  The
+correctness guarantee is the **synchronous final check** on the event-loop
+thread, executed after the new copper is assembled and immediately before
+`save_pcb`, with no `await` between them.  A same-process writer therefore
+has no insertion point after that hash; a marker written during the load
+await makes the final digest differ and the route returns
+`{"error": "board changed during routing; nothing written"}` with no
+`.bak`.
 
-Remaining TOCTOU window: another OS thread or process can write after
-the worker's hash and before `save_pcb` finishes (tens of milliseconds
-to seconds depending on board size), and board-writing tools other than
-routing do not take the per-board lock.  This is the upper bound of the
-guard, not a hard multi-writer lock.
+Costs (3 runs each; node counts are top-level S-expression nodes):
+
+| board | nodes | `load_pcb` | `save_pcb` | final hash |
+|---|---:|---|---|---|
+| test fixture (5 KB) | 13 | 1.8-7.4 ms | 43.8-60.9 ms | 0.03-0.06 ms |
+| real board (474 KB / 463 KiB) | 421 | 171-266 ms | 269-290 ms | 1.06-1.25 ms |
+| synthetic (6.1 MB) | 70,013 | 3.33-3.48 s | 4.08-4.33 s | 14.7-15.3 ms |
+
+`load_pcb` runs in the board-I/O pool; `save_pcb` still runs on the event
+loop (pre-existing behaviour), and the final hash shares that synchronous
+segment, so the loop stall at the write is the final-hash time plus the
+save time — e.g. roughly 4.1-4.35 s for the 6.1 MB synthetic board, not a
+single fixed figure.  The loop can also see GIL time from the parse while
+the load worker runs.
+
+Remaining TOCTOU window: another OS thread or process can write after the
+final hash and before `save_pcb` finishes (a few milliseconds to seconds
+depending on board size), and board-writing tools other than routing do
+not take the per-board lock.  This is an upper bound, not a complete
+multi-writer elimination.
 
 **Per-board serialization.** Two routes on the *same* board are
 serialized: the second waits until the first has finished computing
