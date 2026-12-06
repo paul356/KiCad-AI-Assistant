@@ -1578,19 +1578,18 @@ def _route_sync(req: RouteRequest, cancel: CancelToken) -> tuple[Any, Any]:
 
 
 async def _acquire_route_lock(lock: threading.Lock) -> None:
-    """Wait for ``lock`` without swallowing cancellation.
+    """Wait for ``lock`` without blocking the event loop or swallowing cancellation.
 
-    Polling with a short timeout (instead of ``await to_thread(lock.acquire)``)
-    matters: a thread blocked in ``acquire`` can win the lock *after* the
-    request is cancelled, and the handler would never release it.  Here a
-    cancellation lands at ``asyncio.sleep(0)`` after ``acquire`` already
-    timed out, so no lock is held and the cancellation propagates.
+    ``lock.acquire(blocking=False)`` never stalls the loop; the short
+    ``asyncio.sleep`` between polls keeps other requests (and cancellation)
+    flowing while the board is busy.  A cancellation lands in that sleep
+    after a poll returned False, so no lock is held and the cancellation
+    propagates; the caller's ``finally`` then releases nothing.
     """
-    while not lock.acquire(timeout=0.05):
+    while not lock.acquire(blocking=False):
         # acquire() returned False: nothing is held.  If the cancellation
-        # arrives at this await, propagate it; the caller's ``finally``
-        # then releases nothing.
-        await asyncio.sleep(0)
+        # arrives at this await, propagate it.
+        await asyncio.sleep(0.005)
 
 
 # ---------------------------------------------------------------------------

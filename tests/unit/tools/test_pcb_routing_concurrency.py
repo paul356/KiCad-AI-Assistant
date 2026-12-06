@@ -225,3 +225,68 @@ def test_cancelled_lock_wait_does_not_leak_lock(monkeypatch, tools, board_copy):
         return third
 
     assert "error" not in _payload(asyncio.run(scenario()))
+
+
+def test_lock_wait_keeps_event_loop_live(monkeypatch, tools, board_copy):
+    """Waiting for the per-board lock must not stall the event loop.
+
+    A holds the lock for ~0.3 s; B waits on it while a ticker coroutine
+    keeps running.  B must not start routing before A finishes, but the
+    ticker must stay healthy throughout B's wait (max gap, not total time).
+    """
+    entered = threading.Event()
+    events: list[tuple[str, str]] = []
+    events_lock = threading.Lock()
+
+    def sleeper(req, *, cancel=None):
+        with events_lock:
+            events.append(("enter", req.ref_a))
+        if req.ref_a == "holder":
+            entered.set()
+            time.sleep(0.3)
+        else:
+            time.sleep(0.01)
+        with events_lock:
+            events.append(("exit", req.ref_a))
+        return RouteResult()
+
+    _patch(monkeypatch, sleeper)
+
+    async def scenario():
+        holder = asyncio.create_task(_call(tools, board_copy, ref_a="holder"))
+        assert await asyncio.to_thread(entered.wait, 1.0), "holder never started"
+        waiter = asyncio.create_task(_call(tools, board_copy, ref_a="waiter"))
+
+        stop = asyncio.Event()
+        gaps: list[float] = []
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            last = asyncio.get_running_loop().time()
+            while not stop.is_set():
+                await asyncio.sleep(0.002)
+                now = asyncio.get_running_loop().time()
+                gaps.append(now - last)
+                last = now
+                ticks += 1
+
+        tick = asyncio.create_task(ticker())
+        await asyncio.sleep(0.2)
+        assert not waiter.done(), "waiter should still be blocked on the lock"
+        stop.set()
+        await tick
+        await waiter
+        await holder
+        return ticks, gaps
+
+    ticks, gaps = asyncio.run(scenario())
+    max_gap = max(gaps)
+    assert ticks >= 20, f"event loop starved during lock wait: {ticks} ticks"
+    assert max_gap < 0.030, f"event loop stalled during lock wait: {max_gap * 1000:.1f} ms"
+    assert [(kind, name) for kind, name in events] == [
+        ("enter", "holder"),
+        ("exit", "holder"),
+        ("enter", "waiter"),
+        ("exit", "waiter"),
+    ]
