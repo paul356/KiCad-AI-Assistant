@@ -4290,14 +4290,12 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         # Look up anchor's world bbox via netlist extraction. The netlist keeps
         # bboxes per unit; fuse them for the anchor's occupied region.
         try:
-            from kcaa.utils.netlist_parser import component_body_bbox, extract_netlist
+            from kcaa.utils.netlist_parser import SchematicParser, component_body_bbox
 
-            netlist = extract_netlist(schematic_path)
+            # Geometry only: the anchor bbox never reads net membership.
+            comps = SchematicParser(schematic_path).parse().get("components", {}) or {}
         except Exception as exc:
-            return {"error": f"Failed to read schematic netlist: {exc}"}
-        if "error" in netlist:
-            return {"error": netlist["error"]}
-        comps = netlist.get("components", {}) or {}
+            return {"error": f"Failed to read schematic geometry: {exc}"}
         anchor = comps.get(anchor_reference)
         if anchor is None:
             return {"error": f"Anchor reference {anchor_reference!r} not found"}
@@ -5708,12 +5706,12 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
                 try:
                     from kcaa.tools.placement_helpers import _find_free_area_impl
                     from kcaa.tools.sheet_tools import _has_position_conflict
-                    from kcaa.utils.netlist_parser import component_body_bbox, extract_netlist
+                    from kcaa.utils.netlist_parser import SchematicParser, component_body_bbox
 
-                    netlist = extract_netlist(schematic_path)
-                    if "error" in netlist:
-                        return {"error": netlist["error"]}
-                    comp_info = (netlist.get("components") or {}).get(reference)
+                    # Geometry only: the overlap guard never reads net membership.
+                    comp_info = (
+                        SchematicParser(schematic_path).parse().get("components") or {}
+                    ).get(reference)
                     bb_d = component_body_bbox(comp_info) if comp_info else None
                     if bb_d:
                         bbox_w = float(bb_d["max_x"]) - float(bb_d["min_x"])

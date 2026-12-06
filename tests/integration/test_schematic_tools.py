@@ -438,7 +438,6 @@ class TestListLabelsInSchematic:
         assert "error" in result
 
 
-@requires_kicad_cli
 class TestFindFreeArea:
     def test_returns_candidates(self, mcp_server):
         port, sid = mcp_server
@@ -492,7 +491,6 @@ class TestFindFreeArea:
 # ===========================================================================
 
 
-@requires_kicad_cli
 class TestMoveComponent:
     def test_moves_component(self, mcp_server, tmp_path):
         port, sid = mcp_server

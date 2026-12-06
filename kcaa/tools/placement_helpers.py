@@ -16,7 +16,7 @@ from typing import Any
 from fastmcp import FastMCP
 import sexpdata
 
-from kcaa.utils.netlist_parser import component_body_bbox, extract_netlist
+from kcaa.utils.netlist_parser import SchematicParser, component_body_bbox
 from kcaa.utils.symbol_geometry import (
     BBox,
     bboxes_overlap,
@@ -228,10 +228,9 @@ def _find_free_area_impl(
     # Collect occupied bboxes (already mm, +Y down).
     # Skip type="sheet" components — sheets are covered by _list_sheet_symbols_impl below
     # (avoiding double-counting and simplifying UUID-based exclusion).
-    netlist = extract_netlist(schematic_path)
-    if "error" in netlist:
-        return {"error": netlist["error"]}
-    components: dict[str, Any] = netlist.get("components", {}) or {}
+    # Geometry only: this helper never reads net membership, so it must keep
+    # working without a KiCad installation.
+    components: dict[str, Any] = SchematicParser(schematic_path).parse().get("components", {}) or {}
 
     occupied: list[BBox] = []
     ref_bboxes: dict[str, BBox] = {}

@@ -18,7 +18,6 @@ from fastmcp import Context, FastMCP
 
 from kcaa.utils.atomic_io import read_text_utf8
 from kcaa.utils.file_utils import load_project_json
-from kcaa.utils.netlist_parser import NetlistExportError
 from kcaa.utils.project_resolution import find_project_file, project_name
 from kcaa.utils.schematic_sexp_utils import write_schematic_text
 from kcaa.utils.skip_compat import safe_schematic
@@ -74,7 +73,7 @@ def _collect_occupied_bboxes(
         _parse_paper_size,
         _sheet_symbol_bbox,
     )
-    from kcaa.utils.netlist_parser import component_body_bbox, extract_netlist
+    from kcaa.utils.netlist_parser import SchematicParser, component_body_bbox
     from kcaa.utils.symbol_geometry import BBox, inflate_bbox
 
     occupied: list = []
@@ -90,10 +89,10 @@ def _collect_occupied_bboxes(
             occupied.append(inflate_bbox(bb, margin))
 
     # Symbol components (skip type="sheet" — already covered above).
-    netlist = extract_netlist(schematic_path)
-    if "error" in netlist:
-        raise NetlistExportError(netlist["error"])
-    for ref, comp in (netlist.get("components", {}) or {}).items():
+    # Geometry only: occupancy never needs net membership, so it keeps working
+    # without a KiCad installation.
+    components = SchematicParser(schematic_path).parse().get("components", {}) or {}
+    for ref, comp in components.items():
         if ref in _exclude_refs:
             continue
         if comp.get("type") == "sheet":
@@ -1626,14 +1625,7 @@ def register_sheet_tools(mcp: FastMCP) -> None:
         place_y = snapped_y
         position_adjusted = False
 
-        try:
-            has_conflict = _has_position_conflict(
-                schematic_path, snapped_x, snapped_y, eff_w, eff_h
-            )
-        except NetlistExportError as exc:
-            return {"error": str(exc)}
-
-        if has_conflict:
+        if _has_position_conflict(schematic_path, snapped_x, snapped_y, eff_w, eff_h):
             log.info(
                 "add_sheet_symbol: target (%s, %s) %sx%s conflicts, searching free area",
                 snapped_x,
@@ -1791,14 +1783,9 @@ def register_sheet_tools(mcp: FastMCP) -> None:
                     eff_h,
                 )
 
-                try:
-                    has_conflict = _has_position_conflict(
-                        schematic_path, req_x, req_y, eff_w, eff_h, exclude_uuid=sheet_uuid
-                    )
-                except NetlistExportError as exc:
-                    return {"error": str(exc)}
-
-                if has_conflict:
+                if _has_position_conflict(
+                    schematic_path, req_x, req_y, eff_w, eff_h, exclude_uuid=sheet_uuid
+                ):
                     from kcaa.tools.placement_helpers import PlacementHelpers
 
                     free_area = PlacementHelpers.find_free_area(

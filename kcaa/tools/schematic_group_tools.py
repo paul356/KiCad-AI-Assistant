@@ -38,7 +38,7 @@ from kcaa.tools.symbol_edit_tools import (
     _raw_placement_unit_style,
     _reposition_symbol_fields,
 )
-from kcaa.utils.netlist_parser import NetlistExportError, extract_netlist
+from kcaa.utils.netlist_parser import SchematicParser
 from kcaa.utils.schematic_sexp_utils import save_schematic
 from kcaa.utils.skip_compat import safe_schematic
 
@@ -147,8 +147,8 @@ def _get_sym_at(sym: Any) -> tuple[float, float, float]:
         return (0.0, 0.0, 0.0)
 
 
-def _get_sym_body_bbox(sym: Any, netlist: dict[str, Any]) -> dict[str, float] | None:
-    """Return the union body_bbox of a symbol's reference from *netlist*.
+def _get_sym_body_bbox(sym: Any, geometry: dict[str, Any]) -> dict[str, float] | None:
+    """Return the union body_bbox of a symbol's reference from *geometry*.
 
     The netlist stores one body_bbox per unit; the union is the occupied
     region of the whole multi-unit symbol. Returns None if no unit has a
@@ -160,7 +160,7 @@ def _get_sym_body_bbox(sym: Any, netlist: dict[str, Any]) -> dict[str, float] | 
         return None
     if not ref:
         return None
-    comp = (netlist.get("components") or {}).get(ref)
+    comp = (geometry.get("components") or {}).get(ref)
     if comp:
         from kcaa.utils.netlist_parser import component_body_bbox
 
@@ -176,12 +176,10 @@ def _get_sym_body_bbox(sym: Any, netlist: dict[str, Any]) -> dict[str, float] | 
 def _get_group_members(sch: Any, schematic_path: str, group_name: str) -> list[dict[str, Any]]:
     """Return detailed info dicts for all symbols in *group_name*.
 
-    Raises:
-        NetlistExportError: the schematic has no usable ``kicad-cli`` export.
+    Geometry only: group membership, bboxes and scoring never read net
+    membership, so these tools keep working without a KiCad installation.
     """
-    netlist = extract_netlist(schematic_path)
-    if "error" in netlist:
-        raise NetlistExportError(netlist["error"])
+    geometry = SchematicParser(schematic_path).parse()
 
     members: list[dict[str, Any]] = []
 
@@ -195,7 +193,7 @@ def _get_group_members(sch: Any, schematic_path: str, group_name: str) -> list[d
         value = _get_sym_property(sym, "Value") or ""
         x, y, rot = _get_sym_at(sym)
         pin_count = _get_sym_pin_count(sym)
-        body_bbox = _get_sym_body_bbox(sym, netlist)
+        body_bbox = _get_sym_body_bbox(sym, geometry)
 
         members.append(
             {
@@ -604,10 +602,7 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
         except Exception as exc:
             return {"error": f"Failed to open schematic: {exc}"}
 
-        try:
-            members = _get_group_members(sch, schematic_path, group_name)
-        except NetlistExportError as exc:
-            return {"error": str(exc)}
+        members = _get_group_members(sch, schematic_path, group_name)
 
         if not members:
             return {"error": f"Group '{group_name}' not found or is empty."}
@@ -658,10 +653,7 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
         except Exception as exc:
             return {"error": f"Failed to open schematic: {exc}"}
 
-        try:
-            members = _get_group_members(sch, schematic_path, group_name)
-        except NetlistExportError as exc:
-            return {"error": str(exc)}
+        members = _get_group_members(sch, schematic_path, group_name)
 
         if not members:
             return {"error": f"Group '{group_name}' not found or is empty."}
@@ -723,10 +715,7 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
         from kcaa.tools.placement_helpers import _find_free_area_impl
         from kcaa.tools.sheet_tools import _has_position_conflict
 
-        try:
-            members = _get_group_members(sch, schematic_path, group_name)
-        except NetlistExportError as exc:
-            return {"error": str(exc)}
+        members = _get_group_members(sch, schematic_path, group_name)
 
         if not members:
             return {
@@ -840,10 +829,7 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
 
         # Re-read for quality metrics
         sch2 = safe_schematic(schematic_path)
-        try:
-            final_members = _get_group_members(sch2, schematic_path, group_name)
-        except NetlistExportError as exc:
-            return {"error": str(exc)}
+        final_members = _get_group_members(sch2, schematic_path, group_name)
         scores = _compute_proximity_score(final_members)
 
         placed = [
@@ -918,10 +904,7 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
         from kcaa.tools.placement_helpers import _find_free_area_impl
         from kcaa.tools.sheet_tools import _has_position_conflict
 
-        try:
-            members = _get_group_members(sch, schematic_path, group_name)
-        except NetlistExportError as exc:
-            return {"error": str(exc)}
+        members = _get_group_members(sch, schematic_path, group_name)
 
         if not members:
             return {
@@ -1082,10 +1065,7 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
 
         from kcaa.tools.sheet_tools import _has_position_conflict
 
-        try:
-            members = _get_group_members(sch, schematic_path, group_name)
-        except NetlistExportError as exc:
-            return {"error": str(exc)}
+        members = _get_group_members(sch, schematic_path, group_name)
 
         if not members:
             return {
