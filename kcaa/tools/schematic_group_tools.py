@@ -604,7 +604,10 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
         except Exception as exc:
             return {"error": f"Failed to open schematic: {exc}"}
 
-        members = _get_group_members(sch, schematic_path, group_name)
+        try:
+            members = _get_group_members(sch, schematic_path, group_name)
+        except NetlistExportError as exc:
+            return {"error": str(exc)}
 
         if not members:
             return {"error": f"Group '{group_name}' not found or is empty."}
@@ -655,7 +658,10 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
         except Exception as exc:
             return {"error": f"Failed to open schematic: {exc}"}
 
-        members = _get_group_members(sch, schematic_path, group_name)
+        try:
+            members = _get_group_members(sch, schematic_path, group_name)
+        except NetlistExportError as exc:
+            return {"error": str(exc)}
 
         if not members:
             return {"error": f"Group '{group_name}' not found or is empty."}
@@ -717,7 +723,10 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
         from kcaa.tools.placement_helpers import _find_free_area_impl
         from kcaa.tools.sheet_tools import _has_position_conflict
 
-        members = _get_group_members(sch, schematic_path, group_name)
+        try:
+            members = _get_group_members(sch, schematic_path, group_name)
+        except NetlistExportError as exc:
+            return {"error": str(exc)}
 
         if not members:
             return {
@@ -831,7 +840,10 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
 
         # Re-read for quality metrics
         sch2 = safe_schematic(schematic_path)
-        final_members = _get_group_members(sch2, schematic_path, group_name)
+        try:
+            final_members = _get_group_members(sch2, schematic_path, group_name)
+        except NetlistExportError as exc:
+            return {"error": str(exc)}
         scores = _compute_proximity_score(final_members)
 
         placed = [
@@ -906,7 +918,10 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
         from kcaa.tools.placement_helpers import _find_free_area_impl
         from kcaa.tools.sheet_tools import _has_position_conflict
 
-        members = _get_group_members(sch, schematic_path, group_name)
+        try:
+            members = _get_group_members(sch, schematic_path, group_name)
+        except NetlistExportError as exc:
+            return {"error": str(exc)}
 
         if not members:
             return {
@@ -1067,7 +1082,10 @@ def register_schematic_group_tools(mcp: FastMCP) -> None:
 
         from kcaa.tools.sheet_tools import _has_position_conflict
 
-        members = _get_group_members(sch, schematic_path, group_name)
+        try:
+            members = _get_group_members(sch, schematic_path, group_name)
+        except NetlistExportError as exc:
+            return {"error": str(exc)}
 
         if not members:
             return {
