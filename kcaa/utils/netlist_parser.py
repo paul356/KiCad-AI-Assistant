@@ -148,8 +148,33 @@ def parse_kicadsexpr_netlist(text: str) -> dict[str, Any]:
 
 # ``(property "Sheetfile" "child.kicad_sch")`` is what this plugin writes;
 # KiCad itself and older files use ``Sheet file`` / ``Sheet_File``.  The
-# optional separator must not extend to ``Sheetname``.
-_SHEET_FILE_PROPERTY = re.compile(r'\(property\s+"Sheet[ _]?File"\s+"([^"]+)"', re.IGNORECASE)
+# optional separator must not extend to ``Sheetname``.  The value may contain
+# KiCad-escaped quotes and backslashes.
+_SHEET_FILE_PROPERTY = re.compile(
+    r'\(property\s+"Sheet[ _]?File"\s+"((?:\\.|[^"\\])+)"', re.IGNORECASE
+)
+
+
+def _unescape_kicad_string(value: str) -> str:
+    """Decode KiCad's escaped quotes and backslashes.
+
+    Other backslash sequences (for example a literal ``\\t``) are left
+    untouched: KiCad does not interpret them in file names, so this is
+    deliberately not a generic string unescaper.
+    """
+    result: list[str] = []
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char == "\\" and index + 1 < len(value):
+            escaped = value[index + 1]
+            if escaped in ('"', "\\"):
+                result.append(escaped)
+                index += 2
+                continue
+        result.append(char)
+        index += 1
+    return "".join(result)
 
 
 def _hierarchical_dependencies(schematic_path: str) -> set[str]:
@@ -173,10 +198,14 @@ def _hierarchical_dependencies(schematic_path: str) -> set[str]:
                 text = handle.read()
         except OSError:
             continue
-        for referenced in _SHEET_FILE_PROPERTY.findall(text):
+        for raw_reference in _SHEET_FILE_PROPERTY.findall(text):
+            referenced = _unescape_kicad_string(raw_reference)
             if not referenced or referenced.startswith("${"):
                 continue
-            child = os.path.realpath(os.path.join(os.path.dirname(path), referenced))
+            # KiCad accepts a backslash as a path separator on every platform;
+            # normalise it so the dependency resolves to the file KiCad reads.
+            relative = referenced.replace("\\", os.sep)
+            child = os.path.realpath(os.path.join(os.path.dirname(path), relative))
             if child not in seen:
                 pending.append(child)
 

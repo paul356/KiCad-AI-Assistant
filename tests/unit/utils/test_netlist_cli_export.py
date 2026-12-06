@@ -9,6 +9,7 @@ import asyncio
 import os
 from pathlib import Path
 import shutil
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -74,6 +75,11 @@ def _get_tools() -> dict:
     mock = _MockMCP()
     register_netlist_tools(mock)
     return mock.tools
+
+
+def test_unescape_kicad_string_only_decodes_quotes_and_backslashes():
+    """KiCad filenames only escape ``"`` and ``\\``; leave ``\\t`` alone."""
+    assert netlist_parser._unescape_kicad_string(r"c\"d\\e\t") == 'c"d\\e\\t'
 
 
 class TestExportArgv:
@@ -224,6 +230,55 @@ class TestExportCache:
             text = root.read_text(encoding="utf-8")
             assert '"Sheetfile"' in text
             root.write_text(text.replace('"Sheetfile"', f'"{property_name}"', 1), encoding="utf-8")
+
+        dependencies = {
+            os.path.realpath(path) for path in netlist_parser._hierarchical_dependencies(str(root))
+        }
+        assert os.path.realpath(sub) in dependencies
+
+        spawns: list[list[str]] = []
+        _install_fake_cli(monkeypatch, _payload("mid_wire.net"), spawns=spawns)
+        clear_netlist_cache()
+
+        extract_netlist(str(root))
+        extract_netlist(str(root))
+        assert len(spawns) == 1
+
+        sub.write_text(sub.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        extract_netlist(str(root))
+        assert len(spawns) == 2
+
+    @pytest.mark.parametrize(
+        ("sub_relative", "encoded"),
+        [
+            ('c"d.kicad_sch', 'c\\"d.kicad_sch'),
+            ("a/b.kicad_sch", "a\\\\b.kicad_sch"),
+        ],
+        ids=["quote", "backslash"],
+    )
+    def test_escaped_sheetfile_is_a_cache_dependency(
+        self, monkeypatch, tmp_path, sub_relative, encoded
+    ):
+        """KiCad escapes quotes and backslashes in ``Sheetfile`` values.
+
+        Both must be decoded before the path is resolved, otherwise the
+        sub-sheet is missing from the cache key and a cached export survives
+        its edit.  The backslash is also a path separator for KiCad, so the
+        escaped value ``a\\b.kicad_sch`` points at ``a/b.kicad_sch``.
+        """
+        if '"' in sub_relative and sys.platform == "win32":
+            pytest.skip("a double quote in a filename is not legal on Windows")
+
+        project = tmp_path / "hier"
+        shutil.copytree(FIXTURES / "hierarchical", project)
+        root = project / "root.kicad_sch"
+        sub = project / sub_relative
+        sub.parent.mkdir(parents=True, exist_ok=True)
+        (project / "sub.kicad_sch").rename(sub)
+
+        root_text = root.read_text(encoding="utf-8")
+        assert '"sub.kicad_sch"' in root_text
+        root.write_text(root_text.replace('"sub.kicad_sch"', f'"{encoded}"', 1), encoding="utf-8")
 
         dependencies = {
             os.path.realpath(path) for path in netlist_parser._hierarchical_dependencies(str(root))
