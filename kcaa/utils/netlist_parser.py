@@ -156,11 +156,12 @@ _SHEET_FILE_PROPERTY = re.compile(
 
 
 def _unescape_kicad_string(value: str) -> str:
-    """Decode KiCad's escaped quotes and backslashes.
+    r"""Decode the escape set KiCad's writer emits.
 
-    Other backslash sequences (for example a literal ``\\t``) are left
-    untouched: KiCad does not interpret them in file names, so this is
-    deliberately not a generic string unescaper.
+    KiCad escapes quotes, backslashes, newlines and carriage returns
+    (``\"``, ``\\``, ``\n``, ``\r``).  Other backslash sequences are
+    left untouched: they only appear in hand-edited or third-party files,
+    so this is deliberately not a generic string unescaper.
     """
     result: list[str] = []
     index = 0
@@ -168,8 +169,8 @@ def _unescape_kicad_string(value: str) -> str:
         char = value[index]
         if char == "\\" and index + 1 < len(value):
             escaped = value[index + 1]
-            if escaped in ('"', "\\"):
-                result.append(escaped)
+            if escaped in ('"', "\\", "n", "r"):
+                result.append({'"': '"', "\\": "\\", "n": "\n", "r": "\r"}[escaped])
                 index += 2
                 continue
         result.append(char)

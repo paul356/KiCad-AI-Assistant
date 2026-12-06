@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 import sexpdata
@@ -214,6 +215,57 @@ def test_hierarchical_backslash_subsheet_edit_invalidates_cache(tmp_path):
     root_text = root.read_text(encoding="utf-8")
     assert '"sub.kicad_sch"' in root_text
     root.write_text(root_text.replace('"sub.kicad_sch"', '"a\\\\b.kicad_sch"', 1), encoding="utf-8")
+    original_sub = sub.read_text(encoding="utf-8")
+    clear_netlist_cache()
+
+    first = extract_netlist(str(root))
+    assert "error" not in first, first
+    assert first["nets"]["/Sub/A"] == [{"component": "R1", "pin": "1"}]
+    assert first["nets"]["/Sub/B"] == [{"component": "R2", "pin": "2"}]
+
+    wire = (
+        "(wire (pts (xy 50 50) (xy 50 60)) (stroke (width 0) (type default)) "
+        '(uuid "ee000001-1111-1111-1111-111111111111"))\n  '
+    )
+    sub.write_text(original_sub.replace("(sheet_instances", wire + "(sheet_instances", 1))
+
+    second = extract_netlist(str(root))
+    assert "error" not in second, second
+    assert "/Sub/B" not in second["nets"]
+    assert {(p["component"], p["pin"]) for p in second["nets"]["/Sub/A"]} == {
+        ("R1", "1"),
+        ("R2", "2"),
+    }
+
+    sub.write_text(original_sub, encoding="utf-8")
+    third = extract_netlist(str(root))
+    assert "error" not in third, third
+    assert third["nets"]["/Sub/A"] == [{"component": "R1", "pin": "1"}]
+    assert third["nets"]["/Sub/B"] == [{"component": "R2", "pin": "2"}]
+
+
+@pytest.mark.parametrize(
+    ("sub_relative", "encoded"),
+    [
+        ("new\nline.kicad_sch", "new\\nline.kicad_sch"),
+        ("car\rreturn.kicad_sch", "car\\rreturn.kicad_sch"),
+    ],
+    ids=["newline", "carriage_return"],
+)
+@pytest.mark.skipif(sys.platform == "win32", reason="LF/CR in filenames are illegal on Windows")
+def test_hierarchical_escaped_newline_subsheet_edit_invalidates_cache(
+    tmp_path, sub_relative, encoded
+):
+    """KiCad loads sub-sheet names containing LF/CR; cache them too."""
+    project = tmp_path / "hier"
+    shutil.copytree(FIXTURES / "hierarchical", project)
+    root = project / "root.kicad_sch"
+    sub = project / sub_relative
+    (project / "sub.kicad_sch").rename(sub)
+
+    root_text = root.read_text(encoding="utf-8")
+    assert '"sub.kicad_sch"' in root_text
+    root.write_text(root_text.replace('"sub.kicad_sch"', f'"{encoded}"', 1), encoding="utf-8")
     original_sub = sub.read_text(encoding="utf-8")
     clear_netlist_cache()
 

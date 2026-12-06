@@ -130,10 +130,14 @@ sheet, every recursively referenced sub-sheet (found through the
 file. Each is stat'ed as `(mtime_ns, size, inode)`; only a stat-visible
 change to one of them invalidates the cache (an in-place rewrite that keeps
 size, `mtime_ns` and inode identical is not detected). `Sheetfile` values
-are decoded with KiCad's escaping rules (`\"` and `\\`), so legal names
-containing quotes or backslashes are included; a backslash acts as a path
-separator, as it does in KiCad. `${...}` paths are not expanded, matching
-the KiCad 10.0.6 CLI. A working `kicad-cli` is required —
+are decoded with the escape set KiCad's writer emits — `\"`, `\\`, `\n`,
+`\r` — so legal names containing quotes, newlines or carriage returns are
+included. Other sequences (`\t`, octal, `\xNN`) only appear in
+hand-edited or third-party files and are left untouched. A backslash is
+treated as a path separator, as it does in KiCad; a filename containing a
+literal backslash therefore cannot be referenced (KiCad itself cannot load
+it). `${...}` paths are not expanded, matching the KiCad 10.0.6 CLI. A
+working `kicad-cli` is required —
 without one the tool returns
 `{"success": false, "error": "kicad-cli not found; set KICAD_APP_PATH or install KiCad"}`
 and never falls back to a geometry-derived netlist.

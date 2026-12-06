@@ -77,9 +77,21 @@ def _get_tools() -> dict:
     return mock.tools
 
 
-def test_unescape_kicad_string_only_decodes_quotes_and_backslashes():
-    """KiCad filenames only escape ``"`` and ``\\``; leave ``\\t`` alone."""
+def test_unescape_kicad_string_decodes_the_writer_escape_set():
+    """KiCad's writer escapes ``"``, ``\\``, LF and CR; leave ``\\t`` alone."""
     assert netlist_parser._unescape_kicad_string(r"c\"d\\e\t") == 'c"d\\e\\t'
+    assert netlist_parser._unescape_kicad_string(r"line\nnext") == "line\nnext"
+    assert netlist_parser._unescape_kicad_string(r"line\rnext") == "line\rnext"
+
+
+def test_unescape_kicad_string_resolves_backslash_before_newline():
+    """``a\\\\nb`` is a literal backslash + ``n``, not a newline.
+
+    A scanner that decodes ``\\n`` before consuming the escaped ``\\\\``
+    would turn the first sequence into LF.
+    """
+    assert netlist_parser._unescape_kicad_string(r"a\\nb") == "a\\nb"
+    assert netlist_parser._unescape_kicad_string(r"a\nb") == "a\nb"
 
 
 class TestExportArgv:
@@ -253,21 +265,24 @@ class TestExportCache:
         [
             ('c"d.kicad_sch', 'c\\"d.kicad_sch'),
             ("a/b.kicad_sch", "a\\\\b.kicad_sch"),
+            ("new\nline.kicad_sch", "new\\nline.kicad_sch"),
+            ("car\rreturn.kicad_sch", "car\\rreturn.kicad_sch"),
         ],
-        ids=["quote", "backslash"],
+        ids=["quote", "backslash", "newline", "carriage_return"],
     )
     def test_escaped_sheetfile_is_a_cache_dependency(
         self, monkeypatch, tmp_path, sub_relative, encoded
     ):
-        """KiCad escapes quotes and backslashes in ``Sheetfile`` values.
+        """Escaped sub-sheet names must stay in the cache fingerprint.
 
-        Both must be decoded before the path is resolved, otherwise the
-        sub-sheet is missing from the cache key and a cached export survives
-        its edit.  The backslash is also a path separator for KiCad, so the
-        escaped value ``a\\b.kicad_sch`` points at ``a/b.kicad_sch``.
+        The quote/newline/carriage-return cases guard KiCad's escape
+        decoding: a missing decode leaves the sub-sheet out of the key, so a
+        cached export survives its edit.  The backslash case guards a
+        separate step: after decoding, KiCad treats the backslash as a path
+        separator, so the dependency must resolve to ``a/b.kicad_sch``.
         """
-        if '"' in sub_relative and sys.platform == "win32":
-            pytest.skip("a double quote in a filename is not legal on Windows")
+        if any(char in sub_relative for char in '"\n\r') and sys.platform == "win32":
+            pytest.skip("quote, LF and CR in filenames are not legal on Windows")
 
         project = tmp_path / "hier"
         shutil.copytree(FIXTURES / "hierarchical", project)
