@@ -971,6 +971,24 @@ class TestChildSchematic:
         assert '(paper "A4")' in child
         assert "(lib_symbols)" in child
 
+    def test_generated_sheetfile_is_a_cache_dependency(self, tools, tmp_path):
+        """The ``Sheetfile`` spelling the plugin writes must be recognised.
+
+        This guards the netlist export cache against drifting from the file
+        format produced by ``add_sheet_symbol``: a sub-sheet the tool creates
+        has to appear in the hierarchical cache fingerprint.
+        """
+        from kcaa.utils.netlist_parser import _hierarchical_dependencies
+
+        root = tmp_path / "root.kicad_sch"
+        _write_schematic(root, root_uuid=ROOT_UUID)
+
+        result = _add_sheet(tools, str(root), create_child=True, sheet_file="new_child.kicad_sch")
+        assert result.get("success") is True, result
+
+        dependencies = {os.path.realpath(path) for path in _hierarchical_dependencies(str(root))}
+        assert os.path.realpath(tmp_path / "new_child.kicad_sch") in dependencies
+
     def test_new_sheet_precedes_root_only_sections(self, tools, tmp_sch):
         result = _add_sheet(tools, tmp_sch, x=200.0, y=25.4)
         assert result.get("success") is True, result

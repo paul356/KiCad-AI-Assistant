@@ -125,12 +125,22 @@ symbols. Names are used verbatim, with no translation layer:
 `/MID` for a local label, `unconnected-(R1-Pad1)` for an unconnected pin,
 sheet-path-qualified names in hierarchical designs. Repeated calls on an
 unchanged design reuse a small in-process export cache keyed on the root
-sheet, every recursively referenced sub-sheet and the project file
-(`mtime_ns`/size/inode); editing any of them invalidates it. A working
-`kicad-cli` is required —
+sheet, every recursively referenced sub-sheet (found through the
+`Sheetfile`, `Sheet file` or `Sheet_File` property) and the owning project
+file. Each is stat'ed as `(mtime_ns, size, inode)`; a stat-visible change
+to any of them invalidates the cache. A working `kicad-cli` is required —
 without one the tool returns
 `{"success": false, "error": "kicad-cli not found; set KICAD_APP_PATH or install KiCad"}`
 and never falls back to a geometry-derived netlist.
+
+**Power-name matching uses the sheet-local leaf.** `analysis.power_nets`
+compares the part after the last `/` with `startswith` over `VCC`, `VDD`,
+`GND`, `+5V`, `+3V3` and `+12V`, so `/GND`, `/Sheet1/GND`, `GND_SENSE` and
+`+3V3_FILTER` are power nets while `VSS` is not (it remains a signal net).
+`pattern_recognition.identify_filters` uses the same leaf with the exact
+set `GND`/`AGND`/`DGND`/`VSS` to decide a capacitor is grounded, so a
+sheet-local `/Sheet1/GND` counts as ground. The net names themselves are
+never rewritten.
 
 Components are nested per unit: `units` is keyed by unit number, and each
 unit carries its own `position` (anchor), `body_bbox` (world-space

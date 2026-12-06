@@ -206,6 +206,42 @@ class TestExportCache:
 
         assert len(spawns) == 2
 
+    @pytest.mark.parametrize("property_name", ["Sheetfile", "Sheet file"])
+    def test_subsheet_edit_invalidates_cache_without_kicad(
+        self, monkeypatch, tmp_path, property_name
+    ):
+        """The cache key must include sub-sheets in both property spellings.
+
+        The plugin writes ``Sheetfile``; older/KiCad-written files use
+        ``Sheet file``.  A regex that only accepts the latter leaves the
+        export cached after a sub-sheet edit (the round-2 blocker).
+        """
+        project = tmp_path / "hier"
+        shutil.copytree(FIXTURES / "hierarchical", project)
+        root = project / "root.kicad_sch"
+        sub = project / "sub.kicad_sch"
+        if property_name != "Sheetfile":
+            text = root.read_text(encoding="utf-8")
+            assert '"Sheetfile"' in text
+            root.write_text(text.replace('"Sheetfile"', f'"{property_name}"', 1), encoding="utf-8")
+
+        dependencies = {
+            os.path.realpath(path) for path in netlist_parser._hierarchical_dependencies(str(root))
+        }
+        assert os.path.realpath(sub) in dependencies
+
+        spawns: list[list[str]] = []
+        _install_fake_cli(monkeypatch, _payload("mid_wire.net"), spawns=spawns)
+        clear_netlist_cache()
+
+        extract_netlist(str(root))
+        extract_netlist(str(root))
+        assert len(spawns) == 1
+
+        sub.write_text(sub.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        extract_netlist(str(root))
+        assert len(spawns) == 2
+
     def test_project_file_change_invalidates_cache(self, monkeypatch, tmp_path):
         schematic = tmp_path / "board.kicad_sch"
         shutil.copy(MID_WIRE_FIXTURE, schematic)

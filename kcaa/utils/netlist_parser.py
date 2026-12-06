@@ -146,16 +146,18 @@ def parse_kicadsexpr_netlist(text: str) -> dict[str, Any]:
     return {"components": component_refs, "nets": nets}
 
 
-# ``(property "Sheet file" "child.kicad_sch")`` in a schematic (KiCad is not
-# consistent about the capitalisation of the second word).
-_SHEET_FILE_PROPERTY = re.compile(r'\(property\s+"Sheet[ _]File"\s+"([^"]+)"', re.IGNORECASE)
+# ``(property "Sheetfile" "child.kicad_sch")`` is what this plugin writes;
+# KiCad itself and older files use ``Sheet file`` / ``Sheet_File``.  The
+# optional separator must not extend to ``Sheetname``.
+_SHEET_FILE_PROPERTY = re.compile(r'\(property\s+"Sheet[ _]?File"\s+"([^"]+)"', re.IGNORECASE)
 
 
 def _hierarchical_dependencies(schematic_path: str) -> set[str]:
     """Return every file whose content can change this schematic's netlist.
 
-    Walks the ``Sheet file`` properties recursively (relative to the sheet
-    that references them) and adds the owning project file resolved by
+    Walks the ``Sheetfile`` / ``Sheet file`` / ``Sheet_File`` properties
+    recursively (relative to the sheet that references them) and adds the
+    owning project file resolved by
     :func:`~kcaa.utils.project_resolution.find_project_file` when present.
     """
     root = os.path.realpath(schematic_path)

@@ -33,7 +33,7 @@
     (uuid "dddddddd-1111-1111-1111-111111111111")
     (property "Sheet name" "Sub" (at 150 90 0) (show_name no) (do_not_autoplace yes)
       (effects (font (size 1.27 1.27)) (justify left)))
-    (property "Sheet file" "sub.kicad_sch" (at 150 90 0) (show_name no) (do_not_autoplace yes)
+    (property "Sheetfile" "sub.kicad_sch" (at 150 90 0) (show_name no) (do_not_autoplace yes)
       (effects (font (size 1.27 1.27)) (justify left)))
     (pin "A" input (at 150 97.46 180) (uuid "a1a1a1a1-1111-1111-1111-111111111111")
       (effects (font (size 1.27 1.27)) (justify left)))

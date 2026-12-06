@@ -154,12 +154,21 @@ def test_recorded_payload_matches_fresh_export(name, tmp_path):
     assert fresh == recorded
 
 
-def test_hierarchical_subsheet_edit_invalidates_cache(tmp_path):
-    """Editing a sub-sheet must not keep serving the root's cached netlist."""
+@pytest.mark.parametrize("property_name", ["Sheetfile", "Sheet file"])
+def test_hierarchical_subsheet_edit_invalidates_cache(tmp_path, property_name):
+    """Editing a sub-sheet must not keep serving the root's cached netlist.
+
+    Both the plugin's ``Sheetfile`` spelling and the legacy ``Sheet file``
+    spelling must be part of the cache fingerprint.
+    """
     project = tmp_path / "hier"
     shutil.copytree(FIXTURES / "hierarchical", project)
     root = project / "root.kicad_sch"
     sub = project / "sub.kicad_sch"
+    if property_name != "Sheetfile":
+        root_text = root.read_text(encoding="utf-8")
+        assert '"Sheetfile"' in root_text
+        root.write_text(root_text.replace('"Sheetfile"', f'"{property_name}"', 1), encoding="utf-8")
     original_sub = sub.read_text(encoding="utf-8")
     clear_netlist_cache()
 
