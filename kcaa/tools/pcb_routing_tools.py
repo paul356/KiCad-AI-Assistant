@@ -52,9 +52,11 @@ from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
 
-# Fingerprints are millisecond work and must not queue behind second-long
-# routing jobs in the asyncio default executor.
-_IDENTITY_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="board-identity")
+# Board I/O (load + fingerprint) must not queue behind second-long routing
+# jobs in the asyncio default executor.  Four slots cover a sub-second board
+# load plus millisecond fingerprints from concurrent sessions without
+# serialising several write paths behind one long parse.
+_BOARD_IO_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="board-io")
 
 # Module-level indirection so tests can intercept routing offloads without
 # replacing the global ``asyncio.to_thread``.
@@ -317,7 +319,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 # route.  After this await returns there is no further await
                 # before ``save_pcb``, so another coroutine on this loop
                 # cannot interleave an edit that we then overwrite.
-                data, digest = await _to_thread(_load_with_identity, pcb_path)
+                data, digest = await _load_with_identity(pcb_path)
                 if digest != identity:
                     return {"error": "board changed during routing; nothing written"}
                 for seg in result.segments:
@@ -1647,7 +1649,7 @@ class _RouteLockOwner:
             self._release_once()
 
 
-def _load_with_identity(pcb_path: str) -> tuple[list, tuple[int, str] | None]:
+def _load_with_identity_sync(pcb_path: str) -> tuple[list, tuple[int, str] | None]:
     """Load the board and fingerprint the file in the same worker call.
 
     Order is load-then-hash on purpose: the hash must describe the bytes
@@ -1660,10 +1662,16 @@ def _load_with_identity(pcb_path: str) -> tuple[list, tuple[int, str] | None]:
     return data, _board_identity(pcb_path)
 
 
+async def _load_with_identity(pcb_path: str) -> tuple[list, tuple[int, str] | None]:
+    """Run load+fingerprint in the dedicated board-I/O pool."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_BOARD_IO_EXECUTOR, _load_with_identity_sync, pcb_path)
+
+
 async def _identify_board(pcb_path: str) -> tuple[int, str] | None:
     """Compute the board fingerprint in the dedicated identity pool."""
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_IDENTITY_EXECUTOR, _board_identity, pcb_path)
+    return await loop.run_in_executor(_BOARD_IO_EXECUTOR, _board_identity, pcb_path)
 
 
 def _board_identity(pcb_path: str) -> tuple[int, str] | None:

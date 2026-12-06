@@ -169,15 +169,19 @@ all other matplotlib renders (see below).
 
 The write path: reload the board (`load_pcb`), append
 segments/arcs/vias, apply shoves, and save with the usual `.bak`.
-`load_pcb` and the final fingerprint run together in one default-executor
-worker call (`_load_with_identity`: load first, then hash the file), and
-the handler has **no await** between the fingerprint comparison and
+`load_pcb` and the final fingerprint run together in one worker call in
+the dedicated **board-I/O pool** (`board-io`, `max_workers=4`; `_load_with_identity`:
+load first, then hash the file).  This pool is deliberately separate from
+the routing default executor: a finished route must not queue its
+sub-second board load behind other sessions' long routes, and four slots
+cover concurrent loads/fingerprints without serialising write paths.  The
+handler has **no await** between the fingerprint comparison and
 `save_pcb`.  Thus another coroutine on the same event loop cannot insert
 a write in that interval.  Costs scale with board size: on a 5 MB board
 `load_pcb` is ~0.55 s and `save_pcb` ~47 ms (serialize + fsync + `.bak`
 copy); on the 8 KB fixture `save_pcb` measured 37/71/138 ms.  The loop
 stall during the write is the save/backup work plus GIL time from the
-parse — observed 0.32 s on a 531 KB board and 4.7 s on a 7 MB board
+parse — observed 0.29 s on a 531 KB board and 4.8 s on a 7 MB board
 (ZFS), so the earlier "tens to ~140 ms" figure applies to small boards
 only.
 

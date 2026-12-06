@@ -508,17 +508,25 @@ def test_same_tick_same_size_edit_is_detected(monkeypatch, tools, board_copy):
 
 
 def test_identity_hash_runs_off_event_loop(monkeypatch, tools, tmp_path):
-    """The stale-snapshot SHA-256 must not run on the event loop.
+    """The stale-snapshot SHA-256 must execute off the event-loop thread.
 
-    An 8 MB board makes one synchronous read+hash >10 ms; the write route
-    hashes it three times.  If ``_board_identity`` is ever called inline
-    again, the ticker observes a stall of that size (this test fails).
+    Thread identity is the deterministic proof (no timing threshold): every
+    recorded hash call must run on a worker, never on the loop thread.
     """
     import kcaa.tools.pcb_routing_tools as routing_tools
 
     board = str(tmp_path / "big.kicad_pcb")
     with open(board, "wb") as fh:
         fh.write(b"x" * (8 * 1024 * 1024))
+
+    real_identity = routing_tools._board_identity
+    seen_threads: list[int] = []
+
+    def recording_identity(path):
+        seen_threads.append(threading.get_ident())
+        return real_identity(path)
+
+    monkeypatch.setattr(routing_tools, "_board_identity", recording_identity)
 
     def fake(req, *, cancel=None):
         return RouteResult()
@@ -532,6 +540,7 @@ def test_identity_hash_runs_off_event_loop(monkeypatch, tools, tmp_path):
     monkeypatch.setattr(routing_tools, "save_pcb", lambda path, data: None)
 
     async def scenario():
+        loop_ident = threading.get_ident()
         gaps: list[float] = []
         stop = asyncio.Event()
 
@@ -547,12 +556,16 @@ def test_identity_hash_runs_off_event_loop(monkeypatch, tools, tmp_path):
         raw = await asyncio.wait_for(_call(tools, board, dry_run=False), 5.0)
         stop.set()
         await asyncio.wait_for(tick, 1.0)
-        return raw, gaps
+        return loop_ident, raw, gaps
 
-    raw, gaps = asyncio.run(scenario())
+    loop_ident, raw, gaps = asyncio.run(scenario())
     assert "error" not in _payload(raw)
-    max_gap = max(gaps)
-    assert max_gap < 0.010, f"event loop stalled {max_gap * 1000:.1f} ms during identity hashing"
+    assert seen_threads, "identity was never computed"
+    assert all(ident != loop_ident for ident in seen_threads), (
+        "identity ran on the event-loop thread"
+    )
+    # Loose sanity bound only; thread identity above is the real assertion.
+    assert max(gaps) < 0.250
 
 
 def test_cancel_during_identity_hash_releases_lock(monkeypatch, tools, board_copy):
@@ -606,9 +619,10 @@ def test_identity_hash_does_not_wait_for_saturated_default_executor(monkeypatch,
     real_to_thread = asyncio.to_thread
 
     async def selective_to_thread(fn, *args, **kwargs):
-        # Run the route worker inline so only the *identity* step observes
-        # the saturated default executor.
-        if fn is routing_tools._route_with_lock or fn is routing_tools._load_with_identity:
+        # Run only the route worker inline so the write path (load +
+        # fingerprints) must use its dedicated pool while the default
+        # executor stays saturated.
+        if fn is routing_tools._route_with_lock:
             return fn(*args, **kwargs)
         return await real_to_thread(fn, *args, **kwargs)
 
