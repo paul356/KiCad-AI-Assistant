@@ -175,10 +175,18 @@ fixture (serialize + fsync + `.bak` copy) and ~74 ms on the synthetic
 700-obstacle board; `load_pcb` adds ~3-5 ms on the fixtures and
 ~37-43 ms on that synthetic board.  The router's initial board parse
 runs in the worker; this reload is the only board-sized parse left on
-the loop.  Before writing, the handler re-checks the board's
-`(mtime_ns, size)` identity; if the file changed while the route was
-computing it returns `{"error": "board changed during routing; nothing
-written"}` without writing and without a `.bak`.
+the loop.  Before writing, the handler re-checks a content fingerprint
+of the board (`size` + SHA-256 of the bytes); if the file changed while
+the route was computing it returns
+`{"error": "board changed during routing; nothing written"}` without
+writing and without a `.bak`.  The fingerprint costs ~1.2 ms on a
+531 KB board (~3.7 ms for the three checks of one write route) and
+catches same-size edits within one filesystem mtime tick (ZFS mtime
+granularity is milliseconds; `(mtime_ns, size)` missed 23/25 such edits
+in review).  This remains an upper bound: the final check and
+`save_pcb` are still separate operations (a millisecond-scale TOCTOU
+window), and board-writing tools other than routing do not take the
+per-board lock, so a concurrent write in that window is not prevented.
 
 **Per-board serialization.** Two routes on the *same* board are
 serialized: the second waits until the first has finished computing
@@ -219,20 +227,24 @@ Checkpoint budget by path (same 4-core machine, under load):
   checkpoint 0 ms, adjacent max **11 ms**, cancellation delay
   **11-12 ms** at 0.2 s / 1.0 s; total build 6.6 s.
 * Board-sized 0.1 mm `shortcut_path` / `snap_to_45_path_safe`: first
-  checkpoint 0 ms, adjacent max 6.7 / 6.6 ms.
+  checkpoint 0 ms, adjacent max **19.4-20.4 ms** (measured with a
+  780 mm-long obstacle on the board-sized fixture; still <50 ms).
+* The 150 ms budget regression test covers an adjacent-pad route across
+  a board-sized bbox; it does **not** cover A*.
 * A* search larger than ~1 M expanded states: a CPython dict/set resize
-  inside one expansion stalls a single iteration for up to ~184 ms
-  (measured); with several resizes the worst observed cancellation
-  delay is ~0.69-0.70 s (2040×1340, g_score/parent reaching 5.59 M
-  entries, ~22-24 s total).  This is an uncancellable container
-  operation; it is deliberately **not** fixed with preallocated arrays
-  (hundreds of MB) in this change.
+  inside one expansion stalls a single iteration for **~0.2 s
+  (measured 188-197 ms)**; with several resizes the worst observed
+  cancellation delay is **~0.65-0.70 s** (2040×1340, g_score/parent
+  reaching 5.59 M entries, ~22-24 s total).  This is an uncancellable
+  container operation; it is deliberately **not** fixed with
+  preallocated arrays (hundreds of MB) in this change.
 
 A cancelled route never writes the board and never creates a `.bak`;
-the client observes the request as cancelled (no tool payload arrives).  A cancellation that arrives while the handler waits
-for the per-board lock propagates immediately without leaking the
-lock.  A cancellation delivered while the handler awaits the route
-discards even a just-finished result and writes nothing.
+the client observes the request as cancelled (no tool payload
+arrives).  A cancellation that arrives while the handler waits for the
+per-board lock propagates immediately without leaking the lock.  A
+cancellation delivered while the handler awaits the route discards even
+a just-finished result and writes nothing.
 
 **Matplotlib renders are serialized process-wide.** pyplot's figure
 manager and rcParams are global, so `render_board`, `render_route_attempt`

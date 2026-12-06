@@ -467,3 +467,32 @@ def test_cancelled_queued_worker_releases_lock(monkeypatch, tools, tmp_path):
         ("enter", "C"),
         ("exit", "C"),
     ]
+
+
+def test_same_tick_same_size_edit_is_detected(monkeypatch, tools, board_copy):
+    """Content fingerprint catches same-size edits that mtime can miss.
+
+    The edit happens in the worker immediately (no sleep) and its mtime is
+    then pinned back to the pre-edit value: this emulates a filesystem whose
+    mtime tick did not advance (ZFS granularity can be milliseconds).  Size
+    is unchanged too, so only a content fingerprint can detect it.
+    """
+
+    def same_size_edit(req, *, cancel=None):
+        st = os.stat(board_copy)
+        with open(board_copy, "rb") as fh:
+            data = fh.read()
+        assert b"(end 20 20)" in data
+        edited = data.replace(b"(end 20 20)", b"(end 21 20)", 1)
+        assert len(edited) == len(data)
+        with open(board_copy, "wb") as fh:
+            fh.write(edited)
+        os.utime(board_copy, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return RouteResult()
+
+    _patch(monkeypatch, same_size_edit)
+    backups_before = set(glob.glob(board_copy + "*.bak"))
+    result = _payload(asyncio.run(_call(tools, board_copy, dry_run=False)))
+    assert result.get("error") == "board changed during routing; nothing written"
+    assert open(board_copy, "rb").read().count(b"(end 21 20)") == 1
+    assert set(glob.glob(board_copy + "*.bak")) == backups_before

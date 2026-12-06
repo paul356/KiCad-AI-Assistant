@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+import hashlib
 import json
 import logging
 import math
-import os
 import threading
 from typing import Any
 
@@ -1632,13 +1632,21 @@ class _RouteLockOwner:
             self._release_once()
 
 
-def _board_identity(pcb_path: str) -> tuple[int, int] | None:
-    """Cheap identity token for the board file (mtime + size)."""
+def _board_identity(pcb_path: str) -> tuple[int, str] | None:
+    """Content fingerprint for the board file: size + SHA-256.
+
+    Timestamp-based identities miss same-size edits written within one
+    filesystem mtime tick (ZFS granularity can be milliseconds); hashing
+    the bytes closes that gap.  Best-effort upper bound only: the final
+    check and ``save_pcb`` are still separate operations, and other
+    board-writing tools do not take the routing lock.
+    """
     try:
-        st = os.stat(pcb_path)
+        with open(pcb_path, "rb") as fh:
+            data = fh.read()
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size)
+    return (len(data), hashlib.sha256(data).hexdigest())
 
 
 def _consume_future_exception(future: Any) -> None:
