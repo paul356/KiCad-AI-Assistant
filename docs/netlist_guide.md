@@ -32,11 +32,17 @@ Extract the netlist from my schematic at /path/to/project.kicad_sch
 ```
 
 This will:
-- Parse the schematic file
-- Extract all components and their properties
-- Identify connections between components
+- Parse the schematic file for geometry (components, pins, wires, buses)
+- Export KiCad's own netlist (`kicad-cli sch export netlist --format kicadsexpr`)
+- Identify connections between components from that export
 - Analyze power and signal nets
 - Return comprehensive netlist information
+
+Net membership and net names are exactly KiCad's (for example `/MID` for a
+local label or `unconnected-(R1-Pad1)` for an unconnected pin). A working
+`kicad-cli` installation is required; without one the tool reports
+`kicad-cli not found; set KICAD_APP_PATH or install KiCad` rather than
+falling back to a geometry-derived netlist.
 
 ### Project-Based Netlist Extraction
 

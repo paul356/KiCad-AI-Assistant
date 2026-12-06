@@ -202,6 +202,7 @@ markers = [
     "integration: Integration tests",
     "slow: Tests that take more than a few seconds",
     "requires_kicad: Tests that require KiCad CLI to be installed",
+    "real_netlist_export: Tests that install their own fake or real kicad-cli export",
     "performance: Performance benchmarking tests",
 ]
 asyncio_mode = "auto"

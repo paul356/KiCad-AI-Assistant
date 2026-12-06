@@ -379,7 +379,7 @@ avoids.
   pin-on-interior, stub overlap, wire overlap, pin-at-corner) have no
   label/junction gate.
 - The KiCad connection semantics that make this harmful are now enforced
-  in `netlist_parser._build_netlist` Step 2c (issue #100 fix): a point
+  in `netlist_parser._build_point_to_net` Step 2c (issue #100 fix): a point
   item (label, power tip, pin tip) anchored anywhere on a wire segment
   joins that wire's net.
 

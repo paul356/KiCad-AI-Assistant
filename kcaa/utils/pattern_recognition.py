@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from kcaa.utils.component_utils import extract_frequency_from_value, extract_voltage_from_regulator
+from kcaa.utils.netlist_parser import net_name_leaf
 
 
 def identify_power_supplies(
@@ -268,14 +269,12 @@ def identify_filters(components: dict[str, Any], nets: dict[str, Any]) -> list[d
             if connected_caps:
                 # Check if the other side of the capacitor goes to ground
                 for c_ref in connected_caps:
-                    c_is_to_ground = False
-                    for gnd_name in ["GND", "AGND", "DGND", "VSS"]:
-                        for pin in nets.get(gnd_name, []):
-                            if pin.get("component") == c_ref:
-                                c_is_to_ground = True
-                                break
-                        if c_is_to_ground:
-                            break
+                    c_is_to_ground = any(
+                        pin.get("component") == c_ref
+                        for net_name, pins in nets.items()
+                        if net_name_leaf(net_name) in {"GND", "AGND", "DGND", "VSS"}
+                        for pin in pins
+                    )
 
                     if c_is_to_ground:
                         filters.append(

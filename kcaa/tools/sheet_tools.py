@@ -73,7 +73,7 @@ def _collect_occupied_bboxes(
         _parse_paper_size,
         _sheet_symbol_bbox,
     )
-    from kcaa.utils.netlist_parser import component_body_bbox, extract_netlist
+    from kcaa.utils.netlist_parser import SchematicParser, component_body_bbox
     from kcaa.utils.symbol_geometry import BBox, inflate_bbox
 
     occupied: list = []
@@ -89,8 +89,10 @@ def _collect_occupied_bboxes(
             occupied.append(inflate_bbox(bb, margin))
 
     # Symbol components (skip type="sheet" — already covered above).
-    netlist = extract_netlist(schematic_path)
-    for ref, comp in (netlist.get("components", {}) or {}).items():
+    # Geometry only: occupancy never needs net membership, so it keeps working
+    # without a KiCad installation.
+    components = SchematicParser(schematic_path).parse().get("components", {}) or {}
+    for ref, comp in components.items():
         if ref in _exclude_refs:
             continue
         if comp.get("type") == "sheet":

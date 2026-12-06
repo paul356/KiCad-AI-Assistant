@@ -30,3 +30,32 @@ def isolated_project_search(tmp_path, monkeypatch):
 
         monkeypatch.setattr(module, "_project_candidates", scoped_candidates)
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def fake_netlist_export(request, monkeypatch):
+    """Serve an empty ``kicad-cli`` netlist export unless a test opts out.
+
+    Netlist membership now requires ``kicad-cli``, which CI does not install.
+    Geometry-oriented tests only need the export to succeed, so by default
+    they get an empty export (no nets). Tests that exercise the CLI path or
+    assert membership mark themselves ``real_netlist_export`` (fake CLI they
+    install themselves) or ``requires_kicad`` (real installation).
+    """
+    from kcaa.utils import netlist_parser
+
+    netlist_parser.clear_netlist_cache()
+    if request.node.get_closest_marker("real_netlist_export") or request.node.get_closest_marker(
+        "requires_kicad"
+    ):
+        yield
+        netlist_parser.clear_netlist_cache()
+        return
+
+    monkeypatch.setattr(
+        netlist_parser,
+        "export_kicad_netlist",
+        lambda _path: {"components": [], "nets": []},
+    )
+    yield
+    netlist_parser.clear_netlist_cache()

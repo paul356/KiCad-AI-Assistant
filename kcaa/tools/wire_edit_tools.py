@@ -1343,7 +1343,7 @@ def _collect_anchor_points(sch: Any) -> list[tuple[float, float]]:
 
     A local/global/hierarchical label or an existing junction dot anchored
     anywhere on a wire segment joins that segment's net in KiCad (enforced
-    in ``netlist_parser._build_netlist`` Step 2c, issue #100 fix).  A
+    in ``netlist_parser._build_point_to_net`` Step 2c, issue #100 fix).  A
     routed wire crossing such an anchor would silently merge nets, so the
     anchors are folded into the router obstacle set.  Power-symbol tips are
     already covered by ``_collect_all_pin_positions`` (power symbols expose

@@ -31,7 +31,9 @@ What components are in my schematic at /path/to/project.kicad_sch?
 
 This will provide:
 - A list of all components in the schematic
-- Component references, values, and pin-to-net assignments from the netlist projection
+- Component references, values, and pin-to-net assignments from KiCad's own
+  netlist (`kicad-cli sch export netlist --format kicadsexpr`; a working
+  KiCad installation is required)
 - Per-component `lib_id` and footprint details via `find_component_connections`
 - Basic schematic structure
 
@@ -62,7 +64,7 @@ Example output (trimmed, run against `tests/integration/fixtures/test_schematic.
               {
                 "num": "2", "name": "", "electrical": "passive",
                 "x": "161.29", "y": "107.95", "direction": "down",
-                "net": "Net-(R1-Pin2)"
+                "net": "unconnected-(R1-Pad2)"
               }
             ]
           }
@@ -71,12 +73,12 @@ Example output (trimmed, run against `tests/integration/fixtures/test_schematic.
     },
     "power_nets": [],
     "signal_nets": [
-      {"name": "Net-(R1-Pin2)", "pin_count": 1}
+      {"name": "unconnected-(R1-Pad2)", "pin_count": 1}
     ],
     "floating_nets": [
       {
-        "net": "Net-(R1-Pin2)",
-        "description": "Net 'Net-(R1-Pin2)' appears to be floating (only has 1 connection)"
+        "net": "unconnected-(R1-Pad2)",
+        "description": "Net 'unconnected-(R1-Pad2)' appears to be floating (only has 1 connection)"
       }
     ]
   }

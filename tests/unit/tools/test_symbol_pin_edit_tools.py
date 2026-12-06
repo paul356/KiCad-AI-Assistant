@@ -15,7 +15,8 @@ import stat
 import pytest
 import sexpdata
 
-from kcaa.utils.netlist_parser import SchematicParser, analyze_netlist
+from kcaa.utils.kicad_cli import find_kicad_cli
+from kcaa.utils.netlist_parser import analyze_netlist, clear_netlist_cache, extract_netlist
 from kcaa.utils.symbol_library_utils import set_symbol_pin
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -339,9 +340,13 @@ def _placement_pin_uuids(path: Path) -> list[tuple[str, str]]:
     return pairs
 
 
+requires_kicad_cli = pytest.mark.skipif(find_kicad_cli() is None, reason="kicad-cli not installed")
+
+
 def _connection_count(path: Path) -> int:
-    """Return the number of resolved pin connections via the netlist parser."""
-    return analyze_netlist(SchematicParser(str(path)).parse())["total_pin_connections"]
+    """Return the number of resolved pin connections from KiCad's netlist."""
+    clear_netlist_cache()
+    return analyze_netlist(extract_netlist(str(path)))["total_pin_connections"]
 
 
 # ---------------------------------------------------------------------------
@@ -1289,6 +1294,8 @@ def test_schematic_tool_not_found_lists_at_most_five_ids(tmp_path):
     }
 
 
+@requires_kicad_cli
+@pytest.mark.requires_kicad
 def test_schematic_tool_renames_stacked_pins_in_placements(tmp_path):
     """A shared number rewrites every placement key; uuids and netlist survive."""
     schematic = _copy(SCHEMATIC, tmp_path)
@@ -1329,6 +1336,8 @@ def test_schematic_tool_renames_stacked_pins_in_placements(tmp_path):
     assert _connection_count(schematic) == connections_before
 
 
+@requires_kicad_cli
+@pytest.mark.requires_kicad
 def test_schematic_tool_batch_updates_cache_and_placement_keys(tmp_path):
     """Renames both cached pins and both placements' instance pin keys.
 
@@ -1438,6 +1447,8 @@ def test_schematic_tool_rewrites_through_normal_save_path(tmp_path):
     assert after["sheet_instances"] == before["sheet_instances"]
 
 
+@requires_kicad_cli
+@pytest.mark.requires_kicad
 def test_schematic_tool_common_pin_updates_placements_of_every_unit(tmp_path):
     """A common-unit pin edit rewrites the instance keys of every unit.
 
@@ -1474,6 +1485,8 @@ def test_schematic_tool_common_pin_updates_placements_of_every_unit(tmp_path):
     assert _connection_count(schematic) == connections_before
 
 
+@requires_kicad_cli
+@pytest.mark.requires_kicad
 def test_schematic_tool_common_pin_updates_all_placements(tmp_path):
     schematic = _copy(SCHEMATIC, tmp_path)
     connections_before = _connection_count(schematic)

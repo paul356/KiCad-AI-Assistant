@@ -110,11 +110,46 @@ A typical LLM editing session follows this pattern:
   },
   "power_nets": [{"name": "GND", "pin_count": 6}],
   "signal_nets": [{"name": "SDA", "pin_count": 3}],
-  "floating_nets": [{"net": "Net-(R2-Pad1)", "description": "..."}]
+  "floating_nets": [{"net": "unconnected-(R2-Pad1)", "description": "..."}]
 }
 ```
 
 `direction` is the wire-exit direction in screen coordinates: `"right"`, `"down"`, `"left"`, or `"up"`.
+
+**Net membership and names are KiCad's.** They come from
+`kicad-cli sch export netlist --format kicadsexpr`, joined on
+`(reference, pin number)` — never on coordinates. The s-expression pass in
+the same call supplies only geometry: unit placement, pin world `x`/`y` and
+`direction`, `body_bbox`, `wires`, `buses`, labels, junctions, and power
+symbols. Names are used verbatim, with no translation layer:
+`/MID` for a local label, `unconnected-(R1-Pad1)` for an unconnected pin,
+sheet-path-qualified names in hierarchical designs. Repeated calls on an
+unchanged design reuse a small in-process export cache keyed on the root
+sheet, every recursively referenced sub-sheet (found through the
+`Sheetfile`, `Sheet file` or `Sheet_File` property) and the owning project
+file. Each is stat'ed as `(mtime_ns, size, inode)`; only a stat-visible
+change to one of them invalidates the cache (an in-place rewrite that keeps
+size, `mtime_ns` and inode identical is not detected). `Sheetfile` values
+are decoded with the escape set KiCad's writer emits — `\"`, `\\`, `\n`,
+`\r` — so legal names containing quotes, newlines or carriage returns are
+included. Other sequences (`\t`, octal, `\xNN`) only appear in
+hand-edited or third-party files and are left untouched. A backslash is
+treated as a path separator, as it does in KiCad; a filename containing a
+literal backslash therefore cannot be referenced (KiCad itself cannot load
+it). `${...}` paths are not expanded, matching the KiCad 10.0.6 CLI. A
+working `kicad-cli` is required —
+without one the tool returns
+`{"success": false, "error": "kicad-cli not found; set KICAD_APP_PATH or install KiCad"}`
+and never falls back to a geometry-derived netlist.
+
+**Power-name matching uses the sheet-local leaf.** `analysis.power_nets`
+compares the part after the last `/` with `startswith` over `VCC`, `VDD`,
+`GND`, `+5V`, `+3V3` and `+12V`, so `/GND`, `/Sheet1/GND`, `GND_SENSE` and
+`+3V3_FILTER` are power nets while `VSS` is not (it remains a signal net).
+`pattern_recognition.identify_filters` uses the same leaf with the exact
+set `GND`/`AGND`/`DGND`/`VSS` to decide a capacitor is grounded, so a
+sheet-local `/Sheet1/GND` counts as ground. The net names themselves are
+never rewritten.
 
 Components are nested per unit: `units` is keyed by unit number, and each
 unit carries its own `position` (anchor), `body_bbox` (world-space
@@ -128,22 +163,14 @@ Sub-sheets appear as ordinary components with `type: "sheet"`. Their
 sheet-pin shape `{num, number, name, x, y, net}`: there is no `electrical`
 or `direction` key (`pin["direction"]` raises `KeyError`), and
 `num == number == name ==` the sheet-pin name — sheet pins are addressed
-by name, never `REF.N`. `net` is added by this tool and follows the same
-untraced-pin rule (a `#`-prefixed sheet reference or a pin with an empty
-name gives `null`); otherwise it is a string: an attached label names the
-net, except that a power-net pin name (`GND`, `VCC`, `VDD`, `VSS`, `VEE`)
-takes precedence, and with nothing attached the sheet-pin name is used.
+by name, never `REF.N`. KiCad's netlist export contains component pins
+only — sheet symbols are not components — so a sub-sheet pin's `net` is
+`null` (unless its reference happens to name an exported component).
 
-Wire connectivity honours junction dots: every wire passing through a
-`(junction …)` point — whether the point lies mid-segment or at the wire's
-own end — is merged into one net, so a T-tap or a wire crossing counts as
-connected only when the dot is present. Wire endpoints that coincide are
-already one net with or without a dot. Dots change `nets` / pin `net`
-membership and can add a point-table entry; the response gains no junction
-entries. The parser's point table resolves a junction coordinate to that
-point's net when at least one wire passes through it and the net carries a
-pin or a label — unnamed nets get no point-table entry. Buses are not part
-of netlist connectivity — a dot on a bus merges no nets.
+Junction dots, wire crossings and bus geometry are still reported by the
+geometry pass, but they do not decide connectivity: KiCad does, and its
+`nets` are copied verbatim. `include_wire_topology` names wires from the
+geometric point table derived from those same KiCad nets.
 
 `move_component` takes **deltas** (x/y shifts in mm, rotation increment)
 and accepts a `unit` number to move/rotate one unit individually
