@@ -573,6 +573,7 @@ def auto_route_pair(
             # construction (the file is not written during routing) and it
             # keeps the multi-candidate retry at one board parse total.
             data=data,
+            cancel=cancel,
         )
         same_net_fixed: list[Obstacle] = [
             o for o in model_all.obstacles if req.net is not None and o.net == req.net
@@ -583,13 +584,13 @@ def auto_route_pair(
             board_outline=model_all.board_outline,
         )
     else:
-        model = build_world_model(req.pcb_path, net_filter=req.net, data=data)
+        model = build_world_model(req.pcb_path, net_filter=req.net, data=data, cancel=cancel)
         same_net_fixed = []
     check_cancel(cancel, "world-model")
 
     # Shrink obstacles by half the trace width (so the track is centered on
     # the line) and inflate by clearance. Remaining: forbidden region.
-    buffered = _inflate_obstacles(model.obstacles, width / 2.0 + clearance)
+    buffered = _inflate_obstacles(model.obstacles, width / 2.0 + clearance, cancel=cancel)
 
     # Group inflated obstacles by layer for multi-layer routing.
     routing_layers = _routing_layers(req, start_layer, end_layer)
@@ -671,7 +672,7 @@ def auto_route_pair(
     # terminal layers so the track can start/end at their centres.
     pad_half = width / 2.0 + clearance
     _sn_shapes: list = []
-    _same_net = _same_net_pad_polygons(data, req.net)
+    _same_net = _same_net_pad_polygons(data, req.net, cancel=cancel)
     _end_a_bbox = _endpoint_union_bbox(_same_net, req.ref_a, req.pad_a, pad_a_xy)
     _end_b_bbox = _endpoint_union_bbox(_same_net, req.ref_b, req.pad_b, pad_b_xy)
     for poly, players, _ref, _pname, center in _same_net:
@@ -815,7 +816,9 @@ def auto_route_pair(
             # pads), so without this the via search would happily drop a via
             # on a finger pad.
             via_forbidden: list = []
-            for poly, _players, _ref, _pname, _center in _same_net_pad_polygons(data, req.net):
+            for poly, _players, _ref, _pname, _center in _same_net_pad_polygons(
+                data, req.net, cancel=cancel
+            ):
                 via_forbidden.append(poly)
             ml_result = multi_layer_a_star(
                 obstacles_by_layer,
@@ -926,6 +929,7 @@ def auto_route_pair(
                     _pad_viz,
                     obs,
                     route_bbox,
+                    cancel=cancel,
                 )
 
                 for x, y in pts:
@@ -941,6 +945,7 @@ def auto_route_pair(
                 via_drill_mm=via_drill,
                 _obstacles=buffered,
                 _pad_rects=_pad_rects or None,
+                cancel=cancel,
             )
             segs = [s for s in segs if abs(s.x1 - s.x2) > 1e-6 or abs(s.y1 - s.y2) > 1e-6]
             _log_output_segments("final", segs)
@@ -1053,6 +1058,7 @@ def auto_route_pair(
                 _pad_viz,
                 buffered,
                 route_bbox,
+                cancel=cancel,
             )
 
             path_nodes = path_to_nodes(best_path_pts, start_layer)
@@ -1063,6 +1069,7 @@ def auto_route_pair(
                 max_miter_mm=1.0,
                 _obstacles=buffered,
                 _pad_rects=_pad_rects or None,
+                cancel=cancel,
             )
             segs = [s for s in segs if abs(s.x1 - s.x2) > 1e-6 or abs(s.y1 - s.y2) > 1e-6]
             _log_output_segments("final", segs)
@@ -1159,6 +1166,7 @@ def auto_route_pair(
                 layer,
                 pad_a_xy,
                 pad_b_xy,
+                cancel=cancel,
             )
             # Earlier legs' copper is fixed for the shove stage of this
             # leg (buffered by the route half-width, mirroring track
@@ -1343,6 +1351,7 @@ def auto_route_pair(
                 _pad_viz,
                 buffered,
                 route_bbox,
+                cancel=cancel,
             )
             # This leg's final geometry becomes fixed copper for the shove
             # stage of every later leg (see the extra_fixed block above).
@@ -1406,6 +1415,7 @@ def auto_route_pair(
                         layer,
                         pad_a_xy,
                         pad_b_xy,
+                        cancel=cancel,
                     )
 
                     # The hull set and audit are single-layer: only this
@@ -1429,6 +1439,7 @@ def auto_route_pair(
                                 moved_pairs=moved,
                                 orig_obstacle_ids=moved_origin_ids,
                                 clearance=clearance,
+                                cancel=cancel,
                             )
                         except PnsFailure:
                             return False
@@ -1488,6 +1499,7 @@ def auto_route_pair(
                 via_drill_mm=via_drill,
                 _obstacles=buffered,
                 _pad_rects=_pad_rects or None,
+                cancel=cancel,
             )
             segs = [s_ for s_ in segs if abs(s_.x1 - s_.x2) > 1e-6 or abs(s_.y1 - s_.y2) > 1e-6]
             # Per-leg assembly: legs with an intact rounded skeleton keep
@@ -1554,6 +1566,7 @@ def auto_route_pair(
                         layer,
                         pad_a_xy,
                         pad_b_xy,
+                        cancel=cancel,
                     )
                 return obstacles_cache[layer]
 
@@ -1744,7 +1757,10 @@ def auto_route_pair(
             # DRC-validated through-via site.  The A* planner rejects
             # waypoints at entry.
             via_forbidden = [
-                poly for poly, _pl, _rf, _pn, _ctr in _same_net_pad_polygons(data, req.net)
+                poly
+                for poly, _pl, _rf, _pn, _ctr in _same_net_pad_polygons(
+                    data, req.net, cancel=cancel
+                )
             ]
             pending_pos = pad_a_xy
             pending_layer = start_layer
@@ -1810,6 +1826,7 @@ def auto_route_pair(
                     start_layer,
                     pad_a_xy,
                     pad_b_xy,
+                    cancel=cancel,
                     # Cocircular chain = one continuous track; same-net
                     # pads (mid-chain pads included) are its connection
                     # targets, not obstacles.  Foreign net copper still
@@ -1899,6 +1916,7 @@ def auto_route_pair(
                                 pending_layer,
                                 pad_a_xy,
                                 pad_b_xy,
+                                cancel=cancel,
                             )
                             # Soft-anchor drift is a rounded-corner-mode
                             # feature: it frees the per-leg fillet arcs
@@ -1963,6 +1981,7 @@ def auto_route_pair(
                                 net=req.net,
                                 via_forbidden=via_forbidden,
                                 tol_mm=float(spec.get("tol_mm", 1.0)),
+                                cancel=cancel,
                             )
                         except RouteFailure as exc:
                             # No DRC-clean site: render the blocking copper
@@ -2027,7 +2046,7 @@ def auto_route_pair(
             engine_obstacles: list[Obstacle] = [
                 o for o in model.obstacles if start_layer in o.layers
             ]
-            same_net_pads = _same_net_pad_polygons(data, req.net)
+            same_net_pads = _same_net_pad_polygons(data, req.net, cancel=cancel)
             end_a_bbox = _endpoint_union_bbox(same_net_pads, req.ref_a, req.pad_a, pad_a_xy)
             end_b_bbox = _endpoint_union_bbox(same_net_pads, req.ref_b, req.pad_b, pad_b_xy)
             for poly, players, _ref, _pname, _center in same_net_pads:
@@ -2201,6 +2220,7 @@ def auto_route_pair(
                 _pad_viz,
                 buffered,
                 route_bbox,
+                cancel=cancel,
             )
 
             path_nodes = path_to_nodes(best_path_pts, start_layer)
@@ -2211,6 +2231,7 @@ def auto_route_pair(
                 max_miter_mm=1.0,
                 _obstacles=buffered,
                 _pad_rects=_pad_rects or None,
+                cancel=cancel,
             )
             segs = [s for s in segs if abs(s.x1 - s.x2) > 1e-6 or abs(s.y1 - s.y2) > 1e-6]
 
@@ -2275,7 +2296,10 @@ def auto_route_pair(
             layer_seq = _resolve_layer_sequence(start_layer, end_layer, req.via_pairs)
             n_trans = len(layer_seq) - 1
             via_forbidden = [
-                poly for poly, _pl, _rf, _pn, _ctr in _same_net_pad_polygons(data, req.net)
+                poly
+                for poly, _pl, _rf, _pn, _ctr in _same_net_pad_polygons(
+                    data, req.net, cancel=cancel
+                )
             ]
             via_positions = _pick_via_positions(
                 pcb_path=req.pcb_path,
@@ -2287,6 +2311,7 @@ def auto_route_pair(
                 via_drill=via_drill,
                 clearance=clearance,
                 net=req.net,
+                cancel=cancel,
             )
             anchors = [pad_a_xy, *via_positions, pad_b_xy]
             via_anchors = set(anchors[1:-1])
@@ -2701,7 +2726,9 @@ def _subtract_pad_aabb(
 # ---------------------------------------------------------------------------
 
 
-def _inflate_obstacles(obstacles: list[Obstacle], delta: float) -> list[Obstacle]:
+def _inflate_obstacles(
+    obstacles: list[Obstacle], delta: float, *, cancel: CancelToken | None = None
+) -> list[Obstacle]:
     """Grow each obstacle's polygon by ``delta`` (negative shrinks it).
 
     Returns new Obstacle instances (shapely Polygon buffers are immutable).
@@ -2712,7 +2739,9 @@ def _inflate_obstacles(obstacles: list[Obstacle], delta: float) -> list[Obstacle
     if delta == 0:
         return list(obstacles)
     out: list[Obstacle] = []
-    for o in obstacles:
+    for i, o in enumerate(obstacles):
+        if i % 64 == 0:
+            check_cancel(cancel, "world-model")
         new_shape = o.shape.buffer(delta)
         if new_shape.is_empty:
             continue
@@ -2897,6 +2926,8 @@ def _final_path_drc(
     pad_viz: list,
     buffered: list,
     route_bbox: tuple[float, float, float, float],
+    *,
+    cancel: CancelToken | None = None,
 ) -> None:
     """Audit the FINAL polyline — after every post-engine adjustment —
     against the world model.
@@ -2919,6 +2950,7 @@ def _final_path_drc(
             orig_obstacle_ids=orig_obstacle_ids,
             clearance=clearance,
             terminal_pads=((req.ref_a, req.pad_a), (req.ref_b, req.pad_b)),
+            cancel=cancel,
         )
     except PnsFailure as exc:
         _dump_viz("fail-final-drc", pts, pad_viz, buffered, route_bbox)
@@ -3298,6 +3330,8 @@ def _pick_via_positions(
     via_drill: float,
     clearance: float,
     net: str,
+    *,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Pick one through-via position per layer transition.
 
@@ -3350,7 +3384,7 @@ def _pick_via_positions(
         for t in range(n_trans)
         for o in offsets
     ]
-    violations = check_vias(pcb_path, proposed)
+    violations = check_vias(pcb_path, proposed, cancel=cancel)
     hard = next((v for v in violations if v.index < 0), None)
     if hard is not None:
         # Project-level failure (missing/malformed .kicad_pro): check_vias
@@ -3396,6 +3430,7 @@ def _layer_engine_obstacles(
     pad_b_xy: tuple[float, float],
     *,
     include_same_net_pads: bool = True,
+    cancel: CancelToken | None = None,
 ) -> list[Obstacle]:
     """PNS obstacles for one leg: copper on ``layer`` plus same-net pads
     the route may transit on that layer (endpoint pads exempted on their
@@ -3410,7 +3445,7 @@ def _layer_engine_obstacles(
     engine_obstacles: list[Obstacle] = [o for o in model.obstacles if layer in o.layers]
     if not include_same_net_pads:
         return engine_obstacles
-    same_net_pads = _same_net_pad_polygons(data, req.net)
+    same_net_pads = _same_net_pad_polygons(data, req.net, cancel=cancel)
     end_a_bbox = _endpoint_union_bbox(same_net_pads, req.ref_a, req.pad_a, pad_a_xy)
     end_b_bbox = _endpoint_union_bbox(same_net_pads, req.ref_b, req.pad_b, pad_b_xy)
     for poly, players, p_ref, pname, center in same_net_pads:
@@ -3769,6 +3804,7 @@ def _pick_explicit_via_site(
     net: str,
     via_forbidden: list,
     tol_mm: float,
+    cancel: CancelToken | None = None,
 ) -> tuple[float, float]:
     """DRC-clean an explicit via anchor site.
 
@@ -3802,7 +3838,7 @@ def _pick_explicit_via_site(
         )
         for dx, dy in candidates
     ]
-    violations = check_vias(pcb_path, batch)
+    violations = check_vias(pcb_path, batch, cancel=cancel)
     bad = {v.index for v in violations}
     for idx, (dx, dy) in enumerate(candidates):
         if idx in bad:
@@ -4402,6 +4438,8 @@ def _rank_pad_candidates(
 def _same_net_pad_polygons(
     data: list,
     net: str,
+    *,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[object, frozenset[str], str, str, tuple[float, float]]]:
     """Return ``(world polygon, copper layers, ref, pad name, world center)``
     for every pad carrying ``net``.
@@ -4420,7 +4458,9 @@ def _same_net_pad_polygons(
     same-named pad.
     """
     out: list[tuple[object, frozenset[str], str, str, tuple[float, float]]] = []
+    pads = 0
     for item in data:
+        check_cancel(cancel, "world-model")
         if not _is_list(item) or str(item[0]) != "footprint":
             continue
         fp_x, fp_y, fp_rot = _node_at3(item)
@@ -4431,6 +4471,9 @@ def _same_net_pad_polygons(
         for sub in item:
             if not _is_list(sub) or str(sub[0]) != "pad":
                 continue
+            pads += 1
+            if pads % 64 == 0:
+                check_cancel(cancel, "world-model")
             if _get_net(sub) != net:
                 continue
             if len(sub) > 2 and str(sub[2]) == "np_thru_hole":

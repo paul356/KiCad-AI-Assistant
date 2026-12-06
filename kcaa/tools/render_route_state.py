@@ -35,6 +35,7 @@ from kcaa.tools.render_board_tools import (
     _png_size,
     parse_board,
 )
+from kcaa.tools.render_lock import render_locked
 
 # Overlay zorders — all above the static board layers (max _Z_PAD_LABEL 9).
 _Z_SKELETON = 10
@@ -117,6 +118,7 @@ def _draw_blocking(ax, item: BlockingEvidence) -> None:
     )
 
 
+@render_locked
 def render_route_attempt(
     pcb_path: str,
     *,

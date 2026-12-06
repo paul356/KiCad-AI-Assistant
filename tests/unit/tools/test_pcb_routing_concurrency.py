@@ -218,10 +218,8 @@ def test_cancelled_lock_wait_does_not_leak_lock(monkeypatch, tools, board_copy):
         second = asyncio.create_task(_call(tools, board_copy, ref_a="second"))
         await asyncio.sleep(0.1)
         second.cancel()
-        try:
+        with pytest.raises(asyncio.CancelledError):
             await second
-        except asyncio.CancelledError:
-            pass
         third = await asyncio.wait_for(_call(tools, board_copy, ref_a="third"), 1.0)
         await first
         return third

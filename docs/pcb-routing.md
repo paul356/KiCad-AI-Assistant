@@ -164,31 +164,51 @@ streamable-http server therefore runs the router on a worker thread
 (`asyncio.to_thread`), not on the event loop.  While a route computes,
 the same session (and other sessions) can keep calling fast tools —
 `get_ratsnest`, board queries, renders — and they answer normally.
-The write-back itself (reload the board, append segments/arcs/vias,
-apply shoves, save with the usual `.bak`) stays on the event loop: it
-takes milliseconds and preserves the existing single-threaded
-serialization shared by every board-writing tool.
+Failure-evidence rendering also runs in that worker, serialized with
+all other matplotlib renders (see below).
+
+The write path stays on the event loop: reload the board (`load_pcb`),
+append segments/arcs/vias, apply shoves, and save with the usual
+`.bak`.  It takes milliseconds and preserves the existing
+single-threaded serialization shared by every board-writing tool.  The
+router's initial board parse also runs in the worker; the write path's
+reload is the only board-sized parse left on the loop.  Measured
+`load_pcb` cost: ~3-5 ms on the test fixtures and ~37-43 ms on a
+synthetic 700-obstacle board.
 
 **Per-board serialization.** Two routes on the *same* board are
 serialized: the second waits until the first has finished computing
 *and* written its copper, so it always routes against the file that
-contains the first route's tracks.  Two routes on *different* boards
-run concurrently on separate worker threads.  The lock is keyed by the
+contains the first route's tracks.  This is per process: two MCP server
+processes routing the same board still race with each other.  Two
+routes on *different* boards run concurrently on separate worker
+threads, bounded by the executor's worker count — the asyncio default
+executor allows `min(32, CPU+4)` threads; fastmcp's own synchronous
+handler path uses anyio's default limit of 40.  The lock is keyed by the
 canonical real path of the `.kicad_pcb`.
 
 **Cancellation.** A client disconnect or an MCP
 `CancelledNotification` cancels the request; the handler raises the
-cancel token, and the worker stops at its next checkpoint (candidate
-selection, world-model build, A* expansion batches, walkaround
-iterations, shove rounds, visibility-graph chunks — spaced well under
-100 ms of compute).  A cancelled route never writes the board and never
-creates a `.bak`; the tool returns `{"error": "routing cancelled"}`.
-If cancellation arrives while the handler is waiting for the per-board
-lock, the wait is abandoned without leaking the lock.
+cancel token, and the worker stops at its next checkpoint.  Checkpoints
+cover candidate/via-pair retries, `build_world_model` (every 64
+footprints/pads/tracks), obstacle inflation, A* expansion batches
+(every 256 pops), grid-map rasterisation, walkaround iterations, lane
+probing, shove rounds, visibility-graph chunks, via checks, and every
+post-processing pass.  Worst-case gap measured on the test fixtures and
+on a synthetic 200-pad / 500-track board: about 55 ms (budget: 100 ms).
+Cancellation is cooperative: it never interrupts a single C call or the
+stretch between two checkpoints.  A cancelled route never writes the
+board and never creates a `.bak`; the tool returns
+`{"error": "routing cancelled"}`.  A cancellation that arrives while
+the handler waits for the per-board lock propagates immediately without
+leaking the lock.  A route cancelled after its final checkpoint
+completes and writes normally.
 
-Cancellation is cooperative: it cannot interrupt the individual
-computation between two checkpoints, but no checkpoint gap is longer
-than roughly 100 ms.
+**Matplotlib renders are serialized process-wide.** pyplot's figure
+manager and rcParams are global, so `render_board`, `render_route_attempt`
+(including failure evidence from a routing worker) share one process-wide
+`RLock` for the whole figure lifetime.  A failure render therefore blocks
+other renders, never the event loop.
 
 **Known limitation.** Only the routing tool takes the per-board lock;
 the other board-writing tools do not.  Editing the same board while a
@@ -198,6 +218,12 @@ appending, so it writes on top of the concurrent edit rather than
 stale parsed data.  The route geometry itself is based on the board
 snapshot taken when the request started — a pad moved mid-route is not
 seen until the next routing call.
+
+**Transport coverage.** Cancellation is exercised end-to-end through a
+FastMCP in-memory session close (the analogue of a streamable-HTTP
+disconnect).  fastmcp's client does *not* send `notifications/cancelled`
+when a caller merely cancels its own task, so a client that keeps the
+connection open and walks away is not covered by any server-side signal.
 
 ## Failure modes
 

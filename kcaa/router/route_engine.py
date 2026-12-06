@@ -287,10 +287,14 @@ def route_engine(
         # enabled (``max_shove_depth != 0``); the walkaround-only
         # strategy treats every track as a fixed solid and routes around
         # it — DRC-clean, but the track is never displaced.
+        # Build the walk set by identity: obstacles and movable_shapes hold
+        # the same objects, so id-membership is exact and avoids O(n*m)
+        # dataclass/shape equality on boards with many tracks.
+        movable_shape_ids = {id(s) for s in movable_shapes_active}
         walk_obstacles = (
             obstacles
             if not shove_enabled
-            else [o for o in obstacles if o not in movable_shapes_active]
+            else [o for o in obstacles if id(o) not in movable_shape_ids]
         )
         if promoted:
             frames.append(
@@ -305,6 +309,7 @@ def route_engine(
                 }
             )
         node = ObstacleNode(walk_obstacles)
+        check_cancel(cancel, "walkaround")
         walked: list[tuple[float, float]] | None = None
         walk_err: PnsFailure | None = None
         # Lane-first: when the direct line itself is genuinely blocked
@@ -323,7 +328,9 @@ def route_engine(
             < clearance - 1e-9
         )
         lane = (
-            _try_parallel_lane(start, end, node, track_width, clearance) if direct_blocked else None
+            _try_parallel_lane(start, end, node, track_width, clearance, cancel=cancel)
+            if direct_blocked
+            else None
         )
         if lane is not None and board_limit is not None and not _line_in_board(lane, board_limit):
             lane = None  # a lane leaving the board outline is not a route
@@ -648,6 +655,7 @@ def route_engine(
                                 if any(_chain_contains(orig2, track) for orig2, _ in moved_pairs)
                             },
                             clearance=clearance,
+                            cancel=cancel,
                         )
                         disp_pts[i] = merged
                     except PnsFailure:
@@ -737,6 +745,7 @@ def route_engine(
                     moved_pairs=moved_pairs,
                     orig_obstacle_ids=orig_obstacle_ids,
                     clearance=clearance,
+                    cancel=cancel,
                 )
                 out_path = merged
             except PnsFailure:
@@ -768,6 +777,7 @@ def route_engine(
                         moved_pairs=moved_pairs,
                         orig_obstacle_ids=orig_obstacle_ids,
                         clearance=clearance,
+                        cancel=cancel,
                     )
                     out_path = shouldered
                 except PnsFailure:
@@ -792,6 +802,7 @@ def route_engine(
                         moved_pairs=moved_pairs,
                         orig_obstacle_ids=orig_obstacle_ids,
                         clearance=clearance,
+                        cancel=cancel,
                     )
                 except PnsFailure:
                     return False
@@ -850,6 +861,7 @@ def route_engine(
         moved_pairs=moved_pairs,
         orig_obstacle_ids=orig_obstacle_ids,
         clearance=clearance,
+        cancel=cancel,
     )
 
     # Edge.Cuts containment: a route that escaped the outline would be
@@ -2260,6 +2272,7 @@ def _audit_final_copper(
     clearance: float,
     *,
     terminal_pads: Sequence[tuple[str | None, str | None]] = (),
+    cancel: CancelToken | None = None,
 ) -> None:
     """Final post-shove DRC audit of the engine output.
 
@@ -2339,7 +2352,10 @@ def _audit_final_copper(
     auditees: list[tuple[Polygon, str | None, str]] = [(route_copper, net, "route line")]
     auditees.extend((poly, n, label) for poly, n, label, _o in displaced_copper)
     for poly, n, label in auditees:
-        for gi in tree.query(poly.buffer(clearance)):
+        check_cancel(cancel, "postprocess")
+        for ci, gi in enumerate(tree.query(poly.buffer(clearance))):
+            if ci % 64 == 0:
+                check_cancel(cancel, "postprocess")
             other_poly, other_net, other_desc, other = world[gi]
             if other_poly is poly:
                 continue
@@ -2364,6 +2380,7 @@ def _try_parallel_lane(
     clearance: float,
     max_offset: float = 4.0,
     step: float = 0.4,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]] | None:
     """Try a DRC-clean straight lane offset from the direct line.
 
@@ -2399,7 +2416,9 @@ def _try_parallel_lane(
     # v-stub) must keep the margin from all solids.
     def _lane_clear(s2: tuple[float, float], e2: tuple[float, float]) -> bool:
         lane = LineString([start, s2, e2, end])
-        for o in node.obstacles():
+        for oi, o in enumerate(node.obstacles()):
+            if oi % 64 == 0:
+                check_cancel(cancel, "walkaround")
             if o.shape is None or o.shape.is_empty:
                 continue
             if float(o.shape.distance(lane)) < margin - 1e-9:

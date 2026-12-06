@@ -16,6 +16,7 @@ import pytest
 
 from kcaa.router.grid_a_star import build_grid_map, grid_a_star
 from kcaa.router.router import RouteRequest, auto_route_pair
+from kcaa.router.world_model import build_world_model
 from kcaa.utils.cancellation import CancelToken, RouteCancelled
 
 _FIXTURE_DIR = os.path.normpath(
@@ -211,3 +212,71 @@ def test_no_cancel_result_matches_unchanged_route(pcb_copy) -> None:
     assert monitored.layers_used == plain.layers_used
     assert monitored.start == plain.start
     assert monitored.end == plain.end
+
+
+def _synthetic_board(path, footprints: int, tracks: int) -> None:
+    """A parse-heavy board: ``footprints`` pads plus ``tracks`` segments."""
+    parts = [
+        '(kicad_pcb\n\t(version 20260206)\n\t(generator "synthetic")\n',
+        '\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(31 "B.Cu" signal)\n'
+        '\t\t(44 "Edge.Cuts" user)\n\t)\n',
+        '\t(net 0 "")\n\t(net 1 "VCC")\n\t(net 2 "GND")\n',
+    ]
+    for i in range(footprints):
+        x = 10.0 + (i % 20) * 9.0
+        y = 10.0 + (i // 20) * 9.0
+        net = 1 if i < 2 else 2
+        name = "VCC" if net == 1 else "GND"
+        parts.append(
+            f'\t(footprint "R"\n\t\t(layer "F.Cu")\n\t\t(at {x} {y} 0.0)\n'
+            f'\t\t(property "Reference" "R{i:03d}")\n'
+            f'\t\t(pad "1" smd rect\n\t\t\t(at 0 0)\n\t\t\t(size 0.5 0.5)\n'
+            f'\t\t\t(layers "F.Cu" "F.Mask")\n\t\t\t(net {net} "{name}")\n\t\t)\n\t)\n'
+        )
+    for i in range(tracks):
+        y = 100.0 + (i % 20) * 1.0
+        x = 5.0 + (i * 37 % 150)
+        parts.append(
+            f"\t(segment (start {x} {y}) (end {x + 1.0} {y}) (width 0.25) "
+            f'(layer "F.Cu") (net 2 "GND"))\n'
+        )
+    parts.append(
+        "\t(gr_rect\n\t\t(start 0.0 0.0)\n\t\t(end 200.0 130.0)\n"
+        "\t\t(stroke (width 0.1) (type solid))\n\t\t(fill none)\n"
+        '\t\t(layer "Edge.Cuts")\n\t)\n)\n'
+    )
+    path.write_text("".join(parts), encoding="utf-8")
+
+
+def test_every_named_stage_has_a_checkpoint(pcb_copy, wall_board) -> None:
+    astar_token = _RecordingToken()
+    auto_route_pair(_req(pcb_copy, "astar"), cancel=astar_token)
+    astar_labels = set(astar_token.where)
+    assert {"candidate", "world-model", "astar", "postprocess"} <= astar_labels
+
+    pns_token = _RecordingToken()
+    auto_route_pair(_req(pcb_copy, "pns"), cancel=pns_token)
+    pns_labels = set(pns_token.where)
+    # ``candidate`` is the candidate/via-pair retry loop.
+    assert {"candidate", "world-model", "shove-round", "postprocess"} <= pns_labels
+    assert "walkaround" in pns_labels
+
+    wall_token = _RecordingToken()
+    auto_route_pair(_req(wall_board, "pns"), cancel=wall_token)
+    wall_labels = set(wall_token.where)
+    assert {"world-model", "walkaround", "visgraph"} <= wall_labels
+
+
+def test_world_model_checkpoints_scale_with_obstacle_count(tmp_path) -> None:
+    small = tmp_path / "small.kicad_pcb"
+    large = tmp_path / "large.kicad_pcb"
+    _synthetic_board(small, footprints=8, tracks=8)
+    _synthetic_board(large, footprints=120, tracks=300)
+
+    small_token = _RecordingToken()
+    build_world_model(str(small), cancel=small_token)
+    large_token = _RecordingToken()
+    large_model = build_world_model(str(large), cancel=large_token)
+
+    assert large_token.checks >= len(large_model.obstacles) // 64
+    assert large_token.checks > small_token.checks

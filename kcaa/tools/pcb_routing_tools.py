@@ -261,9 +261,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         cancel = CancelToken()
         acquired = False
         try:
-            acquired = await _acquire_route_lock(lock)
-            if not acquired:
-                return {"error": "routing cancelled"}
+            await _acquire_route_lock(lock)
+            acquired = True
             try:
                 # CPU-bound routing (and failure-evidence rendering) runs on
                 # a worker thread so a long route cannot stall the event
@@ -1578,22 +1577,20 @@ def _route_sync(req: RouteRequest, cancel: CancelToken) -> tuple[Any, Any]:
         )
 
 
-async def _acquire_route_lock(lock: threading.Lock) -> bool:
-    """Wait for ``lock`` without blocking cancellation.
+async def _acquire_route_lock(lock: threading.Lock) -> None:
+    """Wait for ``lock`` without swallowing cancellation.
 
     Polling with a short timeout (instead of ``await to_thread(lock.acquire)``)
     matters: a thread blocked in ``acquire`` can win the lock *after* the
     request is cancelled, and the handler would never release it.  Here a
-    cancellation lands at ``asyncio.sleep(0)``; the lock was not acquired,
-    so nothing leaks.
+    cancellation lands at ``asyncio.sleep(0)`` after ``acquire`` already
+    timed out, so no lock is held and the cancellation propagates.
     """
-    while True:
-        if lock.acquire(timeout=0.05):
-            return True
-        try:
-            await asyncio.sleep(0)
-        except asyncio.CancelledError:
-            return False
+    while not lock.acquire(timeout=0.05):
+        # acquire() returned False: nothing is held.  If the cancellation
+        # arrives at this await, propagate it; the caller's ``finally``
+        # then releases nothing.
+        await asyncio.sleep(0)
 
 
 # ---------------------------------------------------------------------------

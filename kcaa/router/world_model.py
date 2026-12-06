@@ -28,6 +28,7 @@ from typing import Any, Literal
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import polygonize, unary_union
 
+from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
@@ -100,6 +101,7 @@ def build_world_model(
     net_filter: str | None = None,
     *,
     data: list | None = None,
+    cancel: CancelToken | None = None,
 ) -> WorldModel:
     """Build a world model from a .kicad_pcb file.
 
@@ -127,8 +129,16 @@ def build_world_model(
     model = WorldModel()
     model.board_bbox = _board_bbox(data)
     model.board_outline = _board_outline(data)
+    items = 0
 
     for item in data:
+        # Check every 64 processed items (top-level nodes plus pads):
+        # polygon clipping per pad is the expensive part, so a large
+        # footprint must not hide a whole route's cancellation window.
+        items += 1
+        if items >= 64:
+            items = 0
+            check_cancel(cancel, "world-model")
         if not _is_list(item):
             continue
         tag = _sym(item[0])
@@ -140,6 +150,10 @@ def build_world_model(
             for sub in item:
                 if not _is_list(sub) or str(sub[0]) != "pad":
                     continue
+                items += 1
+                if items >= 64:
+                    items = 0
+                    check_cancel(cancel, "world-model")
                 obs = _npth_obstacle(sub, fp_x, fp_y, fp_rot)
                 if obs is not None:
                     model.obstacles.append(obs)
@@ -173,7 +187,9 @@ def build_world_model(
 
     # Edge.Cuts internal openings (cutouts / routing slots) are physical
     # voids through the whole stack: block them on every copper layer.
-    for opening in _edge_cuts_openings(data):
+    for i, opening in enumerate(_edge_cuts_openings(data)):
+        if i % 64 == 0:
+            check_cancel(cancel, "world-model")
         model.obstacles.append(
             Obstacle(
                 shape=opening,

@@ -161,6 +161,7 @@ def build_grid_map(
     resolution: float = GRID_RESOLUTION,
     margin: float = 2.0,
     fence_bbox: tuple[float, float, float, float] | None = None,
+    cancel: CancelToken | None = None,
 ) -> GridMap:
     """Rasterise *obstacles* onto a uniform grid.
 
@@ -209,7 +210,9 @@ def build_grid_map(
 
     # Collect obstacle shapes.
     shapes = []
-    for obs in obstacles:
+    for oi, obs in enumerate(obstacles):
+        if oi % 64 == 0:
+            check_cancel(cancel, "postprocess")
         s = getattr(obs, "shape", obs)
         if s is not None and not s.is_empty:
             shapes.append(s)
@@ -229,6 +232,8 @@ def build_grid_map(
         gy1 = min(height - 1, int(math.ceil((bymax - origin_y) / resolution)))
 
         for gy in range(gy0, gy1 + 1):
+            if gy % 32 == 0:
+                check_cancel(cancel, "postprocess")
             cy = gy * resolution + origin_y + resolution / 2
             for gx in range(gx0, gx1 + 1):
                 if blocked[gy * width + gx]:
@@ -625,12 +630,16 @@ def hierarchical_a_star(
 
     check_cancel(cancel, "astar")
     if fine_cells < _SINGLE_PASS_THRESHOLD:
-        grid = build_grid_map(obstacles, bbox, resolution=fine_resolution, fence_bbox=fence_bbox)
+        grid = build_grid_map(
+            obstacles, bbox, resolution=fine_resolution, fence_bbox=fence_bbox, cancel=cancel
+        )
         return grid_a_star([grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel)
 
     check_cancel(cancel, "astar")
     coarse_res = fine_resolution * COARSE_FACTOR
-    coarse_grid = build_grid_map(obstacles, bbox, resolution=coarse_res, fence_bbox=fence_bbox)
+    coarse_grid = build_grid_map(
+        obstacles, bbox, resolution=coarse_res, fence_bbox=fence_bbox, cancel=cancel
+    )
     coarse_result = grid_a_star(
         [coarse_grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel
     )
@@ -649,7 +658,9 @@ def hierarchical_a_star(
     )
 
     check_cancel(cancel, "astar")
-    fine_grid = build_grid_map(obstacles, band, resolution=fine_resolution, fence_bbox=fence_bbox)
+    fine_grid = build_grid_map(
+        obstacles, band, resolution=fine_resolution, fence_bbox=fence_bbox, cancel=cancel
+    )
     result = grid_a_star(
         [fine_grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel
     )
@@ -746,7 +757,9 @@ def multi_layer_a_star(
         check_cancel(cancel, "astar")
         obs = obstacles_by_layer.get(layer, [])
         grids_list.append(
-            build_grid_map(obs, route_bbox, resolution=fine_resolution, fence_bbox=fence_bbox)
+            build_grid_map(
+                obs, route_bbox, resolution=fine_resolution, fence_bbox=fence_bbox, cancel=cancel
+            )
         )
 
     # Build via adjacency index.
@@ -895,11 +908,11 @@ def shortcut_path(
     if len(pts) <= 2:
         return list(pts)
 
-    grid = build_grid_map(obstacles, bbox, resolution=resolution)
+    grid = build_grid_map(obstacles, bbox, resolution=resolution, cancel=cancel)
     result = [pts[0]]
     i = 0
     while i < len(pts) - 1:
-        check_cancel(cancel, "astar")
+        check_cancel(cancel, "postprocess")
         best_next = i + 1
         for k in range(len(pts) - 1, i, -1):
             if not _is_45_family(
@@ -950,11 +963,11 @@ def snap_to_45_path_safe(
     if len(pts) < 3:
         return list(pts)
 
-    grid = build_grid_map(obstacles, bbox, resolution=resolution)
+    grid = build_grid_map(obstacles, bbox, resolution=resolution, cancel=cancel)
     result: list[tuple[float, float]] = [pts[0]]
 
     for i in range(1, len(pts)):
-        check_cancel(cancel, "astar")
+        check_cancel(cancel, "postprocess")
         x1, y1 = result[-1]
         x2, y2 = pts[i]
         dx = x2 - x1
@@ -1020,6 +1033,7 @@ def validate_path_clear(
     obstacles: list,
     bbox: tuple[float, float, float, float],
     resolution: float = GRID_RESOLUTION,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Validate every segment against obstacles; repair via *ref_pts*.
 
@@ -1047,11 +1061,13 @@ def validate_path_clear(
     if len(pts) < 2:
         return list(pts)
 
-    grid = build_grid_map(obstacles, bbox, resolution=resolution)
+    grid = build_grid_map(obstacles, bbox, resolution=resolution, cancel=cancel)
 
     # ---- 1. Fix interior points that sit inside blocked cells ----
     result: list[tuple[float, float]] = [pts[0]]
-    for p in pts[1:-1]:
+    for i, p in enumerate(pts[1:-1]):
+        if i % 64 == 0:
+            check_cancel(cancel, "postprocess")
         gx, gy = grid.to_grid(p[0], p[1])
         gx = max(0, min(grid.width - 1, gx))
         gy = max(0, min(grid.height - 1, gy))
@@ -1069,6 +1085,8 @@ def validate_path_clear(
     # ---- 2. Fix segments that cross blocked cells ----
     i = 1
     while i < len(result):
+        if i % 64 == 0:
+            check_cancel(cancel, "postprocess")
         x1, y1 = result[i - 1]
         x2, y2 = result[i]
 
