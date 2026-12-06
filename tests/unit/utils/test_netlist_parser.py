@@ -3,12 +3,19 @@ Tests for SchematicParser / netlist_parser pin-angle extraction.
 """
 
 import os
+import re
 from types import SimpleNamespace
 
 import pytest
 
 from kcaa.utils import netlist_parser
-from kcaa.utils.netlist_parser import SchematicParser, clear_netlist_cache, extract_netlist
+from kcaa.utils.netlist_parser import (
+    SchematicParser,
+    analyze_netlist,
+    clear_netlist_cache,
+    extract_netlist,
+    iter_component_pins,
+)
 
 # Every extraction below installs its own fake CLI + recorded payload.
 pytestmark = pytest.mark.real_netlist_export
@@ -50,6 +57,8 @@ SINGLE_PIN_FIXTURE = os.path.join(FIXTURES_DIR, "single_pin_symbol.kicad_sch")
 JUNCTION_T_FIXTURE = os.path.join(FIXTURES_DIR, "junction_t.kicad_sch")
 JUNCTION_CROSS_FIXTURE = os.path.join(FIXTURES_DIR, "junction_cross.kicad_sch")
 JUNCTION_SINGLE_WIRE_FIXTURE = os.path.join(FIXTURES_DIR, "junction_single_wire.kicad_sch")
+JUNCTION_FOUR_WAY_FIXTURE = os.path.join(FIXTURES_DIR, "junction_four_way.kicad_sch")
+JUNCTION_THREE_MID_FIXTURE = os.path.join(FIXTURES_DIR, "junction_three_mid.kicad_sch")
 JUNCTION_ON_BUS_FIXTURE = os.path.join(FIXTURES_DIR, "junction_on_bus.kicad_sch")
 JUNCTION_COLLINEAR_FIXTURE = os.path.join(FIXTURES_DIR, "junction_collinear.kicad_sch")
 
@@ -74,6 +83,47 @@ def _extract_with_recording(fixture: str, recording: str, monkeypatch) -> dict:
     monkeypatch.setattr(netlist_parser.subprocess, "run", fake_run)
     clear_netlist_cache()
     return extract_netlist(fixture)
+
+
+# ``(junction (at x y) …)`` elements are single-line in these fixtures.
+_JUNCTION_ELEMENT = re.compile(r"\(junction\b[^()]*(?:\([^()]*\)[^()]*)*\)")
+
+
+def _write_without_junctions(fixture: str, tmp_path) -> str:
+    """Write a copy of *fixture* with every junction element removed."""
+    with open(fixture, encoding="utf-8") as handle:
+        text = handle.read()
+    stripped = _JUNCTION_ELEMENT.sub("", text)
+    assert stripped != text, f"{fixture} has no junction element to remove"
+    path = tmp_path / (os.path.splitext(os.path.basename(fixture))[0] + "_nodot.kicad_sch")
+    path.write_text(stripped, encoding="utf-8")
+    return str(path)
+
+
+def _geometry_point_to_net(fixture: str) -> dict:
+    """Run the geometry pass with one synthetic KiCad net per pin.
+
+    This isolates ``_build_point_to_net`` (the union-find behind
+    ``include_wire_topology``) from KiCad's membership: every pin gets its
+    own net, so a coordinate group's name identifies the first pin that
+    landed in it.
+    """
+    parser = SchematicParser(fixture)
+    parser.parse()
+    nets: dict[str, list[dict[str, str]]] = {}
+    for ref, comp in parser.component_info.items():
+        if ref.startswith("#"):
+            continue
+        for _unit, pin in iter_component_pins(comp):
+            number = str(pin.get("num", pin.get("number", "")))
+            if number:
+                nets.setdefault(f"net-{ref}-{number}", []).append({"component": ref, "pin": number})
+    parser.apply_nets(nets)
+    return parser.to_dict()
+
+
+def _point_name(parsed: dict, x: float, y: float) -> str:
+    return parsed["point_to_net"][(round(x, 4), round(y, 4))]
 
 
 def _net_of(parsed: dict) -> dict[tuple[str, str], str]:
@@ -144,16 +194,21 @@ class TestPowerSymbolConnectivity:
         positions = {(p["position"]["x"], p["position"]["y"]) for p in ps}
         assert positions == {(100.0, 102.54), (100.0, 97.46)}
 
-    def test_coincident_pins_share_kicads_net(self, monkeypatch):
+    def test_valid_power_symbol_names_the_net_for_every_touching_pin(self, monkeypatch):
+        """A resolvable power symbol puts its value on the pins it joins.
+
+        Both PGND placements resolve (``lib_symbols`` and ``lib_id`` agree),
+        so KiCad names the whole coincident group ``PGND``.
+        """
         parsed = _extract_with_recording(POWER_TOUCH_FIXTURE, "power_touch.net", monkeypatch)
         net_of = _net_of(parsed)
-        assert net_of[("R1", "2")] == net_of[("R2", "1")] == "Net-(R1-Pad2)"
-        assert net_of[("R1", "1")] == "unconnected-(R1-Pad1)"
+        assert net_of[("R1", "1")] == net_of[("R1", "2")] == net_of[("R2", "1")] == "PGND"
+        assert _pins_in(parsed, "PGND") == {("R1", "1"), ("R1", "2"), ("R2", "1")}
 
-    def test_no_synthetic_power_net_is_invented(self, monkeypatch):
+    def test_power_net_count_comes_from_kicad(self, monkeypatch):
         parsed = _extract_with_recording(POWER_TOUCH_FIXTURE, "power_touch.net", monkeypatch)
-        assert "PGND" not in parsed["nets"]
-        assert parsed["net_count"] == 3
+        assert parsed["net_count"] == 2
+        assert set(parsed["nets"]) == {"PGND", "unconnected-(R2-Pad2)"}
 
     def test_unconnected_pin_keeps_kicads_name(self, monkeypatch):
         parsed = _extract_with_recording(POWER_TOUCH_FIXTURE, "power_touch.net", monkeypatch)
@@ -304,6 +359,68 @@ class TestJunctionConnectivity:
         assert net_of[("R1", "1")] == net_of[("R2", "2")]
         assert _pins_in(parsed, net_of[("R1", "1")]) == {("R1", "1"), ("R2", "2")}
 
+    def test_four_way_junction_unions_every_wire_at_the_point(self):
+        """Two crossing wires plus two diagonal stubs all meet under one dot.
+
+        Membership is synthetic (one net per pin) so this exercises
+        ``_build_point_to_net``'s union-find, which still names wire
+        coordinates for ``include_wire_topology``.
+        """
+        parsed = _geometry_point_to_net(JUNCTION_FOUR_WAY_FIXTURE)
+        names = {
+            _point_name(parsed, 100.0, 100.0),  # R1.1
+            _point_name(parsed, 140.0, 100.0),  # R2.2
+            _point_name(parsed, 120.0, 80.0),  # R3.2
+            _point_name(parsed, 120.0, 120.0),  # R4.1
+            _point_name(parsed, 130.0, 90.0),  # R5.1
+            _point_name(parsed, 110.0, 110.0),  # R6.1
+        }
+        expected = _point_name(parsed, 100.0, 100.0)
+        assert names == {expected}
+        assert _point_name(parsed, 120.0, 100.0) == expected
+
+    def test_four_way_without_dot_is_three_groups(self, tmp_path):
+        """Without the dot the crossing pairs and the stub pair stay apart."""
+        parsed = _geometry_point_to_net(
+            _write_without_junctions(JUNCTION_FOUR_WAY_FIXTURE, tmp_path)
+        )
+        horizontal = _point_name(parsed, 100.0, 100.0)
+        vertical = _point_name(parsed, 120.0, 80.0)
+        stubs = _point_name(parsed, 130.0, 90.0)
+        assert _point_name(parsed, 140.0, 100.0) == horizontal
+        assert _point_name(parsed, 120.0, 120.0) == vertical
+        assert _point_name(parsed, 110.0, 110.0) == stubs
+        assert len({horizontal, vertical, stubs}) == 3
+
+    def test_third_wire_through_the_point_is_unioned_too(self):
+        """The diagonal wire crosses the dot only internally; all five pins
+        must land in one coordinate group."""
+        parsed = _geometry_point_to_net(JUNCTION_THREE_MID_FIXTURE)
+        expected = _point_name(parsed, 100.0, 100.0)
+        for x, y in (
+            (140.0, 100.0),  # R2.2
+            (120.0, 90.0),  # R3.2
+            (120.0, 110.0),  # R4.1
+            (110.0, 90.0),  # R5.1
+        ):
+            assert _point_name(parsed, x, y) == expected
+        assert _point_name(parsed, 120.0, 100.0) == expected
+
+    def test_off_grid_junction_coordinate_is_rounded(self, tmp_path):
+        """A dot 0.00004 mm off the crossing is the same ROUND=4 point."""
+        with open(JUNCTION_CROSS_FIXTURE, encoding="utf-8") as handle:
+            text = handle.read()
+        off_grid = text.replace("(junction (at 120.0 100.0)", "(junction (at 120.00004 100.0)")
+        assert off_grid != text
+        path = tmp_path / "junction_off_grid.kicad_sch"
+        path.write_text(off_grid, encoding="utf-8")
+
+        parsed = _geometry_point_to_net(str(path))
+        expected = _point_name(parsed, 100.0, 100.0)
+        for x, y in ((140.0, 100.0), (120.0, 90.0), (120.0, 110.0)):
+            assert _point_name(parsed, x, y) == expected
+        assert parsed["point_to_net"][(120.0, 100.0)] == expected
+
     def test_netlist_output_keeps_junctions_out_of_nets(self, monkeypatch):
         parsed = _extract_with_recording(JUNCTION_T_FIXTURE, "junction_t.net", monkeypatch)
         assert parsed["junctions"] == [{"x": 120.0, "y": 100.0}]
@@ -412,3 +529,16 @@ class TestNetlistPinDirection:
             f"No pin in the fixture should have direction 'right' (all components at rotation=0 "
             f"with up/down pin directions), but got directions {directions!r}"
         )
+
+
+def test_analyze_netlist_recognises_sheet_path_power_names():
+    """KiCad prefixes local labels with the sheet path; match the leaf."""
+    data = {
+        "nets": {
+            "/GND": [{"component": "R1", "pin": "1"}],
+            "/Sub/GND": [{"component": "R2", "pin": "1"}],
+            "/MID": [{"component": "R3", "pin": "1"}],
+        }
+    }
+    analysis = analyze_netlist(data)
+    assert analysis["power_nets"] == ["/GND", "/Sub/GND"]

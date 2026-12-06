@@ -266,6 +266,22 @@ class TestExtractSchematicNetlist:
 
     @patch("kcaa.tools.netlist_tools.os.path.exists", return_value=True)
     @patch("kcaa.tools.netlist_tools.extract_netlist")
+    def test_sheet_path_power_net_classified(self, mock_extract, mock_exists):
+        """KiCad writes local labels as ``/GND``; classification uses the leaf."""
+        mock_extract.return_value = {
+            **SAMPLE_NETLIST,
+            "nets": {
+                "/GND": [{"component": "R1", "pin": "2"}],
+                "/Sub/+3V3": [{"component": "C1", "pin": "1"}],
+                "/MID": [{"component": "R2", "pin": "1"}],
+            },
+        }
+        result = _run(self.fn("/some/design.kicad_sch", ctx=None))
+        power_names = [n["name"] for n in result["analysis"]["power_nets"]]
+        assert power_names == ["/GND", "/Sub/+3V3"]
+
+    @patch("kcaa.tools.netlist_tools.os.path.exists", return_value=True)
+    @patch("kcaa.tools.netlist_tools.extract_netlist")
     def test_floating_net_detection(self, mock_extract, mock_exists):
         netlist = {
             **SAMPLE_NETLIST,

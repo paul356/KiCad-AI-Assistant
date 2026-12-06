@@ -124,8 +124,10 @@ the same call supplies only geometry: unit placement, pin world `x`/`y` and
 symbols. Names are used verbatim, with no translation layer:
 `/MID` for a local label, `unconnected-(R1-Pad1)` for an unconnected pin,
 sheet-path-qualified names in hierarchical designs. Repeated calls on an
-unchanged file reuse a small in-process export cache; the file's
-`mtime_ns`/size invalidates it. A working `kicad-cli` is required —
+unchanged design reuse a small in-process export cache keyed on the root
+sheet, every recursively referenced sub-sheet and the project file
+(`mtime_ns`/size/inode); editing any of them invalidates it. A working
+`kicad-cli` is required —
 without one the tool returns
 `{"success": false, "error": "kicad-cli not found; set KICAD_APP_PATH or install KiCad"}`
 and never falls back to a geometry-derived netlist.

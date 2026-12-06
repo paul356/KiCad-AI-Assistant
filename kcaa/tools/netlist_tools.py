@@ -9,7 +9,7 @@ from typing import Any
 from fastmcp import Context, FastMCP
 
 from kcaa.utils.file_utils import get_project_files
-from kcaa.utils.netlist_parser import extract_netlist, iter_component_pins
+from kcaa.utils.netlist_parser import extract_netlist, iter_component_pins, net_name_leaf
 
 
 def register_netlist_tools(mcp: FastMCP) -> None:
@@ -56,8 +56,10 @@ def register_netlist_tools(mcp: FastMCP) -> None:
 
         - Sub-sheets also appear in ``components`` with ``type="sheet"``.
           They share the ``units[n]`` nesting but **not** the component-pin
-          fields; see the sheet-pin variant under ``pins`` below. Their pins
-          use the sheet-pin name as their local net name.
+          fields; see the sheet-pin variant under ``pins`` below. Sheet
+          symbols are not components in KiCad's netlist export, so their pins
+          carry ``net: null``; ``find_component_connections`` on a sheet
+          reference therefore returns no connections.
 
         Each entry is ``{value, type, units}``; ``value`` and ``type`` live at
         the component level, not inside units.
@@ -288,7 +290,7 @@ def register_netlist_tools(mcp: FastMCP) -> None:
             _POWER_PREFIXES = ("VCC", "VDD", "GND", "+5V", "+3V3", "+12V")
             nets = netlist_data.get("nets", {})
             for net_name, pins in nets.items():
-                is_power = any(net_name.startswith(pfx) for pfx in _POWER_PREFIXES)
+                is_power = any(net_name_leaf(net_name).startswith(pfx) for pfx in _POWER_PREFIXES)
                 net_entry = {
                     "name": net_name,
                     "pin_count": len(pins),

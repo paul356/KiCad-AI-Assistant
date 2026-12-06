@@ -6,6 +6,8 @@ the CLI in this test, not through the production parser.
 """
 
 from pathlib import Path
+import re
+import shutil
 import subprocess
 
 import pytest
@@ -21,6 +23,23 @@ pytestmark = [
 ]
 
 FIXTURES = Path(__file__).parent / "fixtures"
+RECORDED = FIXTURES / "recorded"
+
+
+def _normalize_export(text: str) -> str:
+    """Apply the same sanitisation used when recording the fixtures."""
+    text = text.replace("\r\n", "\n")
+    text = re.sub(
+        r'\(source "[^"]*/([^"/]+\.kicad_sch)"\)',
+        r'(source "tests/unit/utils/fixtures/\1")',
+        text,
+    )
+    text = re.sub(
+        r'\(value "[^"]*/([^"/]+\.kicad_sch)"\)',
+        r'(value "tests/unit/utils/fixtures/\1")',
+        text,
+    )
+    return re.sub(r'\(date "[^"]*"\)', '(date "recorded")', text)
 
 
 def _child(node, name):
@@ -105,3 +124,70 @@ def test_multi_unit_join_uses_ref_and_pin(tmp_path):
 
     assert tool_nets[frozenset({("R3", "1"), ("U1", "3")})] == "Net-(R3-Pad1)"
     assert tool_nets[frozenset({("R3", "2"), ("U1", "4")})] == "Net-(R3-Pad2)"
+
+
+@pytest.mark.parametrize("name", sorted(path.stem for path in RECORDED.glob("*.net")))
+def test_recorded_payload_matches_fresh_export(name, tmp_path):
+    """A fixture edit must come with a re-recorded payload."""
+    schematic = FIXTURES / f"{name}.kicad_sch"
+    output = tmp_path / "fresh.net"
+    subprocess.run(  # nosec B603 -- fixed argv built in the test
+        [
+            CLI,
+            "sch",
+            "export",
+            "netlist",
+            "--format",
+            "kicadsexpr",
+            "-o",
+            str(output),
+            str(schematic),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    fresh = _normalize_export(output.read_text(encoding="utf-8"))
+    recorded = _normalize_export((RECORDED / f"{name}.net").read_text(encoding="utf-8"))
+    assert fresh == recorded
+
+
+def test_hierarchical_subsheet_edit_invalidates_cache(tmp_path):
+    """Editing a sub-sheet must not keep serving the root's cached netlist."""
+    project = tmp_path / "hier"
+    shutil.copytree(FIXTURES / "hierarchical", project)
+    root = project / "root.kicad_sch"
+    sub = project / "sub.kicad_sch"
+    original_sub = sub.read_text(encoding="utf-8")
+    clear_netlist_cache()
+
+    first = extract_netlist(str(root))
+    assert "error" not in first, first
+    assert first["nets"]["/Sub/A"] == [{"component": "R1", "pin": "1"}]
+    assert first["nets"]["/Sub/B"] == [{"component": "R2", "pin": "2"}]
+
+    # Join the two hierarchical labels inside the sub-sheet; the root file is
+    # byte-identical and only the sub-sheet's mtime/size/inode change.
+    wire = (
+        "(wire (pts (xy 50 50) (xy 50 60)) (stroke (width 0) (type default)) "
+        '(uuid "ee000001-1111-1111-1111-111111111111"))\n  '
+    )
+    sub.write_text(original_sub.replace("(sheet_instances", wire + "(sheet_instances", 1))
+
+    second = extract_netlist(str(root))
+    assert "error" not in second, second
+    assert "/Sub/B" not in second["nets"]
+    assert {(p["component"], p["pin"]) for p in second["nets"]["/Sub/A"]} == {
+        ("R1", "1"),
+        ("R2", "2"),
+    }
+
+    # Restoring the sub-sheet must bring the split nets back without clearing
+    # the cache manually.
+    sub.write_text(original_sub, encoding="utf-8")
+    third = extract_netlist(str(root))
+    assert "error" not in third, third
+    assert third["nets"]["/Sub/A"] == [{"component": "R1", "pin": "1"}]
+    assert third["nets"]["/Sub/B"] == [{"component": "R2", "pin": "2"}]

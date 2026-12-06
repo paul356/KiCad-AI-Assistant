@@ -210,8 +210,13 @@
 	(nets
 		(net
 			(code "1")
-			(name "Net-(R1-Pad2)")
+			(name "PGND")
 			(class "Default")
+			(node
+				(ref "R1")
+				(pin "1")
+				(pintype "passive")
+			)
 			(node
 				(ref "R1")
 				(pin "2")
@@ -225,16 +230,6 @@
 		)
 		(net
 			(code "2")
-			(name "unconnected-(R1-Pad1)")
-			(class "Default")
-			(node
-				(ref "R1")
-				(pin "1")
-				(pintype "passive")
-			)
-		)
-		(net
-			(code "3")
 			(name "unconnected-(R2-Pad2)")
 			(class "Default")
 			(node

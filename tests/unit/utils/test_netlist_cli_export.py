@@ -206,6 +206,22 @@ class TestExportCache:
 
         assert len(spawns) == 2
 
+    def test_project_file_change_invalidates_cache(self, monkeypatch, tmp_path):
+        schematic = tmp_path / "board.kicad_sch"
+        shutil.copy(MID_WIRE_FIXTURE, schematic)
+        project = tmp_path / "board.kicad_pro"
+        project.write_text("{}", encoding="utf-8")
+        spawns: list[list[str]] = []
+        _install_fake_cli(monkeypatch, _payload("mid_wire.net"), spawns=spawns)
+        clear_netlist_cache()
+
+        extract_netlist(str(schematic))
+        extract_netlist(str(schematic))
+        project.write_text('{"meta": {"filename": "board.kicad_pro"}}', encoding="utf-8")
+        extract_netlist(str(schematic))
+
+        assert len(spawns) == 2
+
     def test_clear_netlist_cache_forces_new_export(self, monkeypatch, tmp_path):
         schematic = tmp_path / "board.kicad_sch"
         shutil.copy(MID_WIRE_FIXTURE, schematic)

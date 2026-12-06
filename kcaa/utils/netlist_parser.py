@@ -21,6 +21,7 @@ from typing import Any
 import sexpdata
 
 from kcaa.utils.kicad_cli import find_kicad_cli
+from kcaa.utils.project_resolution import find_project_file
 from kcaa.utils.sexp_utils import sym_str
 from kcaa.utils.skip_compat import safe_schematic
 from kcaa.utils.skip_helpers import sym_pin_world_coords
@@ -34,12 +35,25 @@ from kcaa.utils.symbol_geometry import (
 #: Error text used by every CLI-backed tool when no KiCad installation is found.
 KICAD_CLI_NOT_FOUND = "kicad-cli not found; set KICAD_APP_PATH or install KiCad"
 
+
+def net_name_leaf(net_name: str) -> str:
+    """Return a KiCad net name with its sheet path removed.
+
+    KiCad prefixes local labels with the full sheet path (``/GND``,
+    ``/Sub/AGND``); heuristics that recognise circuit names must match the
+    leaf, never the raw name.
+    """
+    return net_name.lstrip("/").rsplit("/", 1)[-1]
+
+
 #: Number of schematic exports kept in the in-process cache.
 _NETLIST_CACHE_MAX_ENTRIES = 8
 
-# (realpath, st_mtime_ns, st_size) -> parsed export.  Only the export is
+# Frozen hierarchical fingerprint -> parsed export.  Only the export is
 # cached: the geometry pass is cheap enough and keeps its existing behaviour.
-_netlist_export_cache: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
+_netlist_export_cache: OrderedDict[tuple[tuple[str, int, int, int], ...], dict[str, Any]] = (
+    OrderedDict()
+)
 _netlist_cache_lock = threading.Lock()
 
 
@@ -132,19 +146,70 @@ def parse_kicadsexpr_netlist(text: str) -> dict[str, Any]:
     return {"components": component_refs, "nets": nets}
 
 
-def _export_cache_key(schematic_path: str) -> tuple[str, int, int]:
-    """Return ``(realpath, st_mtime_ns, st_size)`` for the schematic."""
-    real_path = os.path.realpath(schematic_path)
-    stat = os.stat(real_path)
-    return (real_path, stat.st_mtime_ns, stat.st_size)
+# ``(property "Sheet file" "child.kicad_sch")`` in a schematic (KiCad is not
+# consistent about the capitalisation of the second word).
+_SHEET_FILE_PROPERTY = re.compile(r'\(property\s+"Sheet[ _]File"\s+"([^"]+)"', re.IGNORECASE)
+
+
+def _hierarchical_dependencies(schematic_path: str) -> set[str]:
+    """Return every file whose content can change this schematic's netlist.
+
+    Walks the ``Sheet file`` properties recursively (relative to the sheet
+    that references them) and adds the owning project file resolved by
+    :func:`~kcaa.utils.project_resolution.find_project_file` when present.
+    """
+    root = os.path.realpath(schematic_path)
+    seen: set[str] = set()
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        for referenced in _SHEET_FILE_PROPERTY.findall(text):
+            if not referenced or referenced.startswith("${"):
+                continue
+            child = os.path.realpath(os.path.join(os.path.dirname(path), referenced))
+            if child not in seen:
+                pending.append(child)
+
+    project_file = find_project_file(root)
+    if project_file is not None:
+        seen.add(os.path.realpath(project_file))
+    return seen
+
+
+def _export_cache_key(schematic_path: str) -> tuple[tuple[str, int, int, int], ...]:
+    """Return a hierarchical ``(realpath, mtime_ns, size, inode)`` fingerprint.
+
+    The key covers the root sheet, every recursively referenced sub-sheet and
+    the project file, so editing any of them invalidates the cached export.
+    ``st_ino`` is included so an in-place rewrite that preserves mtime and
+    size is still detected in practice.
+    """
+    os.stat(os.path.realpath(schematic_path))  # fail early for a missing root
+    fingerprint: list[tuple[str, int, int, int]] = []
+    for path in sorted(_hierarchical_dependencies(schematic_path)):
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        fingerprint.append((path, stat.st_mtime_ns, stat.st_size, stat.st_ino))
+    return tuple(fingerprint)
 
 
 def export_kicad_netlist(schematic_path: str) -> dict[str, Any]:
     """Export *schematic_path* through KiCad and return its parsed netlist.
 
-    The export is cached per ``(realpath, mtime_ns, size)`` so repeated calls
-    on an unchanged file do not spawn ``kicad-cli`` again.  Any rewrite of the
-    file changes the key and forces a fresh export.
+    The export is cached per hierarchical fingerprint (root sheet, recursively
+    referenced sub-sheets, project file; ``mtime_ns``/``size``/``inode``), so
+    repeated calls on an unchanged design do not spawn ``kicad-cli`` again.
+    Any edit to the design changes the key and forces a fresh export.
 
     Raises:
         NetlistExportError: no CLI, a non-zero exit, or an unparseable output.
@@ -348,7 +413,6 @@ class SchematicParser:
 
         # Netlist information
         self.nets: dict[str, list] = defaultdict(list)
-        self.component_pins: dict[tuple, str] = {}
         self.point_to_net: dict[tuple, str] = {}
 
         # Component information
@@ -569,7 +633,7 @@ class SchematicParser:
             # custom / Altium-imported libraries use arbitrary lib_ids, so
             # it must NOT be the gate). The net name is the Value property
             # and the connection point is the pin tip. Collect all of them
-            # here so _build_netlist can declare these nets by name.
+            # here so _build_point_to_net can declare these nets by name.
             power_name = comp.get("value") or ""
             if (ref == "#PWR?" or str(comp.get("lib_id", "")).startswith("power:")) and power_name:
                 # Power-symbol pins are hidden by convention, so
@@ -1204,11 +1268,11 @@ def analyze_netlist(netlist_data: dict[str, Any]) -> dict[str, Any]:
         if comp_type:
             results["component_types"][comp_type.group(1)] += 1
 
-    # Identify power nets
+    # Identify power nets; KiCad prefixes local labels with the sheet path
+    # (``/GND``), so match the leaf.
     for net_name in netlist_data.get("nets", {}):
-        if any(
-            net_name.startswith(prefix) for prefix in ["VCC", "VDD", "GND", "+5V", "+3V3", "+12V"]
-        ):
+        leaf = net_name_leaf(net_name)
+        if any(leaf.startswith(prefix) for prefix in ["VCC", "VDD", "GND", "+5V", "+3V3", "+12V"]):
             results["power_nets"].append(net_name)
 
     # Count pin connections
