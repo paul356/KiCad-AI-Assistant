@@ -149,7 +149,7 @@ def parse_kicadsexpr_netlist(text: str) -> dict[str, Any]:
 # ``(property "Sheetfile" "child.kicad_sch")`` is what this plugin writes;
 # KiCad itself and older files use ``Sheet file`` / ``Sheet_File``.  The
 # optional separator must not extend to ``Sheetname``.  The value may contain
-# KiCad-escaped quotes and backslashes.
+# KiCad-escaped quotes, backslashes, newlines and carriage returns.
 _SHEET_FILE_PROPERTY = re.compile(
     r'\(property\s+"Sheet[ _]?File"\s+"((?:\\.|[^"\\])+)"', re.IGNORECASE
 )
