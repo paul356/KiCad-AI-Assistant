@@ -30,6 +30,7 @@ from shapely.geometry import LineString, Point, Polygon
 
 from kcaa.router.pns.walkaround import WalkFailure, walkaround_line
 from kcaa.router.world_model import Obstacle
+from kcaa.utils.cancellation import CancelToken, check_cancel
 
 # KiCad c_ENDPOINT_ON_HULL_THRESHOLD = 1000 nm (internal units are nm).
 ENDPOINT_ON_HULL_THRESHOLD_MM = 1000.0 * 1e-6
@@ -157,6 +158,7 @@ def _shove_line_to_hull_set(
     clockwise: bool,
     keep_start: bool = True,
     keep_end: bool = True,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]] | None:
     """Re-walk ``obstacle_line`` along the outside of the hull set.
 
@@ -183,10 +185,11 @@ def _shove_line_to_hull_set(
     # a route-crossing line to the DRC audit.
     max_walks = len(hulls) * 4 + 4
     for _ in range(max_walks):
+        check_cancel(cancel, "walkaround")
         changed = False
         for hull in hulls:
             try:
-                walked = walkaround_line(path, hull, cw=clockwise)
+                walked = walkaround_line(path, hull, cw=clockwise, cancel=cancel)
             except WalkFailure:
                 return None
             if len(walked) != len(path) or any(
@@ -399,6 +402,7 @@ def _shove_clear_of_fixed(
     max_iter: int = 16,
     keep_start: bool = True,
     keep_end: bool = True,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]] | None:
     """Walk ``line_pts`` clear of every fixed solid with DRC margin.
 
@@ -434,7 +438,9 @@ def _shove_clear_of_fixed(
     pts = list(line_pts)
     first_pt = pts[0] if pts else None
     last_pt = pts[-1] if pts else None
-    for obs in fixed:
+    for oi, obs in enumerate(fixed):
+        if oi % 32 == 0:
+            check_cancel(cancel, "shove-round")
         if track_net is not None and obs.net is not None and obs.net == track_net:
             continue  # own-net anchor copper: no clearance required
         shape = obs.shape
@@ -491,6 +497,7 @@ def _shove_clear_of_fixed(
         return ok
 
     for _ in range(max_iter):
+        check_cancel(cancel, "shove-round")
         query = LineString(pts)
         hit: Polygon | None = None
         for h in hulls:
@@ -528,7 +535,7 @@ def _shove_clear_of_fixed(
         best: list[tuple[float, float]] | None = None
         for cw in (True, False):
             try:
-                walked = walkaround_line(pts, hit, cw=cw)
+                walked = walkaround_line(pts, hit, cw=cw, cancel=cancel)
             except WalkFailure:
                 continue
             if not pinned(walked):
@@ -548,6 +555,7 @@ def shove_obstacle_line(
     clearance: float,
     permit_moving_start: bool,
     permit_moving_end: bool,
+    cancel: CancelToken | None = None,
 ) -> TrackObstacle | None:
     """Push ``obstacle`` away from ``cur_line`` by the clearance distance.
 
@@ -560,6 +568,7 @@ def shove_obstacle_line(
     line = list(obstacle.points)
     extra = 0.0
     for attempt in range(3):
+        check_cancel(cancel, "shove-round")
         hulls = _hull_set(cur_line, width, clearance, obstacle.width, extra)
         if not hulls:
             return None
@@ -602,6 +611,7 @@ def shove_obstacle_line(
                     # unlocked (attempt >= 2).
                     keep_start=True if attempt < 2 else not permit_moving_start,
                     keep_end=True if attempt < 2 else not permit_moving_end,
+                    cancel=cancel,
                 )
                 if pushed_line is None:
                     continue
@@ -627,6 +637,7 @@ def shove_path(
     clearance: float,
     max_depth: int = MAX_SHOVE_DEPTH,
     fixed_obstacles: Sequence[Obstacle] = (),
+    cancel: CancelToken | None = None,
 ) -> ShoveResult:
     """Shove ``path`` clear of ``movable_tracks`` via chain propagation.
 
@@ -678,7 +689,9 @@ def shove_path(
         walkaround's normal placement — re-detecting it would loop the
         chain forever (A pushes B, B pushes A, ...)."""
         query = LineString(list(line_pts))
-        for t in remaining:
+        for ti, t in enumerate(remaining):
+            if ti % 32 == 0:
+                check_cancel(cancel, "shove")
             if t is self_track:
                 continue
             if any(t is m for m in moved):
@@ -695,6 +708,7 @@ def shove_path(
     moved_pairs: list[tuple[TrackObstacle, TrackObstacle]] = []
     depth = 0
     while chains and depth < max_depth:
+        check_cancel(cancel, "shove")
         cur_line, self_track = chains.pop()
         hit = colliding_with(cur_line, self_track)
         if hit is None:
@@ -718,6 +732,7 @@ def shove_path(
             clearance,
             permit_moving_start=not keep_start,
             permit_moving_end=not keep_end,
+            cancel=cancel,
         )
         if pushed is None:
             raise ShoveFailure(
@@ -738,6 +753,7 @@ def shove_path(
                 track_net=line_chain.net,
                 keep_start=keep_start,
                 keep_end=keep_end,
+                cancel=cancel,
             )
             if clean is None:
                 raise ShoveFailure(

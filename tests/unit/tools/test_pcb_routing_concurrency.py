@@ -53,6 +53,8 @@ def board_copy(tmp_path):
 
 
 def _payload(raw):
+    if isinstance(raw, dict):
+        return raw
     if isinstance(raw, tuple):
         raw = raw[0]
     return json.loads(raw)
@@ -275,9 +277,9 @@ def test_lock_wait_keeps_event_loop_live(monkeypatch, tools, board_copy):
         await asyncio.sleep(0.2)
         assert not waiter.done(), "waiter should still be blocked on the lock"
         stop.set()
-        await tick
-        await waiter
-        await holder
+        await asyncio.wait_for(tick, 2.0)
+        await asyncio.wait_for(waiter, 3.0)
+        await asyncio.wait_for(holder, 3.0)
         return ticks, gaps
 
     ticks, gaps = asyncio.run(scenario())
@@ -290,3 +292,95 @@ def test_lock_wait_keeps_event_loop_live(monkeypatch, tools, board_copy):
         ("enter", "waiter"),
         ("exit", "waiter"),
     ]
+
+
+def test_cancelled_worker_keeps_lock_until_it_exits(monkeypatch, tools, board_copy):
+    entered = threading.Event()
+    events: list[tuple[str, str]] = []
+    events_lock = threading.Lock()
+
+    def slow_cancel(req, *, cancel=None):
+        with events_lock:
+            events.append(("enter", req.ref_a))
+        if req.ref_a == "slow":
+            entered.set()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not (cancel is not None and cancel.is_set()):
+                time.sleep(0.01)
+            time.sleep(0.2)  # still inside the route after observing cancel
+        else:
+            time.sleep(0.01)
+        with events_lock:
+            events.append(("exit", req.ref_a))
+        if req.ref_a == "slow" and cancel is not None and cancel.is_set():
+            from kcaa.utils.cancellation import RouteCancelled
+
+            raise RouteCancelled("test")
+        return RouteResult()
+
+    _patch(monkeypatch, slow_cancel)
+
+    async def scenario():
+        first = asyncio.create_task(_call(tools, board_copy, ref_a="slow", dry_run=False))
+        assert await asyncio.to_thread(entered.wait, 1.0)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, 2.0)
+        second = await asyncio.wait_for(_call(tools, board_copy, ref_a="second"), 3.0)
+        return second
+
+    assert "error" not in _payload(asyncio.run(scenario()))
+    assert events == [
+        ("enter", "slow"),
+        ("exit", "slow"),
+        ("enter", "second"),
+        ("exit", "second"),
+    ]
+
+
+def test_board_change_during_route_refuses_write(monkeypatch, tools, board_copy):
+    def mutate(req, *, cancel=None):
+        with open(board_copy, "ab") as fh:
+            fh.write(b"\n")
+        return RouteResult()
+
+    _patch(monkeypatch, mutate)
+    backups_before = set(glob.glob(board_copy + "*.bak"))
+    result = _payload(asyncio.run(_call(tools, board_copy, dry_run=False)))
+    assert result.get("error", "").startswith("board changed during routing")
+    assert open(board_copy, "rb").read().endswith(b"\n")
+    assert set(glob.glob(board_copy + "*.bak")) == backups_before
+
+
+def test_apply_shoved_tracks_skips_missing_original(board_copy):
+    from kcaa.router.pns.shove import TrackObstacle
+    from kcaa.tools.pcb_routing_tools import _apply_shoved_tracks, _segment_fields
+    from kcaa.utils.pcb_sexp_utils import load_pcb
+
+    data = load_pcb(board_copy)
+    count = sum(1 for node in data if _segment_fields(node) is not None)
+    orig = TrackObstacle(points=((1.0, 1.0), (2.0, 2.0)), width=0.25, net="X", layer="F.Cu")
+    disp = TrackObstacle(points=((3.0, 3.0), (4.0, 4.0)), width=0.25, net="X", layer="F.Cu")
+    _apply_shoved_tracks(data, [(orig, disp)])
+    assert sum(1 for node in data if _segment_fields(node) is not None) == count
+
+
+def test_second_same_board_route_after_write_is_not_stale(monkeypatch, tools, board_copy):
+    """The stale-snapshot token is captured after acquiring the lock: the
+    first route's write must not make the queued second route look stale."""
+
+    def writer(req, *, cancel=None):
+        time.sleep(0.15 if req.ref_a == "first" else 0.01)
+        return RouteResult()
+
+    _patch(monkeypatch, writer)
+
+    async def scenario():
+        first = asyncio.create_task(_call(tools, board_copy, ref_a="first", dry_run=False))
+        await asyncio.sleep(0.02)
+        second = asyncio.create_task(_call(tools, board_copy, ref_a="second", dry_run=False))
+        return await asyncio.gather(first, second)
+
+    first, second = (_payload(raw) for raw in asyncio.run(scenario()))
+    assert "error" not in first
+    assert "error" not in second

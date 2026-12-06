@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import heapq
 import math
+import time
 
 from shapely.geometry import LineString, Point, box
 
@@ -207,12 +208,18 @@ def build_grid_map(
     height = max(1, int(math.ceil(span_y / resolution)))
 
     blocked = [False] * (width * height)
+    # Time-gated checkpoints: on a board-sized grid a fixed row/pop count
+    # can span hundreds of milliseconds, so gate on elapsed wall time.
+    next_check = time.monotonic() + 0.01
 
     # Collect obstacle shapes.
     shapes = []
     for oi, obs in enumerate(obstacles):
         if oi % 64 == 0:
-            check_cancel(cancel, "postprocess")
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 0.01
+                check_cancel(cancel, "grid-map")
         s = getattr(obs, "shape", obs)
         if s is not None and not s.is_empty:
             shapes.append(s)
@@ -232,8 +239,10 @@ def build_grid_map(
         gy1 = min(height - 1, int(math.ceil((bymax - origin_y) / resolution)))
 
         for gy in range(gy0, gy1 + 1):
-            if gy % 32 == 0:
-                check_cancel(cancel, "postprocess")
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 0.01
+                check_cancel(cancel, "grid-map")
             cy = gy * resolution + origin_y + resolution / 2
             for gx in range(gx0, gx1 + 1):
                 if blocked[gy * width + gx]:
@@ -254,6 +263,10 @@ def build_grid_map(
         fence_blocked = [False] * (width * height)
         fmin_x, fmin_y, fmax_x, fmax_y = fence_bbox
         for gy in range(height):
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 0.01
+                check_cancel(cancel, "grid-map")
             cy = gy * resolution + origin_y + resolution / 2
             if cy < fmin_y or cy > fmax_y:
                 row = gy * width
@@ -447,14 +460,14 @@ def grid_a_star(
     open_heap = [(_octile_dist(sx, sy, ex, ey), start_id)]
     closed: set[int] = set()
     visited = 0
-    # Check for cancellation every 256 pops: cheap enough to leave the
-    # hot loop alone, fine enough to stop within ~100 ms.
-    check_counter = 0
+    # Time-gated cancellation: a fixed pop count can span hundreds of
+    # milliseconds on a million-cell grid, so check on elapsed time.
+    next_check = time.monotonic()
 
     while open_heap:
-        check_counter += 1
-        if check_counter >= 256:
-            check_counter = 0
+        now = time.monotonic()
+        if now >= next_check:
+            next_check = now + 0.01
             check_cancel(cancel, "astar")
         _, cur_id = heapq.heappop(open_heap)
         if cur_id in closed:

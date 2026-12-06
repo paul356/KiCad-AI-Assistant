@@ -82,3 +82,57 @@ def test_board_render_and_route_attempt_are_serialized(monkeypatch):
             future.result()
 
     _assert_disjoint(log)
+
+
+class _MockMCP:
+    def __init__(self) -> None:
+        self.tools: dict = {}
+
+    def tool(self):
+        def decorator(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+
+def test_export_image_offloads_render_from_event_loop(monkeypatch):
+    import asyncio
+
+    import kcaa.tools.render_board_tools as rbt
+
+    def slow_render(*args, **kwargs):
+        time.sleep(0.2)
+        return (["rendered"], b"\x89PNG\r\n\x1a\n", {})
+
+    monkeypatch.setattr(rbt, "render_board", slow_render)
+    monkeypatch.setattr(rbt, "model_supports_vision", lambda: False)
+    mock = _MockMCP()
+    rbt.register_render_board_tools(mock)
+    tool = mock.tools["export_pcb_layer_image"]
+
+    async def scenario():
+        ticks = 0
+        gaps: list[float] = []
+
+        async def ticker(stop):
+            nonlocal ticks
+            last = asyncio.get_running_loop().time()
+            while not stop.is_set():
+                await asyncio.sleep(0.002)
+                now = asyncio.get_running_loop().time()
+                gaps.append(now - last)
+                last = now
+                ticks += 1
+
+        stop = asyncio.Event()
+        tick = asyncio.create_task(ticker(stop))
+        result = await asyncio.wait_for(tool(pcb_path=_BOARD, ctx=None), 3.0)
+        stop.set()
+        await asyncio.wait_for(tick, 1.0)
+        return result, ticks, gaps
+
+    result, ticks, gaps = asyncio.run(scenario())
+    assert isinstance(result, str) and "rendered" in result
+    assert ticks >= 20, f"event loop starved during render: {ticks} ticks"
+    assert max(gaps) < 0.030, f"event loop stalled during render: {max(gaps) * 1000:.1f} ms"

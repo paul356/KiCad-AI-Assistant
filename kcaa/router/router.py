@@ -732,6 +732,7 @@ def auto_route_pair(
     _x0, _y0, _x1, _y1 = route_bbox
     _grew = True
     while _grew:
+        check_cancel(cancel, "world-model")
         _grew = False
         for _o in buffered:
             if not (_routing & _o.layers):
@@ -1452,10 +1453,12 @@ def auto_route_pair(
                             clearance,
                             width,
                             layer_moved,
+                            cancel=cancel,
                         ),
                         width,
                         board_limit=board_limit,
                         audit=audit_candidate,
+                        cancel=cancel,
                         anchors=anchors,
                         # A waypoint is an anchor, not just a tolerance
                         # circle: keep its projection as a vertex so the

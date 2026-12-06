@@ -13,6 +13,10 @@ import threading
 
 __all__ = ["route_lock_for"]
 
+# Trade-off: the registry never evicts (one lock per canonical board
+# path for the process lifetime) and polling is not FIFO-fair.  Both are
+# deliberate — eviction would let two handlers hold different locks for
+# the same board, and fairness buys nothing for a per-board route lock.
 _registry_lock = threading.Lock()
 _locks: dict[str, threading.Lock] = {}
 

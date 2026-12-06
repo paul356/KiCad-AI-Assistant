@@ -19,6 +19,7 @@ from collections.abc import Sequence
 import json
 import logging
 import math
+import os
 import threading
 from typing import Any
 
@@ -39,7 +40,7 @@ from kcaa.router.via_check import ProposedVia, check_vias
 from kcaa.tools.render_board_tools import estimate_image_token_cost
 from kcaa.tools.render_route_state import render_route_attempt
 from kcaa.utils.board_locks import route_lock_for
-from kcaa.utils.cancellation import CancelToken, RouteCancelled
+from kcaa.utils.cancellation import CancelToken
 from kcaa.utils.config import (
     model_supports_vision,
     render_route_png_enabled,
@@ -49,9 +50,6 @@ from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
-
-# Sentinel returned by ``_route_sync`` when the worker observed cancellation.
-_CANCELLED = object()
 
 
 def register_pcb_routing_tools(mcp: FastMCP) -> None:
@@ -259,10 +257,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
         lock = route_lock_for(pcb_path)
         cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
         acquired = False
         try:
             await _acquire_route_lock(lock)
             acquired = True
+            # Snapshot identity only after the per-board lock is held: an
+            # earlier route on this board may have written while we waited.
+            identity = _board_identity(pcb_path)
             try:
                 # CPU-bound routing (and failure-evidence rendering) runs on
                 # a worker thread so a long route cannot stall the event
@@ -270,15 +272,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 # takes milliseconds and keeping it there preserves the
                 # existing single-threaded serialization of every
                 # board-writing tool.
-                result, failure = await asyncio.to_thread(_route_sync, req, cancel)
+                result, failure = await asyncio.to_thread(_route_with_lock, req, cancel, owner)
             except asyncio.CancelledError:
-                # Tell the worker to stop at its next checkpoint; the
-                # thread cannot be killed from here.
+                # Tell the worker to stop at its next checkpoint.  The lock
+                # is handed to the worker: its ``finally`` releases it only
+                # when the abandoned route actually stops, so a second
+                # same-board route cannot start computing underneath it.
                 cancel.cancel()
+                owner.handoff_to_worker()
                 raise
             if result is None:
-                if failure is _CANCELLED:
-                    return {"error": "routing cancelled"}
                 return failure
 
             # ---- Write path: dry_run short-circuits before reloading
@@ -286,7 +289,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             #      creates the .bak or mutates the file.
             backup_path: str | None = None
             if not dry_run:
+                # The route was computed against the snapshot read at
+                # request start.  Refuse to write if the file changed
+                # underneath us (another tool does not take our lock).
+                if _board_identity(pcb_path) != identity:
+                    return {"error": "board changed during routing; nothing written"}
                 data = load_pcb(pcb_path)
+                if _board_identity(pcb_path) != identity:
+                    return {"error": "board changed during routing; nothing written"}
                 for seg in result.segments:
                     data.append(_segment_to_sexp(seg))
                 for arc in result.arcs:
@@ -380,7 +390,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             return _route_payload(resp, png_bytes)
         finally:
             if acquired:
-                lock.release()
+                owner.release_from_loop()
 
     @mcp.tool()
     async def pcb_add_vias(
@@ -1422,9 +1432,12 @@ def _apply_shoved_tracks(
 
     For every ``(original, displaced)`` pair: remove every file segment
     identical to the original, then append the displaced polyline as new
-    segments.  Originals that are already gone from the file (e.g. a
-    track shoved twice in one multi-leg route) are simply not matched —
-    appending the displaced polyline is idempotent per final position.
+    segments.  A displacement whose original is **not present** in the
+    freshly loaded board is skipped: the user (or another tool) may have
+    deleted that track while the route was computing, and writing the
+    displaced polyline would resurrect deleted copper.  This makes the
+    function safe against a stale snapshot, not "idempotent per final
+    position" — it never re-adds a displacement whose original is gone.
 
     The same original re-shoved by several legs collapses to its LAST
     displacement (each original's file segment is deleted once; writing
@@ -1441,14 +1454,23 @@ def _apply_shoved_tracks(
     kept: list = []
     displaced_segs: list[list] = []
     written: set[tuple | None] = set()
+    present: set[tuple] = set()
     for node in data:
         fields = _segment_fields(node)
-        if fields is not None and any(
-            _track_matches_segment(orig, fields) for orig, _disp in moved_pairs
-        ):
-            continue  # original track: replaced by the displaced polyline
+        if fields is not None:
+            matched = None
+            for orig, _disp in moved_pairs:
+                if _track_matches_segment(orig, fields):
+                    matched = (orig.start, orig.end, orig.width, orig.layer, orig.net)
+                    break
+            if matched is not None:
+                present.add(matched)
+                continue  # original track: replaced by the displaced polyline
         kept.append(node)
     for orig, displaced in moved_pairs:
+        key = (orig.start, orig.end, orig.width, orig.layer, orig.net)
+        if key not in present:
+            continue  # original no longer in the board: do not resurrect it
         for seg in _displaced_to_segments(orig, displaced):
             fp = _node_fingerprint(seg)
             if fp in written:
@@ -1549,18 +1571,87 @@ def _route_failure_evidence(pcb_path: str, req: RouteRequest) -> bytes | None:
         return None
 
 
+class _RouteLockOwner:
+    """Owns the per-board lock across the compute/write hand-off.
+
+    The event loop holds the lock through the write path.  On cancellation
+    ownership is handed to the worker, whose ``finally`` releases it when
+    the abandoned route actually stops — so the lock is never released
+    while the worker is still computing.
+    """
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self._lock = lock
+        self._guard = threading.Lock()
+        self._released = False
+        self._handed_off = False
+        self._worker_done = False
+
+    def _release_once(self) -> None:
+        self._lock.release()
+
+    def release_from_loop(self) -> None:
+        release = False
+        with self._guard:
+            if not self._handed_off and not self._released:
+                self._released = True
+                release = True
+        if release:
+            self._release_once()
+
+    def handoff_to_worker(self) -> None:
+        release = False
+        with self._guard:
+            if self._released or self._handed_off:
+                return
+            self._handed_off = True
+            if self._worker_done:
+                # The worker already returned; there is nobody left to
+                # release on our behalf.
+                self._released = True
+                release = True
+        if release:
+            self._release_once()
+
+    def worker_finished(self) -> None:
+        release = False
+        with self._guard:
+            self._worker_done = True
+            if self._handed_off and not self._released:
+                self._released = True
+                release = True
+        if release:
+            self._release_once()
+
+
+def _board_identity(pcb_path: str) -> tuple[int, int] | None:
+    """Cheap identity token for the board file (mtime + size)."""
+    try:
+        st = os.stat(pcb_path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _route_with_lock(
+    req: RouteRequest, cancel: CancelToken, owner: _RouteLockOwner
+) -> tuple[Any, Any]:
+    """Run ``_route_sync`` and release the lock when the worker stops."""
+    try:
+        return _route_sync(req, cancel)
+    finally:
+        owner.worker_finished()
+
+
 def _route_sync(req: RouteRequest, cancel: CancelToken) -> tuple[Any, Any]:
     """Run one route plus failure-evidence rendering on a worker thread.
 
-    Returns ``(result, None)`` on success, ``(None, payload)`` for a
-    rendered failure, or ``(None, _CANCELLED)`` when the route observed
-    the cancel token.  Cancellation never renders evidence and never
-    touches the board.
+    Returns ``(result, None)`` on success or ``(None, payload)`` for a
+    rendered failure.  ``RouteCancelled`` propagates: cancellation never
+    renders evidence and never touches the board.
     """
     try:
         return auto_route_pair(req, cancel=cancel), None
-    except RouteCancelled:
-        return None, _CANCELLED
     except RouteFailure as exc:
         png_bytes = _route_failure_evidence(req.pcb_path, req)
         payload: dict = {"error": str(exc)}

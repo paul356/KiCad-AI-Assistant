@@ -46,6 +46,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 import math
+import time
 
 import numpy as np
 import shapely
@@ -132,7 +133,12 @@ class VisibilityGraph:
     def neighbors(self, nid: int) -> Iterable[int]:
         return self.adj.get(nid, ())
 
-    def shortest_path(self, start_id: int, end_id: int) -> list[int] | None:
+    def shortest_path(
+        self,
+        start_id: int,
+        end_id: int,
+        cancel: CancelToken | None = None,
+    ) -> list[int] | None:
         """A* over the graph: node id sequence from ``start_id`` to
         ``end_id`` (inclusive), or ``None`` when the graph is not
         connected.
@@ -159,7 +165,12 @@ class VisibilityGraph:
         dist[start_state] = 0.0
         pq: list[tuple[float, float, tuple[int, int]]] = [(0.0, 0.0, start_state)]
         best: tuple[int, int] | None = None
+        next_check = time.monotonic() + 0.01
         while pq:
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 0.01
+                check_cancel(cancel, "visgraph")
             f, g_cur, state = heapq.heappop(pq)
             if state[0] == end_id:
                 best = state

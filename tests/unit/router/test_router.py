@@ -846,9 +846,9 @@ def test_leg_boundary_merge_filters_same_net_copper(
     calls: list[dict] = []
     real_hulls = router_module.family_hulls
 
-    def recording_hulls(obstacles, clearance, width, moved_pairs):
+    def recording_hulls(obstacles, clearance, width, moved_pairs, cancel=None):
         calls.append({"obstacles": list(obstacles)})
-        return real_hulls(obstacles, clearance, width, moved_pairs)
+        return real_hulls(obstacles, clearance, width, moved_pairs, cancel=cancel)
 
     monkeypatch.setattr(router_module, "family_hulls", recording_hulls)
     route = _make_mid_chain_same_net_pad_board(tmp_path)
@@ -897,7 +897,7 @@ def test_leg_boundary_merge_scopes_moved_pairs_per_layer(
         seen["filter"] = (list(pairs), layer, net)
         return sentinel
 
-    def recording_hulls(obstacles, clearance, width, moved_pairs):
+    def recording_hulls(obstacles, clearance, width, moved_pairs, cancel=None):
         seen["hulls"] = moved_pairs
         return []
 

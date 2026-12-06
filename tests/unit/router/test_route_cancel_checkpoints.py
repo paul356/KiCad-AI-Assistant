@@ -128,6 +128,7 @@ class _RaiseAtCheckToken(CancelToken):
         self.where: list[str] = []
 
     def check(self, where: str = "") -> None:
+        super().check(where)
         self.where.append(where)
         if len(self.where) == self.nth:
             self.cancel()
@@ -185,15 +186,8 @@ def test_checkpoint_labels_cover_engine_stages(pcb_copy, wall_board) -> None:
     assert "visgraph" in set(pns_token.where)
 
 
-def test_cancel_inside_hot_loop_reports_engine_label(pcb_copy) -> None:
-    token = _RaiseAtCheckToken(5)
-    with pytest.raises(RouteCancelled) as excinfo:
-        auto_route_pair(_req(pcb_copy, "astar"), cancel=token)
-    where = excinfo.value.where
-    assert where != "candidate", f"cancelled at the entry checkpoint, not in the engine: {where}"
-    assert token.where[:3] == ["candidate", "world-model", "world-model"]
-
-    # The A* expansion loop itself (not just the stage boundaries) must be
+def test_cancel_inside_hot_loop_reports_engine_label() -> None:
+    # The A* expansion loop itself (not just stage boundaries) must be
     # cancellable: a mid-search checkpoint is the only one this token sees.
     grid = build_grid_map([], (-20.0, -20.0, 20.0, 20.0), resolution=0.1)
     grid_token = _RaiseAtCheckToken(1)
@@ -265,6 +259,18 @@ def test_every_named_stage_has_a_checkpoint(pcb_copy, wall_board) -> None:
     auto_route_pair(_req(wall_board, "pns"), cancel=wall_token)
     wall_labels = set(wall_token.where)
     assert {"world-model", "walkaround", "visgraph"} <= wall_labels
+
+
+def test_world_model_in_loop_cancel_is_observable(tmp_path) -> None:
+    """A stage-boundary token cannot satisfy this: the only router check
+    here is the one inside ``build_world_model``'s item loop."""
+    board = tmp_path / "large.kicad_pcb"
+    _synthetic_board(board, footprints=120, tracks=300)
+    token = _RaiseAtCheckToken(1)
+    with pytest.raises(RouteCancelled) as excinfo:
+        build_world_model(str(board), cancel=token)
+    assert excinfo.value.where == "world-model"
+    assert token.checks == 1
 
 
 def test_world_model_checkpoints_scale_with_obstacle_count(tmp_path) -> None:

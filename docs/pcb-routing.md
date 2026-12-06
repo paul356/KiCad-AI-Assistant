@@ -169,12 +169,16 @@ all other matplotlib renders (see below).
 
 The write path stays on the event loop: reload the board (`load_pcb`),
 append segments/arcs/vias, apply shoves, and save with the usual
-`.bak`.  It takes milliseconds and preserves the existing
-single-threaded serialization shared by every board-writing tool.  The
-router's initial board parse also runs in the worker; the write path's
-reload is the only board-sized parse left on the loop.  Measured
-`load_pcb` cost: ~3-5 ms on the test fixtures and ~37-43 ms on a
-synthetic 700-obstacle board.
+`.bak`.  It is not zero-cost: the whole write stalls the loop for tens
+to ~140 ms — measured `save_pcb` alone is 37/71/138 ms on the 8 KB test
+fixture (serialize + fsync + `.bak` copy) and ~74 ms on the synthetic
+700-obstacle board; `load_pcb` adds ~3-5 ms on the fixtures and
+~37-43 ms on that synthetic board.  The router's initial board parse
+runs in the worker; this reload is the only board-sized parse left on
+the loop.  Before writing, the handler re-checks the board's
+`(mtime_ns, size)` identity; if the file changed while the route was
+computing it returns `{"error": "board changed during routing; nothing
+written"}` without writing and without a `.bak`.
 
 **Per-board serialization.** Two routes on the *same* board are
 serialized: the second waits until the first has finished computing
@@ -182,42 +186,50 @@ serialized: the second waits until the first has finished computing
 contains the first route's tracks.  This is per process: two MCP server
 processes routing the same board still race with each other.  Two
 routes on *different* boards run concurrently on separate worker
-threads, bounded by the executor's worker count — the asyncio default
-executor allows `min(32, CPU+4)` threads; fastmcp's own synchronous
-handler path uses anyio's default limit of 40.  The lock is keyed by the
-canonical real path of the `.kicad_pcb`.
+threads, bounded by the asyncio default executor (`min(32, CPU+4)`
+threads).  The lock is keyed by the canonical real path of the
+`.kicad_pcb`.  If a route is cancelled, ownership of the lock passes to
+the worker: the worker releases it only when the abandoned route
+actually stops, so the next same-board route cannot start underneath it.
 
 **Cancellation.** A client disconnect or an MCP
 `CancelledNotification` cancels the request; the handler raises the
 cancel token, and the worker stops at its next checkpoint.  Checkpoints
 cover candidate/via-pair retries, `build_world_model` (every 64
-footprints/pads/tracks), obstacle inflation, A* expansion batches
-(every 256 pops), grid-map rasterisation, walkaround iterations, lane
-probing, shove rounds, visibility-graph chunks, via checks, and every
-post-processing pass.  Worst-case gap measured on the test fixtures and
-on a synthetic 200-pad / 500-track board: about 55 ms (budget: 100 ms).
-Cancellation is cooperative: it never interrupts a single C call or the
-stretch between two checkpoints.  A cancelled route never writes the
-board and never creates a `.bak`; the tool returns
-`{"error": "routing cancelled"}`.  A cancellation that arrives while
-the handler waits for the per-board lock propagates immediately without
-leaking the lock.  A route cancelled after its final checkpoint
-completes and writes normally.
+processed items) and the same-net pad scan (per item), obstacle
+inflation, A* expansion (time-gated every ~10 ms), grid-map
+rasterisation and its board fence (time-gated per row), walkaround
+iterations, lane probing, shove rounds and shove internals, Dijkstra
+heap pops, visibility-graph chunks, via checks, and every
+post-processing pass.  Measured worst checkpoint gap on a route across
+a board-sized (800×600 mm) grid bbox: about 54 ms (pre-fix: 407 ms;
+budget: 100 ms).  On a 1.4 M-cell A* search the total is ~22 s and a
+CPython dict/set rehash inside one expansion can still block for
+~0.6-0.7 s; that is an uncancellable container operation, not a missing
+checkpoint.  A cancelled route never writes the board and never creates
+a `.bak`; the client observes the request as cancelled (no tool
+payload arrives).  A cancellation that arrives while the handler waits
+for the per-board lock propagates immediately without leaking the
+lock.  A cancellation delivered while the handler awaits the route
+discards even a just-finished result and writes nothing.
 
 **Matplotlib renders are serialized process-wide.** pyplot's figure
 manager and rcParams are global, so `render_board`, `render_route_attempt`
 (including failure evidence from a routing worker) share one process-wide
-`RLock` for the whole figure lifetime.  A failure render therefore blocks
-other renders, never the event loop.
+`RLock` for the whole figure lifetime.  `render_board` is itself called
+through `asyncio.to_thread` from `export_pcb_layer_image`, so waiting for
+that lock happens in a worker: a failure render blocks other renders,
+never the event loop.
 
 **Known limitation.** Only the routing tool takes the per-board lock;
 the other board-writing tools do not.  Editing the same board while a
-route is computing is therefore not serialized against it.  This does
-not lose updates: the write path re-reads the board (`load_pcb`) before
-appending, so it writes on top of the concurrent edit rather than
-stale parsed data.  The route geometry itself is based on the board
-snapshot taken when the request started — a pad moved mid-route is not
-seen until the next routing call.
+route is computing is therefore not serialized against it.  The stale
+snapshot check above refuses the write in that case.  A shove
+displacement whose original track is no longer present in the freshly
+loaded board is skipped, so a concurrent deletion cannot be resurrected.
+The route geometry itself is based on the board snapshot taken when the
+request started — a pad moved mid-route is not seen until the next
+routing call.
 
 **Transport coverage.** Cancellation is exercised end-to-end through a
 FastMCP in-memory session close (the analogue of a streamable-HTTP
