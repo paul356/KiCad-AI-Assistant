@@ -167,26 +167,38 @@ the same session (and other sessions) can keep calling fast tools —
 Failure-evidence rendering also runs in that worker, serialized with
 all other matplotlib renders (see below).
 
-The write path stays on the event loop: reload the board (`load_pcb`),
-append segments/arcs/vias, apply shoves, and save with the usual
-`.bak`.  It is not zero-cost: the whole write stalls the loop for tens
-to ~140 ms — measured `save_pcb` alone is 37/71/138 ms on the 8 KB test
-fixture (serialize + fsync + `.bak` copy) and ~74 ms on the synthetic
-700-obstacle board; `load_pcb` adds ~3-5 ms on the fixtures and
-~37-43 ms on that synthetic board.  The router's initial board parse
-runs in the worker; this reload is the only board-sized parse left on
-the loop.  Before writing, the handler re-checks a content fingerprint
-of the board (`size` + SHA-256 of the bytes); if the file changed while
-the route was computing it returns
+The write path: reload the board (`load_pcb`), append
+segments/arcs/vias, apply shoves, and save with the usual `.bak`.
+`load_pcb` and the final fingerprint run together in one default-executor
+worker call (`_load_with_identity`: load first, then hash the file), and
+the handler has **no await** between the fingerprint comparison and
+`save_pcb`.  Thus another coroutine on the same event loop cannot insert
+a write in that interval.  Costs scale with board size: on a 5 MB board
+`load_pcb` is ~0.55 s and `save_pcb` ~47 ms (serialize + fsync + `.bak`
+copy); on the 8 KB fixture `save_pcb` measured 37/71/138 ms.  The loop
+stall during the write is the save/backup work plus GIL time from the
+parse — observed 0.32 s on a 531 KB board and 4.7 s on a 7 MB board
+(ZFS), so the earlier "tens to ~140 ms" figure applies to small boards
+only.
+
+Before writing, a pre-load fingerprint (after the per-board lock) and
+the load+hash worker compare the file with the snapshot taken when the
+route started; a mismatch returns
 `{"error": "board changed during routing; nothing written"}` without
-writing and without a `.bak`.  The fingerprint runs on a worker thread
-(chunked reads; one read+hash is ~1.6 ms on a 531 KB board and ~17 ms
-on a 5 MB board) and catches same-size edits within one filesystem
-mtime tick (ZFS mtime granularity is milliseconds; `(mtime_ns, size)`
-missed 23/25 such edits in review).  This remains an upper bound: the
-final check and `save_pcb` are still separate operations (a millisecond-scale TOCTOU
-window), and board-writing tools other than routing do not take the
-per-board lock, so a concurrent write in that window is not prevented.
+writing and without a `.bak`.  A change between load and hash is caught
+because the hash runs last; a hash-first order would accept stale
+geometry for a newer file.  The fingerprint is ~1.3 ms on a 531 KB board
+and ~13 ms on 5 MB, runs on a worker thread, and uses chunked reads to
+bound peak memory (hashing itself is off-loop; chunking is not a
+loop-stall fix).  It catches same-size edits within one filesystem mtime
+tick (ZFS granularity is milliseconds; `(mtime_ns, size)` missed 23/25
+such edits in review).
+
+Remaining TOCTOU window: another OS thread or process can write after
+the worker's hash and before `save_pcb` finishes (tens of milliseconds
+to seconds depending on board size), and board-writing tools other than
+routing do not take the per-board lock.  This is the upper bound of the
+guard, not a hard multi-writer lock.
 
 **Per-board serialization.** Two routes on the *same* board are
 serialized: the second waits until the first has finished computing

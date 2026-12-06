@@ -608,11 +608,11 @@ def test_identity_hash_does_not_wait_for_saturated_default_executor(monkeypatch,
     async def selective_to_thread(fn, *args, **kwargs):
         # Run the route worker inline so only the *identity* step observes
         # the saturated default executor.
-        if fn is routing_tools._route_with_lock:
+        if fn is routing_tools._route_with_lock or fn is routing_tools._load_with_identity:
             return fn(*args, **kwargs)
         return await real_to_thread(fn, *args, **kwargs)
 
-    monkeypatch.setattr(routing_tools.asyncio, "to_thread", selective_to_thread)
+    monkeypatch.setattr(routing_tools, "_to_thread", selective_to_thread)
 
     def fake(req, *, cancel=None):
         return RouteResult()
@@ -637,3 +637,33 @@ def test_identity_hash_does_not_wait_for_saturated_default_executor(monkeypatch,
     raw, elapsed = asyncio.run(scenario())
     assert "error" not in _payload(raw)
     assert elapsed < 1.0
+
+
+def test_edit_during_load_is_rejected_and_preserved(monkeypatch, tools, board_copy):
+    """A write between load and the final fingerprint must reject the route.
+
+    ``_load_with_identity`` loads first and hashes afterwards in one worker
+    call; an edit made inside ``load_pcb`` changes the digest, and because
+    the handler never reaches ``save_pcb`` the concurrent marker survives.
+    """
+    import kcaa.tools.pcb_routing_tools as routing_tools
+
+    real_load = routing_tools.load_pcb
+
+    def load_then_edit(path):
+        data = real_load(path)
+        with open(path, "ab") as fh:
+            fh.write(b"\n; concurrent marker\n")
+        return data
+
+    monkeypatch.setattr(routing_tools, "load_pcb", load_then_edit)
+
+    def fake(req, *, cancel=None):
+        return RouteResult()
+
+    _patch(monkeypatch, fake)
+    backups_before = set(glob.glob(board_copy + "*.bak"))
+    result = _payload(asyncio.run(_call(tools, board_copy, dry_run=False)))
+    assert result.get("error") == "board changed during routing; nothing written"
+    assert b"; concurrent marker" in open(board_copy, "rb").read()
+    assert set(glob.glob(board_copy + "*.bak")) == backups_before

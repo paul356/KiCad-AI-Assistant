@@ -56,6 +56,10 @@ log = logging.getLogger(__name__)
 # routing jobs in the asyncio default executor.
 _IDENTITY_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="board-identity")
 
+# Module-level indirection so tests can intercept routing offloads without
+# replacing the global ``asyncio.to_thread``.
+_to_thread = asyncio.to_thread
+
 
 def register_pcb_routing_tools(mcp: FastMCP) -> None:
     """Register PCB routing tools with the MCP server."""
@@ -278,7 +282,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 # existing single-threaded serialization of every
                 # board-writing tool.
                 route_future = asyncio.ensure_future(
-                    asyncio.to_thread(_route_with_lock, req, cancel, owner)
+                    _to_thread(_route_with_lock, req, cancel, owner)
                 )
                 # The worker may still be queued when the request is
                 # cancelled.  Shield keeps the inner future alive so the
@@ -307,8 +311,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 # underneath us (another tool does not take our lock).
                 if await _identify_board(pcb_path) != identity:
                     return {"error": "board changed during routing; nothing written"}
-                data = load_pcb(pcb_path)
-                if await _identify_board(pcb_path) != identity:
+                # Load and fingerprint in ONE worker call, load first: the
+                # digest therefore covers the bytes ``load_pcb`` parsed.  A
+                # write between them changes the digest and rejects the
+                # route.  After this await returns there is no further await
+                # before ``save_pcb``, so another coroutine on this loop
+                # cannot interleave an edit that we then overwrite.
+                data, digest = await _to_thread(_load_with_identity, pcb_path)
+                if digest != identity:
                     return {"error": "board changed during routing; nothing written"}
                 for seg in result.segments:
                     data.append(_segment_to_sexp(seg))
@@ -1637,6 +1647,19 @@ class _RouteLockOwner:
             self._release_once()
 
 
+def _load_with_identity(pcb_path: str) -> tuple[list, tuple[int, str] | None]:
+    """Load the board and fingerprint the file in the same worker call.
+
+    Order is load-then-hash on purpose: the hash must describe the bytes
+    that were parsed.  If the file changes after the load, the hash sees
+    the new bytes, mismatches the snapshot, and the route is rejected; a
+    hash-then-load order would instead accept stale geometry for a newer
+    file.  When the file does not change, both reads see identical bytes.
+    """
+    data = load_pcb(pcb_path)
+    return data, _board_identity(pcb_path)
+
+
 async def _identify_board(pcb_path: str) -> tuple[int, str] | None:
     """Compute the board fingerprint in the dedicated identity pool."""
     loop = asyncio.get_running_loop()
@@ -1656,8 +1679,9 @@ def _board_identity(pcb_path: str) -> tuple[int, str] | None:
     size = 0
     try:
         with open(pcb_path, "rb") as fh:
-            # Chunked reads: a single multi-MB read holds the GIL long
-            # enough to stall the event loop even from a worker thread.
+            # Chunked reads bound peak memory for large boards; hashlib
+            # and file reads release the GIL, so this is not a loop-stall
+            # fix (the whole hash runs off-loop anyway).
             for chunk in iter(lambda: fh.read(256 * 1024), b""):
                 size += len(chunk)
                 digest.update(chunk)
