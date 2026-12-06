@@ -99,6 +99,7 @@ from kcaa.router.world_model import (
     _get_net,
     build_world_model,
 )
+from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
@@ -306,7 +307,12 @@ class RouteResult:
 # ---------------------------------------------------------------------------
 
 
-def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
+def auto_route_pair(
+    req: RouteRequest,
+    data: list | None = None,
+    *,
+    cancel: CancelToken | None = None,
+) -> RouteResult:
     """Connect pad ``req.pad_a`` on ``req.ref_a`` to pad ``req.pad_b`` on
     ``req.ref_b`` on the same net ``req.net``.
 
@@ -338,6 +344,13 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
     first routing attempt that succeeds wins.  The per-candidate result
     is identical to what a single-pad request would produce.
 
+    *cancel* is an optional cooperative cancellation token.  When set,
+    the router raises :class:`~kcaa.utils.cancellation.RouteCancelled`
+    at the next checkpoint (candidate selection, world-model build,
+    A* expansion batches, walkaround iterations, shove rounds,
+    visibility-graph chunks).  ``None`` keeps the historical
+    behaviour and results unchanged.
+
     Returns:
         A :class:`RouteResult` containing the segments and (optionally) vias.
 
@@ -345,10 +358,12 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
         RouteFailure: If no path is found or inputs are invalid.  When
             every same-named candidate fails, the message aggregates
             each candidate's own failure.
+        RouteCancelled: If *cancel* was set at a checkpoint.
     """
     # A nested retry call carries the candidate resolved by the outer
     # frame; it must not re-enumerate (that would loop forever).
     if req.pad_b_override is None:
+        check_cancel(cancel, "candidate")
         data0 = data if data is not None else load_pcb(req.pcb_path)
         start_layer0, end_layer0 = _resolve_layers(data0, req)
         pad_a0 = _find_pad_center(data0, req.ref_a, req.pad_a, start_layer0)
@@ -358,13 +373,14 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
             failures: list[str] = []
             seen_msgs: set[str] = set()
             for cand in ranked:
+                check_cancel(cancel, "candidate")
                 center, size, net, layers, rot = cand
                 sub = replace(
                     req,
                     pad_b_override=(center, size, net, layers, rot),
                 )
                 try:
-                    return auto_route_pair(sub, data=data0)
+                    return auto_route_pair(sub, data=data0, cancel=cancel)
                 except RouteFailure as exc:
                     # One line per candidate: engine failure texts can
                     # run several sentences, and several candidates all
@@ -374,6 +390,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     if msg not in seen_msgs:
                         seen_msgs.add(msg)
                         failures.append(msg)
+                check_cancel(cancel, "candidate")
             raise RouteFailure(
                 f"None of the {len(ranked)} pads named {req.pad_b!r} on "
                 f"{req.ref_b} routed to {req.ref_a}/{req.pad_a}: " + " ; ".join(failures)
@@ -548,6 +565,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
     # so it skips the route-net view entirely and keeps the cheaper filtered
     # build (no per-obstacle partition, no unfiltered geometry for route-net
     # copper).
+    check_cancel(cancel, "world-model")
     if req.algorithm == "pns":
         model_all = build_world_model(
             req.pcb_path,
@@ -567,6 +585,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
     else:
         model = build_world_model(req.pcb_path, net_filter=req.net, data=data)
         same_net_fixed = []
+    check_cancel(cancel, "world-model")
 
     # Shrink obstacles by half the trace width (so the track is centered on
     # the line) and inflate by clearance. Remaining: forbidden region.
@@ -811,6 +830,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 via_forbidden_zones=via_forbidden or None,
                 turn_penalty=req.turn_penalty,
                 fence_bbox=model.board_bbox,
+                cancel=cancel,
             )
             if ml_result.path is None:
                 # Dump the failure state so the blockage can be inspected.
@@ -868,7 +888,9 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 _dump_viz(f"{prefix}-1-pad-replace", pts, _pad_viz, obs, route_bbox)
 
                 # Simplify -> shortcut -> snap45.
-                pts = _postprocess_layer_segment(pts, obs, route_bbox, grid_res, prefix, _pad_viz)
+                pts = _postprocess_layer_segment(
+                    pts, obs, route_bbox, grid_res, prefix, _pad_viz, cancel=cancel
+                )
 
                 # Align endpoint to pad centre (start/end segments only).
                 if is_first and pad_a_size is not None:
@@ -947,6 +969,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                 route_bbox=route_bbox,
                 turn_penalty=req.turn_penalty,
                 fence_bbox=model.board_bbox,
+                cancel=cancel,
             )
             if result.path is None:
                 _dump_viz("fail-astar", [], _pad_viz, layer_obstacles, route_bbox)
@@ -984,7 +1007,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
 
             # ---- Post-process: simplify -> shortcut -> snap45 ----
             best_path_pts = _postprocess_layer_segment(
-                best_path_pts, buffered, route_bbox, grid_res, "", _pad_viz
+                best_path_pts, buffered, route_bbox, grid_res, "", _pad_viz, cancel=cancel
             )
 
             # ---- Align path endpoints with exact pad centres ----
@@ -1179,6 +1202,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     extra_fixed=extra_fixed,
                     net=req.net,
                     board_outline=model.board_outline,
+                    cancel=cancel,
                 )
             except PnsFailure as exc:
                 _dump_viz(
@@ -2042,6 +2066,7 @@ def auto_route_pair(req: RouteRequest, data: list | None = None) -> RouteResult:
                     extra_fixed=same_net_layer_fixed,
                     net=req.net,
                     board_outline=model.board_outline,
+                    cancel=cancel,
                 )
             except PnsFailure as exc:
                 # Dump the failure PROCESS so the blockage can be
@@ -2716,6 +2741,7 @@ def _postprocess_layer_segment(
     grid_res: float,
     stage_prefix: str,
     pad_viz: list[tuple[str, tuple[float, float, float, float]]],
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Run simplify -> shortcut -> snap45 on a single layer's path.
 
@@ -2729,10 +2755,10 @@ def _postprocess_layer_segment(
     _log_path(f"{stage_prefix}simplify", pts)
     _dump_viz(f"{stage_prefix}2-simplify", pts, pad_viz, obstacles, route_bbox)
 
-    pts = shortcut_path(pts, obstacles, route_bbox, resolution=grid_res)
+    pts = shortcut_path(pts, obstacles, route_bbox, resolution=grid_res, cancel=cancel)
     _log_path(f"{stage_prefix}shortcut", pts)
     _dump_viz(f"{stage_prefix}3-shortcut", pts, pad_viz, obstacles, route_bbox)
-    pts = snap_to_45_path_safe(pts, obstacles, route_bbox, resolution=grid_res)
+    pts = snap_to_45_path_safe(pts, obstacles, route_bbox, resolution=grid_res, cancel=cancel)
     _log_path(f"{stage_prefix}snap45", pts)
     _dump_viz(f"{stage_prefix}4-snap45", pts, pad_viz, obstacles, route_bbox)
 

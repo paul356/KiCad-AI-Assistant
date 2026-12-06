@@ -157,6 +157,48 @@ untouched.  The error response includes a `violations` array with
 fields per violation, plus a single concatenated `error` string
 for the human-readable summary.
 
+## Concurrency, cancellation, and per-board serialization
+
+Routing is CPU-bound: a hard route can take tens of seconds.  The
+streamable-http server therefore runs the router on a worker thread
+(`asyncio.to_thread`), not on the event loop.  While a route computes,
+the same session (and other sessions) can keep calling fast tools —
+`get_ratsnest`, board queries, renders — and they answer normally.
+The write-back itself (reload the board, append segments/arcs/vias,
+apply shoves, save with the usual `.bak`) stays on the event loop: it
+takes milliseconds and preserves the existing single-threaded
+serialization shared by every board-writing tool.
+
+**Per-board serialization.** Two routes on the *same* board are
+serialized: the second waits until the first has finished computing
+*and* written its copper, so it always routes against the file that
+contains the first route's tracks.  Two routes on *different* boards
+run concurrently on separate worker threads.  The lock is keyed by the
+canonical real path of the `.kicad_pcb`.
+
+**Cancellation.** A client disconnect or an MCP
+`CancelledNotification` cancels the request; the handler raises the
+cancel token, and the worker stops at its next checkpoint (candidate
+selection, world-model build, A* expansion batches, walkaround
+iterations, shove rounds, visibility-graph chunks — spaced well under
+100 ms of compute).  A cancelled route never writes the board and never
+creates a `.bak`; the tool returns `{"error": "routing cancelled"}`.
+If cancellation arrives while the handler is waiting for the per-board
+lock, the wait is abandoned without leaking the lock.
+
+Cancellation is cooperative: it cannot interrupt the individual
+computation between two checkpoints, but no checkpoint gap is longer
+than roughly 100 ms.
+
+**Known limitation.** Only the routing tool takes the per-board lock;
+the other board-writing tools do not.  Editing the same board while a
+route is computing is therefore not serialized against it.  This does
+not lose updates: the write path re-reads the board (`load_pcb`) before
+appending, so it writes on top of the concurrent edit rather than
+stale parsed data.  The route geometry itself is based on the board
+snapshot taken when the request started — a pad moved mid-route is not
+seen until the next routing call.
+
 ## Failure modes
 
 | Failure | Meaning |

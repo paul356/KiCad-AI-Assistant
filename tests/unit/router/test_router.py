@@ -5012,6 +5012,7 @@ def test_public_router_signatures_unchanged() -> None:
         "extra_fixed",
         "net",
         "board_outline",
+        "cancel",
     ]
     assert [f.name for f in dataclasses.fields(RouteRequest)] == [
         "pcb_path",

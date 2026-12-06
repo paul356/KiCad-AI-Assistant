@@ -53,6 +53,7 @@ from shapely.geometry import Polygon
 from shapely.strtree import STRtree
 
 from kcaa.router.world_model import Obstacle
+from kcaa.utils.cancellation import CancelToken, check_cancel
 
 # Numeric margins for the proof pass.  Board coordinates are millimetres with
 # |x| < 1e4, so float64 round-off on the half-plane distances below is ~1e-12;
@@ -208,6 +209,7 @@ def build_visibility_graph(
     start_layer: str | None = None,
     end_layer: str | None = None,
     board_limit: Polygon | None = None,
+    cancel: CancelToken | None = None,
 ) -> VisibilityGraph:
     """Construct a multi-layer visibility graph.
 
@@ -308,6 +310,7 @@ def build_visibility_graph(
         if layer not in per_layer_vertex_nodes:
             per_layer_vertex_nodes[layer] = []
     for layer in layers:
+        check_cancel(cancel, "visgraph")
         nodes = per_layer_vertex_nodes[layer]
         # Start mirror (only on layers other than the canonical start layer).
         if layer != start_layer and not any(n.x == start[0] and n.y == start[1] for n in nodes):
@@ -345,6 +348,7 @@ def build_visibility_graph(
             per_layer_vertex_nodes[layer],
             per_layer_obs[layer],
             board_limit,
+            cancel,
         )
 
     # Identify via-legal (x, y) positions: the union of all candidate (x, y)
@@ -366,6 +370,7 @@ def build_visibility_graph(
         node_at[layer] = first
 
     for pt in via_legal:
+        check_cancel(cancel, "visgraph")
         for layer in layers:
             if pt not in node_at[layer]:
                 new_node = _new_node(pt[0], pt[1], layer)
@@ -508,6 +513,7 @@ def _add_layer_edges(
     nodes: list[RouteNode],
     obstacles: list[Obstacle],
     board_limit: Polygon | None,
+    cancel: CancelToken | None = None,
 ) -> None:
     """Add every visible same-layer edge for ``nodes``.
 
@@ -546,6 +552,7 @@ def _add_layer_edges(
         order = np.empty(0, dtype=np.int64)
 
     for ii, jj in _pair_chunks(n, _PAIR_CHUNK):
+        check_cancel(cancel, "visgraph")
         x0 = xs[ii]
         y0 = ys[ii]
         x1 = xs[jj]

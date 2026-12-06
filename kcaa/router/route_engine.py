@@ -27,6 +27,7 @@ from kcaa.router.pns.shove import ShoveFailure, ShoveResult, TrackObstacle, shov
 from kcaa.router.pns.walkaround import WalkFailure, walkaround_line
 from kcaa.router.visibility_graph import build_visibility_graph
 from kcaa.router.world_model import Obstacle
+from kcaa.utils.cancellation import CancelToken, check_cancel
 
 MAX_WALKAROUND_ITER = 64
 MAX_SHOVE_DEPTH = 4
@@ -136,6 +137,7 @@ def route_engine(
     extra_fixed: Sequence[Obstacle] = (),
     net: str | None = None,
     board_outline: Polygon | None = None,
+    cancel: CancelToken | None = None,
 ) -> EngineResult:
     """Route ``start`` → ``end`` through the obstacle set with walkaround
     + shove, returning the final polyline and the pushed tracks.
@@ -278,6 +280,7 @@ def route_engine(
     # sequence, with the hit track's fixed endpoints marked.
     frames: list[dict] = []
     while True:
+        check_cancel(cancel, "shove-round")
         movable_active = [t for i, t in enumerate(movable) if i not in promoted]
         movable_shapes_active = [s for i, s in enumerate(movable_shapes) if i not in promoted]
         # Movable tracks are shove candidates only when shoving is
@@ -328,7 +331,9 @@ def route_engine(
             walked = lane
         else:
             try:
-                walked = _walkaround_solids(skeleton, node, track_width, clearance, frames=frames)
+                walked = _walkaround_solids(
+                    skeleton, node, track_width, clearance, frames=frames, cancel=cancel
+                )
                 if (
                     walked is not None
                     and board_limit is not None
@@ -366,6 +371,7 @@ def route_engine(
                     clearance,
                     frames=frames,
                     board_limit=board_limit,
+                    cancel=cancel,
                 )
 
         # Optimization 1 — shove-first fallback.  KiCad's SHOVE
@@ -407,7 +413,9 @@ def route_engine(
                 # *failed* line (not the skeleton), so when movable
                 # tracks were part of the lockup, the pushed state can
                 # converge where the first pass did not.
-                walked = _walkaround_solids(seed, node, track_width, clearance, frames=frames)
+                walked = _walkaround_solids(
+                    seed, node, track_width, clearance, frames=frames, cancel=cancel
+                )
                 if (
                     walked is not None
                     and board_limit is not None
@@ -2433,6 +2441,7 @@ def _walkaround_solids(
     clearance: float,
     max_iter: int = MAX_WALKAROUND_ITER,
     frames: list[dict] | None = None,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Bump the path around every fixed solid until collision-free.
 
@@ -2540,6 +2549,7 @@ def _walkaround_solids(
 
     seen_paths.add(_sig(pts))
     for it in range(max_iter):
+        check_cancel(cancel, "walkaround")
         hit = node.nearest(pts, dfence=probe)
         if frames is not None:
             frames.append(
@@ -2629,6 +2639,7 @@ def _visibility_detour(
     clearance: float,
     frames: list[dict] | None = None,
     board_limit: Polygon | None = None,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]] | None:
     """Multi-bend detour via the visibility graph.
 
@@ -2691,6 +2702,7 @@ def _visibility_detour(
         start_layer=layer,
         end_layer=layer,
         board_limit=board_limit,
+        cancel=cancel,
     )
     ids = graph.shortest_path(0, 1)
     if not ids:

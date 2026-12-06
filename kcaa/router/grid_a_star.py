@@ -35,6 +35,8 @@ import math
 
 from shapely.geometry import LineString, Point, box
 
+from kcaa.utils.cancellation import CancelToken, check_cancel
+
 # Grid resolution (mm per cell).
 # 0.1 mm is a good balance: it captures fine-pitch pin gaps (~0.5 mm → 5 cells)
 # while keeping grid size manageable on a 100 mm board (~1000 × 800 cells).
@@ -361,6 +363,7 @@ def grid_a_star(
     via_cost: float = _VIA_COST,
     via_forbidden_zones: list | None = None,
     turn_penalty: float = _TURN_PENALTY,
+    cancel: CancelToken | None = None,
 ) -> AStarResult:
     """Run A* on one or more walkability grids.
 
@@ -439,8 +442,15 @@ def grid_a_star(
     open_heap = [(_octile_dist(sx, sy, ex, ey), start_id)]
     closed: set[int] = set()
     visited = 0
+    # Check for cancellation every 256 pops: cheap enough to leave the
+    # hot loop alone, fine enough to stop within ~100 ms.
+    check_counter = 0
 
     while open_heap:
+        check_counter += 1
+        if check_counter >= 256:
+            check_counter = 0
+            check_cancel(cancel, "astar")
         _, cur_id = heapq.heappop(open_heap)
         if cur_id in closed:
             continue
@@ -575,6 +585,7 @@ def hierarchical_a_star(
     route_bbox: tuple[float, float, float, float] | None = None,
     turn_penalty: float = _TURN_PENALTY,
     fence_bbox: tuple[float, float, float, float] | None = None,
+    cancel: CancelToken | None = None,
 ) -> AStarResult:
     """Run hierarchical A* with auto-detection of single-pass vs two-pass.
 
@@ -612,13 +623,17 @@ def hierarchical_a_star(
     bh = bbox[3] - bbox[1]
     fine_cells = int(math.ceil(bw / fine_resolution)) * int(math.ceil(bh / fine_resolution))
 
+    check_cancel(cancel, "astar")
     if fine_cells < _SINGLE_PASS_THRESHOLD:
         grid = build_grid_map(obstacles, bbox, resolution=fine_resolution, fence_bbox=fence_bbox)
-        return grid_a_star([grid], start_world, end_world, turn_penalty=turn_penalty)
+        return grid_a_star([grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel)
 
+    check_cancel(cancel, "astar")
     coarse_res = fine_resolution * COARSE_FACTOR
     coarse_grid = build_grid_map(obstacles, bbox, resolution=coarse_res, fence_bbox=fence_bbox)
-    coarse_result = grid_a_star([coarse_grid], start_world, end_world, turn_penalty=turn_penalty)
+    coarse_result = grid_a_star(
+        [coarse_grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel
+    )
     if coarse_result.path is None:
         return AStarResult(path=None, cells_visited=coarse_result.cells_visited)
 
@@ -633,8 +648,11 @@ def hierarchical_a_star(
         min(bbox[3], band[3]),
     )
 
+    check_cancel(cancel, "astar")
     fine_grid = build_grid_map(obstacles, band, resolution=fine_resolution, fence_bbox=fence_bbox)
-    result = grid_a_star([fine_grid], start_world, end_world, turn_penalty=turn_penalty)
+    result = grid_a_star(
+        [fine_grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel
+    )
     if result.path is not None:
         result.cells_visited += coarse_result.cells_visited
     else:
@@ -694,6 +712,7 @@ def multi_layer_a_star(
     via_forbidden_zones: list | None = None,
     turn_penalty: float = _TURN_PENALTY,
     fence_bbox: tuple[float, float, float, float] | None = None,
+    cancel: CancelToken | None = None,
 ) -> MultiLayerAStarResult:
     """Run A* across multiple copper layers.
 
@@ -724,6 +743,7 @@ def multi_layer_a_star(
     # Build one GridMap per layer.
     grids_list: list[GridMap] = []
     for layer in layers:
+        check_cancel(cancel, "astar")
         obs = obstacles_by_layer.get(layer, [])
         grids_list.append(
             build_grid_map(obs, route_bbox, resolution=fine_resolution, fence_bbox=fence_bbox)
@@ -747,6 +767,7 @@ def multi_layer_a_star(
         via_cost=via_cost,
         via_forbidden_zones=via_forbidden_zones,
         turn_penalty=turn_penalty,
+        cancel=cancel,
     )
     if result.path is None:
         return MultiLayerAStarResult(path=None, cells_visited=result.cells_visited)
@@ -859,6 +880,7 @@ def shortcut_path(
     obstacles: list,
     bbox: tuple[float, float, float, float],
     resolution: float = GRID_RESOLUTION,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Remove intermediate waypoints whose straight-line shortcut is clear.
 
@@ -877,6 +899,7 @@ def shortcut_path(
     result = [pts[0]]
     i = 0
     while i < len(pts) - 1:
+        check_cancel(cancel, "astar")
         best_next = i + 1
         for k in range(len(pts) - 1, i, -1):
             if not _is_45_family(
@@ -906,6 +929,7 @@ def snap_to_45_path_safe(
     obstacles: list,
     bbox: tuple[float, float, float, float],
     resolution: float = GRID_RESOLUTION,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Ensure every segment is 0/45/90°, avoiding obstacle overlap.
 
@@ -930,6 +954,7 @@ def snap_to_45_path_safe(
     result: list[tuple[float, float]] = [pts[0]]
 
     for i in range(1, len(pts)):
+        check_cancel(cancel, "astar")
         x1, y1 = result[-1]
         x2, y2 = pts[i]
         dx = x2 - x1

@@ -14,10 +14,12 @@ call with a different layer.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 import json
 import logging
 import math
+import threading
 from typing import Any
 
 from fastmcp import Context, FastMCP
@@ -36,6 +38,8 @@ from kcaa.router.router import (
 from kcaa.router.via_check import ProposedVia, check_vias
 from kcaa.tools.render_board_tools import estimate_image_token_cost
 from kcaa.tools.render_route_state import render_route_attempt
+from kcaa.utils.board_locks import route_lock_for
+from kcaa.utils.cancellation import CancelToken, RouteCancelled
 from kcaa.utils.config import (
     model_supports_vision,
     render_route_png_enabled,
@@ -45,6 +49,9 @@ from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
+
+# Sentinel returned by ``_route_sync`` when the worker observed cancellation.
+_CANCELLED = object()
 
 
 def register_pcb_routing_tools(mcp: FastMCP) -> None:
@@ -249,120 +256,132 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             waypoints=waypoints,
             dry_run=dry_run,
         )
+
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        acquired = False
         try:
-            result = auto_route_pair(req)
-        except RouteFailure as exc:
-            png_bytes = _route_failure_evidence(pcb_path, req)
-            payload: dict = {"error": str(exc)}
-            # The failed polyline rides back for inspection; it is never
-            # written to the board (the write path below is not reached).
-            if exc.last_path:
-                payload["failed_path"] = [{"x": x, "y": y} for x, y in exc.last_path]
-            return _route_payload(payload, png_bytes)
-        except (FileNotFoundError, ValueError) as exc:
-            png_bytes = _route_failure_evidence(pcb_path, req)
-            return _route_payload(
-                {"error": f"Routing input error: {exc}"},
-                png_bytes,
-            )
-
-        # ---- Write path: dry_run short-circuits before reloading
-        #      (auto_route_pair already parsed the board) and never
-        #      creates the .bak or mutates the file.
-        backup_path: str | None = None
-        if not dry_run:
-            data = load_pcb(pcb_path)
-            for seg in result.segments:
-                data.append(_segment_to_sexp(seg))
-            for arc in result.arcs:
-                data.append(_arc_to_sexp(arc))
-            for via in result.vias:
-                data.append(_via_to_sexp(via))
-            # Persist shoved-track displacements: delete the original
-            # file segment(s), append the displaced polyline as new
-            # segments (same width/layer/net).  Never touches the file
-            # under dry_run (short-circuited above).
-            _apply_shoved_tracks(data, result.moved_pairs)
+            acquired = await _acquire_route_lock(lock)
+            if not acquired:
+                return {"error": "routing cancelled"}
             try:
-                backup_path = save_pcb(pcb_path, data)
-            except OSError as exc:
-                return {"error": f"Failed to write PCB file: {exc}"}
+                # CPU-bound routing (and failure-evidence rendering) runs on
+                # a worker thread so a long route cannot stall the event
+                # loop.  The write path below stays on the loop: it only
+                # takes milliseconds and keeping it there preserves the
+                # existing single-threaded serialization of every
+                # board-writing tool.
+                result, failure = await asyncio.to_thread(_route_sync, req, cancel)
+            except asyncio.CancelledError:
+                # Tell the worker to stop at its next checkpoint; the
+                # thread cannot be killed from here.
+                cancel.cancel()
+                raise
+            if result is None:
+                if failure is _CANCELLED:
+                    return {"error": "routing cancelled"}
+                return failure
 
-        resp = {
-            "segment_count": len(result.segments),
-            "segments": [
-                {
-                    "x1": s.x1,
-                    "y1": s.y1,
-                    "x2": s.x2,
-                    "y2": s.y2,
-                    "width": s.width,
-                    "layer": s.layer,
-                    "net": s.net,
-                }
-                for s in result.segments
-            ],
-            "arc_count": len(result.arcs),
-            "arcs": [
-                {
-                    "start": list(a.start),
-                    "mid": list(a.mid),
-                    "end": list(a.end),
-                    "width": a.width,
-                    "layer": a.layer,
-                    "net": a.net,
-                }
-                for a in result.arcs
-            ],
-            "shoved": [
-                {
-                    "net": disp.net,
-                    "layer": disp.layer,
-                    "width": disp.width,
-                    # The exact chain the write path persists (45-degree
-                    # family segments for the circular corners) — NOT the
-                    # dense walkaround polyline.  `source_points` keeps
-                    # the un-collapsed displacement for inspection.
-                    "points": [
-                        [float(x), float(y)] for x, y in _displaced_chain_points(orig, disp)
-                    ],
-                    "source_points": [list(pt) for pt in disp.points],
-                }
-                for orig, disp in result.moved_pairs
-            ],
-            "corner_mode": result.corner_mode,
-            "algorithm": result.algorithm,
-            "via_count": len(result.vias),
-            "vias": [
-                {
-                    "x": v.x,
-                    "y": v.y,
-                    "diameter": v.diameter,
-                    "drill": v.drill,
-                    "layers": [v.layers[0], v.layers[1]],
-                    "net": v.net,
-                }
-                for v in result.vias
-            ],
-            "layers_used": list(result.layers_used),
-            "start": list(result.start),
-            "end": list(result.end),
-            "via_sites": [
-                {
-                    "pos": list(site["pos"]),
-                    "to_layer": site["to_layer"],
-                }
-                for site in result.via_sites
-            ],
-            "waypoint_violated": result.waypoint_violated,
-            "violated_waypoints": [list(pt) for pt in result.violated_waypoints],
-            "strategy": result.strategy,
-            "backup_path": backup_path,
-            "pcb_path": pcb_path,
-            "dry_run": dry_run,
-        }
-        png_bytes = result.route_png
-        return _route_payload(resp, png_bytes)
+            # ---- Write path: dry_run short-circuits before reloading
+            #      (auto_route_pair already parsed the board) and never
+            #      creates the .bak or mutates the file.
+            backup_path: str | None = None
+            if not dry_run:
+                data = load_pcb(pcb_path)
+                for seg in result.segments:
+                    data.append(_segment_to_sexp(seg))
+                for arc in result.arcs:
+                    data.append(_arc_to_sexp(arc))
+                for via in result.vias:
+                    data.append(_via_to_sexp(via))
+                # Persist shoved-track displacements: delete the original
+                # file segment(s), append the displaced polyline as new
+                # segments (same width/layer/net).  Never touches the file
+                # under dry_run (short-circuited above).
+                _apply_shoved_tracks(data, result.moved_pairs)
+                try:
+                    backup_path = save_pcb(pcb_path, data)
+                except OSError as exc:
+                    return {"error": f"Failed to write PCB file: {exc}"}
+
+            resp = {
+                "segment_count": len(result.segments),
+                "segments": [
+                    {
+                        "x1": s.x1,
+                        "y1": s.y1,
+                        "x2": s.x2,
+                        "y2": s.y2,
+                        "width": s.width,
+                        "layer": s.layer,
+                        "net": s.net,
+                    }
+                    for s in result.segments
+                ],
+                "arc_count": len(result.arcs),
+                "arcs": [
+                    {
+                        "start": list(a.start),
+                        "mid": list(a.mid),
+                        "end": list(a.end),
+                        "width": a.width,
+                        "layer": a.layer,
+                        "net": a.net,
+                    }
+                    for a in result.arcs
+                ],
+                "shoved": [
+                    {
+                        "net": disp.net,
+                        "layer": disp.layer,
+                        "width": disp.width,
+                        # The exact chain the write path persists (45-degree
+                        # family segments for the circular corners) — NOT the
+                        # dense walkaround polyline.  `source_points` keeps
+                        # the un-collapsed displacement for inspection.
+                        "points": [
+                            [float(x), float(y)] for x, y in _displaced_chain_points(orig, disp)
+                        ],
+                        "source_points": [list(pt) for pt in disp.points],
+                    }
+                    for orig, disp in result.moved_pairs
+                ],
+                "corner_mode": result.corner_mode,
+                "algorithm": result.algorithm,
+                "via_count": len(result.vias),
+                "vias": [
+                    {
+                        "x": v.x,
+                        "y": v.y,
+                        "diameter": v.diameter,
+                        "drill": v.drill,
+                        "layers": [v.layers[0], v.layers[1]],
+                        "net": v.net,
+                    }
+                    for v in result.vias
+                ],
+                "layers_used": list(result.layers_used),
+                "start": list(result.start),
+                "end": list(result.end),
+                "via_sites": [
+                    {
+                        "pos": list(site["pos"]),
+                        "to_layer": site["to_layer"],
+                    }
+                    for site in result.via_sites
+                ],
+                "waypoint_violated": result.waypoint_violated,
+                "violated_waypoints": [list(pt) for pt in result.violated_waypoints],
+                "strategy": result.strategy,
+                "backup_path": backup_path,
+                "pcb_path": pcb_path,
+                "dry_run": dry_run,
+            }
+            png_bytes = result.route_png
+            return _route_payload(resp, png_bytes)
+        finally:
+            if acquired:
+                lock.release()
 
     @mcp.tool()
     async def pcb_add_vias(
@@ -1529,6 +1548,52 @@ def _route_failure_evidence(pcb_path: str, req: RouteRequest) -> bytes | None:
         return png_bytes
     except Exception:  # noqa: BLE001 - evidence must not mask the failure
         return None
+
+
+def _route_sync(req: RouteRequest, cancel: CancelToken) -> tuple[Any, Any]:
+    """Run one route plus failure-evidence rendering on a worker thread.
+
+    Returns ``(result, None)`` on success, ``(None, payload)`` for a
+    rendered failure, or ``(None, _CANCELLED)`` when the route observed
+    the cancel token.  Cancellation never renders evidence and never
+    touches the board.
+    """
+    try:
+        return auto_route_pair(req, cancel=cancel), None
+    except RouteCancelled:
+        return None, _CANCELLED
+    except RouteFailure as exc:
+        png_bytes = _route_failure_evidence(req.pcb_path, req)
+        payload: dict = {"error": str(exc)}
+        # The failed polyline rides back for inspection; it is never
+        # written to the board (the write path is not reached).
+        if exc.last_path:
+            payload["failed_path"] = [{"x": x, "y": y} for x, y in exc.last_path]
+        return None, _route_payload(payload, png_bytes)
+    except (FileNotFoundError, ValueError) as exc:
+        png_bytes = _route_failure_evidence(req.pcb_path, req)
+        return None, _route_payload(
+            {"error": f"Routing input error: {exc}"},
+            png_bytes,
+        )
+
+
+async def _acquire_route_lock(lock: threading.Lock) -> bool:
+    """Wait for ``lock`` without blocking cancellation.
+
+    Polling with a short timeout (instead of ``await to_thread(lock.acquire)``)
+    matters: a thread blocked in ``acquire`` can win the lock *after* the
+    request is cancelled, and the handler would never release it.  Here a
+    cancellation lands at ``asyncio.sleep(0)``; the lock was not acquired,
+    so nothing leaks.
+    """
+    while True:
+        if lock.acquire(timeout=0.05):
+            return True
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            return False
 
 
 # ---------------------------------------------------------------------------
