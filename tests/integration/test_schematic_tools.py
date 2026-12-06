@@ -33,6 +33,13 @@ import time
 
 import pytest
 
+from kcaa.utils.kicad_cli import find_kicad_cli
+
+# Netlist membership now comes from ``kicad-cli``; without an installation
+# the netlist/placement tools return the documented CLI error instead of a
+# geometry-only payload.
+requires_kicad_cli = pytest.mark.skipif(find_kicad_cli() is None, reason="kicad-cli not installed")
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -260,6 +267,7 @@ class TestGetSchematicSheetInfo:
         assert "error" in result
 
 
+@requires_kicad_cli
 class TestExtractSchematicNetlist:
     def test_returns_components(self, mcp_server):
         port, sid = mcp_server
@@ -430,6 +438,7 @@ class TestListLabelsInSchematic:
         assert "error" in result
 
 
+@requires_kicad_cli
 class TestFindFreeArea:
     def test_returns_candidates(self, mcp_server):
         port, sid = mcp_server
@@ -483,6 +492,7 @@ class TestFindFreeArea:
 # ===========================================================================
 
 
+@requires_kicad_cli
 class TestMoveComponent:
     def test_moves_component(self, mcp_server, tmp_path):
         port, sid = mcp_server

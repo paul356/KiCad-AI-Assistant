@@ -231,6 +231,8 @@ class TestExtractSchematicNetlist:
             "max_y": 76.2,
         }.items():
             assert sheet["units"]["1"]["body_bbox"][key] == pytest.approx(expected)
+        # Sheet symbols are not component pins in KiCad's netlist export,
+        # so a sheet pin carries no net.
         assert sheet["units"]["1"]["pins"] == [
             {
                 "num": "VCC",
@@ -238,10 +240,11 @@ class TestExtractSchematicNetlist:
                 "name": "VCC",
                 "x": 76.2,
                 "y": 63.5,
-                "net": "VCC",
+                "net": None,
             }
         ]
-        assert analysis["power_nets"] == [{"name": "VCC", "pin_count": 1}]
+        assert analysis["power_nets"] == []
+        assert analysis["net_count"] == 0
 
     @patch("kcaa.tools.netlist_tools.os.path.exists", return_value=True)
     @patch("kcaa.tools.netlist_tools.extract_netlist", return_value=SAMPLE_NETLIST)
@@ -505,17 +508,40 @@ class TestFindComponentConnections:
         "kcaa.tools.netlist_tools.get_project_files",
         return_value={"schematic": SINGLE_PIN_SCHEMATIC_PATH},
     )
-    def test_single_pin_component_reports_its_net(self, mock_files, mock_exists):
+    @pytest.mark.real_netlist_export
+    def test_single_pin_component_reports_its_net(self, mock_files, mock_exists, monkeypatch):
         """Regression for #251: a wired one-pin part reports its POWER net.
 
-        This runs the real ``extract_netlist`` against the fixture, so it
-        covers the single-pin fallback in ``sym_pin_world_coords``.
+        This runs the real ``extract_netlist`` against the fixture with a
+        recorded ``kicad-cli`` payload, so it covers the single-pin fallback
+        in ``sym_pin_world_coords`` and KiCad's net name (``/POWER``).
         """
+        from types import SimpleNamespace
+
+        from kcaa.utils import netlist_parser
+
+        payload = (
+            Path(__file__).parent.parent
+            / "utils"
+            / "fixtures"
+            / "recorded"
+            / "single_pin_symbol.net"
+        ).read_text(encoding="utf-8")
+
+        def fake_run(cmd, **kwargs):
+            with open(cmd[cmd.index("-o") + 1], "w", encoding="utf-8") as output:
+                output.write(payload)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(netlist_parser, "find_kicad_cli", lambda: "/fake/bin/kicad-cli")
+        monkeypatch.setattr(netlist_parser.subprocess, "run", fake_run)
+        netlist_parser.clear_netlist_cache()
+
         result = _run(self.fn("/some/project.kicad_pro", "MGT1", ctx=None))
         assert result["success"] is True
         assert result["connected_nets"] != []
-        assert "POWER" in result["connected_nets"]
-        assert {"pin": "1", "net": "POWER", "connected_to": []} in result["connections"]
+        assert "/POWER" in result["connected_nets"]
+        assert {"pin": "1", "net": "/POWER", "connected_to": []} in result["connections"]
 
     @patch("kcaa.tools.netlist_tools.os.path.exists", return_value=True)
     @patch(
