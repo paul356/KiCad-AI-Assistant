@@ -157,8 +157,9 @@ the pair is one object.  Two traces sit at `(width + gap) / 2` from the
 axis, so the edge-to-edge gap is exactly the netclass `diff_pair_gap`;
 bends use cocircular corners (both traces turn about the same fillet
 centre) and straight fanouts neck the traces down to the pad centres.  A
-layer change places both vias at one station, `via_gap` apart
-edge-to-edge, validated together.
+layer change places both vias at one station, at least `via_gap` apart
+edge-to-edge (a bend widens the separation until both rings clear the
+opposite trace), validated together.
 
 `width=None` resolves `diff_pair_width`, falling back to the same track
 width single-net routing would use; `gap=None` resolves `diff_pair_gap`,

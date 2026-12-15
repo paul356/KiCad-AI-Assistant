@@ -487,8 +487,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         edge-to-edge coupled gap is exactly ``gap``.  Bends use cocircular
         corners (both traces turn about the same fillet centre).  Straight
         fanouts neck the traces down to the pad centres.  A layer change
-        (via waypoint) places both vias at one station, ``via_gap`` apart
-        edge-to-edge, and validates them together (hole-to-hole included).
+        (via waypoint) places both vias at one station at least
+        ``via_gap`` apart edge-to-edge — a direction change widens the
+        separation as far as needed for both rings to clear the opposite
+        trace — and validates them together (hole-to-hole included).
         Routing the two nets separately is not offered — that would destroy
         the coupling.
 
