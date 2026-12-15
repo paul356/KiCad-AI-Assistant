@@ -39,13 +39,14 @@ await pcb_get_length_report(
   `unrouted: true` with `length_mm: null`; `unrouted_reason`
   distinguishes `no_copper` from `incomplete_connection`.  The raw
   written copper length remains available as `copper_length_mm`.
+* `scope="group"` reports the named nets as one group: each member's
+  length, the `longest` net and the `spread_mm` (max - min); `names` is
+  required.
 * `scope="pair"` reports per-pair `skew_mm` (from the written geometry),
   `coupled_mm`, `uncoupled_mm`, `coupled_ratio` and `measured_gap_mm`.
   Pair identifiers are either a net name that participates in a pair (the
   partner is resolved exactly as `list_nets(pairs=True)` reports it) or
   `"<net_a>/<net_b>"` for two nets that are each other's pair.
-  `scope="group"` is reserved for the length-tuning round and is rejected
-  with `success: false`.
 * `render=True` returns `(json_text, Image)`; on a render failure the
   dict is returned with `render.rendered: false` and the reason.
 
@@ -74,6 +75,46 @@ mutually exclusive; passing both, or neither, is a hard error and writes
 nothing.  Existing positional callers that pass `value` after
 `constraint_type` keep working: `min`/`max` are appended at the end of the
 signature so `severity` stays in place.
+
+## Length tuning
+
+`pcb_tune_length` tunes single nets to an absolute copper length, or
+matches a group to its longest member, by inserting arc-based meanders:
+
+```python
+await pcb_tune_length(
+    pcb_path="/path/to/board.kicad_pcb",
+    nets=[
+        {"net": "CLK", "target_mm": 55.0, "tolerance_mm": 0.05},
+        {"net": "DATA", "target_mm": "longest", "tolerance_mm": 0.05,
+         "region": [10.0, 20.0, 40.0, 30.0]},
+    ],
+    options={"style": "trombone"},
+)
+```
+
+Every item uses the same schema; `target_mm` is either a number or
+`"longest"`, which targets the longest net **in the submitted list**.
+`region` is per item (`[x_min, y_min, x_max, y_max]`, board mm) because
+two nets rarely share a legal tuning window. `tolerance_mm` is required.
+
+Each meander is a G1-rounded half-ring trombone (tangent entry quarter,
+half-ring reversal, exit quarter) emitted as the router's existing
+3-point arcs; `added_mm` is recomputed from the generated copper minus the
+track it replaces, so it is the exact geometric delta. The tuner measures
+the amplitude that fits against the board clearance before generating
+anything and runs a local clearance audit before the write. A net already
+inside its tolerance is a no-op, so repeating a call leaves the board
+byte-identical.
+
+The call is all-or-nothing: if any item cannot reach its target
+(unroutable, asked to shorten, or insufficient amplitude) nothing is
+written and every item's status is reported. An impossible target refuses
+with `{"success": false, "reason": "insufficient amplitude",
+"max_amplitude_mm": ..., "shortfall_mm": ...}` plus the render.
+Styles: `trombone` (default), `accordion` (alternating sides) and `round`
+(largest rounded loops). Shortening a net by deleting vias is out of
+scope for the whole issue.
 
 ## Differential-pair routing
 
