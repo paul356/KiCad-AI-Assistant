@@ -745,8 +745,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``copper_length_mm`` (all written copper, stubs included).  After
         the write the pad-to-pad length is measured again: if it did not
         grow by the planned ``added_mm`` within the item's tolerance, or if
-        the net lost a copper island to a cut branch, the pre-call bytes
-        are restored, the item reports ``error`` and ``written: false``.
+        the net's copper islands split — a cut branch adds an island, or one
+        island's nodes end up in more than one — the pre-call bytes are
+        restored, the item reports ``error`` and ``written: false``.
         On that failure ``achieved_mm`` describes the restored board and
         ``written_length_mm`` keeps the discarded write's measurement (the
         same rule as the skew tool's

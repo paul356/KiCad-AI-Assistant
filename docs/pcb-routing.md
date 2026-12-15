@@ -261,11 +261,12 @@ that name is taken — an existing recovery file is never overwritten) and
 file was left in place.
 
 A `.bak` restore that fails never silently loses the caller's bytes
-either: the same non-colliding `<backup>.recovered[.N]` step is used and
-`warning` names that path and any recovery file it left untouched.  A
-failed backup removal or an unreadable pre-existing backup is reported the
-same way.  When the board itself is restored, `written` is `false`;
-`warning` is absent unless a backup operation had to be reported.
+either: the same non-colliding `<backup>.recovered[.N]` step is used, and
+`warning` names that path and says when an existing recovery file was
+left in place.  A failed backup removal or an unreadable pre-existing
+backup is reported the same way.  When the board itself is restored,
+`written` is `false`; `warning` is absent unless a backup operation had to
+be reported.
 
 ## Single-layer routing
 
