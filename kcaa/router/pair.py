@@ -53,7 +53,12 @@ from typing import Any
 
 from shapely.geometry import LineString, MultiLineString
 
-from kcaa.router.length import measure_net, net_polylines, read_stackup
+from kcaa.router.length import (
+    arc_length_mm,
+    measure_net,
+    net_polylines,
+    read_stackup,
+)
 from kcaa.router.path_postprocess import OutputArc, OutputSegment, OutputVia
 from kcaa.router.pns.direction45 import ArcSeg
 from kcaa.router.route_engine import PnsFailure, _audit_final_copper, route_engine
@@ -142,7 +147,6 @@ class PairRouteRequest:
     max_uncoupled_mm: float | None = None
     layer_hint: str | None = None
     waypoints: list[dict] = field(default_factory=list)
-    dry_run: bool = False
 
 
 @dataclass
@@ -175,6 +179,7 @@ class PairRouteResult:
     coupled_mm: float = 0.0
     uncoupled_mm: float = 0.0
     coupled_ratio: float = 0.0
+    uncoupled_side: str = "p"
     measured_gap_mm: float | None = None
     max_uncoupled_mm: float | None = None
 
@@ -250,6 +255,11 @@ def _dedupe(points: list[tuple[float, float]], tol: float = 1e-6) -> list[tuple[
         if not out or _dist(out[-1], pt) > tol:
             out.append(pt)
     return out
+
+
+def _rotate_vec(v: tuple[float, float], angle: float) -> tuple[float, float]:
+    c, s = math.cos(angle), math.sin(angle)
+    return (v[0] * c - v[1] * s, v[0] * s + v[1] * c)
 
 
 def _signed_turn(u_in: tuple[float, float], u_out: tuple[float, float]) -> float:
@@ -507,12 +517,6 @@ def _resolve_working_layer(
     return sorted(common)[0]
 
 
-def _foreign_obstacles(data: list, req: PairRouteRequest) -> list[Obstacle]:
-    """World-model obstacles with the pair's own copper removed."""
-    model = build_world_model(req.pcb_path, data=data)
-    return [obs for obs in model.obstacles if obs.net not in (req.net_p, req.net_n)]
-
-
 # ---------------------------------------------------------------------------
 # Offset expansion
 # ---------------------------------------------------------------------------
@@ -757,14 +761,6 @@ def _route_leg(
     )
 
 
-def _normal_hint(
-    prev_pos: tuple[float, float], next_pos: tuple[float, float]
-) -> tuple[float, float]:
-    if _dist(prev_pos, next_pos) < 1e-12:
-        return (0.0, 1.0)
-    return _normal(_unit(prev_pos, next_pos), 1.0)
-
-
 def _place_paired_vias(
     requested: tuple[float, float],
     normal: tuple[float, float],
@@ -899,18 +895,91 @@ def couple_metrics(
     }
 
 
+def _pair_coupling_totals(
+    p_lines: list[list[tuple[float, float]]],
+    n_lines: list[list[tuple[float, float]]],
+    width: float,
+    gap: float,
+) -> dict[str, Any]:
+    """Uncoupled accounting for both traces; the ceiling uses the worse one."""
+    p_metrics = couple_metrics(p_lines, n_lines, width, gap)
+    n_metrics = couple_metrics(n_lines, p_lines, width, gap)
+    if (n_metrics["uncoupled_mm"] or 0.0) > (p_metrics["uncoupled_mm"] or 0.0):
+        chosen, side = n_metrics, "n"
+    else:
+        chosen, side = p_metrics, "p"
+    return {**chosen, "uncoupled_side": side}
+
+
 def _sum_trace(segments: list[OutputSegment], arcs: list[OutputArc], via_length_mm: float) -> float:
-    arc_len = 0.0
-    for arc in arcs:
-        try:
-            seg = ArcSeg(start=arc.start, mid=arc.mid, end=arc.end, radius=0.0)
-            centre = seg.center()
-            radius = _dist(centre, arc.start)
-            seg = ArcSeg(start=arc.start, mid=arc.mid, end=arc.end, radius=radius)
-            arc_len += abs(seg.total_sweep() * radius)
-        except ValueError:
-            arc_len += _dist(arc.start, arc.end)
+    arc_len = math.fsum(arc_length_mm(arc.start, arc.mid, arc.end) for arc in arcs)
     return math.fsum(_dist((s.x1, s.y1), (s.x2, s.y2)) for s in segments) + arc_len + via_length_mm
+
+
+def _copper_by_layer(
+    segments: list[OutputSegment],
+    arcs: list[OutputArc],
+    vias: list[OutputVia],
+    width: float,
+) -> dict[str, Any]:
+    """Buffered copper union per copper layer (segments, sampled arcs, vias)."""
+    from shapely.geometry import Point
+    from shapely.ops import unary_union
+
+    shapes: dict[str, list[Any]] = {}
+    for seg in segments:
+        shapes.setdefault(seg.layer, []).append(
+            LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)]).buffer(width / 2.0, cap_style="round")
+        )
+    for arc in arcs:
+        sampled = _sample_arc(_arc_centre(arc), arc.start, arc.mid, arc.end)
+        shapes.setdefault(arc.layer, []).append(
+            LineString(sampled).buffer(width / 2.0, cap_style="round")
+        )
+    for via in vias:
+        for layer in via.layers:
+            shapes.setdefault(layer, []).append(Point(via.x, via.y).buffer(via.diameter / 2.0))
+    return {layer: unary_union(items) for layer, items in shapes.items()}
+
+
+def _audit_cross_net(
+    p_net: str,
+    n_net: str,
+    p_segments: list[OutputSegment],
+    p_arcs: list[OutputArc],
+    n_segments: list[OutputSegment],
+    n_arcs: list[OutputArc],
+    vias: list[OutputVia],
+    width: float,
+    clearance: float,
+    last_path: list[tuple[float, float]],
+) -> None:
+    """Fail loudly when P and N copper touch or violate clearance.
+
+    The per-net audit only sees foreign copper, so a P/N overlap — the
+    paired-via orientation defect this round fixes — would otherwise ship
+    as a shorted board.  Each layer's P copper union (tracks, arcs and
+    via rings) is measured against the N copper union on the same layer;
+    the coupled run sits exactly at ``gap`` edge-to-edge, so anything
+    below the board clearance means the pair crossed.
+    """
+    p_by_layer = _copper_by_layer(p_segments, p_arcs, [v for v in vias if v.net == p_net], width)
+    n_by_layer = _copper_by_layer(n_segments, n_arcs, [v for v in vias if v.net == n_net], width)
+    # Sampled arcs can under-cut their true circle by a few µm; allow that
+    # chord slack while still failing on a real touch (distance 0).
+    tolerance = clearance - 1e-4
+    for layer in sorted(set(p_by_layer) & set(n_by_layer)):
+        distance = p_by_layer[layer].distance(n_by_layer[layer])
+        if distance < tolerance:
+            raise PairRouteFailure(
+                f"P/N copper overlap on {layer}: clearance {distance:.6f} mm < {clearance} mm",
+                last_path=list(last_path),
+                detail={
+                    "stage": "pair-cross-net-audit",
+                    "layer": layer,
+                    "distance_mm": round(distance, 6),
+                },
+            )
 
 
 def _trace_polylines(
@@ -987,6 +1056,21 @@ def route_diff_pair(
     board_outline = model.board_outline
     foreign = [obs for obs in model.obstacles if obs.net not in (req.net_p, req.net_n)]
 
+    # Which travel side the P trace walks on.  Derived from the pad geometry
+    # and the pair axis *before* any leg or via is placed, so the paired
+    # vias can sit on their own traces' sides.  (The travel-relative sign
+    # then applies to every leg's offset direction.)
+    axis_dir = _unit(a_station.pos, b_station.pos)
+    p_side = (
+        1.0
+        if (
+            axis_dir[0] * (p_start.y - a_station.pos[1])
+            - axis_dir[1] * (p_start.x - a_station.pos[0])
+        )
+        >= 0
+        else -1.0
+    )
+
     # --- corridor legs ----------------------------------------------------
     legs: list[_Leg] = []
     pos = a_station.pos
@@ -1029,10 +1113,15 @@ def route_diff_pair(
                 violated.append(station.pos)
                 continue
             legs.append(leg)
-            boundaries.append({"kind": "waypoint"})
+            boundaries.append({"kind": "waypoint", "pos": target})
             pos = target
         elif station.kind == "via":
-            normal = _normal_hint(pos, b_station.pos)
+            # Side normal for the leg heading to this station: the paired
+            # vias go on their own trace's side, never the other's.
+            hint_dir = _unit(pos, station.pos)
+            if _dist(pos, station.pos) < 1e-12:
+                hint_dir = _unit(legs[-1].points[-2], legs[-1].points[-1]) if legs else axis_dir
+            side_normal = _normal(hint_dir, p_side)
             tol = 0.2
             for spec in req.waypoints:
                 if spec.get("kind") != "via":
@@ -1046,7 +1135,7 @@ def route_diff_pair(
                     break
             station_pos, p_via, n_via = _place_paired_vias(
                 station.pos,
-                normal,
+                side_normal,
                 station.via_from or layer,
                 station.via_to or layer,
                 req,
@@ -1110,17 +1199,7 @@ def route_diff_pair(
     if not legs:
         raise PairRouteFailure("pair corridor produced no legs.")
 
-    # --- side assignment --------------------------------------------------
-    first_dir = _unit(legs[0].points[0], legs[0].points[1])
-    p_side = (
-        1.0
-        if (
-            first_dir[0] * (p_start.y - legs[0].points[0][1])
-            - first_dir[1] * (p_start.x - legs[0].points[0][0])
-        )
-        >= 0
-        else -1.0
-    )
+    # --- end-side consistency --------------------------------------------
     last_dir = _unit(legs[-1].points[-2], legs[-1].points[-1])
     p_side_end = (
         1.0
@@ -1138,17 +1217,44 @@ def route_diff_pair(
         )
 
     # --- offset expansion -------------------------------------------------
+    # Consecutive same-layer legs (soft waypoints) are ONE centreline: the
+    # offset builder then fillets every interior corner, which is the only
+    # way both traces can turn about the same circle and keep the gap.  A
+    # via boundary starts a new group (new layer).
+    groups: list[list[_Leg]] = []
+    group_boundaries: list[dict] = []
+    current_group: list[_Leg] = []
+    for leg_index, leg in enumerate(legs):
+        if leg_index > 0:
+            boundary = boundaries[leg_index - 1]
+            if boundary["kind"] == "via":
+                groups.append(current_group)
+                current_group = []
+                group_boundaries.append(boundary)
+        current_group.append(leg)
+    groups.append(current_group)
+
+    def _joined_points(group: list[_Leg]) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []
+        for leg in group:
+            pts = leg.points
+            if not out:
+                out.extend(pts)
+            elif _dist(out[-1], pts[0]) <= 1e-6:
+                out.extend(pts[1:])
+            else:
+                out.extend(pts)
+        return _dedupe(out)
+
     offsets: list[_Offsets] = []
-    for leg in legs:
-        p_seg, p_arc, p_poly = _offset_leg(
-            leg.points, p_side, distance, width, leg.layer, req.net_p
-        )
-        n_seg, n_arc, n_poly = _offset_leg(
-            leg.points, -p_side, distance, width, leg.layer, req.net_n
-        )
+    for group in groups:
+        centreline = _joined_points(group)
+        layer = group[0].layer
+        p_seg, p_arc, p_poly = _offset_leg(centreline, p_side, distance, width, layer, req.net_p)
+        n_seg, n_arc, n_poly = _offset_leg(centreline, -p_side, distance, width, layer, req.net_n)
         offsets.append(
             _Offsets(
-                layer=leg.layer,
+                layer=layer,
                 p_segments=p_seg,
                 p_arcs=p_arc,
                 p_points=p_poly,
@@ -1161,33 +1267,31 @@ def route_diff_pair(
     via_len = read_stackup(req.pcb_path, data=board)["thickness_mm"]
 
     def assemble(
-        segment_key: str, arc_key: str, points_key: str, net: str, pad_a: _Pad, pad_b: _Pad
+        segment_key: str,
+        arc_key: str,
+        points_key: str,
+        net: str,
+        pad_a: _Pad,
+        pad_b: _Pad,
     ) -> tuple[list[OutputSegment], list[OutputArc], list[tuple[float, float]]]:
         segments: list[OutputSegment] = []
         arcs: list[OutputArc] = []
         points: list[tuple[float, float]] = [(pad_a.x, pad_a.y)]
-        for leg_index, off in enumerate(offsets):
+        for group_index, off in enumerate(offsets):
             trace_points = getattr(off, points_key)
             if len(trace_points) < 2:
                 raise PairRouteFailure("pair offset produced no geometry.")
-            if leg_index > 0:
-                boundary = boundaries[leg_index - 1]
-                if boundary["kind"] == "via":
-                    via = boundary["p" if net == req.net_p else "n"]
-                    via_pt = (float(via[0]), float(via[1]))
-                    jog = _emit_line(points[-1], via_pt, width, offsets[leg_index - 1].layer, net)
-                    if jog is not None:
-                        segments.append(jog)
-                    points.append(via_pt)
-                    jog = _emit_line(via_pt, trace_points[0], width, off.layer, net)
-                    if jog is not None:
-                        segments.append(jog)
-                else:
-                    # Soft waypoint: same layer, straight join between the
-                    # previous leg's offset end and this leg's offset start.
-                    jog = _emit_line(points[-1], trace_points[0], width, off.layer, net)
-                    if jog is not None:
-                        segments.append(jog)
+            if group_index > 0:
+                boundary = group_boundaries[group_index - 1]
+                via = boundary["p" if net == req.net_p else "n"]
+                via_pt = (float(via[0]), float(via[1]))
+                jog = _emit_line(points[-1], via_pt, width, offsets[group_index - 1].layer, net)
+                if jog is not None:
+                    segments.append(jog)
+                points.append(via_pt)
+                jog = _emit_line(via_pt, trace_points[0], width, off.layer, net)
+                if jog is not None:
+                    segments.append(jog)
             else:
                 jog = _emit_line(points[-1], trace_points[0], width, off.layer, net)
                 if jog is not None:
@@ -1232,6 +1336,20 @@ def route_diff_pair(
             else:
                 n_via_len += via_len
 
+    # --- P/N cross-net audit (no shorted pair may ever be written) --------
+    _audit_cross_net(
+        req.net_p,
+        req.net_n,
+        p_segments,
+        p_arcs,
+        n_segments,
+        n_arcs,
+        vias,
+        width,
+        clearance,
+        [point for leg in legs for point in leg.points],
+    )
+
     # --- engine DRC audit on both traces ----------------------------------
     moved_pairs = [pair for leg in legs for pair in leg.moved_pairs]
     moved_ids: set[int] = set()
@@ -1268,12 +1386,11 @@ def route_diff_pair(
 
     p_length = _sum_trace(p_segments, p_arcs, p_via_len)
     n_length = _sum_trace(n_segments, n_arcs, n_via_len)
-    coupling = couple_metrics(
-        _trace_polylines(p_segments, p_arcs),
-        _trace_polylines(n_segments, n_arcs),
-        width,
-        gap,
-    )
+    p_polylines = _trace_polylines(p_segments, p_arcs)
+    n_polylines = _trace_polylines(n_segments, n_arcs)
+    # The audit ceiling must see the worse side: measuring only P would let
+    # a long uncoupled run on N pass.
+    coupling = _pair_coupling_totals(p_polylines, n_polylines, width, gap)
     if max_uncoupled is not None and coupling["uncoupled_mm"] > max_uncoupled:
         raise PairRouteFailure(
             f"uncoupled length {coupling['uncoupled_mm']} mm exceeds "
@@ -1322,6 +1439,7 @@ def route_diff_pair(
         skew_mm=round(abs(p_length - n_length), 6),
         coupled_mm=coupling["coupled_mm"],
         uncoupled_mm=coupling["uncoupled_mm"],
+        uncoupled_side=coupling["uncoupled_side"],
         coupled_ratio=coupling["coupled_ratio"],
         measured_gap_mm=coupling["measured_gap_mm"],
         max_uncoupled_mm=max_uncoupled,
@@ -1359,7 +1477,12 @@ def pair_anchors(req: PairRouteRequest, data: list | None = None) -> list[tuple[
 
 
 def pair_skew_from_file(
-    pcb_path: str, net_p: str, net_n: str, *, data: list | None = None
+    pcb_path: str,
+    net_p: str,
+    net_n: str,
+    *,
+    data: list | None = None,
+    pad_to_pad: bool = True,
 ) -> dict[str, Any]:
     """Report-side skew/uncoupled metrics from the written board.
 
@@ -1368,8 +1491,8 @@ def pair_skew_from_file(
     module's :func:`~kcaa.router.length.net_polylines` fed into
     :func:`couple_metrics`.
     """
-    p_measure = measure_net(pcb_path, net_p, pad_to_pad=True, data=data)
-    n_measure = measure_net(pcb_path, net_n, pad_to_pad=True, data=data)
+    p_measure = measure_net(pcb_path, net_p, pad_to_pad=pad_to_pad, data=data)
+    n_measure = measure_net(pcb_path, net_n, pad_to_pad=pad_to_pad, data=data)
     length_p = p_measure.get("length_mm")
     length_n = n_measure.get("length_mm")
     skew = None

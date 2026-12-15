@@ -28,17 +28,19 @@ from kcaa.utils.net_settings import set_net_class_in_pro
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 
 
-def _pad_pair_sexp(ref, x, *, tht=False, offset=1.6):
+def _pad_pair_sexp(ref, x, *, tht=False, offset=1.6, p_negative=True):
     pad_kind = "thru_hole circle" if tht else "smd rect"
     layers = '"*.Cu" "*.Mask"' if tht else '"F.Cu"'
     drill = " (drill 0.4)" if tht else ""
     size = "0.8 0.8" if tht else "0.5 0.5"
+    p_y = -offset if p_negative else offset
+    n_y = offset if p_negative else -offset
     return f"""\t(footprint "Test:PAIR"
 \t\t(layer "F.Cu")
 \t\t(at {x} 0)
 \t\t(property "Reference" "{ref}")
-\t\t(pad "1" {pad_kind} (at 0 -{offset}) (size {size}){drill} (layers {layers}) (net "USB_P"))
-\t\t(pad "2" {pad_kind} (at 0 {offset}) (size {size}){drill} (layers {layers}) (net "USB_N"))
+\t\t(pad "1" {pad_kind} (at 0 {p_y}) (size {size}){drill} (layers {layers}) (net "USB_P"))
+\t\t(pad "2" {pad_kind} (at 0 {n_y}) (size {size}){drill} (layers {layers}) (net "USB_N"))
 \t)
 """
 
@@ -53,7 +55,15 @@ def _blocker_sexp(x=10.0, y=0.0, size=1.0):
 """
 
 
-def write_pair_board(tmp_path, *, name="pair", tht=False, blocker=False, bind_gap=True):
+def write_pair_board(
+    tmp_path,
+    *,
+    name="pair",
+    tht=False,
+    blocker=False,
+    bind_gap=True,
+    p_negative=True,
+):
     """Write a two-station pair board and a netclass project; return pcb path."""
     pcb = tmp_path / f"{name}.kicad_pcb"
     text = (
@@ -71,8 +81,8 @@ def write_pair_board(tmp_path, *, name="pair", tht=False, blocker=False, bind_ga
         '\t(net "USB_N")\n'
         '\t(net "GND")\n'
     )
-    text += _pad_pair_sexp("J1", 0, tht=tht)
-    text += _pad_pair_sexp("J2", 20, tht=tht)
+    text += _pad_pair_sexp("J1", 0, tht=tht, p_negative=p_negative)
+    text += _pad_pair_sexp("J2", 20, tht=tht, p_negative=p_negative)
     if blocker:
         text += _blocker_sexp()
     text += (
@@ -421,3 +431,165 @@ class TestSoftWaypoints:
         assert p["unrouted"] is False and n["unrouted"] is False
         assert p["length_mm"] == pytest.approx(result.length_p_mm, abs=1e-6)
         assert n["length_mm"] == pytest.approx(result.length_n_mm, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Paired-via orientation and P/N cross-net audit (review P0)
+# ---------------------------------------------------------------------------
+
+
+def _written_net_layer_union(pcb_path, net, layer):
+    """Buffered written copper for *net* on *layer* (segments/arcs/vias)."""
+    from shapely.geometry import LineString, Point
+    from shapely.ops import unary_union
+
+    from kcaa.utils.sexp_utils import sym_str as _sym
+
+    shapes = []
+    for item in load_pcb(pcb_path):
+        if not (isinstance(item, list) and item):
+            continue
+        tag = _sym(item[0])
+        if tag not in ("segment", "arc", "via"):
+            continue
+        node_net = None
+        node_layer = None
+        for sub in item:
+            if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "net":
+                node_net = _sym(sub[1])
+            if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "layer":
+                node_layer = _sym(sub[1])
+        if node_net != net:
+            continue
+        if tag == "segment":
+            if node_layer != layer:
+                continue
+            pts = []
+            for sub in item:
+                if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) in ("start", "end"):
+                    pts.append((float(sub[1]), float(sub[2])))
+            shapes.append(LineString(pts).buffer(0.1, cap_style="round"))
+        elif tag == "arc":
+            if node_layer != layer:
+                continue
+            pts = []
+            for tag_name in ("start", "mid", "end"):
+                for sub in item:
+                    if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == tag_name:
+                        pts.append((float(sub[1]), float(sub[2])))
+            raw = ArcSeg(start=pts[0], mid=pts[1], end=pts[2], radius=0.0)
+            centre = raw.center()
+            radius = math.hypot(pts[0][0] - centre[0], pts[0][1] - centre[1])
+            sampled = ArcSeg(start=pts[0], mid=pts[1], end=pts[2], radius=radius).as_polyline(n=64)
+            shapes.append(LineString(sampled).buffer(0.1, cap_style="round"))
+        else:  # via
+            layers_node = None
+            at = None
+            for sub in item:
+                if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "layers":
+                    layers_node = sub
+                if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "at":
+                    at = sub
+            if at is None or layers_node is None:
+                continue
+            via_layers = {_sym(v) for v in layers_node[1:]}
+            if layer not in via_layers:
+                continue
+            shapes.append(Point(float(at[1]), float(at[2])).buffer(0.3, resolution=64))
+    return unary_union(shapes) if shapes else None
+
+
+def _write_route(pcb, result):
+    from kcaa.router.path_postprocess import emit_arc_nodes, emit_segment_nodes, emit_via_nodes
+
+    data = load_pcb(pcb)
+    data.extend(emit_segment_nodes(result.segments))
+    data.extend(emit_arc_nodes(result.arcs))
+    data.extend(emit_via_nodes(result.vias))
+    save_pcb(pcb, data)
+    return pcb
+
+
+class TestPairedViaOrientation:
+    @pytest.mark.parametrize("p_negative", [True, False])
+    def test_vias_sit_on_their_trace_side_and_keep_clearance(self, tmp_path, p_negative):
+        """Both pad orientations: written P/N clearance is exactly the gap."""
+        pcb = write_pair_board(
+            tmp_path,
+            name=f"via_orient_{p_negative}",
+            tht=True,
+            p_negative=p_negative,
+        )
+        result = route_diff_pair(
+            _request(
+                pcb,
+                waypoints=[{"kind": "via", "pos": [10.0, 0.0], "to_layer": "B.Cu"}],
+            )
+        )
+        assert len(result.vias) == 2
+        _write_route(pcb, result)
+
+        for layer in ("F.Cu", "B.Cu"):
+            p_copper = _written_net_layer_union(pcb, "USB_P", layer)
+            n_copper = _written_net_layer_union(pcb, "USB_N", layer)
+            assert p_copper is not None and n_copper is not None
+            assert p_copper.distance(n_copper) == pytest.approx(0.2, abs=1e-6)
+
+        p_via = next(via for via in result.vias if via.net == "USB_P")
+        n_via = next(via for via in result.vias if via.net == "USB_N")
+        expected = -0.4 if p_negative else 0.4
+        assert p_via.y == pytest.approx(expected, abs=1e-6)
+        assert n_via.y == pytest.approx(-expected, abs=1e-6)
+        assert p_via.x == pytest.approx(10.0)
+        assert n_via.x == pytest.approx(10.0)
+
+    def test_forced_crossing_is_refused_with_reason(self, tmp_path):
+        """A pair that would touch P/N copper fails loudly, never writes."""
+        import kcaa.router.pair as pair_module
+
+        pcb = write_pair_board(tmp_path, name="forced_cross")
+        before = open(pcb, "rb").read()
+        with pytest.raises(pair_module.PairRouteFailure) as excinfo:
+            route_diff_pair(_request(pcb, gap=0.0))
+        assert "P/N copper overlap" in str(excinfo.value)
+        assert excinfo.value.detail["stage"] == "pair-cross-net-audit"
+        assert open(pcb, "rb").read() == before
+
+
+class TestCorridorRegistration:
+    def test_later_legs_receive_the_whole_corridor(self, tmp_path, monkeypatch):
+        """The second leg's engine call gets the first leg as ONE corridor."""
+        import kcaa.router.pair as pair_module
+
+        calls = []
+        real_engine = pair_module.route_engine
+
+        def recorder(*args, **kwargs):
+            calls.append(list(kwargs.get("extra_fixed") or ()))
+            return real_engine(*args, **kwargs)
+
+        monkeypatch.setattr(pair_module, "route_engine", recorder)
+        pcb = write_pair_board(tmp_path, name="corridor_reg")
+        result = route_diff_pair(
+            _request(pcb, waypoints=[{"kind": "waypoint", "pos": [10.0, 3.0], "tol_mm": 0.5}])
+        )
+
+        assert len(calls) >= 2
+        assert calls[0] == []
+        assert [obstacle.kind for obstacle in calls[1]] == ["corridor"]
+        assert calls[1][0].layers == frozenset({"F.Cu"})
+        assert result.layers_used == ["F.Cu"]
+
+
+class TestPairCouplingTotals:
+    def test_ceiling_sees_the_worse_side(self):
+        from kcaa.router.pair import _pair_coupling_totals
+
+        p_lines = [[(0.0, 0.0), (10.0, 0.0)]]
+        n_lines = [[(0.0, 0.4), (10.0, 0.4)], [(20.0, 0.4), (24.0, 0.4)]]
+
+        totals = _pair_coupling_totals(p_lines, n_lines, 0.2, 0.2)
+
+        assert totals["uncoupled_side"] == "n"
+        assert totals["uncoupled_mm"] == pytest.approx(4.0, abs=0.2)
+        assert totals["coupled_mm"] == pytest.approx(10.0, abs=0.2)
