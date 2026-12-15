@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import threading
 from typing import Any
 
@@ -66,6 +67,7 @@ from kcaa.router.via_check import ProposedVia, check_vias
 from kcaa.tools.pcb_length_tools import _resolve_pairs
 from kcaa.tools.render_board_tools import _validate_region, estimate_image_token_cost
 from kcaa.tools.render_route_state import render_route_attempt
+from kcaa.utils.atomic_io import atomic_write_with
 from kcaa.utils.board_locks import route_lock_for
 from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.config import (
@@ -1090,6 +1092,19 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 item["status"] = "error"
                 item["error"] = "; ".join(item["errors"])
 
+        seen_pairs: set[str] = set()
+        for item in items:
+            if item.get("status") == "error":
+                continue
+            pair = item.get("pair")
+            if not isinstance(pair, str) or not pair:
+                continue
+            if pair in seen_pairs:
+                item["status"] = "error"
+                item["error"] = f"duplicate pair item for {pair!r}"
+            else:
+                seen_pairs.add(pair)
+
         lock = route_lock_for(pcb_path)
         cancel = CancelToken()
         owner = _RouteLockOwner(lock)
@@ -1123,6 +1138,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
             backup_path: str | None = None
             violations: list[dict] = []
+            wrote = False
             if outcome.plans and not dry_run:
                 if await _identify_board(pcb_path) != identity:
                     return {"error": "board changed during tuning; nothing written"}
@@ -1135,15 +1151,47 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     return {"error": str(exc), "written": False}
                 if _board_identity(pcb_path) != identity:
                     return {"error": "board changed during tuning; nothing written"}
+                backup_name = pcb_path + ".bak"
+                backup_existed = os.path.exists(backup_name)
+                try:
+                    with open(pcb_path, "rb") as fh:
+                        original_bytes = fh.read()
+                except OSError as exc:
+                    return {"error": f"Failed to read PCB file: {exc}"}
                 try:
                     backup_path = save_pcb(pcb_path, data)
                 except OSError as exc:
                     return {"error": f"Failed to write PCB file: {exc}"}
+                wrote = True
                 violations = _refresh_skew_metrics(pcb_path, outcome.items)
+                if violations:
+                    # The measured skew violated the band: restore the exact
+                    # pre-call bytes and leave no new backup behind.
+                    def _restore(tmp: str, payload_bytes: bytes = original_bytes) -> None:
+                        with open(tmp, "wb") as fh:
+                            fh.write(payload_bytes)
+
+                    try:
+                        atomic_write_with(pcb_path, _restore, create_backup=False)
+                    except OSError as exc:
+                        return {
+                            "error": (
+                                "post-write skew validation failed and the board "
+                                f"could not be restored: {exc}"
+                            ),
+                            "written": True,
+                        }
+                    if not backup_existed and os.path.exists(backup_name):
+                        try:
+                            os.remove(backup_name)
+                        except OSError:
+                            pass
+                    backup_path = None
+                    wrote = False
 
             payload = {
                 "success": not violations,
-                "written": bool(outcome.plans) and not dry_run,
+                "written": wrote if not dry_run else False,
                 "dry_run": dry_run,
                 "style": style,
                 "items": outcome.items,
@@ -1154,8 +1202,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "pcb_path": pcb_path,
             }
             if violations:
-                payload["error"] = "post-write skew validation failed for: " + "; ".join(
-                    f"{item.get('pair')}: {item.get('error')}" for item in violations
+                payload["error"] = (
+                    "post-write skew validation failed; the board was restored "
+                    "to its pre-call bytes: "
+                    + "; ".join(f"{item.get('pair')}: {item.get('error')}" for item in violations)
                 )
             return _route_payload(payload, rendered)
         finally:

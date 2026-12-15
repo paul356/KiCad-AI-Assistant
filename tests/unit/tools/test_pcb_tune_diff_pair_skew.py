@@ -794,6 +794,7 @@ class TestPostWriteValidation:
         import kcaa.tools.pcb_routing_tools as routing_tools
 
         board = make_pair_board(tmp_path, name="post_write")
+        before = _hash(board)
         real_plan = routing_tools.plan_tuning
 
         def fudged(pcb_path, item, current_mm, **kwargs):
@@ -817,10 +818,45 @@ class TestPostWriteValidation:
         )
 
         assert payload["success"] is False
-        assert payload["written"] is True
+        assert payload["written"] is False
+        assert payload["backup_path"] is None
         (item,) = payload["items"]
         assert item["status"] == "error"
         assert "post-write skew" in item["error"]
+        assert "restored" in payload["error"]
         assert item["skew_after_mm"] > 0.01
-        measured = pair_skew_from_file(board, "USB_P", "USB_N")
-        assert item["skew_after_mm"] == pytest.approx(measured["skew_mm"], abs=1e-6)
+        # The reported value is the measured written geometry that violated
+        # the band (a 0.6 mm partial meander on a 0.628318 mm skew).
+        assert item["skew_after_mm"] == pytest.approx(0.028318, abs=1e-4)
+        restored = pair_skew_from_file(board, "USB_P", "USB_N")
+        assert restored["skew_mm"] == pytest.approx(0.628318, abs=1e-3)
+        # The failed call must leave the board byte-identical, no stray .bak.
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
+
+
+class TestDuplicatePairs:
+    def test_duplicate_pair_items_are_rejected_up_front(self, tools, tmp_path):
+        board = make_pair_board(tmp_path, name="duplicate_pairs")
+        before = _hash(board)
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [
+                    {"pair": "USB_P", "max_skew_mm": 0.01},
+                    {"pair": "USB_P", "max_skew_mm": 0.01},
+                ],
+                options={"max_uncoupled_mm": 50.0},
+            )
+        )
+
+        assert "items" in payload
+        assert len(payload["items"]) == 2
+        assert payload["success"] is False
+        assert payload["items"][0]["status"] == "tuned"
+        assert payload["items"][1]["status"] == "error"
+        assert "duplicate pair item" in payload["items"][1]["error"]
+        assert payload["written"] is False
+        assert _hash(board) == before

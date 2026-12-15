@@ -190,13 +190,17 @@ pair, or `"<net_a>/<net_b>"`.  Meanders are fitted only into the short
 side's **uncoupled sub-runs**: a record counts as coupled when at least
 80% of its length sits at the target centreline distance
 (`width + gap`) within 10 µm, so a partly coupled record contributes only
-its uncoupled part as the placement window.  The coupled segment/arc
-records stay byte-identical; the long side is never touched.  `max_uncoupled_mm`
+its uncoupled part as the placement window.  The coupled **copper
+geometry** is preserved — records may be split at the meander window
+boundary into prefix + units + suffix — and the long side is never
+touched.  `max_uncoupled_mm`
 is a hard limit: if the needed meander would push the short side's
 uncoupled length over it the item is refused.  No legal uncoupled window
 refuses with the same insufficient-amplitude shape as
 `pcb_tune_length`, and the call is all-or-nothing (any refusal or error
-means nothing is written).  A pair already inside `max_skew_mm` is a
+means nothing is written).  A post-write measurement that violates the
+band restores the pre-call bytes and reports `written: false`.  A pair
+already inside `max_skew_mm` is a
 no-op, so repeated calls leave the board byte-identical.  The measured
 post-write skew is re-checked against the band: a violation is reported
 as a failure rather than a success with a violating number.
