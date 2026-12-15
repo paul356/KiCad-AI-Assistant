@@ -1904,9 +1904,9 @@ _GOLDEN_BOARD = os.path.join(FIXTURE_DIR, "single_net_route_golden.kicad_pcb")
 
 
 def _golden_fixture(tmp_path):
-    """Build the golden comparison board from the base fixture text."""
+    """The golden comparison board: a checked-in KiCad 10 fixture plus pro."""
     board = tmp_path / "golden.kicad_pcb"
-    board.write_text(_CLEAR_BOARD, encoding="utf-8")
+    shutil.copy(BOARD_FIXTURE, board)
     pro = tmp_path / "golden.kicad_pro"
     pro.write_text(_CLEAR_PRO, encoding="utf-8")
     return str(board)
