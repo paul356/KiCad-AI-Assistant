@@ -159,8 +159,12 @@ def _board_geometry(
     )
 
 
-def _blocked_area(model: WorldModel, layer: str, clearance_mm: float) -> Polygon:
-    """Union of that layer's obstacles buffered by the clearance."""
+def blocked_area(model: WorldModel, layer: str, clearance_mm: float) -> Polygon:
+    """Union of that layer's obstacles buffered by the clearance.
+
+    Public so Stage B's coarse via-legality test uses the exact same
+    notion of "blocked" as the capacity model.
+    """
     shapes = [obstacle.shape.buffer(clearance_mm) for obstacle in model.on_layer(layer)]
     if not shapes:
         return Polygon()
@@ -347,7 +351,7 @@ def build_congestion_map(
                 "zero_capacity_edges": 0,
             }
             continue
-        blocked = _blocked_area(model, layer, clearance_mm)
+        blocked = blocked_area(model, layer, clearance_mm)
         layers[layer] = _build_layer(
             layer=layer,
             model=model,

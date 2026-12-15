@@ -15,6 +15,7 @@ Module map:
 
 * :mod:`kcaa.router.world_model`       — PCB → obstacle list
 * :mod:`kcaa.router.congestion`        — Coarse region graph + edge capacity
+* :mod:`kcaa.router.global_route`      — Subnets + negotiated region guides
 * :mod:`kcaa.router.visibility_graph` — Obstacles → visibility graph
 * :mod:`kcaa.router.path_postprocess`  — Miter corners, segment emission
 * :mod:`kcaa.router.router`            — Orchestration / public API
