@@ -80,12 +80,19 @@ def tools():
     return mock.tools
 
 
-def make_board(tmp_path, *, name="tune"):
+def make_board(tmp_path, *, name="tune", stub=None):
     from kcaa.utils.net_settings import set_net_class_in_pro
     from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 
     pcb = tmp_path / f"{name}.kicad_pcb"
-    pcb.write_text(_BOARD, encoding="utf-8")
+    text = _BOARD
+    if stub is not None:
+        x1, y1, x2, y2 = stub
+        text = (
+            text.rstrip()[:-1] + f"\t(segment (start {x1} {y1}) (end {x2} {y2}) "
+            f'(width 0.2) (layer "F.Cu") (net "N1"))\n)\n'
+        )
+    pcb.write_text(text, encoding="utf-8")
     save_pcb(str(pcb), load_pcb(str(pcb)))
     if os.path.exists(str(pcb) + ".bak"):
         os.remove(str(pcb) + ".bak")
@@ -293,6 +300,7 @@ class TestIdempotence:
         after_first = _hash(board)
 
         second, _ = _run(_call(tools, board, items))
+        assert second["items"][0].get("added_mm") == 0.0
         assert second["success"] is True
         assert second["written"] is False
         assert second["items"][0]["status"] == "noop"
@@ -342,6 +350,7 @@ class TestRefusal:
             )
         )
 
+        assert payload["written"] is False
         assert payload["success"] is False
         assert payload["reason"] == "insufficient amplitude"
         statuses = {item["net"]: item["status"] for item in payload["items"]}
@@ -484,3 +493,117 @@ class TestCancellation:
 
         assert _hash(board) == before
         assert not os.path.exists(board + ".bak")
+
+
+class TestPadToPadBasis:
+    def test_target_and_current_are_pad_to_pad(self, tools, tmp_path, monkeypatch):
+        """A dangling stub is copper, but it is not part of the target basis."""
+        from kcaa.router.length import measure_net
+
+        board = make_board(tmp_path, name="stub", stub=(10.0, 0.0, 10.0, 4.0))
+        before = measure_net(board, "N1", pad_to_pad=True)
+        copper_before = measure_net(board, "N1", pad_to_pad=False)
+        assert before["length_mm"] == pytest.approx(20.0, abs=1e-6)
+        assert copper_before["copper_length_mm"] == pytest.approx(24.0, abs=1e-6)
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 30.0, "tolerance_mm": 0.01}])
+        )
+
+        assert payload["success"] is True
+        (item,) = payload["items"]
+        assert item["current_mm"] == pytest.approx(20.0, abs=1e-6)
+        assert item["copper_length_mm"] == pytest.approx(24.0, abs=1e-6)
+        assert item["added_mm"] == pytest.approx(10.0, abs=1e-6)
+        assert item["achieved_mm"] == pytest.approx(30.0, abs=1e-6)
+
+        after = measure_net(board, "N1", pad_to_pad=True)
+        copper_after = measure_net(board, "N1", pad_to_pad=False)
+        assert after["length_mm"] == pytest.approx(30.0, abs=0.01)
+        assert copper_after["copper_length_mm"] == pytest.approx(34.0, abs=0.01)
+
+    def test_off_tree_only_segment_refuses_with_reason(self, tools, tmp_path):
+        """A long stub off the pad-to-pad tree cannot supply the added length."""
+        from kcaa.utils.net_settings import set_net_class_in_pro
+        from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+
+        pcb = tmp_path / "short_tree.kicad_pcb"
+        pcb.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(generator "pcbnew")\n'
+            '\t(generator_version "10.0")\n'
+            "\t(general\n\t\t(thickness 1.6)\n\t)\n"
+            '\t(layers\n\t\t(0 "F.Cu" signal)\n\t\t(31 "B.Cu" signal)\n\t)\n'
+            '\t(net "N1")\n'
+            '\t(footprint "Test:A"\n\t\t(layer "F.Cu")\n\t\t(at 0 0)\n'
+            '\t\t(property "Reference" "A")\n'
+            '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))\n\t)\n'
+            '\t(footprint "Test:B"\n\t\t(layer "F.Cu")\n\t\t(at 1 0)\n'
+            '\t\t(property "Reference" "B")\n'
+            '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))\n\t)\n'
+            '\t(segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+            '\t(segment (start 0.5 0) (end 0.5 30) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+            ")\n",
+            encoding="utf-8",
+        )
+        save_pcb(str(pcb), load_pcb(str(pcb)))
+        if os.path.exists(str(pcb) + ".bak"):
+            os.remove(str(pcb) + ".bak")
+        pro = tmp_path / "short_tree.kicad_pro"
+        pro.write_text(
+            json.dumps(
+                {
+                    "board": {
+                        "design_settings": {
+                            "rules": {"min_clearance": 0.2, "min_track_width": 0.15}
+                        }
+                    },
+                    "net_settings": {
+                        "classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.2}],
+                        "netclass_patterns": [],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        set_net_class_in_pro(str(pro), "Default", {"track_width": 0.2})
+        before = _hash(str(pcb))
+
+        payload, _image = _run(
+            _call(
+                tools,
+                str(pcb),
+                [{"net": "N1", "target_mm": 5.0, "tolerance_mm": 0.01}],
+            )
+        )
+
+        assert payload["success"] is False
+        (item,) = payload["items"]
+        assert item["status"] == "refused"
+        assert item["reason"] == "segment_not_on_pad_to_pad_path"
+        assert _hash(str(pcb)) == before
+
+
+class TestDuplicateItems:
+    def test_duplicate_net_is_rejected_up_front(self, tools, tmp_path):
+        board = make_board(tmp_path, name="duplicate")
+        before = _hash(board)
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [
+                    {"net": "N1", "target_mm": 25.0, "tolerance_mm": 0.01},
+                    {"net": "N1", "target_mm": 26.0, "tolerance_mm": 0.01},
+                ],
+            )
+        )
+
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert payload["items"][0]["status"] == "tuned"
+        assert payload["items"][1]["status"] == "error"
+        assert "duplicate tuning item" in payload["items"][1]["error"]
+        assert _hash(board) == before

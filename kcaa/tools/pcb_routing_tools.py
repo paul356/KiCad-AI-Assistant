@@ -29,13 +29,21 @@ from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
 import sexpdata
 
-from kcaa.router.length import board_nets, measure_nets, net_polylines, net_segments
+from kcaa.router.length import (
+    CopperSegment,
+    board_nets,
+    measure_nets,
+    net_polylines,
+    net_segments,
+    pad_to_pad_segments,
+)
 from kcaa.router.meander import (
     MeanderError,
     MeanderRefused,
     TuneItem,
     apply_plans,
     plan_tuning,
+    segment_can_host_meander,
 )
 from kcaa.router.pair import (
     PairRouteRequest,
@@ -569,7 +577,6 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             max_uncoupled_mm=opts["max_uncoupled_mm"],
             layer_hint=opts["layer_hint"],
             waypoints=list(waypoints or []),
-            dry_run=dry_run,
         )
 
         lock = route_lock_for(pcb_path)
@@ -668,6 +675,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "skew_mm": result.skew_mm,
                 "coupled_mm": result.coupled_mm,
                 "uncoupled_mm": result.uncoupled_mm,
+                "uncoupled_side": result.uncoupled_side,
                 "coupled_ratio": result.coupled_ratio,
                 "measured_gap_mm": result.measured_gap_mm,
                 "max_uncoupled_mm": result.max_uncoupled_mm,
@@ -719,6 +727,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``{"success": false, "reason": "insufficient amplitude",
         "max_amplitude_mm": ..., "shortfall_mm": ...}`` plus the render and
         writes nothing.
+
+        Lengths are **pad-to-pad** — the same basis as
+        ``pcb_get_length_report``'s default — for ``current_mm``,
+        ``target_mm`` and ``achieved_mm``; each item also reports
+        ``copper_length_mm`` (all written copper, stubs included).
+        Meanders are placed only on straight segments that lie on the
+        pad-to-pad tree; if only off-tree copper could host the needed
+        meander the item is refused with
+        ``reason: "segment_not_on_pad_to_pad_path"`` (adding copper on a
+        stub cannot change the pad-to-pad length).
 
         **All-or-nothing per call:** if any item cannot reach its target
         (refused, invalid, unrouted, or asked to shorten), the whole call
@@ -837,6 +855,19 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 item["status"] = "error"
                 item["error"] = "; ".join(item["errors"])
 
+        seen_nets: set[str] = set()
+        for item in items:
+            if item.get("status") == "error":
+                continue
+            net = item.get("net")
+            if not isinstance(net, str) or not net:
+                continue
+            if net in seen_nets:
+                item["status"] = "error"
+                item["error"] = f"duplicate tuning item for net {net!r}"
+            else:
+                seen_nets.add(net)
+
         lock = route_lock_for(pcb_path)
         cancel = CancelToken()
         owner = _RouteLockOwner(lock)
@@ -930,10 +961,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         * **Only the short side is lengthened.**  The long side is never
           shortened, re-routed, or touched, and no via is removed.
         * **Coupled copper stays byte-identical.**  Meanders are fitted only
-          into the short side's *uncoupled* straight spans (a span is
-          uncoupled when most of its length is not at the target gap), and a
-          coupled record is never replaced.  A tuner that re-routes the pair
-          would change that record set even with the right total length.
+          into the short side's **uncoupled sub-runs**.  A record counts as
+          part of the coupled span when at least 80% of its length sits at
+          the target centreline distance (``width + gap``) within 10 µm;
+          such a record is never replaced.  A partly coupled record still
+          contributes its uncoupled part as the placement window, so a span
+          with a long coupled portion stays tunable on its uncoupled run.
+          A tuner that re-routes the pair would change the coupled record
+          set even with the right total length.
         * ``max_skew_mm`` is the acceptance band: ``|skew| <= max_skew_mm``
           after the write.  A pair already inside it is a no-op.
         * ``max_uncoupled_mm`` (option) is a hard limit on the short side's
@@ -1055,6 +1090,19 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 item["status"] = "error"
                 item["error"] = "; ".join(item["errors"])
 
+        seen_nets: set[str] = set()
+        for item in items:
+            if item.get("status") == "error":
+                continue
+            net = item.get("net")
+            if not isinstance(net, str) or not net:
+                continue
+            if net in seen_nets:
+                item["status"] = "error"
+                item["error"] = f"duplicate tuning item for net {net!r}"
+            else:
+                seen_nets.add(net)
+
         lock = route_lock_for(pcb_path)
         cancel = CancelToken()
         owner = _RouteLockOwner(lock)
@@ -1087,6 +1135,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 return rendered
 
             backup_path: str | None = None
+            violations: list[dict] = []
             if outcome.plans and not dry_run:
                 if await _identify_board(pcb_path) != identity:
                     return {"error": "board changed during tuning; nothing written"}
@@ -1103,10 +1152,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     backup_path = save_pcb(pcb_path, data)
                 except OSError as exc:
                     return {"error": f"Failed to write PCB file: {exc}"}
-                _refresh_skew_metrics(pcb_path, outcome.items)
+                violations = _refresh_skew_metrics(pcb_path, outcome.items)
 
             payload = {
-                "success": True,
+                "success": not violations,
                 "written": bool(outcome.plans) and not dry_run,
                 "dry_run": dry_run,
                 "style": style,
@@ -1117,6 +1166,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "backup_path": backup_path,
                 "pcb_path": pcb_path,
             }
+            if violations:
+                payload["error"] = "post-write skew validation failed for: " + "; ".join(
+                    f"{item.get('pair')}: {item.get('error')}" for item in violations
+                )
             return _route_payload(payload, rendered)
         finally:
             if acquired:
@@ -2561,7 +2614,7 @@ def _tune_sync(
     try:
         measured = {
             m["name"]: m
-            for m in measure_nets(pcb_path, list(dict.fromkeys(names)), pad_to_pad=False, data=data)
+            for m in measure_nets(pcb_path, list(dict.fromkeys(names)), pad_to_pad=True, data=data)
         }
     except (OSError, ValueError) as exc:
         return None, _route_payload({"error": f"Cannot measure PCB: {exc}"}, None)
@@ -2581,6 +2634,9 @@ def _tune_sync(
             item["error"] = f"net {net!r} has no routed copper to tune"
             continue
         item["current_mm"] = round(float(length), 6)
+        item["copper_length_mm"] = (
+            None if entry is None else round(float(entry.get("copper_length_mm") or 0.0), 6)
+        )
 
     longest = None
     current_values = [item["current_mm"] for item in items if item.get("current_mm") is not None]
@@ -2608,6 +2664,26 @@ def _tune_sync(
         if item.get("status") == "error":
             continue
         check_cancel(cancel, "tune-item")
+        required = max(item["target_mm"] - item["current_mm"], 0.0)
+        tree_segments = pad_to_pad_segments(pcb_path, item["net"], data=data)
+        if not tree_segments:
+            item["status"] = "refused"
+            item["reason"] = "segment_not_on_pad_to_pad_path"
+            item["shortfall_mm"] = round(required, 6)
+            continue
+        if not any(segment_can_host_meander(seg) for seg in tree_segments):
+            tree_keys = {(tuple(seg.start), tuple(seg.end), seg.layer) for seg in tree_segments}
+            off_tree_long = any(
+                segment_can_host_meander(seg)
+                and (tuple(seg.start), tuple(seg.end), seg.layer) not in tree_keys
+                and (tuple(seg.end), tuple(seg.start), seg.layer) not in tree_keys
+                for seg in net_segments(pcb_path, item["net"], data=data)
+            )
+            if off_tree_long:
+                item["status"] = "refused"
+                item["reason"] = "segment_not_on_pad_to_pad_path"
+                item["shortfall_mm"] = round(required, 6)
+                continue
         try:
             plan = plan_tuning(
                 pcb_path,
@@ -2622,6 +2698,7 @@ def _tune_sync(
                 amplitude_mm=amplitude,
                 spacing_mm=spacing,
                 data=data,
+                segments=tree_segments,
                 cancel=cancel,
             )
         except MeanderRefused as exc:
@@ -2741,15 +2818,56 @@ def _uncoupled_segments(
     width: float,
     gap: float,
     data: list | None,
-) -> list:
-    """The short net's straight spans that are NOT part of the coupled run."""
+) -> list[CopperSegment]:
+    """The short net's *uncoupled sub-runs*, clipped out of each record.
+
+    Eligibility is per sample: a record that is partly at the target gap
+    (a fanout transitioning into the coupled run) contributes only its
+    uncoupled part as a placement window.  Each returned record carries
+    ``source`` = the file record the tuner must replace.  The separate
+    ``_COUPLED_RECORD_FRACTION`` (0.8) threshold classifies a whole record
+    as part of the coupled span for the invariant guard.
+    """
+    from shapely.geometry import LineString
+
     long_geom = _multi_line([list(line) for line in net_polylines(pcb_path, long_net, data=data)])
     target = width + gap
-    return [
-        segment
-        for segment in net_segments(pcb_path, short_net, data=data)
-        if _coupled_fraction(segment, long_geom, target) < _COUPLED_RECORD_FRACTION
-    ]
+    out: list[CopperSegment] = []
+    for segment in net_segments(pcb_path, short_net, data=data):
+        if long_geom is None or long_geom.is_empty:
+            out.append(segment)
+            continue
+        line = LineString([segment.start, segment.end])
+        if line.length <= 1e-9:
+            continue
+        steps = max(4, int(math.ceil(line.length / _COUPLED_SAMPLE_MM)))
+        step = line.length / steps
+        uncoupled: list[bool] = []
+        for k in range(steps):
+            point = line.interpolate((k + 0.5) * step)
+            uncoupled.append(abs(point.distance(long_geom) - target) > _COUPLED_TOL_MM)
+        run_start: int | None = None
+        for k, is_uncoupled in enumerate([*uncoupled, False]):
+            if is_uncoupled and run_start is None:
+                run_start = k
+            elif not is_uncoupled and run_start is not None:
+                start_s, end_s = run_start * step, k * step
+                if end_s - start_s > 1e-9:
+                    p0 = line.interpolate(start_s)
+                    p1 = line.interpolate(end_s)
+                    out.append(
+                        CopperSegment(
+                            start=(p0.x, p0.y),
+                            end=(p1.x, p1.y),
+                            layer=segment.layer,
+                            net=segment.net,
+                            length_mm=end_s - start_s,
+                            width=segment.width,
+                            source=segment,
+                        )
+                    )
+                run_start = None
+    return out
 
 
 def _arc_points(arc: Any) -> list[tuple[float, float]]:
@@ -2797,8 +2915,14 @@ def _short_after_plan(
     return lines
 
 
-def _refresh_skew_metrics(pcb_path: str, items: list[dict]) -> None:
-    """Replace predicted numbers with measurements from the written board."""
+def _refresh_skew_metrics(pcb_path: str, items: list[dict]) -> list[dict]:
+    """Replace predicted numbers with measurements from the written board.
+
+    Also re-validates the measured skew against the item's band: if the
+    plan's accounting was wrong the call cannot claim success.  Returns the
+    violating items (the board is already written at this point).
+    """
+    violations: list[dict] = []
     for item in items:
         if item.get("status") != "tuned":
             continue
@@ -2827,6 +2951,16 @@ def _refresh_skew_metrics(pcb_path: str, items: list[dict]) -> None:
                 gap,
             )
             item["uncoupled_mm"] = coupling["uncoupled_mm"]
+        limit = item.get("max_skew_mm")
+        after = item.get("skew_after_mm")
+        if limit is not None and after is not None and after > limit + 1e-9:
+            item["status"] = "error"
+            item["error"] = (
+                f"post-write skew {after:.6f} mm exceeds max_skew_mm {limit} mm "
+                "(measured from the written board)"
+            )
+            violations.append(item)
+    return violations
 
 
 def _skew_sync(
@@ -2934,11 +3068,12 @@ def _skew_sync(
             item["skew_after_mm"] = item["skew_before_mm"]
             continue
 
-        # The defining invariant: never replace a coupled record.
+        # The defining invariant: never meander a coupled span.  The guard
+        # checks the exact sub-runs the plan used, not the whole record.
         long_geom = _multi_line(long_lines)
         target_distance = width + gap
-        for removed in plan.removed:
-            if _coupled_fraction(removed, long_geom, target_distance) >= _COUPLED_RECORD_FRACTION:
+        for replaced in plan.replacements:
+            if _coupled_fraction(replaced, long_geom, target_distance) >= _COUPLED_RECORD_FRACTION:
                 item["status"] = "error"
                 item["error"] = "internal: meander placement would replace coupled copper"
                 break

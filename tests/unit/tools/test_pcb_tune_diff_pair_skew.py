@@ -281,11 +281,11 @@ class TestSkewTuning:
             )
         )
 
+        (item,) = payload["items"]
+        assert item["short_net"] == "USB_N"
         assert payload["success"] is True
         assert payload["written"] is True
-        (item,) = payload["items"]
         assert item["status"] == "tuned"
-        assert item["short_net"] == ("USB_N" if long_net == "USB_P" else "USB_P")
         assert item["long_net"] == long_net
         assert item["skew_before_mm"] == pytest.approx(
             abs(before["length_p_mm"] - before["length_n_mm"]), abs=1e-6
@@ -516,3 +516,311 @@ class TestErrorsAndAtomicity:
         with pytest.raises(RouteCancelled):
             asyncio.run(_call(tools, board, [{"pair": "USB_P", "max_skew_mm": 0.01}]))
         assert _hash(board) == before_hash
+
+
+# ---------------------------------------------------------------------------
+# Coupled classifier / uncoupled sub-run unit tests (review B4)
+# ---------------------------------------------------------------------------
+
+
+def _segment(start, end, net="A", layer="F.Cu", width=0.2):
+    from kcaa.router.length import CopperSegment
+
+    length = math.hypot(end[0] - start[0], end[1] - start[1])
+    return CopperSegment(start=start, end=end, layer=layer, net=net, length_mm=length, width=width)
+
+
+def _write_two_net_board(tmp_path, name, a_segments, b_segments):
+    from kcaa.utils.pcb_sexp_utils import save_pcb
+
+    pcb = tmp_path / f"{name}.kicad_pcb"
+    segments = "".join(
+        f'\t(segment (start {x1} {y1}) (end {x2} {y2}) (width 0.2) (layer "F.Cu") (net "{net}"))\n'
+        for net, items in (("A", a_segments), ("B", b_segments))
+        for x1, y1, x2, y2 in items
+    )
+    pcb.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "pcbnew")\n'
+        '\t(generator_version "10.0")\n'
+        "\t(general\n\t\t(thickness 1.6)\n\t)\n"
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(31 "B.Cu" signal)\n'
+        "\t)\n"
+        '\t(net "A")\n'
+        '\t(net "B")\n'
+        f"{segments}"
+        ")\n",
+        encoding="utf-8",
+    )
+    save_pcb(str(pcb), load_pcb(str(pcb)))
+    if os.path.exists(str(pcb) + ".bak"):
+        os.remove(str(pcb) + ".bak")
+    return str(pcb)
+
+
+class TestCoupledClassifier:
+    def test_zero_length_record_is_zero(self):
+        from shapely.geometry import MultiLineString
+
+        from kcaa.tools.pcb_routing_tools import _coupled_fraction
+
+        segment = _segment((1.0, 1.0), (1.0, 1.0))
+        other = MultiLineString([[(0.0, 1.4), (10.0, 1.4)]])
+        assert _coupled_fraction(segment, other, 0.4) == 0.0
+
+    def test_fully_coupled_record_is_one(self):
+        from shapely.geometry import MultiLineString
+
+        from kcaa.tools.pcb_routing_tools import _coupled_fraction
+
+        segment = _segment((0.0, 0.0), (10.0, 0.0))
+        other = MultiLineString([[(0.0, 0.4), (10.0, 0.4)]])
+        assert _coupled_fraction(segment, other, 0.4) == pytest.approx(1.0, abs=1e-9)
+
+    def test_fully_uncoupled_record_is_zero(self):
+        from shapely.geometry import MultiLineString
+
+        from kcaa.tools.pcb_routing_tools import _coupled_fraction
+
+        segment = _segment((0.0, 0.0), (10.0, 0.0))
+        other = MultiLineString([[(0.0, 5.0), (10.0, 5.0)]])
+        assert _coupled_fraction(segment, other, 0.4) == pytest.approx(0.0, abs=1e-9)
+
+    def test_mixed_record_is_half(self):
+        from shapely.geometry import MultiLineString
+
+        from kcaa.tools.pcb_routing_tools import _coupled_fraction
+
+        segment = _segment((0.0, 0.0), (10.0, 0.0))
+        other = MultiLineString([[(0.0, 0.4), (5.0, 0.4)]])
+        assert _coupled_fraction(segment, other, 0.4) == pytest.approx(0.5, abs=0.02)
+
+
+class TestUncoupledSubRuns:
+    def test_partly_coupled_record_yields_only_its_uncoupled_run(self, tmp_path):
+        from kcaa.tools.pcb_routing_tools import _uncoupled_segments
+
+        pcb = _write_two_net_board(
+            tmp_path,
+            "partial",
+            [(0.0, 0.0, 10.0, 0.0)],
+            [(0.0, 0.4, 5.0, 0.4)],
+        )
+
+        runs = _uncoupled_segments(pcb, "A", "B", 0.2, 0.2, None)
+
+        assert len(runs) == 1
+        run = runs[0]
+        assert run.start[0] == pytest.approx(5.0, abs=0.11)
+        assert run.start[1] == pytest.approx(0.0, abs=1e-9)
+        assert run.end[0] == pytest.approx(10.0, abs=1e-9)
+        assert run.length_mm == pytest.approx(5.0, abs=0.11)
+        assert run.source is not None
+        assert run.source.start == pytest.approx((0.0, 0.0))
+        assert run.source.end == pytest.approx((10.0, 0.0))
+
+    def test_fully_coupled_record_has_no_sub_run(self, tmp_path):
+        from kcaa.tools.pcb_routing_tools import _uncoupled_segments
+
+        pcb = _write_two_net_board(
+            tmp_path,
+            "fully_coupled",
+            [(0.0, 0.0, 10.0, 0.0)],
+            [(0.0, 0.4, 10.0, 0.4)],
+        )
+        assert _uncoupled_segments(pcb, "A", "B", 0.2, 0.2, None) == []
+
+    def test_fully_uncoupled_record_is_one_whole_sub_run(self, tmp_path):
+        from kcaa.tools.pcb_routing_tools import _uncoupled_segments
+
+        pcb = _write_two_net_board(
+            tmp_path,
+            "fully_uncoupled",
+            [(0.0, 0.0, 10.0, 0.0)],
+            [(0.0, 5.0, 10.0, 5.0)],
+        )
+        runs = _uncoupled_segments(pcb, "A", "B", 0.2, 0.2, None)
+        assert len(runs) == 1
+        assert runs[0].length_mm == pytest.approx(10.0, abs=1e-9)
+        assert runs[0].source is not None
+
+
+# ---------------------------------------------------------------------------
+# Synthetic pair whose coupled run has the largest capacity (review B4)
+# ---------------------------------------------------------------------------
+
+_SYNTHETIC_PAIR = """(kicad_pcb
+\t(version 20260206)
+\t(generator "pcbnew")
+\t(generator_version "10.0")
+\t(general
+\t\t(thickness 1.6)
+\t)
+\t(layers
+\t\t(0 "F.Cu" signal)
+\t\t(31 "B.Cu" signal)
+\t\t(44 "Edge.Cuts" user)
+\t)
+\t(net "USB_P")
+\t(net "USB_N")
+\t(footprint "Test:J1"
+\t\t(layer "F.Cu")
+\t\t(at 0 0)
+\t\t(property "Reference" "J1")
+\t\t(pad "1" smd rect (at 0 -4) (size 0.5 0.5) (layers "F.Cu") (net "USB_P"))
+\t\t(pad "2" smd rect (at 0 4) (size 0.5 0.5) (layers "F.Cu") (net "USB_N"))
+\t)
+\t(footprint "Test:J2"
+\t\t(layer "F.Cu")
+\t\t(at 20 0)
+\t\t(property "Reference" "J2")
+\t\t(pad "1" smd rect (at 0 -4) (size 0.5 0.5) (layers "F.Cu") (net "USB_P"))
+\t\t(pad "2" smd rect (at 0 4) (size 0.5 0.5) (layers "F.Cu") (net "USB_N"))
+\t)
+\t(segment (start 0 -4) (end 0 -0.2) (width 0.2) (layer "F.Cu") (net "USB_P"))
+\t(segment (start 0 -0.2) (end 20 -0.2) (width 0.2) (layer "F.Cu") (net "USB_P"))
+\t(segment (start 20 -0.2) (end 20 -4) (width 0.2) (layer "F.Cu") (net "USB_P"))
+\t(segment (start 0 4) (end 0 0.2) (width 0.2) (layer "F.Cu") (net "USB_N"))
+\t(segment (start 0 0.2) (end 19 0.2) (width 0.2) (layer "F.Cu") (net "USB_N"))
+\t(segment (start 19 0.2) (end 19 1.2) (width 0.2) (layer "F.Cu") (net "USB_N"))
+\t(segment (start 19 1.2) (end 20 0.2) (width 0.2) (layer "F.Cu") (net "USB_N"))
+\t(segment (start 20 0.2) (end 20 4) (width 0.2) (layer "F.Cu") (net "USB_N"))
+\t(gr_rect (start -5 -8) (end 25 8) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+)
+"""
+
+
+def make_synthetic_pair(tmp_path, *, name="synthetic_pair"):
+    from kcaa.utils.pcb_sexp_utils import save_pcb
+
+    pcb = tmp_path / f"{name}.kicad_pcb"
+    pcb.write_text(_SYNTHETIC_PAIR, encoding="utf-8")
+    save_pcb(str(pcb), load_pcb(str(pcb)))
+    if os.path.exists(str(pcb) + ".bak"):
+        os.remove(str(pcb) + ".bak")
+    pro = tmp_path / f"{name}.kicad_pro"
+    pro.write_text(
+        json.dumps(
+            {
+                "board": {
+                    "design_settings": {"rules": {"min_clearance": 0.2, "min_track_width": 0.15}}
+                },
+                "net_settings": {
+                    "classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.2}],
+                    "netclass_patterns": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    set_net_class_in_pro(
+        str(pro),
+        "Default",
+        {"diff_pair_width": 0.2, "diff_pair_gap": 0.2, "diff_pair_via_gap": 0.2},
+    )
+    return str(pcb)
+
+
+class TestCoupledSpanSelection:
+    def test_largest_capacity_coupled_run_is_not_used(self, tools, tmp_path):
+        """The coupled run is the roomiest span; selection must skip it."""
+        board = make_synthetic_pair(tmp_path)
+        coupled_before = _coupled_records(board)
+        assert coupled_before
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"pair": "USB_P", "max_skew_mm": 0.01}],
+                options={"max_uncoupled_mm": 50.0},
+            )
+        )
+
+        assert payload["success"] is True
+        assert payload["written"] is True
+        (item,) = payload["items"]
+        assert item["short_net"] == "USB_P"
+        assert abs(item["skew_after_mm"]) <= 0.01 + 1e-9
+        assert _coupled_records(board) == coupled_before
+
+    def test_guard_rejects_a_coupled_replacement(self, tools, tmp_path, monkeypatch):
+        """Even a bad eligibility list cannot meander a coupled span."""
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = make_synthetic_pair(tmp_path, name="guard_pair")
+        before = _hash(board)
+        coupled = [
+            record for record in _records(board) if record[1] == "USB_P" and len(record[2]) == 2
+        ]
+        # The 20 mm straight coupled run is the target of the bad filter.
+        target = max(coupled, key=lambda record: LineString(record[2]).length)
+
+        from kcaa.router.length import CopperSegment
+
+        points = target[2]
+        segment = CopperSegment(
+            start=points[0],
+            end=points[-1],
+            layer="F.Cu",
+            net="USB_P",
+            length_mm=LineString(points).length,
+            width=0.2,
+        )
+        monkeypatch.setattr(routing_tools, "_uncoupled_segments", lambda *a, **k: [segment])
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"pair": "USB_P", "max_skew_mm": 0.01}],
+                options={"max_uncoupled_mm": 50.0},
+            )
+        )
+
+        assert payload["success"] is False
+        assert "would replace coupled copper" in payload["items"][0]["error"]
+        assert _hash(board) == before
+
+
+class TestPostWriteValidation:
+    def test_post_write_skew_violation_is_surfaced(self, tools, tmp_path, monkeypatch):
+        """A wrong plan accounting cannot be reported as success."""
+        from dataclasses import replace
+
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = make_pair_board(tmp_path, name="post_write")
+        real_plan = routing_tools.plan_tuning
+
+        def fudged(pcb_path, item, current_mm, **kwargs):
+            partial = replace(item, target_mm=current_mm + 0.6)
+            plan = real_plan(pcb_path, partial, current_mm, **kwargs)
+            if plan is not None:
+                # Claim the full correction while writing only the partial one.
+                plan.added_mm = item.target_mm - current_mm
+                plan.achieved_mm = item.target_mm
+            return plan
+
+        monkeypatch.setattr(routing_tools, "plan_tuning", fudged)
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"pair": "USB_P", "max_skew_mm": 0.01}],
+                options={"max_uncoupled_mm": 50.0},
+            )
+        )
+
+        assert payload["success"] is False
+        assert payload["written"] is True
+        (item,) = payload["items"]
+        assert item["status"] == "error"
+        assert "post-write skew" in item["error"]
+        assert item["skew_after_mm"] > 0.01
+        measured = pair_skew_from_file(board, "USB_P", "USB_N")
+        assert item["skew_after_mm"] == pytest.approx(measured["skew_mm"], abs=1e-6)

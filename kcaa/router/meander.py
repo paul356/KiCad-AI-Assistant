@@ -63,7 +63,7 @@ from typing import Any
 from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 
-from kcaa.router.length import CopperSegment, net_segments
+from kcaa.router.length import CopperSegment, arc_length_mm, net_segments
 from kcaa.router.path_postprocess import OutputArc, OutputSegment
 from kcaa.router.router import _default_clearance
 from kcaa.router.world_model import build_world_model
@@ -77,6 +77,7 @@ __all__ = [
     "TuneItem",
     "apply_plans",
     "plan_tuning",
+    "segment_can_host_meander",
 ]
 
 #: A unit's straight legs must be non-negative: amp >= 2*r.
@@ -136,6 +137,9 @@ class MeanderPlan:
     arcs: list[OutputArc] = field(default_factory=list)
     chain: list[Any] = field(default_factory=list)
     removed: list[CopperSegment] = field(default_factory=list)
+    # The exact sub-runs the meanders were fitted into (the guard checks
+    # these, not the whole replaced record).
+    replacements: list[CopperSegment] = field(default_factory=list)
     points: list[tuple[float, float]] = field(default_factory=list)
 
 
@@ -186,6 +190,13 @@ def _turn(
         (centre[0] + end_radial[0], centre[1] + end_radial[1]),
         _rotate(heading, angle),
     )
+
+
+def _require_unit(params: _Unit | None, amp: float, style: str) -> _Unit:
+    """Explicit invariant check (assert would vanish under ``python -O``)."""
+    if params is None:
+        raise MeanderError(f"meander geometry collapsed for style {style!r} at amplitude {amp} mm")
+    return params
 
 
 def _unit_params(style: str, amp: float, width: float) -> _Unit | None:
@@ -555,6 +566,7 @@ def _fit_segment(
 ) -> MeanderPlan:
     """Fit one segment's units and emit the G1 meander geometry."""
     segment = fit.segment
+    full = segment.source or segment
     ws, we, window_len = fit.window
     width = fit.width
     heading = _unit(segment.start, segment.end)
@@ -628,8 +640,7 @@ def _fit_segment(
             f"{tolerance:.6f} mm)"
         )
 
-    params = _unit_params(style, amp_used, width)
-    assert params is not None
+    params = _require_unit(_unit_params(style, amp_used, width), amp_used, style)
     used = n_units * params.advance + (n_units - 1) * spacing
     cursor = window_len / 2.0 - used / 2.0
     offset = (ws[0] + heading[0] * cursor, ws[1] + heading[1] * cursor)
@@ -674,8 +685,8 @@ def _fit_segment(
             offset = (end[0] + heading[0] * spacing, end[1] + heading[1] * spacing)
     last_end = end
     prefix = OutputSegment(
-        x1=segment.start[0],
-        y1=segment.start[1],
+        x1=full.start[0],
+        y1=full.start[1],
         x2=baseline_start[0],
         y2=baseline_start[1],
         width=width,
@@ -685,8 +696,8 @@ def _fit_segment(
     suffix = OutputSegment(
         x1=last_end[0],
         y1=last_end[1],
-        x2=segment.end[0],
-        y2=segment.end[1],
+        x2=full.end[0],
+        y2=full.end[1],
         width=width,
         layer=segment.layer,
         net=segment.net,
@@ -695,23 +706,9 @@ def _fit_segment(
     chain = [prefix, *chain, suffix]
 
     # Exact geometric delta: new copper minus the original segment.
-    new_len = 0.0
-    for item in segments:
-        new_len += math.hypot(item.x2 - item.x1, item.y2 - item.y1)
-    from kcaa.router.pns.direction45 import ArcSeg
-
-    for arc in arcs:
-        try:
-            raw = ArcSeg(start=arc.start, mid=arc.mid, end=arc.end, radius=0.0)
-            centre = raw.center()
-            radius = math.hypot(arc.start[0] - centre[0], arc.start[1] - centre[1])
-            new_len += abs(
-                ArcSeg(start=arc.start, mid=arc.mid, end=arc.end, radius=radius).total_sweep()
-                * radius
-            )
-        except ValueError:
-            new_len += math.hypot(arc.end[0] - arc.start[0], arc.end[1] - arc.start[1])
-    added = new_len - segment.length_mm
+    new_len = math.fsum(math.hypot(item.x2 - item.x1, item.y2 - item.y1) for item in segments)
+    new_len += math.fsum(arc_length_mm(arc.start, arc.mid, arc.end) for arc in arcs)
+    added = new_len - full.length_mm
 
     # Audit only the NEW meander copper: the re-emitted prefix/suffix is the
     # original, already-clean track (and may legitimately lie outside a
@@ -735,8 +732,16 @@ def _fit_segment(
         segments=segments,
         arcs=arcs,
         chain=chain,
-        removed=[segment],
+        removed=[full],
+        replacements=[segment],
         points=points,
+    )
+
+
+def segment_can_host_meander(segment: CopperSegment) -> bool:
+    """True when the segment is long enough for at least one meander unit."""
+    return segment.length_mm > 2.0 * max(
+        _END_MARGIN_FACTOR * (segment.width or 0.0), _MIN_END_MARGIN_MM
     )
 
 
@@ -913,6 +918,7 @@ def plan_tuning(
         arcs=[arc for plan in plans for arc in plan.arcs],
         chain=[item for plan in plans for item in plan.chain],
         removed=[seg for plan in plans for seg in plan.removed],
+        replacements=[seg for plan in plans for seg in plan.replacements],
         points=[pt for plan in plans for pt in plan.points],
     )
 

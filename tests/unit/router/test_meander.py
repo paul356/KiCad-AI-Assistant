@@ -305,3 +305,47 @@ class TestStyleDistinctness:
         round_plan = plan_tuning(pcb, TuneItem("N1", current + 5.0, 0.01), current, style="round")
         assert trombone.amplitude_mm != round_plan.amplitude_mm
         assert trombone.added_mm == pytest.approx(round_plan.added_mm, abs=1e-6)
+
+
+class TestAddedDeltaGuard:
+    def test_added_delta_subtracts_the_removed_copper(self, tmp_path):
+        """Direct low-level check: added = new copper - replaced copper."""
+        from kcaa.router.length import net_segments
+        from kcaa.router.meander import (
+            _fit_segment,
+            _foreign_geometry,
+            _measure_segment,
+        )
+        from kcaa.router.router import _default_clearance
+
+        pcb = write_board(tmp_path, name="delta_guard")
+        segment = net_segments(pcb, "N1")[0]
+        foreign, outline = _foreign_geometry(pcb, "N1", None)
+        clearance = _default_clearance(pcb, net="N1")
+        fit = _measure_segment(
+            segment,
+            "trombone",
+            None,
+            0.0,
+            segment.width,
+            clearance,
+            foreign,
+            outline,
+            None,
+        )
+        plan = _fit_segment(
+            fit,
+            5.0,
+            0.01,
+            "trombone",
+            None,
+            0.0,
+            clearance,
+            foreign,
+            outline,
+            None,
+            None,
+        )
+
+        assert plan.added_mm == pytest.approx(5.0, abs=1e-6)
+        assert _independent_added(plan) == pytest.approx(5.0, abs=1e-6)
