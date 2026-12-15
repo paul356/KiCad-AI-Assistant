@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
@@ -28,6 +29,14 @@ from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
 import sexpdata
 
+from kcaa.router.length import board_nets, measure_nets
+from kcaa.router.meander import (
+    MeanderError,
+    MeanderRefused,
+    TuneItem,
+    apply_plans,
+    plan_tuning,
+)
 from kcaa.router.pair import PairRouteRequest, pair_anchors, route_diff_pair
 from kcaa.router.path_postprocess import OutputArc, OutputSegment, OutputVia
 from kcaa.router.pns.shove import TrackObstacle
@@ -39,10 +48,10 @@ from kcaa.router.router import (
     connect_with_via,
 )
 from kcaa.router.via_check import ProposedVia, check_vias
-from kcaa.tools.render_board_tools import estimate_image_token_cost
+from kcaa.tools.render_board_tools import _validate_region, estimate_image_token_cost
 from kcaa.tools.render_route_state import render_route_attempt
 from kcaa.utils.board_locks import route_lock_for
-from kcaa.utils.cancellation import CancelToken
+from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.config import (
     model_supports_vision,
     render_route_png_enabled,
@@ -661,6 +670,226 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "dry_run": dry_run,
             }
             return _route_payload(resp, rendered)
+        finally:
+            if acquired:
+                owner.release_from_loop()
+
+    @mcp.tool()
+    async def pcb_tune_length(
+        pcb_path: str,
+        nets: list[dict],
+        ctx: Context | None,
+        dry_run: bool = False,
+        options: dict | None = None,
+    ) -> tuple[str, Image] | str:
+        """Tune single-net copper length with arc-based meanders.
+
+        One homogeneous item schema (no ``kind`` discriminator)::
+
+            {"net": "CLK", "target_mm": 55.0, "tolerance_mm": 0.05,
+             "region": [x_min, y_min, x_max, y_max]}
+
+        ``target_mm`` is an absolute copper length or the literal
+        ``"longest"``.  ``"longest"`` turns the call into group matching:
+        the target is the longest net **in the submitted list** measured
+        from written geometry, and every other item is tuned to it (the
+        longest itself is a no-op; a single-item ``"longest"`` is a no-op
+        success).  ``tolerance_mm`` is the acceptance band around the
+        target and is required (> 0); there is no invented default.
+        ``region`` is optional, **per item**, ``[x_min, y_min, x_max,
+        y_max]`` in board mm (+Y down) — the same box shape the render
+        tools use; meanders are placed inside it.
+
+        Geometry: each meander is a G1-rounded half-ring trombone — a
+        tangent entry quarter, a half-ring reversal, an exit quarter and
+        straight legs, emitted as the router's existing 3-point arcs.
+        Added length is recomputed from the generated copper minus the
+        track it replaces, so it is the geometric delta of the write.  The
+        tuner measures the available amplitude against the board's
+        clearance before generating anything; when the legal window cannot
+        add enough it refuses with exactly
+        ``{"success": false, "reason": "insufficient amplitude",
+        "max_amplitude_mm": ..., "shortfall_mm": ...}`` plus the render and
+        writes nothing.
+
+        **All-or-nothing per call:** if any item cannot reach its target
+        (refused, invalid, unrouted, or asked to shorten), the whole call
+        writes nothing and reports every item's status.  A net already
+        inside its tolerance is a no-op, so a second identical call changes
+        nothing (byte-identical board).
+
+        ``options``: ``style`` (``trombone`` default, ``accordion``,
+        ``round``), ``amplitude_mm`` (cap; an explicit value wins but must
+        still pass the clearance audit), ``spacing_mm`` (straight baseline
+        between units; default 0).
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            nets: One or more tuning items (schema above).
+            ctx: MCP context (unused).
+            dry_run: Plan and render without writing.
+            options: Optional style/amplitude/spacing overrides.
+
+        Returns:
+            JSON text plus (when rendering is enabled) a PNG image block,
+            on success and on a handled failure.  The envelope carries
+            per-item status (``tuned``/``noop``/``refused``/``error``),
+            ``current_mm``/``target_mm``/``achieved_mm``/``added_mm``, and
+            ``written``.  Cancellation raises ``RouteCancelled`` and writes
+            nothing.
+        """
+        del ctx  # synchronous planning worker; no progress reporting
+
+        opts: dict[str, Any] = {"style": "trombone", "amplitude_mm": None, "spacing_mm": None}
+        if options is not None:
+            if not isinstance(options, dict):
+                return {"success": False, "error": "'options' must be a dict."}
+            unknown = sorted(set(options) - set(opts))
+            if unknown:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Unknown option(s): {', '.join(unknown)}. "
+                        f"Valid options: {', '.join(sorted(opts))}."
+                    ),
+                }
+            opts.update(options)
+        style = opts["style"]
+        if style not in ("trombone", "accordion", "round"):
+            return {
+                "success": False,
+                "error": (f"style must be 'trombone', 'accordion' or 'round', got {style!r}."),
+            }
+        for key in ("amplitude_mm", "spacing_mm"):
+            value = opts[key]
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                return {"success": False, "error": f"Option '{key}' must be a number."}
+            if value < 0 or value != value or value in (float("inf"), float("-inf")):
+                return {
+                    "success": False,
+                    "error": f"Option '{key}' must be a finite non-negative number.",
+                }
+            opts[key] = float(value)
+        spacing = opts["spacing_mm"] if opts["spacing_mm"] is not None else 0.0
+        amplitude = opts["amplitude_mm"]
+
+        if not isinstance(nets, list) or not nets:
+            return {"success": False, "error": "'nets' must be a non-empty list of items."}
+
+        items: list[dict[str, Any]] = []
+        for index, raw in enumerate(nets):
+            item: dict[str, Any] = {"index": index, "errors": []}
+            items.append(item)
+            if not isinstance(raw, dict):
+                item["errors"].append(f"item {index} must be a dict")
+                continue
+            unknown = sorted(set(raw) - {"net", "target_mm", "tolerance_mm", "region"})
+            if unknown:
+                item["errors"].append(f"unknown key(s): {', '.join(unknown)}")
+            net = raw.get("net")
+            if not isinstance(net, str) or not net:
+                item["errors"].append("'net' must be a non-empty string")
+            item["net"] = net if isinstance(net, str) else None
+            target = raw.get("target_mm")
+            if target == "longest":
+                item["target"] = "longest"
+            elif isinstance(target, bool) or not isinstance(target, int | float):
+                item["errors"].append("'target_mm' must be a number or 'longest'")
+                item["target"] = None
+            elif not (target == target and abs(float(target)) != float("inf")):
+                item["errors"].append("'target_mm' must be finite")
+                item["target"] = None
+            else:
+                item["target"] = float(target)
+            tolerance = raw.get("tolerance_mm")
+            if isinstance(tolerance, bool) or not isinstance(tolerance, int | float):
+                item["errors"].append("'tolerance_mm' is required and must be a number")
+                item["tolerance"] = None
+            elif tolerance <= 0 or tolerance != tolerance or tolerance == float("inf"):
+                item["errors"].append("'tolerance_mm' must be a finite number > 0")
+                item["tolerance"] = None
+            else:
+                item["tolerance"] = float(tolerance)
+            region = raw.get("region")
+            if region is None:
+                item["region"] = None
+            else:
+                try:
+                    if isinstance(region, list) and any(
+                        isinstance(v, bool) or not isinstance(v, int | float) for v in region
+                    ):
+                        raise ValueError("region entries must be numbers")
+                    item["region"] = _validate_region(region)
+                except (TypeError, ValueError) as exc:
+                    item["errors"].append(str(exc))
+                    item["region"] = None
+            if item["errors"]:
+                item["status"] = "error"
+                item["error"] = "; ".join(item["errors"])
+
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
+        acquired = False
+        try:
+            await _acquire_route_lock(lock)
+            acquired = True
+            identity = await _identify_board(pcb_path)
+            try:
+                future = asyncio.ensure_future(
+                    _to_thread(
+                        _tune_with_lock,
+                        pcb_path,
+                        items,
+                        style,
+                        amplitude,
+                        spacing,
+                        cancel,
+                        owner,
+                    )
+                )
+                future.add_done_callback(_consume_future_exception)
+                outcome, rendered = await asyncio.shield(future)
+            except asyncio.CancelledError:
+                cancel.cancel()
+                owner.handoff_to_worker()
+                raise
+            if outcome is None:
+                return rendered
+
+            backup_path: str | None = None
+            if outcome.plans and not dry_run:
+                if await _identify_board(pcb_path) != identity:
+                    return {"error": "board changed during tuning; nothing written"}
+                data, digest = await _load_with_identity(pcb_path)
+                if digest != identity:
+                    return {"error": "board changed during tuning; nothing written"}
+                try:
+                    apply_plans(data, outcome.plans)
+                except MeanderError as exc:
+                    return {"error": str(exc), "written": False}
+                if _board_identity(pcb_path) != identity:
+                    return {"error": "board changed during tuning; nothing written"}
+                try:
+                    backup_path = save_pcb(pcb_path, data)
+                except OSError as exc:
+                    return {"error": f"Failed to write PCB file: {exc}"}
+
+            payload = {
+                "success": True,
+                "written": bool(outcome.plans) and not dry_run,
+                "dry_run": dry_run,
+                "style": style,
+                "items": outcome.items,
+                "total_added_mm": round(
+                    sum(item.get("added_mm") or 0.0 for item in outcome.items), 6
+                ),
+                "backup_path": backup_path,
+                "pcb_path": pcb_path,
+            }
+            return _route_payload(payload, rendered)
         finally:
             if acquired:
                 owner.release_from_loop()
@@ -2060,6 +2289,182 @@ def _pair_route_with_lock(
     """Run ``_pair_route_sync`` and release the lock when the worker stops."""
     try:
         return _pair_route_sync(req, cancel)
+    finally:
+        owner.worker_finished()
+
+
+@dataclass
+class _TuneOutcome:
+    plans: list
+    items: list[dict]
+    points: list[tuple[float, float]]
+
+
+def _tune_png(pcb_path: str, points: list[tuple[float, float]] | None) -> bytes | None:
+    """Best-effort tune render (meanders highlighted); gated like routes."""
+    if not render_route_png_enabled():
+        return None
+    try:
+        _lines, png, _report = render_route_attempt(
+            pcb_path,
+            attempted_path=points or None,
+            min_width_px=1024,
+        )
+        return png
+    except Exception:  # noqa: BLE001 - rendering must never mask the result
+        return None
+
+
+def _tune_sync(
+    pcb_path: str,
+    items: list[dict],
+    style: str,
+    amplitude: float | None,
+    spacing: float,
+    cancel: CancelToken,
+) -> tuple[_TuneOutcome | None, Any]:
+    """Plan every item; returns ``(outcome, None)`` or ``(None, payload)``."""
+    try:
+        data = load_pcb(pcb_path)
+    except (OSError, ValueError) as exc:
+        return None, _route_payload({"error": f"Cannot read PCB: {exc}"}, None)
+    known = set(board_nets(pcb_path, data=data))
+    names = [item["net"] for item in items if item.get("net")]
+    try:
+        measured = {
+            m["name"]: m
+            for m in measure_nets(pcb_path, list(dict.fromkeys(names)), pad_to_pad=False, data=data)
+        }
+    except (OSError, ValueError) as exc:
+        return None, _route_payload({"error": f"Cannot measure PCB: {exc}"}, None)
+
+    for item in items:
+        if item.get("status") == "error":
+            continue
+        net = item["net"]
+        if net not in known:
+            item["status"] = "error"
+            item["error"] = f"net {net!r} does not exist on this board"
+            continue
+        entry = measured.get(net)
+        length = None if entry is None else entry.get("length_mm")
+        if length is None:
+            item["status"] = "error"
+            item["error"] = f"net {net!r} has no routed copper to tune"
+            continue
+        item["current_mm"] = round(float(length), 6)
+
+    longest = None
+    current_values = [item["current_mm"] for item in items if item.get("current_mm") is not None]
+    if current_values:
+        longest = max(current_values)
+    for item in items:
+        if item.get("status") == "error":
+            continue
+        target = item.get("target")
+        if target == "longest":
+            if longest is None:
+                item["status"] = "error"
+                item["error"] = "no measurable net for target 'longest'"
+                continue
+            target = longest
+        if not isinstance(target, int | float):
+            item["status"] = "error"
+            item["error"] = "no numeric target"
+            continue
+        item["target_mm"] = round(float(target), 6)
+
+    plans: list = []
+    points: list[tuple[float, float]] = []
+    for item in items:
+        if item.get("status") == "error":
+            continue
+        check_cancel(cancel, "tune-item")
+        try:
+            plan = plan_tuning(
+                pcb_path,
+                TuneItem(
+                    net=item["net"],
+                    target_mm=item["target_mm"],
+                    tolerance_mm=item["tolerance"],
+                    region=item.get("region"),
+                ),
+                item["current_mm"],
+                style=style,
+                amplitude_mm=amplitude,
+                spacing_mm=spacing,
+                data=data,
+                cancel=cancel,
+            )
+        except MeanderRefused as exc:
+            item["status"] = "refused"
+            item["reason"] = exc.reason
+            item["max_amplitude_mm"] = exc.max_amplitude_mm
+            item["shortfall_mm"] = exc.shortfall_mm
+            continue
+        except MeanderError as exc:
+            item["status"] = "error"
+            item["error"] = str(exc)
+            continue
+        if plan is None:
+            item["status"] = "noop"
+            item["achieved_mm"] = item["current_mm"]
+            item["added_mm"] = 0.0
+            continue
+        item["status"] = "tuned"
+        item["achieved_mm"] = plan.achieved_mm
+        item["added_mm"] = plan.added_mm
+        item["amplitude_mm"] = plan.amplitude_mm
+        item["style"] = style
+        plans.append(plan)
+        points.extend(plan.points)
+
+    failures = [item for item in items if item.get("status") in ("error", "refused")]
+    if failures:
+        refused = [item for item in failures if item["status"] == "refused"]
+        payload: dict[str, Any] = {
+            "success": False,
+            "written": False,
+            "style": style,
+            "items": items,
+        }
+        amplitude_refusals = [
+            item for item in refused if item.get("reason") == "insufficient amplitude"
+        ]
+        if amplitude_refusals:
+            worst = max(amplitude_refusals, key=lambda it: it.get("shortfall_mm") or 0.0)
+            payload["reason"] = "insufficient amplitude"
+            payload["max_amplitude_mm"] = worst.get("max_amplitude_mm")
+            payload["shortfall_mm"] = worst.get("shortfall_mm")
+        errors = [item for item in failures if item["status"] == "error"]
+        if errors:
+            payload["error"] = "; ".join(
+                f"{item.get('net')}: {item.get('error')}" for item in errors
+            )
+        elif refused:
+            payload["error"] = "; ".join(
+                f"{item.get('net')}: {item.get('reason')}" for item in refused
+            )
+        return None, _route_payload(payload, _tune_png(pcb_path, points or None))
+
+    return (
+        _TuneOutcome(plans=plans, items=items, points=points),
+        _tune_png(pcb_path, points or None),
+    )
+
+
+def _tune_with_lock(
+    pcb_path: str,
+    items: list[dict],
+    style: str,
+    amplitude: float | None,
+    spacing: float,
+    cancel: CancelToken,
+    owner: _RouteLockOwner,
+) -> tuple[Any, Any]:
+    """Run ``_tune_sync`` and release the lock when the worker stops."""
+    try:
+        return _tune_sync(pcb_path, items, style, amplitude, spacing, cancel)
     finally:
         owner.worker_finished()
 

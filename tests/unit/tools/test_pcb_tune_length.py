@@ -1,0 +1,486 @@
+"""
+Unit tests for the ``pcb_tune_length`` tool.
+
+Fixtures are minimal pad skeletons persisted through ``save_pcb``;
+netclass values are written with ``set_net_class_in_pro``.
+"""
+
+import asyncio
+import hashlib
+import json
+import math
+import os
+
+from fastmcp.utilities.types import Image
+import pytest
+
+_BOARD = """(kicad_pcb
+\t(version 20260206)
+\t(generator "pcbnew")
+\t(generator_version "10.0")
+\t(general
+\t\t(thickness 1.6)
+\t)
+\t(layers
+\t\t(0 "F.Cu" signal)
+\t\t(31 "B.Cu" signal)
+\t\t(44 "Edge.Cuts" user)
+\t)
+\t(net "N1")
+\t(net "N2")
+\t(footprint "Test:J1"
+\t\t(layer "F.Cu")
+\t\t(at 0 0)
+\t\t(property "Reference" "J1")
+\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))
+\t)
+\t(footprint "Test:J2"
+\t\t(layer "F.Cu")
+\t\t(at 20 0)
+\t\t(property "Reference" "J2")
+\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))
+\t)
+\t(footprint "Test:K1"
+\t\t(layer "F.Cu")
+\t\t(at 0 5)
+\t\t(property "Reference" "K1")
+\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N2"))
+\t)
+\t(footprint "Test:K2"
+\t\t(layer "F.Cu")
+\t\t(at 15 5)
+\t\t(property "Reference" "K2")
+\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N2"))
+\t)
+\t(segment (start 0 0) (end 20 0) (width 0.2) (layer "F.Cu") (net "N1"))
+\t(segment (start 0 5) (end 15 5) (width 0.2) (layer "F.Cu") (net "N2"))
+\t(gr_rect (start -10 -10) (end 30 15) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+)
+"""
+
+
+class _MockMCP:
+    def __init__(self):
+        self.tools = {}
+
+    def tool(self):
+        def decorator(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+
+@pytest.fixture(scope="module")
+def tools():
+    from kcaa.tools.pcb_routing_tools import register_pcb_routing_tools
+
+    mock = _MockMCP()
+    register_pcb_routing_tools(mock)
+    return mock.tools
+
+
+def make_board(tmp_path, *, name="tune"):
+    from kcaa.utils.net_settings import set_net_class_in_pro
+    from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+
+    pcb = tmp_path / f"{name}.kicad_pcb"
+    pcb.write_text(_BOARD, encoding="utf-8")
+    save_pcb(str(pcb), load_pcb(str(pcb)))
+    if os.path.exists(str(pcb) + ".bak"):
+        os.remove(str(pcb) + ".bak")
+    pro = tmp_path / f"{name}.kicad_pro"
+    pro.write_text(
+        json.dumps(
+            {
+                "board": {
+                    "design_settings": {"rules": {"min_clearance": 0.2, "min_track_width": 0.15}}
+                },
+                "net_settings": {
+                    "classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.2}],
+                    "netclass_patterns": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    set_net_class_in_pro(str(pro), "Default", {"track_width": 0.2})
+    return str(pcb)
+
+
+def _hash(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def _net_length_from_file(pcb_path, net):
+    """Independent length: sum segments + 3-point arcs, no length.py."""
+    from kcaa.utils.pcb_sexp_utils import load_pcb
+    from kcaa.utils.sexp_utils import sym_str as _sym
+
+    def point(node, tag):
+        for sub in node:
+            if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == tag:
+                return float(sub[1]), float(sub[2])
+        return None
+
+    def node_net(node):
+        for sub in node:
+            if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "net":
+                return _sym(sub[1])
+        return None
+
+    total = 0.0
+    for item in load_pcb(pcb_path):
+        if not (isinstance(item, list) and item) or node_net(item) != net:
+            continue
+        tag = _sym(item[0])
+        if tag == "segment":
+            (x1, y1), (x2, y2) = point(item, "start"), point(item, "end")
+            total += math.hypot(x2 - x1, y2 - y1)
+        elif tag == "arc":
+            start, mid, end = point(item, "start"), point(item, "mid"), point(item, "end")
+            ax, ay = start
+            bx, by = mid
+            cx, cy = end
+            d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+            assert abs(d) > 1e-12
+            ux = (
+                (ax * ax + ay * ay) * (by - cy)
+                + (bx * bx + by * by) * (cy - ay)
+                + (cx * cx + cy * cy) * (ay - by)
+            ) / d
+            uy = (
+                (ax * ax + ay * ay) * (cx - bx)
+                + (bx * bx + by * by) * (ax - cx)
+                + (cx * cx + cy * cy) * (bx - ax)
+            ) / d
+            radius = math.hypot(ax - ux, ay - uy)
+            a0 = math.atan2(ay - uy, ax - ux)
+            am = math.atan2(by - uy, bx - ux)
+            a1 = math.atan2(cy - uy, cx - ux)
+            tau = 2.0 * math.pi
+            ccw = (a1 - a0) % tau
+            mid_off = (am - a0) % tau
+            sweep = ccw if mid_off <= ccw else ccw - tau
+            total += abs(sweep) * radius
+    return total
+
+
+def _run(raw):
+    result = asyncio.run(raw)
+    if isinstance(result, tuple):
+        return json.loads(result[0]), result[1]
+    if isinstance(result, str):
+        return json.loads(result), None
+    return result, None
+
+
+def _call(tools, board, items, **kwargs):
+    return tools["pcb_tune_length"](pcb_path=board, nets=items, ctx=None, **kwargs)
+
+
+class TestExplicitTarget:
+    def test_tunes_to_target_and_reports_exact_delta(self, tools, tmp_path, monkeypatch):
+        """Acceptance 1 + 2: achieved in tolerance; added == file delta."""
+        monkeypatch.setenv("KICAD_MCP_RENDER_ROUTE_PNG", "1")
+        board = make_board(tmp_path)
+        before = _net_length_from_file(board, "N1")
+        assert before == pytest.approx(20.0, abs=1e-9)
+
+        payload, image = _run(
+            _call(
+                tools,
+                board,
+                [{"net": "N1", "target_mm": 25.0, "tolerance_mm": 0.01}],
+            )
+        )
+
+        assert payload["success"] is True
+        assert payload["written"] is True
+        (item,) = payload["items"]
+        assert item["status"] == "tuned"
+        assert item["current_mm"] == pytest.approx(20.0, abs=1e-9)
+        assert item["achieved_mm"] == pytest.approx(25.0, abs=0.01)
+        assert item["added_mm"] == pytest.approx(5.0, abs=1e-6)
+        assert payload["backup_path"] is not None
+        assert isinstance(image, Image)
+        assert image.data[:8] == b"\x89PNG\r\n\x1a\n"
+
+        after = _net_length_from_file(board, "N1")
+        assert after == pytest.approx(item["achieved_mm"], abs=1e-6)
+        assert after - before == pytest.approx(item["added_mm"], abs=1e-6)
+
+    def test_dry_run_writes_nothing_but_reports_plans_and_png(self, tools, tmp_path, monkeypatch):
+        monkeypatch.setenv("KICAD_MCP_RENDER_ROUTE_PNG", "1")
+        board = make_board(tmp_path, name="dry")
+        before = _hash(board)
+
+        payload, image = _run(
+            _call(
+                tools,
+                board,
+                [{"net": "N1", "target_mm": 25.0, "tolerance_mm": 0.01}],
+                dry_run=True,
+            )
+        )
+
+        assert payload["success"] is True
+        assert payload["written"] is False
+        assert payload["dry_run"] is True
+        assert payload["items"][0]["added_mm"] == pytest.approx(5.0, abs=1e-6)
+        assert isinstance(image, Image)
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
+
+    @pytest.mark.parametrize("style", ["trombone", "accordion", "round"])
+    def test_all_styles_tune(self, tools, tmp_path, style):
+        board = make_board(tmp_path, name=f"style_{style}")
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"net": "N1", "target_mm": 23.0, "tolerance_mm": 0.01}],
+                options={"style": style},
+            )
+        )
+        assert payload["success"] is True
+        assert payload["items"][0]["added_mm"] == pytest.approx(3.0, abs=1e-6)
+        assert payload["items"][0]["achieved_mm"] == pytest.approx(23.0, abs=0.01)
+
+    def test_region_keeps_meanders_inside(self, tools, tmp_path):
+        board = make_board(tmp_path, name="region")
+        region = [2.0, -3.0, 18.0, 3.0]
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [
+                    {
+                        "net": "N1",
+                        "target_mm": 23.0,
+                        "tolerance_mm": 0.1,
+                        "region": region,
+                    }
+                ],
+            )
+        )
+
+        assert payload["success"] is True
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+        from kcaa.utils.sexp_utils import sym_str as _sym
+
+        data = load_pcb(board)
+        arcs = [item for item in data if isinstance(item, list) and item and _sym(item[0]) == "arc"]
+        assert arcs, "expected a meander"
+        for arc in arcs:
+            for tag in ("start", "mid", "end"):
+                for sub in arc:
+                    if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == tag:
+                        assert region[0] - 1e-6 <= float(sub[1]) <= region[2] + 1e-6
+                        assert region[1] - 1e-6 <= float(sub[2]) <= region[3] + 1e-6
+
+
+class TestIdempotence:
+    def test_second_identical_call_changes_nothing(self, tools, tmp_path, monkeypatch):
+        """Acceptance 3: the board stays byte-identical on the second call."""
+        monkeypatch.setenv("KICAD_MCP_RENDER_ROUTE_PNG", "1")
+        board = make_board(tmp_path, name="idempotent")
+        items = [{"net": "N1", "target_mm": 25.0, "tolerance_mm": 0.01}]
+
+        first, _ = _run(_call(tools, board, items))
+        assert first["written"] is True
+        after_first = _hash(board)
+
+        second, _ = _run(_call(tools, board, items))
+        assert second["success"] is True
+        assert second["written"] is False
+        assert second["items"][0]["status"] == "noop"
+        assert second["items"][0]["added_mm"] == 0.0
+        assert _hash(board) == after_first
+
+
+class TestRefusal:
+    def test_impossible_target_keeps_board_byte_identical(self, tools, tmp_path, monkeypatch):
+        """Acceptance 4 + 5: refusal writes nothing and still renders."""
+        monkeypatch.setenv("KICAD_MCP_RENDER_ROUTE_PNG", "1")
+        board = make_board(tmp_path, name="impossible")
+        before = _hash(board)
+
+        payload, image = _run(
+            _call(
+                tools,
+                board,
+                [{"net": "N1", "target_mm": 2000.0, "tolerance_mm": 0.01}],
+            )
+        )
+
+        assert payload["success"] is False
+        assert payload["reason"] == "insufficient amplitude"
+        assert payload["max_amplitude_mm"] == pytest.approx(9.9, abs=0.01)
+        assert payload["shortfall_mm"] > 0
+        assert payload["written"] is False
+        assert payload["items"][0]["status"] == "refused"
+        assert isinstance(image, Image)
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
+
+    def test_one_refusal_blocks_the_whole_call(self, tools, tmp_path, monkeypatch):
+        """All-or-nothing: the tunable item is not written either."""
+        monkeypatch.setenv("KICAD_MCP_RENDER_ROUTE_PNG", "1")
+        board = make_board(tmp_path, name="all_or_nothing")
+        before = _hash(board)
+
+        payload, image = _run(
+            _call(
+                tools,
+                board,
+                [
+                    {"net": "N1", "target_mm": 25.0, "tolerance_mm": 0.01},
+                    {"net": "N2", "target_mm": 2000.0, "tolerance_mm": 0.01},
+                ],
+            )
+        )
+
+        assert payload["success"] is False
+        assert payload["reason"] == "insufficient amplitude"
+        statuses = {item["net"]: item["status"] for item in payload["items"]}
+        assert statuses == {"N1": "tuned", "N2": "refused"}
+        assert isinstance(image, Image)
+        assert _hash(board) == before
+        assert _net_length_from_file(board, "N1") == pytest.approx(20.0, abs=1e-9)
+
+
+class TestGroupMatching:
+    def test_longest_targets_the_longest_submitted_net(self, tools, tmp_path):
+        board = make_board(tmp_path, name="longest")
+        items = [
+            {"net": "N1", "target_mm": "longest", "tolerance_mm": 0.01},
+            {"net": "N2", "target_mm": "longest", "tolerance_mm": 0.01},
+        ]
+
+        payload, _image = _run(_call(tools, board, items))
+
+        assert payload["success"] is True
+        assert payload["written"] is True
+        statuses = {item["net"]: item for item in payload["items"]}
+        assert statuses["N1"]["status"] == "noop"
+        assert statuses["N1"]["target_mm"] == pytest.approx(20.0, abs=1e-9)
+        assert statuses["N2"]["status"] == "tuned"
+        assert statuses["N2"]["target_mm"] == pytest.approx(20.0, abs=1e-9)
+        assert statuses["N2"]["added_mm"] == pytest.approx(5.0, abs=1e-6)
+        assert _net_length_from_file(board, "N2") == pytest.approx(20.0, abs=0.01)
+
+    def test_single_item_longest_is_a_noop_success(self, tools, tmp_path):
+        board = make_board(tmp_path, name="single_longest")
+        before = _hash(board)
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"net": "N1", "target_mm": "longest", "tolerance_mm": 0.01}],
+            )
+        )
+
+        assert payload["success"] is True
+        assert payload["written"] is False
+        assert payload["items"][0]["status"] == "noop"
+        assert _hash(board) == before
+
+
+class TestItemErrors:
+    def test_unknown_net_and_missing_tolerance_are_reported_per_item(self, tools, tmp_path):
+        board = make_board(tmp_path, name="item_errors")
+        before = _hash(board)
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [
+                    {"net": "NOPE", "target_mm": 25.0, "tolerance_mm": 0.01},
+                    {"net": "N1", "target_mm": 25.0},
+                    {"net": "N2", "target_mm": 5.0, "tolerance_mm": 0.01},
+                ],
+            )
+        )
+
+        assert payload["success"] is False
+        assert payload["written"] is False
+        statuses = {item["net"]: item for item in payload["items"]}
+        assert statuses["NOPE"]["status"] == "error"
+        assert statuses["N1"]["status"] == "error"
+        assert "tolerance_mm" in statuses["N1"]["error"]
+        assert statuses["N2"]["status"] == "refused"
+        assert "shortening" in statuses["N2"]["reason"]
+        assert _hash(board) == before
+
+    def test_boolean_numeric_slots_are_rejected(self, tools, tmp_path):
+        board = make_board(tmp_path, name="bool")
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"net": "N1", "target_mm": True, "tolerance_mm": 0.01}],
+            )
+        )
+        assert payload["success"] is False
+        assert payload["items"][0]["status"] == "error"
+
+        payload2, _image2 = _run(
+            _call(
+                tools,
+                board,
+                [{"net": "N1", "target_mm": 25.0, "tolerance_mm": 0.01}],
+                options={"amplitude_mm": True},
+            )
+        )
+        assert "must be a number" in payload2["error"]
+
+    def test_options_are_validated(self, tools, tmp_path):
+        board = make_board(tmp_path, name="options")
+        bad_style, _ = _run(
+            _call(
+                tools,
+                board,
+                [{"net": "N1", "target_mm": 25.0, "tolerance_mm": 0.01}],
+                options={"style": "zigzag"},
+            )
+        )
+        assert "style must be" in bad_style["error"]
+        unknown, _ = _run(
+            _call(
+                tools,
+                board,
+                [{"net": "N1", "target_mm": 25.0, "tolerance_mm": 0.01}],
+                options={"amplitude": 2.0},
+            )
+        )
+        assert "Unknown option" in unknown["error"]
+
+
+class TestCancellation:
+    def test_cancelled_worker_propagates_and_writes_nothing(self, tools, tmp_path, monkeypatch):
+        import kcaa.tools.pcb_routing_tools as routing_tools
+        from kcaa.utils.cancellation import RouteCancelled
+
+        board = make_board(tmp_path, name="cancelled")
+        before = _hash(board)
+
+        def _cancelled(*_args, **_kwargs):
+            raise RouteCancelled("synthetic")
+
+        monkeypatch.setattr(routing_tools, "_tune_sync", _cancelled)
+
+        with pytest.raises(RouteCancelled):
+            asyncio.run(
+                _call(
+                    tools,
+                    board,
+                    [{"net": "N1", "target_mm": 25.0, "tolerance_mm": 0.01}],
+                )
+            )
+
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
