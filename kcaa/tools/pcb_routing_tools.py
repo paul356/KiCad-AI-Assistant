@@ -33,7 +33,7 @@ import sexpdata
 from kcaa.router.length import (
     CopperSegment,
     board_nets,
-    copper_component_count,
+    copper_components,
     measure_net,
     measure_nets,
     net_polylines,
@@ -745,14 +745,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``copper_length_mm`` (all written copper, stubs included).  After
         the write the pad-to-pad length is measured again: if it did not
         grow by the planned ``added_mm`` within the item's tolerance, or if
-        the net gained a copper island (a pad-less same-net branch the
-        write cut), the pre-call bytes are restored, the item reports
-        ``error`` and ``written: false``.  On that failure ``achieved_mm``
-        describes the restored board and ``written_length_mm`` keeps the
-        discarded write's measurement (the same rule as the skew tool's
+        the net lost a copper island to a cut branch, the pre-call bytes
+        are restored, the item reports ``error`` and ``written: false``.
+        On that failure ``achieved_mm`` describes the restored board and
+        ``written_length_mm`` keeps the discarded write's measurement (the
+        same rule as the skew tool's
         ``skew_after_mm`` / ``written_skew_mm``); every item of a call that
-        wrote nothing becomes ``error`` with ``added_mm: 0.0`` and its
-        plan's copper in ``planned_added_mm``.  A rollback that itself
+        wrote nothing becomes ``error`` with ``added_mm: 0.0`` and its plan's
+        copper in ``planned_added_mm``.  A rollback that itself
         fails reports ``written: true`` plus a ``warning`` naming where the
         pre-call bytes are.  A pad pair may reach one file record along
         several branches; the tuner keeps **one window per record** (the
@@ -944,10 +944,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     item.setdefault("written_length_mm", None)
                 # Pad-to-pad length alone cannot see a same-net branch that
                 # is not on the tree: the tuner could cut it and still measure
-                # the target.  Compare island counts so that case fails.
+                # the target.  Compare the copper partitions so that fails.
                 islands_before = {
-                    item["net"]: copper_component_count(pcb_path, item["net"])
-                    for item in tuned_items
+                    item["net"]: copper_components(pcb_path, item["net"]) for item in tuned_items
                 }
 
                 def _validate_tuned_lengths() -> tuple[bool, str]:
@@ -968,15 +967,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                             )
                             failures.append(f"{item['net']}: {item['error']}")
                             continue
-                        islands = copper_component_count(pcb_path, item["net"])
-                        if islands > islands_before[item["net"]]:
+                        split = _connectivity_error(
+                            islands_before[item["net"]],
+                            copper_components(pcb_path, item["net"]),
+                            item["net"],
+                        )
+                        if split is not None:
                             item["status"] = "error"
-                            item["error"] = (
-                                "post-write connectivity check failed: net "
-                                f"{item['net']!r} has {islands} copper islands, was "
-                                f"{islands_before[item['net']]}; a same-net branch "
-                                "was cut from the rest of the net"
-                            )
+                            item["error"] = split
                             failures.append(f"{item['net']}: {item['error']}")
                     return (not failures, "; ".join(failures))
 
@@ -1081,12 +1079,13 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         (unknown pair, unrouted pair, no legal uncoupled window, uncoupled
         limit, unable to land inside the skew band), the whole call writes
         nothing and reports every item's status.  A post-write re-measure
-        that violates the band, or that leaves either net in more copper
-        islands than before, restores the pre-call bytes and fails the item:
-        ``skew_after_mm`` describes the board that remains (the restored
-        board on failure) while ``written_skew_mm`` keeps the discarded
-        write's measurement.  Every item of a call that wrote nothing
-        becomes ``error`` with ``added_mm: 0.0`` and its plan's copper in
+        that violates the band, or that splits either net's copper islands
+        (compared as partitions, not counts), restores the pre-call bytes
+        and fails the item: ``skew_after_mm`` describes the board that
+        remains (the restored board on failure) while ``written_skew_mm``
+        keeps the discarded write's measurement.  Every item of a call that
+        wrote nothing becomes ``error`` with ``added_mm: 0.0`` and its plan's
+        copper in
         ``planned_added_mm``; a rollback that itself fails reports
         ``written: true`` plus a ``warning`` naming where the pre-call bytes
         are.  A pair inside the band is a no-op.
@@ -1266,7 +1265,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     return {"error": str(exc), "written": False}
                 tuned_items = [item for item in outcome.items if item.get("status") == "tuned"]
                 islands_before = {
-                    net: copper_component_count(pcb_path, net)
+                    net: copper_components(pcb_path, net)
                     for item in tuned_items
                     for net in (item.get("net_p"), item.get("net_n"))
                     if isinstance(net, str)
@@ -1282,15 +1281,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                         for net in (item.get("net_p"), item.get("net_n")):
                             if not isinstance(net, str):
                                 continue
-                            islands = copper_component_count(pcb_path, net)
-                            if islands > islands_before[net]:
+                            split = _connectivity_error(
+                                islands_before[net],
+                                copper_components(pcb_path, net),
+                                net,
+                            )
+                            if split is not None:
                                 item["status"] = "error"
-                                item["error"] = (
-                                    "post-write connectivity check failed: net "
-                                    f"{net!r} has {islands} copper islands, was "
-                                    f"{islands_before[net]}; a same-net branch was "
-                                    "cut from the rest of the net"
-                                )
+                                item["error"] = split
                                 failures.append(f"{item.get('pair')}: {item['error']}")
                                 break
                     return (not failures, "; ".join(failures))
@@ -3338,6 +3336,38 @@ def _skew_with_lock(
         return _skew_sync(pcb_path, items, style, amplitude, spacing, max_uncoupled, cancel)
     finally:
         owner.worker_finished()
+
+
+def _connectivity_error(
+    before: list[frozenset[tuple[str, float, float]]],
+    after: list[frozenset[tuple[str, float, float]]],
+    net: str,
+) -> str | None:
+    """The item error when a pre-write copper island split, else ``None``.
+
+    A rising island count is the plain symptom.  The partition comparison
+    is the general rule: one island that a write splits into two must fail
+    even when another merge cancels the count, which is why the counts
+    alone are not enough.  Nodes that the rewrite removed are absent from
+    *after* and simply do not map; every surviving node of one pre-write
+    island must stay in one post-write island.
+    """
+    if len(after) > len(before):
+        return (
+            "post-write connectivity check failed: net "
+            f"{net!r} has {len(after)} copper islands, was {len(before)}; "
+            "a same-net branch was cut from the rest of the net"
+        )
+    target_of = {node: index for index, island in enumerate(after) for node in island}
+    for island in before:
+        targets = {target_of[node] for node in island if node in target_of}
+        if len(targets) > 1:
+            return (
+                "post-write connectivity check failed: net "
+                f"{net!r} had one copper island that is now {len(targets)}; "
+                "a same-net branch was cut from the rest of the net"
+            )
+    return None
 
 
 def _atomic_write_bytes(path: str, payload: bytes) -> None:

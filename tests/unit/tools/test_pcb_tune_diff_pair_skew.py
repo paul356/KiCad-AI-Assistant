@@ -17,7 +17,7 @@ import pytest
 from shapely.geometry import LineString, MultiLineString
 
 from kcaa.router.pair import PairRouteRequest, pair_skew_from_file, route_diff_pair
-from kcaa.router.path_postprocess import emit_arc_nodes, emit_segment_nodes
+from kcaa.router.path_postprocess import OutputSegment, emit_arc_nodes, emit_segment_nodes
 from kcaa.utils.net_settings import set_net_class_in_pro
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
@@ -152,6 +152,19 @@ def make_pair_board(tmp_path, *, name="skew"):
 
 def _hash(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def _append_copper(path, x1, y1, x2, y2, net="USB_P"):
+    """Append one straight same-net record, keeping the fixture byte-stable."""
+    data = load_pcb(path)
+    data.extend(
+        emit_segment_nodes(
+            [OutputSegment(x1=x1, y1=y1, x2=x2, y2=y2, width=_WIDTH, layer="F.Cu", net=net)]
+        )
+    )
+    save_pcb(path, data)
+    if os.path.exists(path + ".bak"):
+        os.remove(path + ".bak")
 
 
 def _point(node, tag):
@@ -852,23 +865,19 @@ class TestPostWriteValidation:
 
         monkeypatch.setattr(routing_tools, "plan_tuning", fudged)
 
-    def test_a_net_with_new_islands_is_rolled_back(self, tools, tmp_path, monkeypatch):
-        """The skew path fails the write when a net gains copper islands."""
-        import kcaa.tools.pcb_routing_tools as routing_tools
+    def test_a_real_stub_on_the_uncoupled_fanout_is_cut(self, tools, tmp_path):
+        """A same-net stub inside the uncoupled window is cut for real.
 
-        board = make_pair_board(tmp_path, name="skew_islands")
+        The stub touches the short side's fanout at its midpoint (0.15 mm,
+        one island) and the meander replaces that fanout, so the post-write
+        measurement sees two islands.  Nothing is mocked.
+        """
+        from kcaa.router.length import copper_component_count
+
+        board = make_synthetic_pair(tmp_path, name="skew_real_cut")
+        _append_copper(board, -1.05, -2.1, -0.15, -2.1)
         before = _hash(board)
-        real_count = routing_tools.copper_component_count
-        seen: list[str] = []
-
-        def extra_island_after_the_write(path, net, **kwargs):
-            seen.append(net)
-            count = real_count(path, net, **kwargs)
-            # The baseline counts happen before the write; a later count sees
-            # a net that lost a branch.
-            return count + (1 if len(seen) > 2 else 0)
-
-        monkeypatch.setattr(routing_tools, "copper_component_count", extra_island_after_the_write)
+        assert copper_component_count(board, "USB_P") == 1
 
         payload, _image = _run(
             _call(
@@ -883,9 +892,46 @@ class TestPostWriteValidation:
         assert payload["success"] is False
         assert payload["written"] is False
         assert "connectivity check failed" in payload["error"]
-        assert "connectivity check failed" in item["error"]
+        assert "has 2 copper islands, was 1" in item["error"]
         assert item["added_mm"] == 0.0
         assert item["planned_added_mm"] > 0.0
+        assert item["written_skew_mm"] == pytest.approx(0.0, abs=1e-9)
+        assert _hash(board) == before
+        assert copper_component_count(board, "USB_P") == 1
+        assert not os.path.exists(board + ".bak")
+
+    def test_a_cut_masked_by_a_merge_is_still_caught(self, tools, tmp_path):
+        """P2-3: the count can stay flat while one island splits.
+
+        The stub (left of the fanout) is cut, and the meander's apex touches
+        and merges a separate same-net island on the right, so the island
+        count is 2 before and 2 after.  The partition comparison must still
+        fail: the error names an island that split, which the count branch
+        cannot produce once the totals are equal.
+        """
+        from kcaa.router.length import copper_component_count
+
+        board = make_synthetic_pair(tmp_path, name="skew_double_event")
+        _append_copper(board, -1.05, -2.1, -0.15, -2.1)  # will be cut
+        _append_copper(board, 1.0288, -2.1, 1.9288, -2.1)  # apex touches this
+        before = _hash(board)
+        assert copper_component_count(board, "USB_P") == 2
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"pair": "USB_P", "max_skew_mm": 0.01}],
+                options={"max_uncoupled_mm": 50.0},
+            )
+        )
+
+        (item,) = payload["items"]
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert "had one copper island that is now 2" in item["error"]
+        assert "has 3 copper islands" not in item["error"]
+        assert item["added_mm"] == 0.0
         assert _hash(board) == before
         assert not os.path.exists(board + ".bak")
 

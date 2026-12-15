@@ -1268,14 +1268,21 @@ def net_segments(pcb_path: str, net: str, *, data: list[Any] | None = None) -> l
     return list(_build_geometry(pcb_path, data).segments.get(net, []))
 
 
-def copper_component_count(pcb_path: str, net: str, *, data: list[Any] | None = None) -> int:
-    """Number of disjoint copper islands of *net*.
+def copper_components(
+    pcb_path: str, net: str, *, data: list[Any] | None = None
+) -> list[frozenset[tuple[str, float, float]]]:
+    """The net's copper islands, each as its node set ``(layer, x, y)``.
 
     Records and pads belong to one island when their copper touches — the
     same half-width rule :func:`measure_net` uses.  A tuner that replaces a
-    record must not raise this number: a same-net branch that is not on the
+    record must not cut an island: a same-net branch that is not on the
     pad-to-pad tree can be cut without changing the measured length, and
     the length check alone would then report success over an island.
+
+    Node coordinates are identical across two parses of unchanged copper,
+    so a caller can compare the pre-write and post-write partitions and
+    detect a split even when the number of islands is unchanged (a cut
+    offset by a merge).  Pads are nodes at their centres.
     """
     geom = _build_geometry(pcb_path, data)
     graph = _NetGraph(geom.stackup, geom.copper_layers)
@@ -1288,7 +1295,18 @@ def copper_component_count(pcb_path: str, net: str, *, data: list[Any] | None = 
         pads=pads,
     )
     graph.add_pads(pads)
-    return len({graph.dsu.find(node) for node in range(len(graph.adj))})
+    node_point = {node: key[1] for key, node in graph._node_of.items()}
+    node_layer = {node: key[0] for key, node in graph._node_of.items()}
+    groups: dict[int, set[tuple[str, float, float]]] = {}
+    for node in range(len(graph.adj)):
+        x, y = graph._index.points[node_point[node]]
+        groups.setdefault(graph.dsu.find(node), set()).add((node_layer[node], x, y))
+    return [frozenset(nodes) for nodes in groups.values()]
+
+
+def copper_component_count(pcb_path: str, net: str, *, data: list[Any] | None = None) -> int:
+    """Number of disjoint copper islands of *net*."""
+    return len(copper_components(pcb_path, net, data=data))
 
 
 def pad_to_pad_segments(
