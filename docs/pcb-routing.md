@@ -111,7 +111,17 @@ Every item uses the same schema; `target_mm` is either a number or
 (the same basis as `pcb_get_length_report`'s default); each item also
 reports `copper_length_mm` (all written copper).  Meanders are placed only
 on pad-to-pad tree segments; an item that could only be tuned on off-tree
-copper is refused with `reason: "segment_not_on_pad_to_pad_path"`.
+copper is refused with `reason: "segment_not_on_pad_to_pad_path"`.  A pad
+pair can reach the same file record along more than one branch, so
+`pad_to_pad_segments` may return several pieces of one record.  A record
+hosts **at most one meander window**: the longest piece is used and the
+rest of the record is re-emitted as a straight prefix/suffix from the
+source endpoints.  Copying the units onto every piece (or onto a window
+merged from them) would move the units to the pieces' shared boundary and
+leave a same-net branch that touches there as an island, so the tuner
+uses one window per record; a refusal whose cause is this rule carries
+`hint: "record hosts at most one meander window; other on-tree pieces of
+the same record are not used"`.
 `region` is per item (`[x_min, y_min, x_max, y_max]`, board mm) because
 two nets rarely share a legal tuning window. `tolerance_mm` is required.
 
@@ -209,13 +219,38 @@ no-op, so repeated calls leave the board byte-identical.
 
 Both tuning tools re-measure the board after writing.  A
 `pcb_tune_length` item whose pad-to-pad length did not grow by `added_mm`
-within its tolerance, and a skew item whose measured skew exceeds its
-band, restore the exact pre-call bytes and report `written: false`; a
-pre-existing `.bak` is left byte-identical (and its path reported), while
-a `.bak` the call created is removed.  The number describing the board
-that remains keeps its usual name — `achieved_mm` for tune,
-`skew_after_mm` for skew — and the discarded write's measurement is kept
-separately as `written_length_mm` / `written_skew_mm`.
+within its tolerance or whose net gained copper islands, and a skew item
+whose measured skew exceeds its band or whose net gained islands, restore
+the exact pre-call bytes and report `written: false`; a pre-existing
+`.bak` is left byte-identical (and its path reported), while a `.bak` the
+call created is removed.  The island check compares the net's connected
+copper components before and after the write: pad-to-pad length cannot
+see a pad-less same-net branch that the write cut from the rest of the
+net, and neither can `unconnected_pads`.  Copper connects where the
+records touch (their half-widths overlap), so a branch 0.15 mm off a
+0.2 mm track is part of the net and a branch that a write moves away from
+its track is a new island.
+
+The number describing the board that remains keeps its usual name —
+`achieved_mm` for tune, `skew_after_mm` for skew — and the discarded
+write's measurement is kept separately as `written_length_mm` /
+`written_skew_mm`.  A call that writes nothing (a failed save, a
+validation that raised, a failed rollback) does not leave an item
+`tuned`: every item that had a plan becomes `status: "error"` with
+`added_mm: 0.0`, the discarded plan's copper is kept in
+`planned_added_mm`, and `total_added_mm` is 0.  `written_length_mm` is
+`null` when no write happened.  The payload `error` carries the reason
+the write was undone, including the per-item measurement failure.
+
+A rollback can itself fail.  When the board cannot be restored, the
+written board stays on disk (`written: true`) and the pre-call bytes
+survive in the `.bak` `save_pcb` wrote; a pre-existing `.bak` is then not
+restored, and the payload carries `warning` saying which file holds what.
+A `.bak` restore that fails never silently loses the caller's bytes: the
+original backup is written to `<backup>.recovered` and `warning` names
+that path.  A failed backup removal or an unreadable pre-existing backup
+is reported the same way.  When the board itself is restored, `written`
+is `false` and `warning` is absent.
 
 ## Single-layer routing
 
