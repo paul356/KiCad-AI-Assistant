@@ -703,6 +703,274 @@ def _long_record_board(tmp_path, *, pad_b, name):
     return str(pcb)
 
 
+class TestPadLessSameNetStub:
+    """P1: same-net copper that is not on the tree must survive the tune."""
+
+    @staticmethod
+    def _board(tmp_path, name):
+        text = _BOARD.replace("(at 20 0)", "(at 100 0)").replace("(end 20 0)", "(end 100 0)")
+        text = text.replace("(end 30 15)", "(end 120 15)")
+        text = text.replace(
+            "\t(segment (start 0 5)",
+            '\t(segment (start 50 0.15) (end 50 10) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+            "\t(segment (start 0 5)",
+        )
+        return make_board_from_text(tmp_path, name=name, text=text)
+
+    def test_a_stub_at_the_pieces_boundary_stays_attached(self, tools, tmp_path):
+        """The reviewer's board: pads 0/100, stub at x=50, target 110."""
+        from kcaa.router.length import copper_component_count, measure_net
+
+        board = self._board(tmp_path, "stub_at_half")
+        before = _hash(board)
+        assert copper_component_count(board, "N1") == 1
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 110.0, "tolerance_mm": 0.01}])
+        )
+
+        # One window per record: the units go on one piece, the other piece is
+        # re-emitted straight through x=50, so the stub is still connected.
+        assert payload["success"] is True, payload.get("error")
+        (item,) = payload["items"]
+        assert item["status"] == "tuned"
+        assert item["achieved_mm"] == pytest.approx(110.0, abs=0.01)
+        assert item["written_length_mm"] == pytest.approx(110.0, abs=0.01)
+        assert _hash(board) != before
+        assert measure_net(board, "N1", pad_to_pad=True)["length_mm"] == pytest.approx(
+            110.0, abs=0.01
+        )
+        # 0.15 mm is inside the two half-widths: one net, not two islands.
+        assert copper_component_count(board, "N1") == 1
+
+    def test_a_window_spanning_the_stub_is_rolled_back(self, tools, tmp_path, monkeypatch):
+        """Backstop: if a window ever covers the branch, the write is undone."""
+        from kcaa.router.length import CopperSegment, copper_component_count
+        import kcaa.router.meander as meander
+
+        def merged(segments):
+            groups: dict[int, list] = {}
+            order: list[int] = []
+            for segment in segments:
+                key = id(segment.source) if segment.source is not None else id(segment)
+                if key not in groups:
+                    groups[key] = []
+                    order.append(key)
+                groups[key].append(segment)
+            windows = []
+            for key in order:
+                pieces = groups[key]
+                source = pieces[0].source
+                if len(pieces) == 1 or source is None:
+                    windows.extend(pieces)
+                    continue
+                ux = source.end[0] - source.start[0]
+                uy = source.end[1] - source.start[1]
+
+                def along(point, *, begin=source.start, dx=ux, dy=uy):
+                    return (point[0] - begin[0]) * dx + (point[1] - begin[1]) * dy
+
+                first = min(pieces, key=lambda piece: along(piece.start))
+                last = max(pieces, key=lambda piece: along(piece.end))
+                windows.append(
+                    CopperSegment(
+                        start=first.start,
+                        end=last.end,
+                        layer=first.layer,
+                        net=first.net,
+                        length_mm=sum(piece.length_mm for piece in pieces),
+                        width=first.width,
+                        source=source,
+                    )
+                )
+            return windows
+
+        monkeypatch.setattr(meander, "_window_per_record", merged)
+        board = self._board(tmp_path, "stub_spanned")
+        before = _hash(board)
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 110.0, "tolerance_mm": 0.01}])
+        )
+
+        (item,) = payload["items"]
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert "connectivity check failed" in payload["error"]
+        assert "connectivity check failed" in item["error"]
+        assert "same-net branch was cut" in item["error"]
+        # The length matched; only the island count caught the damage.
+        assert item["written_length_mm"] == pytest.approx(110.0, abs=0.01)
+        assert item["achieved_mm"] == pytest.approx(100.0, abs=0.01)
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
+        assert copper_component_count(board, "N1") == 1
+
+
+class TestRolledBackCalls:
+    """P2-A/P2-B/P2-C: a call that writes nothing reports nothing tuned."""
+
+    @staticmethod
+    def _shortcut_board(tmp_path, name):
+        text = _BOARD.replace("(at 20 0)", "(at 10 0)").replace("(end 20 0)", "(end 10 0)")
+        text = text.replace(
+            "\t(segment (start 0 5)",
+            '\t(segment (start 0 0) (end 10 0) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+            "\t(segment (start 0 5)",
+        )
+        return make_board_from_text(tmp_path, name=name, text=text)
+
+    @staticmethod
+    def _call(tools, board):
+        return _call(
+            tools,
+            board,
+            [
+                {"net": "N1", "target_mm": 15.0, "tolerance_mm": 0.01},
+                {"net": "N2", "target_mm": 20.0, "tolerance_mm": 0.01},
+            ],
+        )
+
+    def test_validation_failure_rolls_back_every_tuned_item(self, tools, tmp_path):
+        board = self._shortcut_board(tmp_path, "shortcut_rollback")
+        before = _hash(board)
+
+        payload, _image = _run(self._call(tools, board))
+
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert payload["total_added_mm"] == 0.0
+        n1, n2 = payload["items"]
+        assert n1["status"] == "error"
+        # N2 had a legal plan; it must not stay `tuned` with added copper.
+        assert n2["status"] == "error"
+        assert n2["added_mm"] == 0.0
+        assert n2["planned_added_mm"] == pytest.approx(5.0)
+        assert n2["written_length_mm"] == pytest.approx(20.0, abs=0.01)
+        assert n2["achieved_mm"] == pytest.approx(15.0, abs=0.01)
+        assert "rolled back; nothing written" in n2["error"]
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
+
+    def test_write_failure_marks_every_item_error(self, tools, tmp_path, monkeypatch):
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = self._shortcut_board(tmp_path, "write_fail")
+        before = _hash(board)
+
+        def boom(*args, **kwargs):
+            raise OSError("simulated disk full")
+
+        monkeypatch.setattr(routing_tools, "save_pcb", boom)
+
+        payload, _image = _run(self._call(tools, board))
+
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert payload["total_added_mm"] == 0.0
+        for item in payload["items"]:
+            assert item["status"] == "error"
+            assert item["added_mm"] == 0.0
+            assert "rolled back; nothing written" in item["error"]
+            assert item["written_length_mm"] is None
+        assert payload["items"][1]["planned_added_mm"] == pytest.approx(5.0)
+        assert _hash(board) == before
+
+    def test_validation_exception_marks_every_item_error(self, tools, tmp_path, monkeypatch):
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = self._shortcut_board(tmp_path, "validation_raise")
+        before = _hash(board)
+        real_save = routing_tools.save_pcb
+        real_measure = routing_tools.measure_net
+        armed = {"on": False}
+
+        def save_then_arm(path, data):
+            written = real_save(path, data)
+            armed["on"] = True
+            return written
+
+        def raising_measure(path, net, **kwargs):
+            if armed["on"]:
+                armed["on"] = False
+                raise RuntimeError("simulated measurement failure")
+            return real_measure(path, net, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "save_pcb", save_then_arm)
+        monkeypatch.setattr(routing_tools, "measure_net", raising_measure)
+
+        payload, _image = _run(self._call(tools, board))
+
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert "post-write validation raised" in payload["error"]
+        for item in payload["items"]:
+            assert item["status"] == "error"
+            assert item["added_mm"] == 0.0
+            assert item["written_length_mm"] is None
+            assert "rolled back; nothing written" in item["error"]
+        assert _hash(board) == before
+
+    def test_a_failed_board_restore_reports_the_backup(self, tools, tmp_path, monkeypatch):
+        """P2-B/P2-C: the error keeps the reason and the backup is named."""
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = self._shortcut_board(tmp_path, "restore_fail")
+        caller = b"the caller's backup, not a board\n"
+        with open(board + ".bak", "wb") as fh:
+            fh.write(caller)
+        before_board = open(board, "rb").read()
+        real_write = routing_tools.atomic_write_with
+
+        def failing_restore(path, writer, *, create_backup=True, **kwargs):
+            if not create_backup and path == board:
+                raise OSError("simulated restore failure")
+            return real_write(path, writer, create_backup=create_backup, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "atomic_write_with", failing_restore)
+
+        payload, _image = _run(self._call(tools, board))
+
+        assert payload["success"] is False
+        assert payload["written"] is True
+        assert "could not be restored" in payload["error"]
+        # P2-C: the failure reason travels with the restore failure.
+        assert "post-write" in payload["error"] and "N1" in payload["error"]
+        assert "warning" in payload
+        assert "now holds the pre-call board" in payload["warning"]
+        with open(board + ".bak", "rb") as fh:
+            assert fh.read() == before_board
+
+    def test_a_failed_backup_restore_preserves_the_callers_bytes(
+        self, tools, tmp_path, monkeypatch
+    ):
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = self._shortcut_board(tmp_path, "backup_recover")
+        caller = b"the caller's backup, not a board\n"
+        with open(board + ".bak", "wb") as fh:
+            fh.write(caller)
+        before = _hash(board)
+        real_write = routing_tools.atomic_write_with
+
+        def failing_backup(path, writer, *, create_backup=True, **kwargs):
+            if not create_backup and path == board + ".bak":
+                raise OSError("simulated backup restore failure")
+            return real_write(path, writer, create_backup=create_backup, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "atomic_write_with", failing_backup)
+
+        payload, _image = _run(self._call(tools, board))
+
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert _hash(board) == before
+        assert "warning" in payload
+        assert board + ".bak.recovered" in payload["warning"]
+        with open(board + ".bak.recovered", "rb") as fh:
+            assert fh.read() == caller
+
+
 class TestPartlyOnTreeRecord:
     def test_off_tree_remainder_cannot_absorb_the_target(self, tools, tmp_path):
         board = _long_record_board(tmp_path, pad_b=1.0, name="mostly_off_tree")
@@ -921,5 +1189,7 @@ class TestSameNetShortcuts:
         assert len(payload["items"]) == 1
         assert "no longer on the board" not in payload.get("error", "")
         assert payload["items"][0]["status"] == "refused"
+        # P2-E: the refusal names the rule that explains it.
+        assert "one meander window" in payload["items"][0]["hint"]
         assert payload["written"] is False
         assert _hash(board) == before

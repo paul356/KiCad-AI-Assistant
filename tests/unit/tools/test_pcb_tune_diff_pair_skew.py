@@ -852,6 +852,43 @@ class TestPostWriteValidation:
 
         monkeypatch.setattr(routing_tools, "plan_tuning", fudged)
 
+    def test_a_net_with_new_islands_is_rolled_back(self, tools, tmp_path, monkeypatch):
+        """The skew path fails the write when a net gains copper islands."""
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = make_pair_board(tmp_path, name="skew_islands")
+        before = _hash(board)
+        real_count = routing_tools.copper_component_count
+        seen: list[str] = []
+
+        def extra_island_after_the_write(path, net, **kwargs):
+            seen.append(net)
+            count = real_count(path, net, **kwargs)
+            # The baseline counts happen before the write; a later count sees
+            # a net that lost a branch.
+            return count + (1 if len(seen) > 2 else 0)
+
+        monkeypatch.setattr(routing_tools, "copper_component_count", extra_island_after_the_write)
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"pair": "USB_P", "max_skew_mm": 0.01}],
+                options={"max_uncoupled_mm": 50.0},
+            )
+        )
+
+        (item,) = payload["items"]
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert "connectivity check failed" in payload["error"]
+        assert "connectivity check failed" in item["error"]
+        assert item["added_mm"] == 0.0
+        assert item["planned_added_mm"] > 0.0
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
+
     def test_rollback_preserves_a_preexisting_backup(self, tools, tmp_path, monkeypatch):
         board = make_pair_board(tmp_path, name="backup_keep")
         old_backup = b"the caller's backup, not a board\n"
@@ -871,16 +908,24 @@ class TestPostWriteValidation:
 
         assert payload["success"] is False
         assert payload["written"] is False
+        assert payload["total_added_mm"] == 0.0
         assert payload["backup_path"] == board + ".bak"
         with open(board + ".bak", "rb") as fh:
             assert fh.read() == old_backup
         assert _hash(board) == before
+        # P2-A: the discarded plan is reported as a plan, not as copper.
+        (item,) = payload["items"]
+        assert item["status"] == "error"
+        assert item["added_mm"] == 0.0
+        assert item["planned_added_mm"] > 0.0
+        assert item["written_skew_mm"] is not None
 
     def test_failed_restore_keeps_the_backup_and_reports_it(self, tools, tmp_path, monkeypatch):
         import kcaa.tools.pcb_routing_tools as routing_tools
 
         board = make_pair_board(tmp_path, name="backup_restore_fail")
         before = _hash(board)
+        before_bytes = open(board, "rb").read()
         self._fudge(monkeypatch)
         real_write = routing_tools.atomic_write_with
 
@@ -904,11 +949,54 @@ class TestPostWriteValidation:
         assert payload["written"] is True
         assert payload["backup_path"] == board + ".bak"
         assert "could not be restored" in payload["error"]
-        assert os.path.exists(board + ".bak")
+        # P2-C: the validation reason travels with the restore failure.
+        assert "USB_P" in payload["error"]
+        assert "post-write skew" in payload["error"]
+        # ``.bak`` was created by this call and holds the pre-call board.
+        with open(board + ".bak", "rb") as fh:
+            assert fh.read() == before_bytes
         assert _hash(board) != before
         # The board that remains is the write that could not be rolled back.
         (item,) = payload["items"]
         assert item["skew_after_mm"] == pytest.approx(item["written_skew_mm"])
+
+    def test_a_failed_backup_restore_preserves_the_callers_bytes(
+        self, tools, tmp_path, monkeypatch
+    ):
+        """P2-B: losing the caller's ``.bak`` is reported, never silent."""
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = make_pair_board(tmp_path, name="backup_recovered")
+        caller = b"the caller's backup, not a board\n"
+        with open(board + ".bak", "wb") as fh:
+            fh.write(caller)
+        before = _hash(board)
+        self._fudge(monkeypatch)
+        real_write = routing_tools.atomic_write_with
+
+        def failing_backup(path, writer, *, create_backup=True, **kwargs):
+            if not create_backup and path == board + ".bak":
+                raise OSError("simulated backup restore failure")
+            return real_write(path, writer, create_backup=create_backup, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "atomic_write_with", failing_backup)
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"pair": "USB_P", "max_skew_mm": 0.01}],
+                options={"max_uncoupled_mm": 50.0},
+            )
+        )
+
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert _hash(board) == before
+        assert "warning" in payload
+        assert board + ".bak.recovered" in payload["warning"]
+        with open(board + ".bak.recovered", "rb") as fh:
+            assert fh.read() == caller
 
 
 class TestDuplicatePairs:
@@ -952,7 +1040,6 @@ class TestDuplicatePairs:
             )
         )
 
-        assert "items" in payload
         assert "items" in payload, payload.get("error")
         assert len(payload["items"]) == 2
         assert payload["success"] is False

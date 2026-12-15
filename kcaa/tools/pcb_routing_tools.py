@@ -33,6 +33,7 @@ import sexpdata
 from kcaa.router.length import (
     CopperSegment,
     board_nets,
+    copper_component_count,
     measure_net,
     measure_nets,
     net_polylines,
@@ -743,12 +744,20 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``target_mm`` and ``achieved_mm``; each item also reports
         ``copper_length_mm`` (all written copper, stubs included).  After
         the write the pad-to-pad length is measured again: if it did not
-        grow by the planned ``added_mm`` within the item's tolerance the
-        pre-call bytes are restored, the item reports ``error`` and
-        ``written: false``.  On that failure ``achieved_mm`` describes the
-        restored board and ``written_length_mm`` keeps the discarded
-        write's measurement (the same rule as the skew tool's
-        ``skew_after_mm`` / ``written_skew_mm``).
+        grow by the planned ``added_mm`` within the item's tolerance, or if
+        the net gained a copper island (a pad-less same-net branch the
+        write cut), the pre-call bytes are restored, the item reports
+        ``error`` and ``written: false``.  On that failure ``achieved_mm``
+        describes the restored board and ``written_length_mm`` keeps the
+        discarded write's measurement (the same rule as the skew tool's
+        ``skew_after_mm`` / ``written_skew_mm``); every item of a call that
+        wrote nothing becomes ``error`` with ``added_mm: 0.0`` and its
+        plan's copper in ``planned_added_mm``.  A rollback that itself
+        fails reports ``written: true`` plus a ``warning`` naming where the
+        pre-call bytes are.  A pad pair may reach one file record along
+        several branches; the tuner keeps **one window per record** (the
+        longest piece) and refuses with a ``hint`` when that rule is the
+        reason the target is out of reach.
         Meanders are placed only on straight segments that lie on the
         pad-to-pad tree; if only off-tree copper could host the needed
         meander the item is refused with
@@ -930,6 +939,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 except MeanderError as exc:
                     return {"error": str(exc), "written": False}
                 tuned_items = [item for item in outcome.items if item.get("status") == "tuned"]
+                for item in tuned_items:
+                    # Stable field: null means the write never happened.
+                    item.setdefault("written_length_mm", None)
+                # Pad-to-pad length alone cannot see a same-net branch that
+                # is not on the tree: the tuner could cut it and still measure
+                # the target.  Compare island counts so that case fails.
+                islands_before = {
+                    item["net"]: copper_component_count(pcb_path, item["net"])
+                    for item in tuned_items
+                }
 
                 def _validate_tuned_lengths() -> tuple[bool, str]:
                     failures: list[str] = []
@@ -947,7 +966,18 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                                 f"{actual} mm does not match the reported achieved "
                                 f"{expected} mm (tolerance {item['tolerance']} mm)"
                             )
-                            failures.append(str(item["net"]))
+                            failures.append(f"{item['net']}: {item['error']}")
+                            continue
+                        islands = copper_component_count(pcb_path, item["net"])
+                        if islands > islands_before[item["net"]]:
+                            item["status"] = "error"
+                            item["error"] = (
+                                "post-write connectivity check failed: net "
+                                f"{item['net']!r} has {islands} copper islands, was "
+                                f"{islands_before[item['net']]}; a same-net branch "
+                                "was cut from the rest of the net"
+                            )
+                            failures.append(f"{item['net']}: {item['error']}")
                     return (not failures, "; ".join(failures))
 
                 commit = _commit_board_with_postcheck(
@@ -956,12 +986,23 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 wrote = commit["written"]
                 backup_path = commit["backup_path"]
                 warning = commit["warning"]
-                commit_error = commit["error"]
-                if commit_error is not None and commit["restored"]:
+                commit_message = commit["error"]
+                commit_error = commit_message
+                if commit_message is not None and commit["restored"]:
                     commit_error = (
                         "post-write validation failed; the board was restored "
-                        f"to its pre-call bytes: {commit_error}"
+                        f"to its pre-call bytes: {commit_message}"
                     )
+                if commit_message is not None and not commit["written"]:
+                    # Nothing was written: the plan is not a result.  Every
+                    # item that had been tuned is rolled back, and added_mm
+                    # stops describing copper that is not on the board.
+                    for item in tuned_items:
+                        item["planned_added_mm"] = item.get("added_mm")
+                        item["added_mm"] = 0.0
+                        item["status"] = "error"
+                        if not item.get("error"):
+                            item["error"] = f"rolled back; nothing written: {commit_message}"
                 # Report the board that actually exists: after a rollback the
                 # achieved value is the restored length, while
                 # written_length_mm keeps the discarded write.
@@ -1040,10 +1081,15 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         (unknown pair, unrouted pair, no legal uncoupled window, uncoupled
         limit, unable to land inside the skew band), the whole call writes
         nothing and reports every item's status.  A post-write re-measure
-        that violates the band restores the pre-call bytes and fails the
-        item: ``skew_after_mm`` describes the board that remains (the
-        restored board on failure) while ``written_skew_mm`` keeps the
-        discarded write's measurement.  A pair inside the band is a no-op.
+        that violates the band, or that leaves either net in more copper
+        islands than before, restores the pre-call bytes and fails the item:
+        ``skew_after_mm`` describes the board that remains (the restored
+        board on failure) while ``written_skew_mm`` keeps the discarded
+        write's measurement.  Every item of a call that wrote nothing
+        becomes ``error`` with ``added_mm: 0.0`` and its plan's copper in
+        ``planned_added_mm``; a rollback that itself fails reports
+        ``written: true`` plus a ``warning`` naming where the pre-call bytes
+        are.  A pair inside the band is a no-op.
         No legal window refuses with the P2 insufficient-amplitude shape.  ``True``/``False`` is
         rejected in every numeric slot.  ``dry_run`` plans, measures and
         renders without writing; cancellation raises ``RouteCancelled`` and
@@ -1219,26 +1265,54 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 except MeanderError as exc:
                     return {"error": str(exc), "written": False}
                 tuned_items = [item for item in outcome.items if item.get("status") == "tuned"]
+                islands_before = {
+                    net: copper_component_count(pcb_path, net)
+                    for item in tuned_items
+                    for net in (item.get("net_p"), item.get("net_n"))
+                    if isinstance(net, str)
+                }
 
                 def _validate_skew() -> tuple[bool, str]:
-                    violations = _measure_written_skew(pcb_path, tuned_items)
-                    return (
-                        not violations,
-                        "; ".join(
-                            f"{item.get('pair')}: {item.get('error')}" for item in violations
-                        ),
-                    )
+                    failures: list[str] = []
+                    for item in _measure_written_skew(pcb_path, tuned_items):
+                        failures.append(f"{item.get('pair')}: {item.get('error')}")
+                    for item in tuned_items:
+                        if item.get("status") == "error":
+                            continue
+                        for net in (item.get("net_p"), item.get("net_n")):
+                            if not isinstance(net, str):
+                                continue
+                            islands = copper_component_count(pcb_path, net)
+                            if islands > islands_before[net]:
+                                item["status"] = "error"
+                                item["error"] = (
+                                    "post-write connectivity check failed: net "
+                                    f"{net!r} has {islands} copper islands, was "
+                                    f"{islands_before[net]}; a same-net branch was "
+                                    "cut from the rest of the net"
+                                )
+                                failures.append(f"{item.get('pair')}: {item['error']}")
+                                break
+                    return (not failures, "; ".join(failures))
 
                 commit = _commit_board_with_postcheck(pcb_path, data, identity, _validate_skew)
                 wrote = commit["written"]
                 backup_path = commit["backup_path"]
                 warning = commit["warning"]
-                commit_error = commit["error"]
-                if commit_error is not None and commit["restored"]:
+                commit_message = commit["error"]
+                commit_error = commit_message
+                if commit_message is not None and commit["restored"]:
                     commit_error = (
                         "post-write validation failed; the board was restored "
-                        f"to its pre-call bytes: {commit_error}"
+                        f"to its pre-call bytes: {commit_message}"
                     )
+                if commit_message is not None and not commit["written"]:
+                    for item in tuned_items:
+                        item["planned_added_mm"] = item.get("added_mm")
+                        item["added_mm"] = 0.0
+                        item["status"] = "error"
+                        if not item.get("error"):
+                            item["error"] = f"rolled back; nothing written: {commit_message}"
                 # skew_after_mm describes the board that remains; a rolled-back
                 # call keeps its discarded measurement in written_skew_mm.
                 _finalize_skew_metrics(pcb_path, outcome.items)
@@ -2795,6 +2869,8 @@ def _tune_sync(
             item["reason"] = exc.reason
             item["max_amplitude_mm"] = exc.max_amplitude_mm
             item["shortfall_mm"] = exc.shortfall_mm
+            if exc.hint is not None:
+                item["hint"] = exc.hint
             continue
         except MeanderError as exc:
             item["status"] = "error"
@@ -3170,6 +3246,8 @@ def _skew_sync(
             item["reason"] = exc.reason
             item["max_amplitude_mm"] = exc.max_amplitude_mm
             item["shortfall_mm"] = exc.shortfall_mm
+            if exc.hint is not None:
+                item["hint"] = exc.hint
             continue
         except MeanderError as exc:
             item["status"] = "error"
