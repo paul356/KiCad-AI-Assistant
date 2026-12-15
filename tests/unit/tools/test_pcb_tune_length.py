@@ -194,6 +194,45 @@ class TestExplicitTarget:
         before = _net_length_from_file(board, "N1")
         assert before == pytest.approx(20.0, abs=1e-9)
 
+        # Low-level pin: added_mm is new copper minus replaced copper, so a
+        # sign error fails here naming the quantity (not on a later flag).
+        from kcaa.router.length import net_segments
+        from kcaa.router.meander import (
+            _fit_segment,
+            _foreign_geometry,
+            _measure_segment,
+        )
+        from kcaa.router.router import _default_clearance
+
+        plan_segment = net_segments(board, "N1")[0]
+        plan_foreign, plan_outline = _foreign_geometry(board, "N1", None)
+        plan_clearance = _default_clearance(board, net="N1")
+        plan_fit = _measure_segment(
+            plan_segment,
+            "trombone",
+            None,
+            0.0,
+            plan_segment.width,
+            plan_clearance,
+            plan_foreign,
+            plan_outline,
+            None,
+        )
+        plan = _fit_segment(
+            plan_fit,
+            5.0,
+            0.01,
+            "trombone",
+            None,
+            0.0,
+            plan_clearance,
+            plan_foreign,
+            plan_outline,
+            None,
+            None,
+        )
+        assert plan.added_mm == pytest.approx(5.0, abs=1e-6)
+
         payload, image = _run(
             _call(
                 tools,
@@ -607,3 +646,132 @@ class TestDuplicateItems:
         assert payload["items"][1]["status"] == "error"
         assert "duplicate tuning item" in payload["items"][1]["error"]
         assert _hash(board) == before
+
+
+def _long_record_board(tmp_path, *, pad_b, name):
+    """Two pads on one 100 mm straight record; the rest is a dangling branch."""
+    from kcaa.utils.net_settings import set_net_class_in_pro
+    from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+
+    pcb = tmp_path / f"{name}.kicad_pcb"
+    pcb.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "pcbnew")\n'
+        '\t(generator_version "10.0")\n'
+        "\t(general\n\t\t(thickness 1.6)\n\t)\n"
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(31 "B.Cu" signal)\n'
+        '\t\t(44 "Edge.Cuts" user)\n'
+        "\t)\n"
+        '\t(net "N1")\n'
+        '\t(footprint "Test:A"\n\t\t(layer "F.Cu")\n\t\t(at 0 0)\n'
+        '\t\t(property "Reference" "A")\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))\n\t)\n'
+        f'\t(footprint "Test:B"\n\t\t(layer "F.Cu")\n\t\t(at {pad_b} 0)\n'
+        '\t\t(property "Reference" "B")\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))\n\t)\n'
+        '\t(segment (start 0 0) (end 100 0) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+        "\t(gr_rect (start -10 -20) (end 110 20) (stroke (width 0.1) (type solid)) "
+        '(fill none) (layer "Edge.Cuts"))\n)\n',
+        encoding="utf-8",
+    )
+    save_pcb(str(pcb), load_pcb(str(pcb)))
+    if os.path.exists(str(pcb) + ".bak"):
+        os.remove(str(pcb) + ".bak")
+    pro = tmp_path / f"{name}.kicad_pro"
+    pro.write_text(
+        json.dumps(
+            {
+                "board": {
+                    "design_settings": {"rules": {"min_clearance": 0.2, "min_track_width": 0.15}}
+                },
+                "net_settings": {
+                    "classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.2}],
+                    "netclass_patterns": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    set_net_class_in_pro(str(pro), "Default", {"track_width": 0.2})
+    return str(pcb)
+
+
+class TestPartlyOnTreeRecord:
+    def test_off_tree_remainder_cannot_absorb_the_target(self, tools, tmp_path):
+        board = _long_record_board(tmp_path, pad_b=1.0, name="mostly_off_tree")
+        before = _hash(board)
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 6.0, "tolerance_mm": 0.01}])
+        )
+
+        assert payload["success"] is False
+        (item,) = payload["items"]
+        assert item["status"] == "refused"
+        assert item["reason"] == "segment_not_on_pad_to_pad_path"
+        assert _hash(board) == before
+        from kcaa.router.length import measure_net
+
+        assert measure_net(board, "N1", pad_to_pad=True)["length_mm"] == pytest.approx(
+            1.0, abs=1e-6
+        )
+
+    def test_tune_uses_only_the_on_tree_piece_and_repeats_as_noop(self, tools, tmp_path):
+        board = _long_record_board(tmp_path, pad_b=50.0, name="half_on_tree")
+        from kcaa.router.length import measure_net
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+        from kcaa.utils.sexp_utils import sym_str as _sym
+
+        before = measure_net(board, "N1", pad_to_pad=True)
+        assert before["length_mm"] == pytest.approx(50.0, abs=1e-6)
+        assert before["copper_length_mm"] == pytest.approx(100.0, abs=1e-6)
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 55.0, "tolerance_mm": 0.01}])
+        )
+
+        assert payload["success"] is True
+        (item,) = payload["items"]
+        assert item["added_mm"] == pytest.approx(5.0, abs=1e-6)
+        after = measure_net(board, "N1", pad_to_pad=True)
+        assert after["length_mm"] == pytest.approx(55.0, abs=0.01)
+        assert after["length_mm"] == pytest.approx(item["achieved_mm"], abs=1e-6)
+        assert after["copper_length_mm"] == pytest.approx(105.0, abs=0.01)
+
+        # Every meander element lies on the on-tree piece (x <= 50); the
+        # dangling remainder stays a straight record.
+        for node in load_pcb(board):
+            if not (isinstance(node, list) and node):
+                continue
+            tag = _sym(node[0])
+            if tag not in ("segment", "arc"):
+                continue
+            xs = []
+            ys = []
+            for sub in node:
+                if (
+                    isinstance(sub, list)
+                    and len(sub) >= 3
+                    and _sym(sub[0])
+                    in (
+                        "start",
+                        "mid",
+                        "end",
+                    )
+                ):
+                    xs.append(float(sub[1]))
+                    ys.append(float(sub[2]))
+            if tag == "arc" or any(abs(y) > 1e-6 for y in ys):
+                assert max(xs) <= 50.0 + 1e-6
+
+        after_hash = _hash(board)
+        repeat, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 55.0, "tolerance_mm": 0.01}])
+        )
+        assert repeat["success"] is True
+        assert repeat["written"] is False
+        assert repeat["items"][0]["status"] == "noop"
+        assert _hash(board) == after_hash

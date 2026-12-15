@@ -346,6 +346,7 @@ class CopperArc:
     center: tuple[float, float] | None = None
     radius: float = 0.0
     sweep_rad: float = 0.0
+    width: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -591,6 +592,7 @@ def _build_geometry(pcb_path: str, data: list[Any] | None) -> _Geometry:
                     center=center,
                     radius=radius,
                     sweep_rad=sweep,
+                    width=_node_width(item),
                 )
             )
         elif tag == "via":
@@ -663,6 +665,9 @@ class _Edge:
     layer: str | None  # None for via barrels and pad connectors
     kind: str  # "segment" | "arc" | "via" | "pad"
     source: CopperSegment | None = None
+    # For straight records split at touch points: this edge's true start/end
+    # along the source record (the on-tree piece the tuner may use).
+    piece: tuple[tuple[float, float], tuple[float, float]] | None = None
 
 
 # Coarse grid (mm) for "which copper points lie inside this pad" queries.
@@ -732,9 +737,18 @@ class _NetGraph:
         layer: str | None,
         kind: str,
         source: CopperSegment | None = None,
+        piece: tuple[tuple[float, float], tuple[float, float]] | None = None,
     ) -> None:
         edge_id = len(self.edges)
-        self.edges.append(_Edge(length_mm=length_mm, layer=layer, kind=kind, source=source))
+        self.edges.append(
+            _Edge(
+                length_mm=length_mm,
+                layer=layer,
+                kind=kind,
+                source=source,
+                piece=piece,
+            )
+        )
         self.adj[a].append((b, edge_id))
         self.adj[b].append((a, edge_id))
         self.dsu.union(a, b)
@@ -752,17 +766,19 @@ class _NetGraph:
         # there, so a track ending on another track's body (a T-junction) is
         # one copper island — KiCad connects copper that touches, and the
         # graph must not call such a net unrouted.
-        touch: dict[str, list[tuple[float, float]]] = {}
+        touch: dict[str, list[tuple[tuple[float, float], float]]] = {}
 
-        def add_touch(layer: str, point: tuple[float, float]) -> None:
-            touch.setdefault(layer, []).append((float(point[0]), float(point[1])))
+        def add_touch(layer: str, point: tuple[float, float], half_width: float = 0.0) -> None:
+            touch.setdefault(layer, []).append(((float(point[0]), float(point[1])), half_width))
 
         for seg in segments:
-            add_touch(seg.layer, seg.start)
-            add_touch(seg.layer, seg.end)
+            half = seg.width / 2.0 if seg.width > 0 else 0.0
+            add_touch(seg.layer, seg.start, half)
+            add_touch(seg.layer, seg.end, half)
         for arc in arcs:
-            add_touch(arc.layer, arc.start)
-            add_touch(arc.layer, arc.end)
+            half = arc.width / 2.0 if arc.width > 0 else 0.0
+            add_touch(arc.layer, arc.start, half)
+            add_touch(arc.layer, arc.end, half)
         for via in vias:
             for layer in via.layers:
                 add_touch(layer, (via.x, via.y))
@@ -809,27 +825,47 @@ class _NetGraph:
             return
         ux, uy = _unit(start, end)
         splits: list[tuple[float, tuple[float, float]]] = []
-        for point in points:
+        for point, other_half in points:
             dx, dy = point[0] - start[0], point[1] - start[1]
             along = dx * ux + dy * uy
             perpendicular = abs(dx * uy - dy * ux)
+            # Touch when the branch endpoint lies inside this record's copper
+            # (the two half-widths), not only exactly on its centreline.
+            this_half = (source.width / 2.0) if source is not None and source.width > 0 else 0.0
             if (
-                perpendicular <= _COINCIDENT_MM
+                perpendicular <= this_half + other_half + 1e-9
                 and _COINCIDENT_MM < along < length_mm - _COINCIDENT_MM
             ):
                 splits.append((along, point))
         splits.sort(key=lambda item: item[0])
         previous = a
         previous_s = 0.0
+        previous_point = start
         for along, point in splits:
             if along - previous_s <= _COINCIDENT_MM:
                 continue
             node = self.node(layer, *point)
             if node != previous:
-                self.connect(previous, node, along - previous_s, layer, kind, source=source)
-            previous, previous_s = node, along
+                self.connect(
+                    previous,
+                    node,
+                    along - previous_s,
+                    layer,
+                    kind,
+                    source=source,
+                    piece=(previous_point, point),
+                )
+            previous, previous_s, previous_point = node, along, point
         if length_mm - previous_s > _COINCIDENT_MM and previous != b:
-            self.connect(previous, b, length_mm - previous_s, layer, kind, source=source)
+            self.connect(
+                previous,
+                b,
+                length_mm - previous_s,
+                layer,
+                kind,
+                source=source,
+                piece=(previous_point, end),
+            )
 
     def _split_arc(self, arc: CopperArc, points: Any) -> None:
         """Add an arc edge, split at every touch point on its interior."""
@@ -848,9 +884,10 @@ class _NetGraph:
         a0 = math.atan2(arc.start[1] - cy, arc.start[0] - cx)
         tolerance = _COINCIDENT_MM / radius
         splits: list[tuple[float, tuple[float, float]]] = []
-        for point in points:
+        for point, other_half in points:
             distance = math.hypot(point[0] - cx, point[1] - cy)
-            if abs(distance - radius) > _COINCIDENT_MM:
+            radial_tolerance = arc.width / 2.0 + other_half + 1e-9
+            if abs(distance - radius) > max(radial_tolerance, _COINCIDENT_MM):
                 continue
             angle = math.atan2(point[1] - cy, point[0] - cx)
             delta = (angle - a0) % (2.0 * math.pi)
@@ -1252,12 +1289,35 @@ def pad_to_pad_segments(
     if tree is None:
         return []
     out: list[CopperSegment] = []
-    seen: set[int] = set()
+    seen: set[tuple] = set()
     for edge_id in tree:
-        source = graph.edges[edge_id].source
-        if source is not None and id(source) not in seen:
-            seen.add(id(source))
-            out.append(source)
+        edge = graph.edges[edge_id]
+        source = edge.source
+        if source is None or edge.kind != "segment" or edge.piece is None:
+            continue
+        start, end = edge.piece
+        key = (
+            round(start[0], 6),
+            round(start[1], 6),
+            round(end[0], 6),
+            round(end[1], 6),
+            edge.layer,
+            round(source.width, 6),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            CopperSegment(
+                start=start,
+                end=end,
+                layer=source.layer,
+                net=source.net,
+                length_mm=edge.length_mm,
+                width=source.width,
+                source=source,
+            )
+        )
     return out
 
 

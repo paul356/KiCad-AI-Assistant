@@ -611,3 +611,50 @@ class TestSharedArcLength:
         result = measure_net(path, "N1")
         assert result["arc_length_mm"] == pytest.approx(3.0 * math.pi, abs=1e-6)
         assert result["length_mm"] == pytest.approx(3.0 * math.pi, abs=1e-6)
+
+
+class TestCopperWidthTouches:
+    @pytest.mark.parametrize("offset,expected", [(0.05, 14.95), (0.15, 14.85)])
+    def test_branch_endpoint_inside_the_main_track_copper(self, tmp_path, offset, expected):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "F.Cu"),
+            ("C", "1", 5.0, 5.0, "N1", "F.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name=f"touch_{offset}")
+        _append(
+            path,
+            emit_segment_nodes(
+                [
+                    _segment(0.0, 0.0, 10.0, 0.0),
+                    _segment(5.0, offset, 5.0, 5.0),
+                ]
+            ),
+        )
+
+        result = measure_net(path, "N1")
+
+        assert result["length_mm"] == pytest.approx(expected, abs=1e-6)
+        assert result["unrouted"] is False
+        assert result["unconnected_pads"] == []
+
+
+class TestPadToPadPieces:
+    def test_tree_piece_is_returned_not_the_whole_record(self, tmp_path):
+        from kcaa.router.length import pad_to_pad_segments
+
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("B", "1", 1.0, 0.0, "N1", "F.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="tree_piece")
+        _append(path, emit_segment_nodes([_segment(0.0, 0.0, 100.0, 0.0)]))
+
+        assert measure_net(path, "N1")["length_mm"] == pytest.approx(1.0, abs=1e-6)
+        (piece,) = pad_to_pad_segments(path, "N1")
+        assert piece.start == pytest.approx((0.0, 0.0))
+        assert piece.end == pytest.approx((1.0, 0.0))
+        assert piece.length_mm == pytest.approx(1.0, abs=1e-6)
+        assert piece.source is not None
+        assert piece.source.start == pytest.approx((0.0, 0.0))
+        assert piece.source.end == pytest.approx((100.0, 0.0))
