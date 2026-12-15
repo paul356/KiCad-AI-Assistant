@@ -824,18 +824,118 @@ class TestPostWriteValidation:
         assert item["status"] == "error"
         assert "post-write skew" in item["error"]
         assert "restored" in payload["error"]
-        assert item["skew_after_mm"] > 0.01
-        # The reported value is the measured written geometry that violated
-        # the band (a 0.6 mm partial meander on a 0.628318 mm skew).
-        assert item["skew_after_mm"] == pytest.approx(0.028318, abs=1e-4)
+        assert item["written_skew_mm"] > 0.01
+        # skew_after_mm describes the board that remains (restored); the
+        # discarded write's measurement is kept in written_skew_mm.
+        assert item["written_skew_mm"] == pytest.approx(0.028318, abs=1e-4)
+        assert item["skew_after_mm"] == pytest.approx(0.628318, abs=1e-3)
         restored = pair_skew_from_file(board, "USB_P", "USB_N")
         assert restored["skew_mm"] == pytest.approx(0.628318, abs=1e-3)
         # The failed call must leave the board byte-identical, no stray .bak.
         assert _hash(board) == before
         assert not os.path.exists(board + ".bak")
 
+    def _fudge(self, monkeypatch):
+        from dataclasses import replace
+
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        real_plan = routing_tools.plan_tuning
+
+        def fudged(pcb_path, item, current_mm, **kwargs):
+            partial = replace(item, target_mm=current_mm + 0.6)
+            plan = real_plan(pcb_path, partial, current_mm, **kwargs)
+            if plan is not None:
+                plan.added_mm = item.target_mm - current_mm
+                plan.achieved_mm = item.target_mm
+            return plan
+
+        monkeypatch.setattr(routing_tools, "plan_tuning", fudged)
+
+    def test_rollback_preserves_a_preexisting_backup(self, tools, tmp_path, monkeypatch):
+        board = make_pair_board(tmp_path, name="backup_keep")
+        old_backup = b"the caller's backup, not a board\n"
+        with open(board + ".bak", "wb") as fh:
+            fh.write(old_backup)
+        before = _hash(board)
+        self._fudge(monkeypatch)
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"pair": "USB_P", "max_skew_mm": 0.01}],
+                options={"max_uncoupled_mm": 50.0},
+            )
+        )
+
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert payload["backup_path"] == board + ".bak"
+        with open(board + ".bak", "rb") as fh:
+            assert fh.read() == old_backup
+        assert _hash(board) == before
+
+    def test_failed_restore_keeps_the_backup_and_reports_it(self, tools, tmp_path, monkeypatch):
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = make_pair_board(tmp_path, name="backup_restore_fail")
+        before = _hash(board)
+        self._fudge(monkeypatch)
+        real_write = routing_tools.atomic_write_with
+
+        def failing_restore(path, writer, *, create_backup=True, **kwargs):
+            if not create_backup and path == board:
+                raise OSError("simulated restore failure")
+            return real_write(path, writer, create_backup=create_backup, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "atomic_write_with", failing_restore)
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [{"pair": "USB_P", "max_skew_mm": 0.01}],
+                options={"max_uncoupled_mm": 50.0},
+            )
+        )
+
+        assert payload["success"] is False
+        assert payload["written"] is True
+        assert payload["backup_path"] == board + ".bak"
+        assert "could not be restored" in payload["error"]
+        assert os.path.exists(board + ".bak")
+        assert _hash(board) != before
+        # The board that remains is the write that could not be rolled back.
+        (item,) = payload["items"]
+        assert item["skew_after_mm"] == pytest.approx(item["written_skew_mm"])
+
 
 class TestDuplicatePairs:
+    def test_alias_form_of_the_same_pair_is_also_a_duplicate(self, tools, tmp_path):
+        board = make_pair_board(tmp_path, name="alias_duplicate")
+        before = _hash(board)
+
+        payload, _image = _run(
+            _call(
+                tools,
+                board,
+                [
+                    {"pair": "USB_P", "max_skew_mm": 0.01},
+                    {"pair": "USB_N/USB_P", "max_skew_mm": 0.01},
+                ],
+                options={"max_uncoupled_mm": 50.0},
+            )
+        )
+
+        assert "items" in payload, payload.get("error")
+        assert len(payload["items"]) == 2
+        assert payload["success"] is False
+        assert payload["items"][1]["status"] == "error"
+        assert "duplicate pair item" in payload["items"][1]["error"]
+        assert payload["written"] is False
+        assert _hash(board) == before
+
     def test_duplicate_pair_items_are_rejected_up_front(self, tools, tmp_path):
         board = make_pair_board(tmp_path, name="duplicate_pairs")
         before = _hash(board)
@@ -853,6 +953,7 @@ class TestDuplicatePairs:
         )
 
         assert "items" in payload
+        assert "items" in payload, payload.get("error")
         assert len(payload["items"]) == 2
         assert payload["success"] is False
         assert payload["items"][0]["status"] == "tuned"

@@ -81,10 +81,6 @@ def tools():
 
 
 def make_board(tmp_path, *, name="tune", stub=None):
-    from kcaa.utils.net_settings import set_net_class_in_pro
-    from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
-
-    pcb = tmp_path / f"{name}.kicad_pcb"
     text = _BOARD
     if stub is not None:
         x1, y1, x2, y2 = stub
@@ -92,6 +88,14 @@ def make_board(tmp_path, *, name="tune", stub=None):
             text.rstrip()[:-1] + f"\t(segment (start {x1} {y1}) (end {x2} {y2}) "
             f'(width 0.2) (layer "F.Cu") (net "N1"))\n)\n'
         )
+    return make_board_from_text(tmp_path, name=name, text=text)
+
+
+def make_board_from_text(tmp_path, *, name="tune", text):
+    from kcaa.utils.net_settings import set_net_class_in_pro
+    from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+
+    pcb = tmp_path / f"{name}.kicad_pcb"
     pcb.write_text(text, encoding="utf-8")
     save_pcb(str(pcb), load_pcb(str(pcb)))
     if os.path.exists(str(pcb) + ".bak"):
@@ -775,3 +779,147 @@ class TestPartlyOnTreeRecord:
         assert repeat["written"] is False
         assert repeat["items"][0]["status"] == "noop"
         assert _hash(board) == after_hash
+
+
+class TestSameNetShortcuts:
+    def _parallel_board(self, tmp_path):
+        text = _BOARD.replace("(at 20 0)", "(at 10 0)").replace("(end 20 0)", "(end 10 0)")
+        text = text.replace(
+            "\t(segment (start 0 5)",
+            '\t(segment (start 2 0.15) (end 8 0.15) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+            "\t(segment (start 0 5)",
+        )
+        return make_board_from_text(tmp_path, name="parallel", text=text)
+
+    def test_parallel_same_net_track_cannot_bypass_the_meander(self, tools, tmp_path):
+        """The reviewer's board: byte-identical restore, pieces on the source."""
+        from kcaa.router.length import measure_net, pad_to_pad_segments
+
+        board = self._parallel_board(tmp_path)
+        before = _hash(board)
+        pieces = pad_to_pad_segments(board, "N1")
+        assert len(pieces) >= 2
+        # The width-touching parallel record must not lend its line to the
+        # source record's placement window.
+        for piece in pieces:
+            assert piece.start[1] == pytest.approx(0.0, abs=1e-9)
+            assert piece.end[1] == pytest.approx(0.0, abs=1e-9)
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 15.0, "tolerance_mm": 0.01}])
+        )
+
+        # The parallel track is a real shortcut: no meander on the source can
+        # grow the measured tree, so the call must restore, never report 15.
+        (item,) = payload["items"]
+        assert item["written_length_mm"] == pytest.approx(10.0, abs=0.01)
+        assert item["achieved_mm"] == pytest.approx(10.0, abs=0.01)
+        assert payload["success"] is False, payload
+        assert payload["written"] is False
+        assert "restored" in payload["error"]
+        assert item["status"] == "error"
+        assert measure_net(board, "N1", pad_to_pad=True)["length_mm"] == pytest.approx(
+            10.0, abs=0.01
+        )
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
+
+    def test_width_touching_stub_does_not_move_the_meander_off_the_source(self, tools, tmp_path):
+        """A one-ended same-net stub splits the record; the tune still lands."""
+        from kcaa.router.length import measure_net, pad_to_pad_segments
+
+        text = _BOARD.replace("(at 20 0)", "(at 10 0)").replace("(end 20 0)", "(end 10 0)")
+        text = text.replace(
+            "	(segment (start 0 5)",
+            '	(segment (start 2 0.15) (end 8 1.5) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+            "	(segment (start 0 5)",
+        )
+        board = make_board_from_text(tmp_path, name="stub", text=text)
+        pieces = pad_to_pad_segments(board, "N1")
+        assert len(pieces) >= 2
+        for piece in pieces:
+            assert piece.start[1] == pytest.approx(0.0, abs=1e-9)
+            assert piece.end[1] == pytest.approx(0.0, abs=1e-9)
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 15.0, "tolerance_mm": 0.01}])
+        )
+
+        assert payload["success"] is True
+        (item,) = payload["items"]
+        assert item["status"] == "tuned"
+        assert item["achieved_mm"] == pytest.approx(15.0, abs=0.01)
+        assert item["written_length_mm"] == pytest.approx(15.0, abs=0.01)
+        assert measure_net(board, "N1", pad_to_pad=True)["length_mm"] == pytest.approx(
+            15.0, abs=0.01
+        )
+
+        after_hash = _hash(board)
+        repeat, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 15.0, "tolerance_mm": 0.01}])
+        )
+        assert repeat["success"] is True
+        assert repeat["written"] is False
+        assert repeat["items"][0]["status"] == "noop"
+        assert _hash(board) == after_hash
+
+    def test_untouched_duplicate_record_is_caught_after_the_write(self, tools, tmp_path):
+        """A same-net shortcut that survives the meander restores the board."""
+        from kcaa.router.length import measure_net
+
+        text = _BOARD.replace("(at 20 0)", "(at 10 0)").replace("(end 20 0)", "(end 10 0)")
+        text = text.replace(
+            "\t(segment (start 0 5)",
+            '\t(segment (start 0 0) (end 10 0) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+            "\t(segment (start 0 5)",
+        )
+        board = make_board_from_text(tmp_path, name="shortcut", text=text)
+        before = _hash(board)
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 15.0, "tolerance_mm": 0.01}])
+        )
+
+        (item,) = payload["items"]
+        assert item["written_length_mm"] == pytest.approx(10.0, abs=0.01)
+        assert item["achieved_mm"] == pytest.approx(10.0, abs=0.01)
+        assert payload["success"] is False, payload
+        assert payload["written"] is False
+        assert "restored" in payload["error"]
+        assert item["status"] == "error"
+        assert measure_net(board, "N1", pad_to_pad=True)["length_mm"] == pytest.approx(
+            10.0, abs=0.01
+        )
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
+
+    def test_two_pieces_of_one_record_do_not_fail_at_apply(self, tools, tmp_path):
+        """Pads at 0/50/100: one plan per record, reported per item."""
+        from kcaa.router.length import pad_to_pad_segments
+
+        text = _BOARD.replace("(at 20 0)", "(at 100 0)").replace("(end 20 0)", "(end 100 0)")
+        text = text.replace("(end 30 15)", "(end 120 15)")
+        text = text.replace(
+            '\t(footprint "Test:K1"',
+            '\t(footprint "Test:J3"\n\t\t(layer "F.Cu")\n\t\t(at 50 0)\n'
+            '\t\t(property "Reference" "J3")\n'
+            '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))\n\t)\n'
+            '\t(footprint "Test:K1"',
+        )
+        board = make_board_from_text(tmp_path, name="three_pads", text=text)
+        pieces = pad_to_pad_segments(board, "N1")
+        assert len({id(piece.source) for piece in pieces}) == 1
+        assert len(pieces) >= 2
+        before = _hash(board)
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "N1", "target_mm": 3000.0, "tolerance_mm": 0.01}])
+        )
+
+        # The old failure was a late apply_plans error with no item reporting.
+        assert "items" in payload, payload.get("error")
+        assert len(payload["items"]) == 1
+        assert "no longer on the board" not in payload.get("error", "")
+        assert payload["items"][0]["status"] == "refused"
+        assert payload["written"] is False
+        assert _hash(board) == before

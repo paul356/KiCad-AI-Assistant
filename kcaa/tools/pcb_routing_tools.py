@@ -15,7 +15,7 @@ call with a different layer.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
@@ -33,6 +33,7 @@ import sexpdata
 from kcaa.router.length import (
     CopperSegment,
     board_nets,
+    measure_net,
     measure_nets,
     net_polylines,
     net_segments,
@@ -488,9 +489,13 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         corners (both traces turn about the same fillet centre).  Straight
         fanouts neck the traces down to the pad centres.  A layer change
         (via waypoint) places both vias at one station at least
-        ``via_gap`` apart edge-to-edge — a direction change widens the
-        separation as far as needed for both rings to clear the opposite
-        trace — and validates them together (hole-to-hole included).
+        ``via_gap`` apart edge-to-edge, then validates them together
+        (hole-to-hole included).  ``via_gap`` is a **lower bound, never a
+        cap**: any station whose requested separation is below the
+        geometric minimum — a straight run as much as a direction change —
+        is widened until both rings clear the opposite trace.  The response
+        echoes the requested ``via_gap`` and reports each station's
+        achieved ring-to-ring separation as ``via_sites[].edge_gap_mm``.
         Routing the two nets separately is not offered — that would destroy
         the coupling.
 
@@ -503,9 +508,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
           length exceeds it the call **fails**, returns the render and
           writes nothing; it never relaxes the geometry.  ``None`` (default)
           measures and reports uncoupled length without a limit.
-        * ``via_gap``: edge-to-edge via gap; ``None`` resolves
+        * ``via_gap``: **minimum** edge-to-edge via gap; ``None`` resolves
           ``diff_pair_via_gap`` from the netclass, else the resolved pair
-          ``gap``.
+          ``gap``.  The written separation may be larger (see
+          ``via_sites[].edge_gap_mm``).
         * ``layer_hint``: preferred copper layer, same meaning as the
           single-net tool.  Ignored when the pads do not carry it.
 
@@ -735,7 +741,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         Lengths are **pad-to-pad** — the same basis as
         ``pcb_get_length_report``'s default — for ``current_mm``,
         ``target_mm`` and ``achieved_mm``; each item also reports
-        ``copper_length_mm`` (all written copper, stubs included).
+        ``copper_length_mm`` (all written copper, stubs included).  After
+        the write the pad-to-pad length is measured again: if it did not
+        grow by the planned ``added_mm`` within the item's tolerance the
+        pre-call bytes are restored, the item reports ``error`` and
+        ``written: false``.  On that failure ``achieved_mm`` describes the
+        restored board and ``written_length_mm`` keeps the discarded
+        write's measurement (the same rule as the skew tool's
+        ``skew_after_mm`` / ``written_skew_mm``).
         Meanders are placed only on straight segments that lie on the
         pad-to-pad tree; if only off-tree copper could host the needed
         meander the item is refused with
@@ -903,6 +916,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 return rendered
 
             backup_path: str | None = None
+            commit_error: str | None = None
+            wrote = False
             if outcome.plans and not dry_run:
                 if await _identify_board(pcb_path) != identity:
                     return {"error": "board changed during tuning; nothing written"}
@@ -913,16 +928,48 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     apply_plans(data, outcome.plans)
                 except MeanderError as exc:
                     return {"error": str(exc), "written": False}
-                if _board_identity(pcb_path) != identity:
-                    return {"error": "board changed during tuning; nothing written"}
-                try:
-                    backup_path = save_pcb(pcb_path, data)
-                except OSError as exc:
-                    return {"error": f"Failed to write PCB file: {exc}"}
+                tuned_items = [item for item in outcome.items if item.get("status") == "tuned"]
+
+                def _validate_tuned_lengths() -> tuple[bool, str]:
+                    failures: list[str] = []
+                    for item in tuned_items:
+                        measured = measure_net(pcb_path, item["net"], pad_to_pad=True)
+                        actual = measured["length_mm"]
+                        expected = item["current_mm"] + item["added_mm"]
+                        item["written_length_mm"] = (
+                            None if actual is None else round(float(actual), 6)
+                        )
+                        if actual is None or abs(actual - expected) > item["tolerance"] + 1e-9:
+                            item["status"] = "error"
+                            item["error"] = (
+                                "post-write pad-to-pad length "
+                                f"{actual} mm does not match the reported achieved "
+                                f"{expected} mm (tolerance {item['tolerance']} mm)"
+                            )
+                            failures.append(str(item["net"]))
+                    return (not failures, "; ".join(failures))
+
+                commit = _commit_board_with_postcheck(
+                    pcb_path, data, identity, _validate_tuned_lengths
+                )
+                wrote = commit["written"]
+                backup_path = commit["backup_path"]
+                commit_error = commit["error"]
+                if commit_error is not None and commit["restored"]:
+                    commit_error = (
+                        "post-write validation failed; the board was restored "
+                        f"to its pre-call bytes: {commit_error}"
+                    )
+                # Report the board that actually exists: after a rollback the
+                # achieved value is the restored length, while
+                # written_length_mm keeps the discarded write.
+                for item in tuned_items:
+                    measured_pad = measure_net(pcb_path, item["net"], pad_to_pad=True)
+                    item["achieved_mm"] = measured_pad["length_mm"]
 
             payload = {
-                "success": True,
-                "written": bool(outcome.plans) and not dry_run,
+                "success": commit_error is None,
+                "written": wrote,
                 "dry_run": dry_run,
                 "style": style,
                 "items": outcome.items,
@@ -932,6 +979,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "backup_path": backup_path,
                 "pcb_path": pcb_path,
             }
+            if commit_error is not None:
+                payload["error"] = commit_error
             return _route_payload(payload, rendered)
         finally:
             if acquired:
@@ -986,8 +1035,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         **All-or-nothing per call:** if any item cannot meet its invariants
         (unknown pair, unrouted pair, no legal uncoupled window, uncoupled
         limit, unable to land inside the skew band), the whole call writes
-        nothing and reports every item's status.  No legal window refuses
-        with the P2 insufficient-amplitude shape.  ``True``/``False`` is
+        nothing and reports every item's status.  A post-write re-measure
+        that violates the band restores the pre-call bytes and fails the
+        item: ``skew_after_mm`` describes the board that remains (the
+        restored board on failure) while ``written_skew_mm`` keeps the
+        discarded write's measurement.  A pair inside the band is a no-op.
+        No legal window refuses with the P2 insufficient-amplitude shape.  ``True``/``False`` is
         rejected in every numeric slot.  ``dry_run`` plans, measures and
         renders without writing; cancellation raises ``RouteCancelled`` and
         writes nothing.
@@ -1094,18 +1147,27 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 item["status"] = "error"
                 item["error"] = "; ".join(item["errors"])
 
-        seen_pairs: set[str] = set()
+        # Duplicate detection runs on the resolved pair, not the raw
+        # identifier: ``USB_P`` and ``USB_N/USB_P`` name the same pair.
+        seen_pairs: set[frozenset[str]] = set()
         for item in items:
             if item.get("status") == "error":
                 continue
             pair = item.get("pair")
             if not isinstance(pair, str) or not pair:
                 continue
-            if pair in seen_pairs:
+            resolved, _error = _resolve_pairs(pcb_path, [pair])
+            if len(resolved) != 1:
+                continue  # the worker reports the identifier error per item
+            _label, net_p, net_n = resolved[0]
+            key = frozenset((net_p, net_n))
+            if key in seen_pairs:
                 item["status"] = "error"
-                item["error"] = f"duplicate pair item for {pair!r}"
+                item["error"] = (
+                    f"duplicate pair item for {pair!r} (already requested as {net_p}/{net_n})"
+                )
             else:
-                seen_pairs.add(pair)
+                seen_pairs.add(key)
 
         lock = route_lock_for(pcb_path)
         cancel = CancelToken()
@@ -1139,7 +1201,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 return rendered
 
             backup_path: str | None = None
-            violations: list[dict] = []
+            commit_error: str | None = None
             wrote = False
             if outcome.plans and not dry_run:
                 if await _identify_board(pcb_path) != identity:
@@ -1151,49 +1213,33 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     apply_plans(data, outcome.plans)
                 except MeanderError as exc:
                     return {"error": str(exc), "written": False}
-                if _board_identity(pcb_path) != identity:
-                    return {"error": "board changed during tuning; nothing written"}
-                backup_name = pcb_path + ".bak"
-                backup_existed = os.path.exists(backup_name)
-                try:
-                    with open(pcb_path, "rb") as fh:
-                        original_bytes = fh.read()
-                except OSError as exc:
-                    return {"error": f"Failed to read PCB file: {exc}"}
-                try:
-                    backup_path = save_pcb(pcb_path, data)
-                except OSError as exc:
-                    return {"error": f"Failed to write PCB file: {exc}"}
-                wrote = True
-                violations = _refresh_skew_metrics(pcb_path, outcome.items)
-                if violations:
-                    # The measured skew violated the band: restore the exact
-                    # pre-call bytes and leave no new backup behind.
-                    def _restore(tmp: str, payload_bytes: bytes = original_bytes) -> None:
-                        with open(tmp, "wb") as fh:
-                            fh.write(payload_bytes)
+                tuned_items = [item for item in outcome.items if item.get("status") == "tuned"]
 
-                    try:
-                        atomic_write_with(pcb_path, _restore, create_backup=False)
-                    except OSError as exc:
-                        return {
-                            "error": (
-                                "post-write skew validation failed and the board "
-                                f"could not be restored: {exc}"
-                            ),
-                            "written": True,
-                        }
-                    if not backup_existed and os.path.exists(backup_name):
-                        try:
-                            os.remove(backup_name)
-                        except OSError:
-                            pass
-                    backup_path = None
-                    wrote = False
+                def _validate_skew() -> tuple[bool, str]:
+                    violations = _measure_written_skew(pcb_path, tuned_items)
+                    return (
+                        not violations,
+                        "; ".join(
+                            f"{item.get('pair')}: {item.get('error')}" for item in violations
+                        ),
+                    )
+
+                commit = _commit_board_with_postcheck(pcb_path, data, identity, _validate_skew)
+                wrote = commit["written"]
+                backup_path = commit["backup_path"]
+                commit_error = commit["error"]
+                if commit_error is not None and commit["restored"]:
+                    commit_error = (
+                        "post-write validation failed; the board was restored "
+                        f"to its pre-call bytes: {commit_error}"
+                    )
+                # skew_after_mm describes the board that remains; a rolled-back
+                # call keeps its discarded measurement in written_skew_mm.
+                _finalize_skew_metrics(pcb_path, outcome.items)
 
             payload = {
-                "success": not violations,
-                "written": wrote if not dry_run else False,
+                "success": commit_error is None,
+                "written": wrote,
                 "dry_run": dry_run,
                 "style": style,
                 "items": outcome.items,
@@ -1203,12 +1249,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "backup_path": backup_path,
                 "pcb_path": pcb_path,
             }
-            if violations:
-                payload["error"] = (
-                    "post-write skew validation failed; the board was restored "
-                    "to its pre-call bytes: "
-                    + "; ".join(f"{item.get('pair')}: {item.get('error')}" for item in violations)
-                )
+            if commit_error is not None:
+                payload["error"] = commit_error
             return _route_payload(payload, rendered)
         finally:
             if acquired:
@@ -2954,16 +2996,51 @@ def _short_after_plan(
     return lines
 
 
-def _refresh_skew_metrics(pcb_path: str, items: list[dict]) -> list[dict]:
-    """Replace predicted numbers with measurements from the written board.
+def _measure_written_skew(pcb_path: str, items: list[dict]) -> list[dict]:
+    """Measure the board just written; return the band violations.
 
-    Also re-validates the measured skew against the item's band: if the
-    plan's accounting was wrong the call cannot claim success.  Returns the
-    violating items (the board is already written at this point).
+    ``written_skew_mm`` / ``written_uncoupled_mm`` describe that board, so a
+    later rollback can still report what the discarded write measured.
     """
     violations: list[dict] = []
     for item in items:
         if item.get("status") != "tuned":
+            continue
+        net_p, net_n = item.get("net_p"), item.get("net_n")
+        if not isinstance(net_p, str) or not isinstance(net_n, str):
+            continue
+        metrics = pair_skew_from_file(pcb_path, net_p, net_n)
+        item["written_skew_mm"] = metrics.get("skew_mm")
+        short_net, long_net = item.get("short_net"), item.get("long_net")
+        width, gap = item.get("width_mm"), item.get("gap_mm")
+        if (
+            isinstance(short_net, str)
+            and isinstance(long_net, str)
+            and width is not None
+            and gap is not None
+        ):
+            item["written_uncoupled_mm"] = couple_metrics(
+                [list(line) for line in net_polylines(pcb_path, short_net)],
+                [list(line) for line in net_polylines(pcb_path, long_net)],
+                width,
+                gap,
+            )["uncoupled_mm"]
+        limit = item.get("max_skew_mm")
+        after = item.get("written_skew_mm")
+        if limit is not None and after is not None and after > limit + 1e-9:
+            item["status"] = "error"
+            item["error"] = (
+                f"post-write skew {after:.6f} mm exceeds max_skew_mm {limit} mm "
+                "(measured from the written board)"
+            )
+            violations.append(item)
+    return violations
+
+
+def _finalize_skew_metrics(pcb_path: str, items: list[dict]) -> None:
+    """Report the board that actually remains after the write/rollback."""
+    for item in items:
+        if item.get("status") not in ("tuned", "error"):
             continue
         net_p, net_n = item.get("net_p"), item.get("net_n")
         if not isinstance(net_p, str) or not isinstance(net_n, str):
@@ -2983,23 +3060,12 @@ def _refresh_skew_metrics(pcb_path: str, items: list[dict]) -> list[dict]:
             and width is not None
             and gap is not None
         ):
-            coupling = couple_metrics(
+            item["uncoupled_mm"] = couple_metrics(
                 [list(line) for line in net_polylines(pcb_path, short_net)],
                 [list(line) for line in net_polylines(pcb_path, long_net)],
                 width,
                 gap,
-            )
-            item["uncoupled_mm"] = coupling["uncoupled_mm"]
-        limit = item.get("max_skew_mm")
-        after = item.get("skew_after_mm")
-        if limit is not None and after is not None and after > limit + 1e-9:
-            item["status"] = "error"
-            item["error"] = (
-                f"post-write skew {after:.6f} mm exceeds max_skew_mm {limit} mm "
-                "(measured from the written board)"
-            )
-            violations.append(item)
-    return violations
+            )["uncoupled_mm"]
 
 
 def _skew_sync(
@@ -3186,6 +3252,111 @@ def _skew_with_lock(
         return _skew_sync(pcb_path, items, style, amplitude, spacing, max_uncoupled, cancel)
     finally:
         owner.worker_finished()
+
+
+def _commit_board_with_postcheck(
+    pcb_path: str,
+    data: list,
+    identity: Any,
+    validate: Callable[[], tuple[bool, str]],
+) -> dict[str, Any]:
+    """Final identity check, one save, then a caller-supplied post-write check.
+
+    On a validation failure the exact pre-call board bytes are restored
+    atomically.  A ``.bak`` that existed before the call is restored
+    byte-for-byte; a ``.bak`` this call created is removed.  When the
+    rollback itself fails the written board stays, and its backup path is
+    still reported.
+
+    Returns:
+        ``{"written", "backup_path", "error", "restored"}`` — ``written``
+        describes the board that remains on disk.
+    """
+    if _board_identity(pcb_path) != identity:
+        return {
+            "written": False,
+            "backup_path": None,
+            "error": "board changed during tuning; nothing written",
+            "restored": False,
+        }
+    backup_name = pcb_path + ".bak"
+    backup_existed = os.path.exists(backup_name)
+    old_backup: bytes | None = None
+    if backup_existed:
+        try:
+            with open(backup_name, "rb") as fh:
+                old_backup = fh.read()
+        except OSError:
+            old_backup = None
+    try:
+        with open(pcb_path, "rb") as fh:
+            original_bytes = fh.read()
+    except OSError as exc:
+        return {
+            "written": False,
+            "backup_path": None,
+            "error": f"Failed to read PCB file: {exc}",
+            "restored": False,
+        }
+    try:
+        backup_path = save_pcb(pcb_path, data)
+    except OSError as exc:
+        return {
+            "written": False,
+            "backup_path": None,
+            "error": f"Failed to write PCB file: {exc}",
+            "restored": False,
+        }
+    try:
+        ok, message = validate()
+    except Exception as exc:  # noqa: BLE001 - never strand a written board
+        ok, message = False, f"post-write validation raised: {exc}"
+    if ok:
+        return {
+            "written": True,
+            "backup_path": backup_path,
+            "error": None,
+            "restored": False,
+        }
+
+    def _write_bytes(path: str, payload: bytes) -> None:
+        with open(path, "wb") as fh:
+            fh.write(payload)
+
+    try:
+        atomic_write_with(
+            pcb_path, lambda tmp: _write_bytes(tmp, original_bytes), create_backup=False
+        )
+    except OSError as exc:
+        return {
+            "written": True,
+            "backup_path": backup_path,
+            "error": f"{message}; board could not be restored: {exc}",
+            "restored": False,
+        }
+    # A failed/rolled-back call must leave a pre-existing backup untouched;
+    # a backup this call created must not survive the rollback.
+    if backup_existed:
+        if old_backup is not None:
+            try:
+                atomic_write_with(
+                    backup_name,
+                    lambda tmp: _write_bytes(tmp, old_backup),
+                    create_backup=False,
+                )
+            except OSError:
+                pass
+    elif os.path.exists(backup_name):
+        try:
+            os.remove(backup_name)
+        except OSError:
+            pass
+    return {
+        "written": False,
+        "backup_path": backup_name if backup_existed else None,
+        "error": message,
+        "restored": True,
+    }
 
 
 async def _acquire_route_lock(lock: threading.Lock) -> None:
