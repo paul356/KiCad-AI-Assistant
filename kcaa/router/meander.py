@@ -745,6 +745,94 @@ def segment_can_host_meander(segment: CopperSegment) -> bool:
     )
 
 
+def _along_record(
+    point: tuple[float, float],
+    origin: tuple[float, float],
+    unit: tuple[float, float],
+) -> float:
+    """Signed distance of ``point`` along a record's centreline."""
+    return (point[0] - origin[0]) * unit[0] + (point[1] - origin[1]) * unit[1]
+
+
+def _off_record(
+    point: tuple[float, float],
+    origin: tuple[float, float],
+    unit: tuple[float, float],
+) -> float:
+    """Perpendicular distance of ``point`` from a record's centreline."""
+    return abs((point[0] - origin[0]) * unit[1] - (point[1] - origin[1]) * unit[0])
+
+
+def _merge_pieces(segments: list[CopperSegment]) -> list[CopperSegment]:
+    """At most one placement window per source record.
+
+    ``pad_to_pad_segments`` (and the skew uncoupled-window clipper) can
+    return several pieces of one file record.  Each piece would otherwise
+    become its own plan, and ``apply_plans`` would remove the source record
+    twice.  Contiguous pieces on the record's centreline are merged into
+    the single on-tree window; non-contiguous pieces keep the longest
+    window, so a record still hosts at most one meander plan.
+    """
+    groups: dict[int, list[CopperSegment]] = {}
+    order: list[int] = []
+    for segment in segments:
+        key = id(segment.source) if segment.source is not None else id(segment)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(segment)
+    merged: list[CopperSegment] = []
+    for key in order:
+        pieces = groups[key]
+        if len(pieces) == 1 or pieces[0].source is None:
+            merged.extend(pieces)
+            continue
+        source = pieces[0].source
+        unit = _unit(source.start, source.end)
+        ordered = [
+            piece
+            for _, piece in sorted(
+                ((_along_record(piece.start, source.start, unit), piece) for piece in pieces),
+                key=lambda pair: pair[0],
+            )
+        ]
+        contiguous = all(
+            _off_record(piece.start, source.start, unit) <= 1e-6
+            and _off_record(piece.end, source.start, unit) <= 1e-6
+            for piece in pieces
+        )
+        if contiguous:
+            for first, second in zip(ordered, ordered[1:]):
+                if (
+                    abs(
+                        _along_record(second.start, source.start, unit)
+                        - _along_record(first.end, source.start, unit)
+                    )
+                    > 1e-3
+                ):
+                    contiguous = False
+                    break
+        first, last = ordered[0], ordered[-1]
+        span = _along_record(last.end, source.start, unit) - _along_record(
+            first.start, source.start, unit
+        )
+        if contiguous and span > 0:
+            merged.append(
+                CopperSegment(
+                    start=first.start,
+                    end=last.end,
+                    layer=first.layer,
+                    net=first.net,
+                    length_mm=span,
+                    width=max(piece.width for piece in pieces),
+                    source=source,
+                )
+            )
+        else:
+            merged.append(max(pieces, key=lambda piece: piece.length_mm))
+    return merged
+
+
 def plan_tuning(
     pcb_path: str,
     item: TuneItem,
@@ -804,7 +892,7 @@ def plan_tuning(
         )
     candidates = [
         seg
-        for seg in all_segments
+        for seg in _merge_pieces(list(all_segments))
         if seg.length_mm > 2.0 * max(_END_MARGIN_FACTOR * (seg.width or 0.0), _MIN_END_MARGIN_MM)
     ]
     if not candidates:
