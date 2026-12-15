@@ -68,6 +68,7 @@ __all__ = [
     "measure_board",
     "measure_net",
     "measure_nets",
+    "net_polylines",
     "read_stackup",
 ]
 
@@ -307,10 +308,14 @@ class CopperSegment:
 @dataclass(frozen=True)
 class CopperArc:
     start: tuple[float, float]
+    mid: tuple[float, float]
     end: tuple[float, float]
     layer: str
     net: str
     length_mm: float
+    center: tuple[float, float] | None = None
+    radius: float = 0.0
+    sweep_rad: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -513,13 +518,28 @@ def _build_geometry(pcb_path: str, data: list[Any] | None) -> _Geometry:
             if start is None or end is None or layer is None:
                 continue
             parsed = _arc_geometry(item)
-            length = (
-                abs(parsed[0] * parsed[1])
-                if parsed is not None
-                else math.hypot(end[0] - start[0], end[1] - start[1])
-            )
+            mid = _node_xy(item, "mid") or start
+            if parsed is not None:
+                radius, sweep = parsed
+                center = ArcSeg(start=start, mid=mid, end=end, radius=radius).center()
+                length = abs(radius * sweep)
+            else:
+                center = None
+                radius = 0.0
+                sweep = 0.0
+                length = math.hypot(end[0] - start[0], end[1] - start[1])
             geom.arcs.setdefault(net, []).append(
-                CopperArc(start=start, end=end, layer=layer, net=net, length_mm=length)
+                CopperArc(
+                    start=start,
+                    mid=mid,
+                    end=end,
+                    layer=layer,
+                    net=net,
+                    length_mm=length,
+                    center=center,
+                    radius=radius,
+                    sweep_rad=sweep,
+                )
             )
         elif tag == "via":
             at = _find_sub(item, "at")
@@ -944,6 +964,47 @@ def _measure_all(
         )
         graph.add_pads(geom.pads.get(net, []))
         out.append(_measure(graph, net, pad_to_pad, per_layer))
+    return out
+
+
+def _arc_sample(arc: CopperArc, arc_points: int) -> list[tuple[float, float]]:
+    """Sample an arc's centreline, pinning the exact start/end points."""
+    if arc.center is None or arc.radius <= 0 or arc.sweep_rad == 0:
+        return [arc.start, arc.end]
+    cx, cy = arc.center
+    a0 = math.atan2(arc.start[1] - cy, arc.start[0] - cx)
+    n = max(2, arc_points)
+    pts = [
+        (
+            cx + arc.radius * math.cos(a0 + arc.sweep_rad * k / n),
+            cy + arc.radius * math.sin(a0 + arc.sweep_rad * k / n),
+        )
+        for k in range(n + 1)
+    ]
+    pts[0] = arc.start
+    pts[-1] = arc.end
+    return pts
+
+
+def net_polylines(
+    pcb_path: str,
+    net: str,
+    *,
+    data: list[Any] | None = None,
+    arc_points: int = 16,
+) -> list[list[tuple[float, float]]]:
+    """Return a net's written centreline(s) as polylines.
+
+    Segments contribute their two endpoints; arcs are sampled on their
+    real circle (never the chord).  This is the same parsed geometry
+    :func:`measure_net` measures, exposed so callers (pair coupling,
+    rendering) do not need a second board parser.
+    """
+    geom = _build_geometry(pcb_path, data)
+    out: list[list[tuple[float, float]]] = [
+        [seg.start, seg.end] for seg in geom.segments.get(net, [])
+    ]
+    out.extend(_arc_sample(arc, arc_points) for arc in geom.arcs.get(net, []))
     return out
 
 
