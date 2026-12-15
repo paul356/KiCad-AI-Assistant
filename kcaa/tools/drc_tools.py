@@ -70,7 +70,9 @@ def register_drc_tools(mcp: FastMCP) -> None:
         * ``net_classes`` — per-netclass working values (clearance, track
           width, via sizes, diff-pair dimensions). Each entry includes a
           ``nets`` list of assigned net names.
-        * ``custom_rules`` — additional conditional DRC rules.
+        * ``custom_rules`` — additional conditional DRC rules. Each rule
+          carries a ``constraints`` list (every constraint the rule
+          declares, with its ``type`` and ``min``/``max``/``opt``/``args``).
 
         **All layers are checked independently during DRC** — violating
         any one triggers an error.

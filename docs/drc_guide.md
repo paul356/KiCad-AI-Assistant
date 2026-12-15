@@ -60,7 +60,7 @@ The server can read and edit the rules KiCad stores in the project:
 
 | Tool | What it does | File it writes |
 |------|--------------|----------------|
-| `get_effective_design_rules` | Returns `design_rules` (board minimums), `net_classes`, and `custom_rules` | reads `.kicad_pro` and `.kicad_dru` |
+| `get_effective_design_rules` | Returns `design_rules` (board minimums), `net_classes`, and `custom_rules` — each rule lists every `constraints` entry it declares (`type` plus `min`/`max`/`opt`/`args`) | reads `.kicad_pro` and `.kicad_dru` |
 | `set_design_rules` | Updates board-level minimums (clearance, track width, via/drill sizes, …) | `.kicad_pro` (`board.design_settings.rules`) |
 | `set_net_class_rules` | Creates or updates a net class's working values | `.kicad_pro` (`net_settings.classes`) |
 | `assign_nets_to_class` | Adds nets to a net class (moving them if already assigned elsewhere) | `.kicad_pro` |

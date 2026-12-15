@@ -33,7 +33,8 @@ Call **get_effective_design_rules(project_path)** first. It returns:
 - `design_rules` — dict of board-level minimums (mm).
 - `net_classes` — list of `{name, clearance, track_width, via_diameter, ..., nets: [...]}`.
   The `nets` field shows which nets are assigned to each class.
-- `custom_rules` — list of `{name, condition, constraint_type, value, severity}`.
+- `custom_rules` — list of `{name, condition, constraints: [{type, min|max|opt|args}], severity}`.
+  Every constraint declared by a rule is listed, in file order.
 
 Read this output before making any changes so you understand the current state.
 
