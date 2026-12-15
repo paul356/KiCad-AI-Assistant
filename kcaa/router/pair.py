@@ -956,12 +956,13 @@ def _audit_cross_net(
 ) -> None:
     """Fail loudly when P and N copper touch or violate clearance.
 
-    The per-net audit only sees foreign copper, so a P/N overlap — the
-    paired-via orientation defect this round fixes — would otherwise ship
-    as a shorted board.  Each layer's P copper union (tracks, arcs and
-    via rings) is measured against the N copper union on the same layer;
-    the coupled run sits exactly at ``gap`` edge-to-edge, so anything
-    below the board clearance means the pair crossed.
+    The per-net audit only sees foreign copper, so a P/N overlap would
+    otherwise ship as a shorted board.  A pair must never be written with
+    its two nets touching or closer than the board clearance.  Each
+    layer's P copper union (tracks, arcs and via rings) is measured
+    against the N copper union on the same layer; the coupled run sits
+    exactly at ``gap`` edge-to-edge, so anything below the board clearance
+    means the pair crossed.
     """
     p_by_layer = _copper_by_layer(p_segments, p_arcs, [v for v in vias if v.net == p_net], width)
     n_by_layer = _copper_by_layer(n_segments, n_arcs, [v for v in vias if v.net == n_net], width)

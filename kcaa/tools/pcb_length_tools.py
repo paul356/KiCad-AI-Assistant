@@ -382,9 +382,10 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
         * ``with_rules`` (default ``True``): compare each measurement with
           the applicable ``length`` / ``skew`` constraints from the board's
           ``.kicad_dru``.  ``length`` bounds are evaluated pass/fail; ``skew``
-          bounds are reported with their limits but ``pass: null`` because
-          skew needs a measured pair (pair tuning arrives with P2/P3) —
-          never faked.
+          bounds are reported with their limits but ``pass: null``: a skew
+          bound needs a measured pair, which this per-net check does not
+          have.  The ``pair`` scope reports the measured skew and
+          ``pcb_tune_diff_pair_skew`` tunes it.  Never faked.
         * ``render`` (default ``False``): render the board with the measured
           traces highlighted and return it as the image content block.  The
           JSON envelope then reports ``render.rendered``.
