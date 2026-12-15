@@ -104,11 +104,13 @@ class MeanderRefused(MeanderError):
         *,
         max_amplitude_mm: float | None = None,
         shortfall_mm: float | None = None,
+        hint: str | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.max_amplitude_mm = max_amplitude_mm
         self.shortfall_mm = shortfall_mm
+        self.hint = hint
 
 
 @dataclass(frozen=True)
@@ -745,92 +747,31 @@ def segment_can_host_meander(segment: CopperSegment) -> bool:
     )
 
 
-def _along_record(
-    point: tuple[float, float],
-    origin: tuple[float, float],
-    unit: tuple[float, float],
-) -> float:
-    """Signed distance of ``point`` along a record's centreline."""
-    return (point[0] - origin[0]) * unit[0] + (point[1] - origin[1]) * unit[1]
-
-
-def _off_record(
-    point: tuple[float, float],
-    origin: tuple[float, float],
-    unit: tuple[float, float],
-) -> float:
-    """Perpendicular distance of ``point`` from a record's centreline."""
-    return abs((point[0] - origin[0]) * unit[1] - (point[1] - origin[1]) * unit[0])
-
-
-def _merge_pieces(segments: list[CopperSegment]) -> list[CopperSegment]:
+def _window_per_record(segments: list[CopperSegment]) -> list[CopperSegment]:
     """At most one placement window per source record.
 
     ``pad_to_pad_segments`` (and the skew uncoupled-window clipper) can
-    return several pieces of one file record.  Each piece would otherwise
-    become its own plan, and ``apply_plans`` would remove the source record
-    twice.  Contiguous pieces on the record's centreline are merged into
-    the single on-tree window; non-contiguous pieces keep the longest
-    window, so a record still hosts at most one meander plan.
+    return several pieces of one file record.  ``apply_plans`` deletes the
+    whole record for every plan it applies, so a record may host only one
+    window: two plans remove it twice.  Merging the pieces into one
+    centre-span window is not equivalent either — the units would sit at
+    the pieces' shared boundary, where a same-net branch that touches the
+    record there is left behind as an island.
+
+    Keep the longest piece instead.  ``_fit_segment`` emits the rest of the
+    record as a straight prefix/suffix from the *source* endpoints, so the
+    copper a branch touches stays where it was.
     """
-    groups: dict[int, list[CopperSegment]] = {}
+    window: dict[int, CopperSegment] = {}
     order: list[int] = []
     for segment in segments:
         key = id(segment.source) if segment.source is not None else id(segment)
-        if key not in groups:
-            groups[key] = []
+        if key not in window:
+            window[key] = segment
             order.append(key)
-        groups[key].append(segment)
-    merged: list[CopperSegment] = []
-    for key in order:
-        pieces = groups[key]
-        if len(pieces) == 1 or pieces[0].source is None:
-            merged.extend(pieces)
-            continue
-        source = pieces[0].source
-        unit = _unit(source.start, source.end)
-        ordered = [
-            piece
-            for _, piece in sorted(
-                ((_along_record(piece.start, source.start, unit), piece) for piece in pieces),
-                key=lambda pair: pair[0],
-            )
-        ]
-        contiguous = all(
-            _off_record(piece.start, source.start, unit) <= 1e-6
-            and _off_record(piece.end, source.start, unit) <= 1e-6
-            for piece in pieces
-        )
-        if contiguous:
-            for first, second in zip(ordered, ordered[1:]):
-                if (
-                    abs(
-                        _along_record(second.start, source.start, unit)
-                        - _along_record(first.end, source.start, unit)
-                    )
-                    > 1e-3
-                ):
-                    contiguous = False
-                    break
-        first, last = ordered[0], ordered[-1]
-        span = _along_record(last.end, source.start, unit) - _along_record(
-            first.start, source.start, unit
-        )
-        if contiguous and span > 0:
-            merged.append(
-                CopperSegment(
-                    start=first.start,
-                    end=last.end,
-                    layer=first.layer,
-                    net=first.net,
-                    length_mm=span,
-                    width=max(piece.width for piece in pieces),
-                    source=source,
-                )
-            )
-        else:
-            merged.append(max(pieces, key=lambda piece: piece.length_mm))
-    return merged
+        elif segment.length_mm > window[key].length_mm:
+            window[key] = segment
+    return [window[key] for key in order]
 
 
 def plan_tuning(
@@ -890,9 +831,16 @@ def plan_tuning(
             max_amplitude_mm=0.0,
             shortfall_mm=round(max(delta, 0.0), 6),
         )
+    keys = [id(seg.source) if seg.source is not None else id(seg) for seg in all_segments]
+    one_window_hint = (
+        "record hosts at most one meander window; other on-tree pieces of the "
+        "same record are not used"
+        if len(keys) != len(set(keys))
+        else None
+    )
     candidates = [
         seg
-        for seg in _merge_pieces(list(all_segments))
+        for seg in _window_per_record(list(all_segments))
         if seg.length_mm > 2.0 * max(_END_MARGIN_FACTOR * (seg.width or 0.0), _MIN_END_MARGIN_MM)
     ]
     if not candidates:
@@ -900,6 +848,7 @@ def plan_tuning(
             f"net {item.net!r} has no segment long enough for a meander.",
             max_amplitude_mm=0.0,
             shortfall_mm=round(max(delta, 0.0), 6),
+            hint=one_window_hint,
         )
     foreign, outline = _foreign_geometry(pcb_path, item.net, data)
     region_box = box(*item.region) if item.region is not None else None
@@ -938,6 +887,7 @@ def plan_tuning(
             "insufficient amplitude",
             max_amplitude_mm=round(best_amp, 6),
             shortfall_mm=round(delta, 6),
+            hint=one_window_hint,
         )
     total_capacity = math.fsum(capacity for capacity, _ in measured)
     if total_capacity + item.tolerance_mm < delta:
@@ -945,6 +895,7 @@ def plan_tuning(
             "insufficient amplitude",
             max_amplitude_mm=round(best_amp, 6),
             shortfall_mm=round(delta - total_capacity, 6),
+            hint=one_window_hint,
         )
 
     measured.sort(key=lambda pair: pair[0], reverse=True)
