@@ -658,3 +658,33 @@ class TestPadToPadPieces:
         assert piece.source is not None
         assert piece.source.start == pytest.approx((0.0, 0.0))
         assert piece.source.end == pytest.approx((100.0, 0.0))
+
+    def test_piece_window_stays_on_the_source_when_a_parallel_track_touches(self, tmp_path):
+        """A width-touching parallel record must not lend its line to a piece."""
+        from kcaa.router.length import pad_to_pad_segments
+
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "F.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="parallel_touch")
+        _append(
+            path,
+            emit_segment_nodes(
+                [
+                    _segment(0.0, 0.0, 10.0, 0.0),
+                    _segment(2.0, 0.15, 8.0, 0.15),
+                ]
+            ),
+        )
+
+        pieces = pad_to_pad_segments(path, "N1")
+
+        assert len(pieces) == 3
+        assert {id(piece.source) for piece in pieces} == {id(pieces[0].source)}
+        assert pieces[0].start == pytest.approx((0.0, 0.0))
+        assert pieces[0].end == pytest.approx((2.0, 0.0))
+        assert pieces[1].start == pytest.approx((2.0, 0.0))
+        assert pieces[1].end == pytest.approx((8.0, 0.0))
+        assert pieces[2].start == pytest.approx((8.0, 0.0))
+        assert pieces[2].end == pytest.approx((10.0, 0.0))

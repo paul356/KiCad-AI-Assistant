@@ -853,9 +853,16 @@ class _NetGraph:
                     layer,
                     kind,
                     source=source,
-                    piece=(previous_point, point),
+                    # The piece is where the tuner may place copper: it must
+                    # lie on the SOURCE record's centreline, not on a
+                    # width-touching record's line.
+                    piece=(
+                        previous_point,
+                        (start[0] + ux * along, start[1] + uy * along),
+                    ),
                 )
-            previous, previous_s, previous_point = node, along, point
+            previous, previous_s = node, along
+            previous_point = (start[0] + ux * along, start[1] + uy * along)
         if length_mm - previous_s > _COINCIDENT_MM and previous != b:
             self.connect(
                 previous,
