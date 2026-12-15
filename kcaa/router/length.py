@@ -69,6 +69,7 @@ __all__ = [
     "measure_net",
     "measure_nets",
     "net_polylines",
+    "net_segments",
     "read_stackup",
 ]
 
@@ -289,6 +290,14 @@ def _node_xy(node: list[Any], tag: str) -> tuple[float, float] | None:
     return x, y
 
 
+def _node_width(node: list[Any]) -> float:
+    sub = _find_sub(node, "width")
+    if sub is None:
+        return 0.0
+    value = _float_at(sub, 1)
+    return value if value is not None and value > 0 else 0.0
+
+
 def _layer_of(node: list[Any]) -> str | None:
     sub = _find_sub(node, "layer")
     if sub is None or len(sub) < 2:
@@ -303,6 +312,7 @@ class CopperSegment:
     layer: str
     net: str
     length_mm: float
+    width: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -509,6 +519,7 @@ def _build_geometry(pcb_path: str, data: list[Any] | None) -> _Geometry:
                     layer=layer,
                     net=net,
                     length_mm=math.hypot(end[0] - start[0], end[1] - start[1]),
+                    width=_node_width(item),
                 )
             )
         elif tag == "arc":
@@ -1006,6 +1017,16 @@ def net_polylines(
     ]
     out.extend(_arc_sample(arc, arc_points) for arc in geom.arcs.get(net, []))
     return out
+
+
+def net_segments(pcb_path: str, net: str, *, data: list[Any] | None = None) -> list[CopperSegment]:
+    """Return a net's written straight segments (with width and layer).
+
+    Uses the same parsed geometry :func:`measure_net` measures.  The
+    meander tuner replaces one or more of these segments and needs their
+    exact identity (endpoints, layer, width) to delete and re-emit them.
+    """
+    return list(_build_geometry(pcb_path, data).segments.get(net, []))
 
 
 def board_nets(pcb_path: str, *, data: list[Any] | None = None) -> list[str]:
