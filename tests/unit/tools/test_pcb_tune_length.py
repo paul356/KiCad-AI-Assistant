@@ -970,6 +970,99 @@ class TestRolledBackCalls:
         with open(board + ".bak.recovered", "rb") as fh:
             assert fh.read() == caller
 
+    def test_a_failed_backup_restore_keeps_an_older_recovery(self, tools, tmp_path, monkeypatch):
+        """P2-1: an existing recovery file is never overwritten."""
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = self._shortcut_board(tmp_path, "backup_older_recovery")
+        caller = b"the caller's backup, not a board\n"
+        older = b"previous recovery\n"
+        with open(board + ".bak", "wb") as fh:
+            fh.write(caller)
+        with open(board + ".bak.recovered", "wb") as fh:
+            fh.write(older)
+        before = _hash(board)
+        real_write = routing_tools.atomic_write_with
+
+        def failing_backup(path, writer, *, create_backup=True, **kwargs):
+            if not create_backup and path == board + ".bak":
+                raise OSError("simulated backup restore failure")
+            return real_write(path, writer, create_backup=create_backup, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "atomic_write_with", failing_backup)
+
+        payload, _image = _run(self._call(tools, board))
+
+        recovery = board + ".bak.recovered.1"
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert _hash(board) == before
+        assert recovery in payload["warning"]
+        assert "was left in place" in payload["warning"]
+        with open(board + ".bak.recovered", "rb") as fh:
+            assert fh.read() == older
+        with open(recovery, "rb") as fh:
+            assert fh.read() == caller
+
+    def test_a_failed_board_restore_preserves_the_callers_backup(
+        self, tools, tmp_path, monkeypatch
+    ):
+        """P2-1: the failed-rollback path also keeps the caller's .bak bytes."""
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = self._shortcut_board(tmp_path, "restore_lost_backup")
+        caller = b"the caller's backup, not a board\n"
+        with open(board + ".bak", "wb") as fh:
+            fh.write(caller)
+        before_board = open(board, "rb").read()
+        real_write = routing_tools.atomic_write_with
+
+        def failing_restore(path, writer, *, create_backup=True, **kwargs):
+            if not create_backup and path == board:
+                raise OSError("simulated restore failure")
+            return real_write(path, writer, create_backup=create_backup, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "atomic_write_with", failing_restore)
+
+        payload, _image = _run(self._call(tools, board))
+
+        assert payload["success"] is False
+        assert payload["written"] is True
+        assert board + ".bak.recovered" in payload["warning"]
+        assert "the caller's older backup was preserved" in payload["warning"]
+        # The .bak now holds the pre-call board; the caller's older bytes
+        # are the recovery file.
+        with open(board + ".bak", "rb") as fh:
+            assert fh.read() == before_board
+        with open(board + ".bak.recovered", "rb") as fh:
+            assert fh.read() == caller
+
+    def test_a_failed_board_restore_without_a_backup_still_warns(
+        self, tools, tmp_path, monkeypatch
+    ):
+        """P2-2: the warning names the .bak even when none pre-existed."""
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = self._shortcut_board(tmp_path, "restore_no_backup")
+        assert not os.path.exists(board + ".bak")
+        real_write = routing_tools.atomic_write_with
+
+        def failing_restore(path, writer, *, create_backup=True, **kwargs):
+            if not create_backup and path == board:
+                raise OSError("simulated restore failure")
+            return real_write(path, writer, create_backup=create_backup, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "atomic_write_with", failing_restore)
+
+        payload, _image = _run(self._call(tools, board))
+
+        assert payload["success"] is False
+        assert payload["written"] is True
+        assert "warning" in payload
+        assert board + ".bak" in payload["warning"]
+        assert "now holds the pre-call board" in payload["warning"]
+        assert "recovered" not in payload["warning"]
+
 
 class TestPartlyOnTreeRecord:
     def test_off_tree_remainder_cannot_absorb_the_target(self, tools, tmp_path):

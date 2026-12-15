@@ -3340,6 +3340,38 @@ def _skew_with_lock(
         owner.worker_finished()
 
 
+def _atomic_write_bytes(path: str, payload: bytes) -> None:
+    """Atomically replace *path* with *payload* (no backup)."""
+
+    def _write(tmp: str) -> None:
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+
+    atomic_write_with(path, _write, create_backup=False)
+
+
+def _preserve_recovery(payload: bytes, backup_name: str) -> tuple[str, str | None]:
+    """Write *payload* to a free ``<backup>.recovered[.N]`` path.
+
+    An existing recovery file is never replaced: the first free name is
+    used and the caller is told when an older recovery was left in place.
+
+    Returns:
+        ``(path, note)`` where *note* is a sentence to append to the
+        warning when a pre-existing recovery file was not reused.
+    """
+    base = backup_name + ".recovered"
+    target = base
+    suffix = 0
+    while os.path.exists(target):
+        suffix += 1
+        target = f"{base}.{suffix}"
+    _atomic_write_bytes(target, payload)
+    if target == base:
+        return target, None
+    return target, f"the existing recovery file {base!r} was left in place"
+
+
 def _commit_board_with_postcheck(
     pcb_path: str,
     data: list,
@@ -3352,13 +3384,15 @@ def _commit_board_with_postcheck(
     atomically.  A ``.bak`` that existed before the call is restored
     byte-for-byte; a ``.bak`` this call created is removed.  When the
     rollback of the board fails, the written board stays (the pre-call board
-    survives only in the ``.bak`` that ``save_pcb`` wrote) and the backup is
-    reported; a pre-existing ``.bak`` is then not restored, because its
-    bytes are the only copy of the pre-call board.
+    survives only in the ``.bak`` that ``save_pcb`` wrote), the returned
+    ``warning`` always names that file, and a pre-existing ``.bak`` is then
+    not restored, because its bytes are the only copy of the pre-call
+    board; the caller's older backup bytes are preserved next to it.
 
-    A backup restore that fails is never swallowed: the original bytes are
-    written to ``<bak>.recovered`` when possible and the returned
-    ``warning`` says which path holds them.
+    A caller's backup is never silently lost or overwritten: it is written
+    to ``<bak>.recovered``, or the first free ``<bak>.recovered.N``, and the
+    returned ``warning`` names that path and says when an older recovery
+    file was left in place.
 
     Returns:
         ``{"written", "backup_path", "error", "warning", "restored"}`` —
@@ -3415,26 +3449,36 @@ def _commit_board_with_postcheck(
             "restored": False,
         }
 
-    def _write_bytes(path: str, payload: bytes) -> None:
-        with open(path, "wb") as fh:
-            fh.write(payload)
-
     try:
-        atomic_write_with(
-            pcb_path, lambda tmp: _write_bytes(tmp, original_bytes), create_backup=False
-        )
+        _atomic_write_bytes(pcb_path, original_bytes)
     except OSError as exc:
-        warning = (
-            f"the pre-existing backup {backup_name!r} now holds the pre-call "
-            "board because the board could not be restored"
-            if backup_existed
-            else None
-        )
+        # The written board stays; the .bak save_pcb wrote is now the only
+        # copy of the pre-call board.  A pre-existing .bak held the caller's
+        # own backup before this call overwrote it, so preserve those bytes
+        # too instead of dropping them with the failed restore.
+        parts = [f"{message}; board could not be restored: {exc}"]
+        if backup_path is not None:
+            parts.append(f"{backup_path!r} now holds the pre-call board")
+        if backup_existed:
+            if old_backup is None:
+                parts.append(
+                    f"the pre-existing backup {backup_name!r} could not be read "
+                    "before the write, so the caller's backup was lost"
+                )
+            else:
+                try:
+                    recovery, note = _preserve_recovery(old_backup, backup_name)
+                except OSError as exc2:
+                    parts.append(f"the caller's older backup could not be preserved ({exc2})")
+                else:
+                    parts.append(f"the caller's older backup was preserved at {recovery!r}")
+                    if note is not None:
+                        parts.append(note)
         return {
             "written": True,
             "backup_path": backup_path,
             "error": f"{message}; board could not be restored: {exc}",
-            "warning": warning,
+            "warning": "; ".join(parts),
             "restored": False,
         }
     # A rolled-back call must leave a pre-existing backup untouched; a
@@ -3448,19 +3492,10 @@ def _commit_board_with_postcheck(
             )
         else:
             try:
-                atomic_write_with(
-                    backup_name,
-                    lambda tmp: _write_bytes(tmp, old_backup),
-                    create_backup=False,
-                )
+                _atomic_write_bytes(backup_name, old_backup)
             except OSError as exc:
-                recovery = backup_name + ".recovered"
                 try:
-                    atomic_write_with(
-                        recovery,
-                        lambda tmp: _write_bytes(tmp, old_backup),
-                        create_backup=False,
-                    )
+                    recovery, note = _preserve_recovery(old_backup, backup_name)
                 except OSError as exc2:
                     warning = (
                         f"the pre-existing backup {backup_name!r} could not be "
@@ -3472,6 +3507,8 @@ def _commit_board_with_postcheck(
                         f"the pre-existing backup {backup_name!r} could not be "
                         f"restored ({exc}); its bytes were written to {recovery!r}"
                     )
+                    if note is not None:
+                        warning = f"{warning}; {note}"
     elif os.path.exists(backup_name):
         try:
             os.remove(backup_name)
