@@ -1012,8 +1012,11 @@ class TestRolledBackCalls:
 
         board = self._shortcut_board(tmp_path, "restore_lost_backup")
         caller = b"the caller's backup, not a board\n"
+        older = b"previous recovery\n"
         with open(board + ".bak", "wb") as fh:
             fh.write(caller)
+        with open(board + ".bak.recovered", "wb") as fh:
+            fh.write(older)
         before_board = open(board, "rb").read()
         real_write = routing_tools.atomic_write_with
 
@@ -1026,16 +1029,20 @@ class TestRolledBackCalls:
 
         payload, _image = _run(self._call(tools, board))
 
+        recovery = board + ".bak.recovered.1"
         assert payload["success"] is False
         assert payload["written"] is True
-        assert board + ".bak.recovered" in payload["warning"]
+        assert recovery in payload["warning"]
         assert "the caller's older backup was preserved" in payload["warning"]
+        assert "was left in place" in payload["warning"]
         # The .bak now holds the pre-call board; the caller's older bytes
-        # are the recovery file.
+        # are the recovery file, and the older recovery file is untouched.
         with open(board + ".bak", "rb") as fh:
             assert fh.read() == before_board
-        with open(board + ".bak.recovered", "rb") as fh:
+        with open(recovery, "rb") as fh:
             assert fh.read() == caller
+        with open(board + ".bak.recovered", "rb") as fh:
+            assert fh.read() == older
 
     def test_a_failed_board_restore_without_a_backup_still_warns(
         self, tools, tmp_path, monkeypatch
