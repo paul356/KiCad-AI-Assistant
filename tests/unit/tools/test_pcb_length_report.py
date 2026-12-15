@@ -328,6 +328,11 @@ class TestRules:
         ]
         assert checks[0]["limit_mm"] == pytest.approx(9.0)
         assert checks[0]["actual_mm"] == pytest.approx(10.0, abs=1e-6)
+        # The emitted JSON key must remain exactly "pass".
+        assert "pass" in checks[0]
+        from kcaa.tools.pcb_length_tools import _VERDICT_KEY
+
+        assert _VERDICT_KEY == "pass"
         assert result["rules"]["failed"] == 0
 
     def test_length_violation_fails_the_bound(self, tools, routed_board):
@@ -839,3 +844,150 @@ class TestGroupScope:
         payload = json.loads(raw[0])
         assert payload["render"]["rendered"] is True
         assert isinstance(raw[1], Image)
+
+
+class TestPairScopeLengthBasis:
+    def test_pair_lengths_honour_pad_to_pad(self, tools, tmp_path):
+        """Pair rows and per-net rows must use the same basis."""
+        pcb, _routed = _pair_board(tmp_path, name="pair_basis")
+        from kcaa.router.path_postprocess import emit_segment_nodes
+
+        data = load_pcb(pcb)
+        data.extend(
+            emit_segment_nodes(
+                [
+                    OutputSegment(
+                        x1=10.0,
+                        y1=-0.2,
+                        x2=10.0,
+                        y2=-3.0,
+                        width=0.2,
+                        layer="F.Cu",
+                        net="USB_P",
+                    )
+                ]
+            )
+        )
+        save_pcb(pcb, data)
+
+        for pad_to_pad in (True, False):
+            result = tools["pcb_get_length_report"](
+                pcb_path=pcb,
+                ctx=None,
+                scope="pair",
+                names=["USB_P"],
+                options={"pad_to_pad": pad_to_pad},
+            )
+            (pair,) = result["pairs"]
+            rows = {net["name"]: net for net in result["nets"]}
+            assert pair["length_p_mm"] == pytest.approx(rows["USB_P"]["length_mm"], abs=1e-6)
+            assert pair["length_n_mm"] == pytest.approx(rows["USB_N"]["length_mm"], abs=1e-6)
+
+    def test_pad_to_pad_false_includes_the_stub(self, tools, tmp_path):
+        pcb, _routed = _pair_board(tmp_path, name="pair_basis_stub")
+        from kcaa.router.path_postprocess import emit_segment_nodes
+
+        data = load_pcb(pcb)
+        data.extend(
+            emit_segment_nodes(
+                [
+                    OutputSegment(
+                        x1=10.0,
+                        y1=-0.2,
+                        x2=10.0,
+                        y2=-3.0,
+                        width=0.2,
+                        layer="F.Cu",
+                        net="USB_P",
+                    )
+                ]
+            )
+        )
+        save_pcb(pcb, data)
+
+        pad_result = tools["pcb_get_length_report"](
+            pcb_path=pcb,
+            ctx=None,
+            scope="pair",
+            names=["USB_P"],
+            options={"pad_to_pad": True},
+        )
+        copper_result = tools["pcb_get_length_report"](
+            pcb_path=pcb,
+            ctx=None,
+            scope="pair",
+            names=["USB_P"],
+            options={"pad_to_pad": False},
+        )
+        pad_pair = pad_result["pairs"][0]
+        copper_pair = copper_result["pairs"][0]
+        assert copper_pair["length_p_mm"] == pytest.approx(pad_pair["length_p_mm"] + 2.8, abs=1e-6)
+
+
+class TestReportRenderPaths:
+    def test_each_net_is_its_own_polyline(self, tools, tmp_path, monkeypatch):
+        import kcaa.tools.pcb_length_tools as length_tools
+
+        captured: dict = {}
+
+        def fake_render(pcb_path, **kwargs):
+            captured.update(kwargs)
+            return ["fake"], b"\x89PNG\r\n\x1a\n", {"render_width_px": 1}
+
+        monkeypatch.setattr(length_tools, "render_route_attempt", fake_render)
+        pcb = _group_board(tmp_path, name="render_paths")
+
+        raw = tools["pcb_get_length_report"](
+            pcb_path=pcb,
+            ctx=None,
+            scope="group",
+            names=["N1", "N2"],
+            options={"render": True},
+        )
+
+        assert isinstance(raw, tuple)
+        paths = captured["attempted_paths"]
+        assert len(paths) == 2
+        # No path may jump between the two nets (N1 at y=0, N2 at y=5).
+        for path in paths:
+            ys = {round(point[1], 3) for point in path}
+            assert len(ys) == 1
+        assert {next(iter({round(pt[1], 3) for pt in path})) for path in paths} == {
+            0.0,
+            5.0,
+        }
+
+    def test_render_failure_for_one_net_is_recorded(self, tools, tmp_path, monkeypatch):
+        import kcaa.tools.pcb_length_tools as length_tools
+
+        real_polylines = length_tools.net_polylines
+        captured: dict = {}
+
+        def fake_polylines(pcb_path, net, **kwargs):
+            if net == "N2":
+                raise RuntimeError("boom")
+            return real_polylines(pcb_path, net, **kwargs)
+
+        def fake_render(pcb_path, **kwargs):
+            captured.update(kwargs)
+            return ["fake"], b"\x89PNG\r\n\x1a\n", {"render_width_px": 1}
+
+        monkeypatch.setattr(length_tools, "net_polylines", fake_polylines)
+        monkeypatch.setattr(length_tools, "render_route_attempt", fake_render)
+        pcb = _group_board(tmp_path, name="render_degraded")
+
+        raw = tools["pcb_get_length_report"](
+            pcb_path=pcb,
+            ctx=None,
+            scope="group",
+            names=["N1", "N2"],
+            options={"render": True},
+        )
+
+        assert isinstance(raw, tuple)
+        payload = json.loads(raw[0])
+        assert payload["success"] is True
+        assert payload["render"]["rendered"] is True
+        assert payload["render"]["paths"] == 1
+        assert payload["render"]["errors"] == [{"net": "N2", "error": "boom"}]
+        assert len(captured["attempted_paths"]) == 1

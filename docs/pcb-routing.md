@@ -27,10 +27,13 @@ await pcb_get_length_report(
 ```
 
 * Segments contribute their Euclidean length; **arcs contribute
-  `r * dtheta`**, never the chord; each through-via contributes one board
+  `r * dtheta`**, never the chord; each via contributes one board
   thickness.  Thickness comes from the board stackup, else
   `(general (thickness ...))`, else a documented 1.6 mm default — the
-  response reports `thickness_source`.
+  response reports `thickness_source`.  A blind/buried via's actual
+  barrel depth is not derived from the stackup; the result flags
+  `vias_assumed_through` when a via's span is narrower than the copper
+  stack.
 * `delay_ps = 3.3356 * length_mm * sqrt(eps_r_eff)` per layer, with
   `eps_r` read from the stackup when present and the FR-4 default 4.5
   otherwise (marked as an assumption in the response).  This is a
@@ -39,6 +42,9 @@ await pcb_get_length_report(
   `unrouted: true` with `length_mm: null`; `unrouted_reason`
   distinguishes `no_copper` from `incomplete_connection`.  The raw
   written copper length remains available as `copper_length_mm`.
+  Connectivity is computed from tracks, arcs, vias and pad copper only:
+  **zone pours are not modelled**, so a net connected only through a pour
+  can be reported as unrouted.
 * `scope="group"` reports the named nets as one group: each member's
   length, the `longest` net and the `spread_mm` (max - min); `names` is
   required.
@@ -47,8 +53,14 @@ await pcb_get_length_report(
   Pair identifiers are either a net name that participates in a pair (the
   partner is resolved exactly as `list_nets(pairs=True)` reports it) or
   `"<net_a>/<net_b>"` for two nets that are each other's pair.
-* `render=True` returns `(json_text, Image)`; on a render failure the
-  dict is returned with `render.rendered: false` and the reason.
+* `per_layer` rows describe the **measured** length (so their `delay_ps`
+  sums to the net's `delay_ps`, with a `vias` row for barrel delay);
+  `track_mm`, `arc_mm` and `copper_delay_ps` describe all written copper
+  on that layer.
+* `render=True` returns `(json_text, Image)`; each measured net is drawn
+  as its own polyline (never one line joining two nets).  A net whose
+  trace cannot be measured for the render is recorded under
+  `render.errors` and the rest of the report still succeeds.
 
 `list_nets(..., pairs=True)` reports differential-pair membership:
 `pair`, `role` (`"P"`/`"N"`), and the netclass `diff_pair_gap` /
@@ -95,6 +107,11 @@ await pcb_tune_length(
 
 Every item uses the same schema; `target_mm` is either a number or
 `"longest"`, which targets the longest net **in the submitted list**.
+`current_mm`, `target_mm` and `achieved_mm` are **pad-to-pad** lengths
+(the same basis as `pcb_get_length_report`'s default); each item also
+reports `copper_length_mm` (all written copper).  Meanders are placed only
+on pad-to-pad tree segments; an item that could only be tuned on off-tree
+copper is refused with `reason: "segment_not_on_pad_to_pad_path"`.
 `region` is per item (`[x_min, y_min, x_max, y_max]`, board mm) because
 two nets rarely share a legal tuning window. `tolerance_mm` is required.
 
@@ -148,8 +165,9 @@ width single-net routing would use; `gap=None` resolves `diff_pair_gap`,
 falling back to the clearance single-net routing would use; `via_gap=None`
 resolves `diff_pair_via_gap`, else the resolved gap.  Explicit values
 always win, and the response reports each source.  `max_uncoupled_mm` is
-an audit limit: exceeding it fails the call and returns the render —
-never relaxes the geometry.  The board gains the complete pair or stays
+an audit limit measured on the worse of the two traces (`uncoupled_side`
+says which): exceeding it fails the call and returns the render — never
+relaxes the geometry.  The board gains the complete pair or stays
 byte-identical (including on cancellation and DRC rejection).
 
 ### Pair skew tuning
@@ -169,14 +187,19 @@ await pcb_tune_diff_pair_skew(
 `pair` accepts the same identifier form as `list_nets(pairs=True)` and
 `pcb_get_length_report(scope="pair")`: a net name that participates in a
 pair, or `"<net_a>/<net_b>"`.  Meanders are fitted only into the short
-side's **uncoupled** straight spans, so the coupled segment/arc records
-stay byte-identical; the long side is never touched.  `max_uncoupled_mm`
+side's **uncoupled sub-runs**: a record counts as coupled when at least
+80% of its length sits at the target centreline distance
+(`width + gap`) within 10 µm, so a partly coupled record contributes only
+its uncoupled part as the placement window.  The coupled segment/arc
+records stay byte-identical; the long side is never touched.  `max_uncoupled_mm`
 is a hard limit: if the needed meander would push the short side's
 uncoupled length over it the item is refused.  No legal uncoupled window
 refuses with the same insufficient-amplitude shape as
 `pcb_tune_length`, and the call is all-or-nothing (any refusal or error
 means nothing is written).  A pair already inside `max_skew_mm` is a
-no-op, so repeated calls leave the board byte-identical.
+no-op, so repeated calls leave the board byte-identical.  The measured
+post-write skew is re-checked against the band: a violation is reported
+as a failure rather than a success with a violating number.
 
 ## Single-layer routing
 

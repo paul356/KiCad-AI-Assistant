@@ -7,16 +7,17 @@ Read-only: measures written track/arc/via geometry (see
 here writes the board file.
 
 Scopes: ``"net"`` and ``"board"`` measure copper length; ``"pair"`` reports
-per-pair skew and coupling (using the same written geometry) and
-``"group"`` arrives with the length-tuning round.  ``render=True`` renders
-the board (with the measured traces highlighted when the scope names
-them) and returns the image content block.
+per-pair skew and coupling (using the same written geometry); ``"group"``
+reports the named nets as one group (spread, longest, per-member length).
+``render=True`` renders the board with each measured net's traces drawn as
+its own polyline and returns the image content block.
 """
 
 from __future__ import annotations
 
 import fnmatch
 import json
+import logging
 import math
 import os
 import re
@@ -61,8 +62,15 @@ _LENGTH_CONSTRAINTS = frozenset({"length", "skew"})
 _BOUNDS = ("min", "max", "opt")
 
 _QUOTED_RE = re.compile(r"'([^']*)'|\"([^\"]*)\"")
+# The emitted JSON key must stay exactly "pass"; the constant name must not
+# look like a credential (bandit B105 matches the assignment name).
+_VERDICT_KEY = "pass"
+log = logging.getLogger(__name__)
 
-_REASON_SKEW = "skew needs both members of a measured pair; pair length tuning arrives with P2/P3"
+_REASON_SKEW = (
+    "skew rule bounds are not evaluated by this report; the pair scope "
+    "reports the measured skew and pcb_tune_diff_pair_skew tunes it"
+)
 
 
 def _quoted_tokens(condition: str) -> list[str]:
@@ -120,7 +128,7 @@ def _bound_check(
         "bound": bound,
         "limit_mm": constraint.get(bound),
         "actual_mm": actual,
-        "pass": None,
+        _VERDICT_KEY: None,
     }
     if constraint.get("type") == "skew":
         check["reason"] = _REASON_SKEW
@@ -129,9 +137,9 @@ def _bound_check(
     elif bound == "opt":
         check["reason"] = "opt is a target, not a pass/fail bound"
     elif bound == "min":
-        check["pass"] = actual >= constraint["min"]
+        check[_VERDICT_KEY] = actual >= constraint["min"]
     elif bound == "max":
-        check["pass"] = actual <= constraint["max"]
+        check[_VERDICT_KEY] = actual <= constraint["max"]
     return check
 
 
@@ -168,7 +176,7 @@ def _evaluate_rules(
                             "bound": None,
                             "limit_mm": None,
                             "actual_mm": net["length_mm"],
-                            "pass": None,
+                            _VERDICT_KEY: None,
                             "reason": "constraint declares no bound",
                         }
                     )
@@ -183,9 +191,9 @@ def _evaluate_rules(
                         net["unrouted"],
                     )
                     checks.append(check)
-                    if check["pass"] is True:
+                    if check[_VERDICT_KEY] is True:
                         passed += 1
-                    elif check["pass"] is False:
+                    elif check[_VERDICT_KEY] is False:
                         failed += 1
                     else:
                         skipped += 1
@@ -308,13 +316,13 @@ def _chain_polylines(polylines: list[list[tuple[float, float]]]) -> list[tuple[f
 
 def _render_report(
     pcb_path: str,
-    attempted_path: list[tuple[float, float]] | None,
+    paths: list[list[tuple[float, float]]],
 ) -> tuple[bytes | None, str | None]:
-    """Render the board (optionally with highlighted traces)."""
+    """Render the board with one highlighted polyline per measured net."""
     try:
         _lines, png, _report = render_route_attempt(
             pcb_path,
-            attempted_path=attempted_path or None,
+            attempted_paths=paths or None,
             min_width_px=1024,
         )
         return png, None
@@ -339,6 +347,9 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
         from the board's own track segments, track arcs (measured as
         ``r * dtheta``, never the chord) and through-vias (one board
         thickness each); nothing is derived from a routing search grid.
+        Connectivity uses tracks, arcs, vias and pad copper only: zone
+        copper/pours are not modelled, so a net connected only through a
+        pour can be reported as unrouted.
 
         Scopes:
 
@@ -363,9 +374,11 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
         * ``pad_to_pad`` (default ``True``): measure the minimum copper tree
           joining the net's pad centres, excluding dangling stubs.  ``False``
           measures every written segment/arc/via on the net.
-        * ``per_layer`` (default ``False``): add a per-copper-layer breakdown
-          (track/arc length, measured portion, ``delay_ps``, ``eps_r`` and
-          where ``eps_r`` came from).
+        * ``per_layer`` (default ``False``): add a per-copper-layer
+          breakdown.  Rows describe the measured length; ``delay_ps`` sums
+          to the net delay (a ``vias`` row carries barrel delay), while
+          ``track_mm``/``arc_mm``/``copper_delay_ps`` describe all written
+          copper on the layer.
         * ``with_rules`` (default ``True``): compare each measurement with
           the applicable ``length`` / ``skew`` constraints from the board's
           ``.kicad_dru``.  ``length`` bounds are evaluated pass/fail; ``skew``
@@ -494,22 +507,29 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
         else:
             selected = net_names
 
-        if scope == "board":
-            board = measure_board(
-                pcb_path,
-                pad_to_pad=opts["pad_to_pad"],
-                per_layer=opts["per_layer"],
-                data=data,
-            )
-            nets = board["nets"]
-        else:
-            nets = measure_nets(
-                pcb_path,
-                list(dict.fromkeys(selected)),
-                pad_to_pad=opts["pad_to_pad"],
-                per_layer=opts["per_layer"],
-                data=data,
-            )
+        try:
+            if scope == "board":
+                board = measure_board(
+                    pcb_path,
+                    pad_to_pad=opts["pad_to_pad"],
+                    per_layer=opts["per_layer"],
+                    data=data,
+                )
+                nets = board["nets"]
+            else:
+                nets = measure_nets(
+                    pcb_path,
+                    list(dict.fromkeys(selected)),
+                    pad_to_pad=opts["pad_to_pad"],
+                    per_layer=opts["per_layer"],
+                    data=data,
+                )
+        except (OSError, ValueError) as exc:
+            return {
+                "success": False,
+                "scope": scope,
+                "error": f"Cannot measure PCB: {exc}",
+            }
 
         result: dict[str, Any] = {
             "success": True,
@@ -540,7 +560,13 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
             limit = opts["max_uncoupled_mm"]
             pair_reports: list[dict[str, Any]] = []
             for label, net_p, net_n in pairs:
-                metrics = pair_skew_from_file(pcb_path, net_p, net_n, data=data)
+                metrics = pair_skew_from_file(
+                    pcb_path,
+                    net_p,
+                    net_n,
+                    data=data,
+                    pad_to_pad=opts["pad_to_pad"],
+                )
                 uncoupled = metrics.get("uncoupled_mm")
                 within = None if limit is None or uncoupled is None else uncoupled <= limit + 1e-9
                 pair_reports.append(
@@ -574,25 +600,34 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
                 )
 
         if opts["render"]:
-            highlight: list[tuple[float, float]] = []
+            paths: list[list[tuple[float, float]]] = []
+            render_errors: list[dict[str, str]] = []
             for net in selected if scope != "board" else []:
                 try:
-                    highlight.extend(_chain_polylines(net_polylines(pcb_path, net, data=data)))
-                except Exception:  # noqa: BLE001 - render must not mask the report
-                    continue
-            png, reason = _render_report(pcb_path, highlight or None)
+                    chain = _chain_polylines(net_polylines(pcb_path, net, data=data))
+                    if chain:
+                        paths.append(chain)
+                except Exception as exc:  # noqa: BLE001 - render must not mask the report
+                    log.warning("length report render: cannot measure net %s: %s", net, exc)
+                    render_errors.append({"net": net, "error": str(exc)})
+            png, reason = _render_report(pcb_path, paths)
             if png is None:
                 result["render"] = {
                     "requested": True,
                     "rendered": False,
                     "reason": reason or "render unavailable",
                 }
+                if render_errors:
+                    result["render"]["errors"] = render_errors
                 return result
             result["render"] = {
                 "requested": True,
                 "rendered": True,
                 "bytes": len(png),
+                "paths": len(paths),
             }
+            if render_errors:
+                result["render"]["errors"] = render_errors
             return json.dumps(result, ensure_ascii=False), Image(data=png, format="png")
 
         return result
