@@ -774,6 +774,7 @@ def _place_paired_vias(
     via_gap: float,
     tol_mm: float,
     *,
+    half: float | None = None,
     cancel: CancelToken | None,
 ) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
     """Pick one station for both vias; returns ``(station, p_via, n_via)``.
@@ -786,7 +787,8 @@ def _place_paired_vias(
     # Centre-to-centre distance that yields an edge-to-edge via gap of
     # ``via_gap`` between the two pad rings; each via sits half of it from
     # the station, on opposite sides.
-    half = ((diameter_p + diameter_n) / 2.0 + via_gap) / 2.0
+    if half is None:
+        half = ((diameter_p + diameter_n) / 2.0 + via_gap) / 2.0
     offsets: list[tuple[float, float]] = [(0.0, 0.0)]
     max_ring = max(1, int(math.ceil(max(tol_mm, 0.0) / 0.2)))
     for ring in range(1, max_ring + 1):
@@ -952,28 +954,42 @@ def _audit_cross_net(
     vias: list[OutputVia],
     width: float,
     clearance: float,
+    gap: float,
     last_path: list[tuple[float, float]],
 ) -> None:
     """Fail loudly when P and N copper touch or violate clearance.
 
     The per-net audit only sees foreign copper, so a P/N overlap would
     otherwise ship as a shorted board.  A pair must never be written with
-    its two nets touching or closer than the board clearance.  Each
+    its two nets touching or closer than the intended separation.  Each
     layer's P copper union (tracks, arcs and via rings) is measured
     against the N copper union on the same layer; the coupled run sits
-    exactly at ``gap`` edge-to-edge, so anything below the board clearance
-    means the pair crossed.
+    exactly at ``gap`` edge-to-edge, so a real crossing shows up as a
+    distance far below it.
     """
     p_by_layer = _copper_by_layer(p_segments, p_arcs, [v for v in vias if v.net == p_net], width)
     n_by_layer = _copper_by_layer(n_segments, n_arcs, [v for v in vias if v.net == n_net], width)
-    # Sampled arcs can under-cut their true circle by a few µm; allow that
-    # chord slack while still failing on a real touch (distance 0).
-    tolerance = clearance - 1e-4
+    # The pair is laid out at its intended edge-to-edge gap; the general
+    # clearance only matters when it is tighter than that gap.  Sampled arcs
+    # can under-cut their true circle by a few µm, hence the chord slack.
+    threshold = min(gap, clearance) - 1e-4
     for layer in sorted(set(p_by_layer) & set(n_by_layer)):
         distance = p_by_layer[layer].distance(n_by_layer[layer])
-        if distance < tolerance:
+        if distance <= 1e-6:
             raise PairRouteFailure(
-                f"P/N copper overlap on {layer}: clearance {distance:.6f} mm < {clearance} mm",
+                f"P/N copper overlap on {layer}: clearance {distance:.6f} mm (nets touching)",
+                last_path=list(last_path),
+                detail={
+                    "stage": "pair-cross-net-audit",
+                    "layer": layer,
+                    "distance_mm": round(distance, 6),
+                },
+            )
+        if distance < threshold:
+            raise PairRouteFailure(
+                f"P/N copper too close on {layer}: {distance:.6f} mm < "
+                f"{threshold:.6f} mm (intended gap {gap} mm, clearance "
+                f"{clearance} mm)",
                 last_path=list(last_path),
                 detail={
                     "stage": "pair-cross-net-audit",
@@ -1117,12 +1133,12 @@ def route_diff_pair(
             boundaries.append({"kind": "waypoint", "pos": target})
             pos = target
         elif station.kind == "via":
-            # Side normal for the leg heading to this station: the paired
-            # vias go on their own trace's side, never the other's.
-            hint_dir = _unit(pos, station.pos)
+            # The station is chosen here; the final via orientation is
+            # computed after both adjacent legs exist (see below), because
+            # a corner needs the outgoing direction too.
+            u_hint = _unit(pos, station.pos)
             if _dist(pos, station.pos) < 1e-12:
-                hint_dir = _unit(legs[-1].points[-2], legs[-1].points[-1]) if legs else axis_dir
-            side_normal = _normal(hint_dir, p_side)
+                u_hint = _unit(legs[-1].points[-2], legs[-1].points[-1]) if legs else axis_dir
             tol = 0.2
             for spec in req.waypoints:
                 if spec.get("kind") != "via":
@@ -1134,9 +1150,9 @@ def route_diff_pair(
                 if spec_pos == station.pos:
                     tol = float(spec.get("tol_mm", 0.2) or 0.2)
                     break
-            station_pos, p_via, n_via = _place_paired_vias(
+            station_pos, _p_via, _n_via = _place_paired_vias(
                 station.pos,
-                side_normal,
+                _normal(u_hint, p_side),
                 station.via_from or layer,
                 station.via_to or layer,
                 req,
@@ -1169,14 +1185,13 @@ def route_diff_pair(
                 via_to=station.via_to or layer,
             )
             layer_sequence.append(station.via_to or layer)
-            boundaries.append({"kind": "via", "p": p_via, "n": n_via})
-            via_sites.append(
+            boundaries.append(
                 {
-                    "pos": [station_pos[0], station_pos[1]],
-                    "p": [p_via[0], p_via[1]],
-                    "n": [n_via[0], n_via[1]],
+                    "kind": "via",
+                    "station": station_pos,
                     "from_layer": station.via_from or layer,
                     "to_layer": station.via_to or layer,
+                    "leg_index": len(legs) - 1,
                 }
             )
             pos = station_pos
@@ -1306,50 +1321,151 @@ def route_diff_pair(
         points.append((pad_b.x, pad_b.y))
         return segments, arcs, points
 
-    p_segments, p_arcs, p_points = assemble(
-        "p_segments", "p_arcs", "p_points", req.net_p, p_start, p_end
-    )
-    n_segments, n_arcs, n_points = assemble(
-        "n_segments", "n_arcs", "n_points", req.net_n, n_start, n_end
-    )
+    # --- paired-via layout (after both adjacent legs are known) -----------
+    via_boundaries = [b for b in boundaries if b["kind"] == "via"]
+    for boundary in via_boundaries:
+        leg_in = legs[boundary["leg_index"]]
+        leg_out = legs[boundary["leg_index"] + 1]
+        u_in = _unit(leg_in.points[-2], leg_in.points[-1])
+        u_out = _unit(leg_out.points[0], leg_out.points[1])
+        n_in = _normal(u_in, p_side)
+        n_out = _normal(u_out, p_side)
+        bis = (n_in[0] + n_out[0], n_in[1] + n_out[1])
+        bis_norm = math.hypot(bis[0], bis[1])
+        if bis_norm < 1e-9:
+            raise PairRouteFailure(
+                f"paired vias at {boundary['station']} cannot clear both traces: "
+                "the pair reverses direction at the station",
+                last_path=[boundary["station"]],
+            )
+        side_normal = (bis[0] / bis_norm, bis[1] / bis_norm)
+        cos_half = side_normal[0] * n_in[0] + side_normal[1] * n_in[1]
+        if cos_half <= 1e-6:
+            raise PairRouteFailure(
+                f"paired vias at {boundary['station']} cannot clear both traces: "
+                "the corner is too sharp for a paired via station",
+                last_path=[boundary["station"]],
+            )
+        via_radius = max(via_diameter_p, via_diameter_n) / 2.0
+        required = min(gap, clearance) + via_radius + width / 2.0 - distance
+        boundary["side_normal"] = side_normal
+        boundary["requested_half"] = ((via_diameter_p + via_diameter_n) / 2.0 + via_gap) / 2.0
+        boundary["required_half"] = max(0.0, required) / cos_half
 
+    def build_via_sites(scale: float) -> list[dict]:
+        sites: list[dict] = []
+        for boundary in via_boundaries:
+            half = max(boundary["requested_half"], boundary["required_half"]) * scale
+            normal = boundary["side_normal"]
+            centre = boundary["station"]
+            p_via = (centre[0] + normal[0] * half, centre[1] + normal[1] * half)
+            n_via = (centre[0] - normal[0] * half, centre[1] - normal[1] * half)
+            boundary["p"] = p_via
+            boundary["n"] = n_via
+            sites.append(
+                {
+                    "pos": [centre[0], centre[1]],
+                    "p": [p_via[0], p_via[1]],
+                    "n": [n_via[0], n_via[1]],
+                    "from_layer": boundary["from_layer"],
+                    "to_layer": boundary["to_layer"],
+                }
+            )
+        return sites
+
+    # At a direction change the requested via_gap may be too narrow for both
+    # via rings to clear the opposite trace; widen the pair until the
+    # cross-net audit passes (via_gap is a lower bound, never relaxed).
+    last_failure: PairRouteFailure | None = None
+    p_segments: list[OutputSegment] = []
+    p_arcs: list[OutputArc] = []
+    p_points: list[tuple[float, float]] = []
+    n_segments: list[OutputSegment] = []
+    n_arcs: list[OutputArc] = []
+    n_points: list[tuple[float, float]] = []
     vias: list[OutputVia] = []
     p_via_len = 0.0
     n_via_len = 0.0
-    for site in via_sites:
-        for net, diameter, drill, key in (
-            (req.net_p, via_diameter_p, via_drill_p, "p"),
-            (req.net_n, via_diameter_n, via_drill_n, "n"),
-        ):
-            x, y = site[key]
-            vias.append(
-                OutputVia(
-                    x=float(x),
-                    y=float(y),
-                    diameter=diameter,
-                    drill=drill,
-                    layers=(site["from_layer"], site["to_layer"]),
-                    net=net,
+    for scale in (1.0, 1.05, 1.1, 1.2, 1.35, 1.55, 1.8, 2.2):
+        check_cancel(cancel, "pair-via-layout")
+        via_sites = build_via_sites(scale)
+        p_segments, p_arcs, p_points = assemble(
+            "p_segments", "p_arcs", "p_points", req.net_p, p_start, p_end
+        )
+        n_segments, n_arcs, n_points = assemble(
+            "n_segments", "n_arcs", "n_points", req.net_n, n_start, n_end
+        )
+        vias = []
+        p_via_len = 0.0
+        n_via_len = 0.0
+        for site in via_sites:
+            for net, diameter, drill, key in (
+                (req.net_p, via_diameter_p, via_drill_p, "p"),
+                (req.net_n, via_diameter_n, via_drill_n, "n"),
+            ):
+                x, y = site[key]
+                vias.append(
+                    OutputVia(
+                        x=float(x),
+                        y=float(y),
+                        diameter=diameter,
+                        drill=drill,
+                        layers=(site["from_layer"], site["to_layer"]),
+                        net=net,
+                    )
                 )
+                if net == req.net_p:
+                    p_via_len += via_len
+                else:
+                    n_via_len += via_len
+        try:
+            _audit_cross_net(
+                req.net_p,
+                req.net_n,
+                p_segments,
+                p_arcs,
+                n_segments,
+                n_arcs,
+                vias,
+                width,
+                clearance,
+                gap,
+                [point for leg in legs for point in leg.points],
             )
-            if net == req.net_p:
-                p_via_len += via_len
-            else:
-                n_via_len += via_len
+        except PairRouteFailure as exc:
+            last_failure = exc
+            if not via_boundaries:
+                raise
+            continue
+        break
+    else:
+        if last_failure is not None:
+            raise last_failure
+        raise PairRouteFailure("paired via layout could not be validated.")
 
-    # --- P/N cross-net audit (no shorted pair may ever be written) --------
-    _audit_cross_net(
-        req.net_p,
-        req.net_n,
-        p_segments,
-        p_arcs,
-        n_segments,
-        n_arcs,
-        vias,
-        width,
-        clearance,
-        [point for leg in legs for point in leg.points],
-    )
+    if via_boundaries:
+        proposed = [
+            ProposedVia(
+                x=via.x,
+                y=via.y,
+                diameter=via.diameter,
+                drill=via.drill,
+                layers=via.layers,
+                net=via.net,
+            )
+            for via in vias
+        ]
+        violations = check_vias(req.pcb_path, proposed, cancel=cancel)
+        hard = next((v for v in violations if v.index < 0), None)
+        if hard is not None:
+            raise PairRouteFailure(f"cannot DRC-check the paired vias: {hard.message}")
+        if violations:
+            raise PairRouteFailure(
+                "paired vias are not DRC-clean at "
+                f"{[site['pos'] for site in via_sites]}: "
+                + "; ".join(v.message for v in violations[:3]),
+                last_path=[point for leg in legs for point in leg.points],
+            )
 
     # --- engine DRC audit on both traces ----------------------------------
     moved_pairs = [pair for leg in legs for pair in leg.moved_pairs]

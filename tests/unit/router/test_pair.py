@@ -593,3 +593,46 @@ class TestPairCouplingTotals:
         assert totals["uncoupled_side"] == "n"
         assert totals["uncoupled_mm"] == pytest.approx(4.0, abs=0.2)
         assert totals["coupled_mm"] == pytest.approx(10.0, abs=0.2)
+
+
+class TestGapBelowClearance:
+    def test_explicit_gap_below_board_clearance_routes(self, tmp_path):
+        """The pair's own gap governs; board clearance is not an overlap."""
+        pcb = write_pair_board(tmp_path, name="gap_below_clearance")
+        result = route_diff_pair(_request(pcb, gap=0.1))
+        _write_route(pcb, result)
+
+        distance = _written_net_layer_union(pcb, "USB_P", "F.Cu").distance(
+            _written_net_layer_union(pcb, "USB_N", "F.Cu")
+        )
+        assert distance == pytest.approx(0.1, abs=1e-5)
+
+
+class TestViaAfterWaypoint:
+    @pytest.mark.parametrize("p_negative", [True, False])
+    def test_via_after_direction_change_keeps_clearance(self, tmp_path, p_negative):
+        """A layer change after a bend clears both traces on both layers."""
+        pcb = write_pair_board(
+            tmp_path,
+            name=f"via_after_waypoint_{p_negative}",
+            tht=True,
+            p_negative=p_negative,
+        )
+        result = route_diff_pair(
+            _request(
+                pcb,
+                waypoints=[
+                    {"kind": "waypoint", "pos": [10.0, 3.0], "tol_mm": 0.0},
+                    {"kind": "via", "pos": [15.0, 0.0], "to_layer": "B.Cu"},
+                ],
+            )
+        )
+        _write_route(pcb, result)
+
+        assert len(result.vias) == 2
+        assert result.layers_used == ["F.Cu", "B.Cu"]
+        for layer in ("F.Cu", "B.Cu"):
+            p_copper = _written_net_layer_union(pcb, "USB_P", layer)
+            n_copper = _written_net_layer_union(pcb, "USB_N", layer)
+            assert p_copper is not None and n_copper is not None
+            assert p_copper.distance(n_copper) == pytest.approx(0.2, abs=1e-4)
