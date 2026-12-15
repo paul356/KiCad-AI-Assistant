@@ -12,6 +12,7 @@ hand-written, kept minimal.
 import math
 
 import pytest
+import sexpdata
 
 from kcaa.router.length import (
     DEFAULT_BOARD_THICKNESS_MM,
@@ -347,3 +348,266 @@ class TestBoardMeasurement:
         n2 = next(net for net in bundle["nets"] if net["name"] == "N2")
         assert n2["unrouted"] is True
         assert n2["length_mm"] is None
+
+
+class TestTouchingCopper:
+    """A record endpoint touching another record's body is one island."""
+
+    def test_t_junction_is_routed(self, tmp_path):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "F.Cu"),
+            ("C", "1", 5.0, 5.0, "N1", "F.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="tee")
+        _append(
+            path,
+            emit_segment_nodes(
+                [
+                    _segment(0.0, 0.0, 10.0, 0.0),
+                    _segment(5.0, 0.0, 5.0, 5.0),
+                ]
+            ),
+        )
+
+        result = measure_net(path, "N1")
+
+        assert result["unrouted"] is False
+        assert result["unrouted_reason"] is None
+        assert result["unconnected_pads"] == []
+        assert result["length_mm"] == pytest.approx(15.0, abs=1e-6)
+        assert result["track_length_mm"] == pytest.approx(15.0, abs=1e-6)
+
+    def test_segment_endpoint_touching_an_arc_interior(self, tmp_path):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "F.Cu"),
+            ("C", "1", 5.0, 10.0, "N1", "F.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="arc_touch")
+        _append(
+            path,
+            emit_arc_nodes(
+                [
+                    OutputArc(
+                        start=(0.0, 0.0),
+                        mid=(5.0, 5.0),
+                        end=(10.0, 0.0),
+                        width=0.25,
+                        layer="F.Cu",
+                        net="N1",
+                    )
+                ]
+            )
+            + emit_segment_nodes([_segment(5.0, 5.0, 5.0, 10.0)]),
+        )
+
+        result = measure_net(path, "N1")
+
+        assert result["unrouted"] is False
+        assert result["unconnected_pads"] == []
+        assert result["arc_length_mm"] == pytest.approx(5.0 * math.pi, abs=1e-6)
+        assert result["track_length_mm"] == pytest.approx(5.0, abs=1e-6)
+        assert result["length_mm"] == pytest.approx(5.0 * math.pi + 5.0, abs=1e-6)
+
+    def test_crossing_copper_on_another_layer_stays_disconnected(self, tmp_path):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "F.Cu"),
+            ("C", "1", 5.0, -5.0, "N1", "B.Cu"),
+            ("D", "1", 5.0, 5.0, "N1", "B.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="cross_layers")
+        _append(
+            path,
+            emit_segment_nodes([_segment(0.0, 0.0, 10.0, 0.0, "F.Cu")])
+            + emit_segment_nodes([_segment(5.0, -5.0, 5.0, 5.0, "B.Cu")]),
+        )
+
+        result = measure_net(path, "N1")
+
+        assert result["unrouted"] is True
+        assert result["unrouted_reason"] == "incomplete_connection"
+        assert result["length_mm"] is None
+        refs = sorted(pad["ref"] for pad in result["unconnected_pads"])
+        assert refs == ["C", "D"]
+
+
+class TestViaDepthAssumption:
+    def _board(self, tmp_path, name, via_layers):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("B", "1", 20.0, 0.0, "N1", via_layers[1]),
+        ]
+        path = _write_board(tmp_path, pads, name=name)
+        data = load_pcb(path)
+        # Replace the board's truncated layer table with a four-copper table.
+        for index, item in enumerate(data):
+            if isinstance(item, list) and item and str(item[0]) == "layers":
+                data[index] = [
+                    sexpdata.Symbol("layers"),
+                    [0, "F.Cu", "signal"],
+                    [4, "In1.Cu", "signal"],
+                    [6, "In2.Cu", "signal"],
+                    [2, "B.Cu", "signal"],
+                ]
+                break
+        data.extend(
+            emit_segment_nodes(
+                [
+                    OutputSegment(
+                        x1=0.0,
+                        y1=0.0,
+                        x2=10.0,
+                        y2=0.0,
+                        width=0.2,
+                        layer="F.Cu",
+                        net="N1",
+                    )
+                ]
+            )
+        )
+        data.extend(
+            emit_segment_nodes(
+                [
+                    OutputSegment(
+                        x1=10.0,
+                        y1=0.0,
+                        x2=20.0,
+                        y2=0.0,
+                        width=0.2,
+                        layer=via_layers[1],
+                        net="N1",
+                    )
+                ]
+            )
+        )
+        data.extend(
+            emit_via_nodes(
+                [
+                    OutputVia(
+                        x=10.0,
+                        y=0.0,
+                        diameter=0.6,
+                        drill=0.3,
+                        layers=(via_layers[0], via_layers[1]),
+                        net="N1",
+                    )
+                ]
+            )
+        )
+        save_pcb(path, data)
+        return path
+
+    def test_blind_via_is_flagged_as_assumed_through(self, tmp_path):
+        path = self._board(tmp_path, "blind_via", ("F.Cu", "In1.Cu"))
+        result = measure_net(path, "N1")
+
+        assert result["via_count"] == 1
+        assert result["vias_assumed_through"] is True
+        assert result["via_length_mm"] == pytest.approx(1.6, abs=1e-9)
+        assert result["length_mm"] == pytest.approx(21.6, abs=1e-6)
+
+    def test_through_via_is_not_flagged(self, tmp_path):
+        path = self._board(tmp_path, "through_via", ("F.Cu", "B.Cu"))
+        result = measure_net(path, "N1")
+
+        assert result["via_count"] == 1
+        assert result["vias_assumed_through"] is False
+        assert result["via_length_mm"] == pytest.approx(1.6, abs=1e-9)
+
+
+class TestPerLayerDelayConsistency:
+    def test_per_layer_delays_sum_to_the_net_delay_with_a_stub(self, tmp_path):
+        path = _two_pad_board(tmp_path)
+        _append(
+            path,
+            emit_segment_nodes(
+                [
+                    _segment(0.0, 0.0, 10.0, 0.0),
+                    _segment(5.0, 0.0, 5.0, 4.0),
+                ]
+            ),
+        )
+
+        result = measure_net(path, "N1", per_layer=True)
+
+        layers = [row for row in result["per_layer"] if row["layer"] != "vias"]
+        assert math.fsum(row["delay_ps"] for row in layers) == pytest.approx(
+            result["delay_ps"], abs=1e-6
+        )
+        assert math.fsum(row["copper_delay_ps"] for row in result["per_layer"]) == (
+            pytest.approx(
+                PS_PER_MM * result["copper_length_mm"] * math.sqrt(DEFAULT_EPS_R),
+                abs=1e-6,
+            )
+        )
+        (layer,) = layers
+        assert layer["length_mm"] == pytest.approx(10.0, abs=1e-6)
+        assert layer["track_mm"] == pytest.approx(14.0, abs=1e-6)
+
+    def test_via_delay_is_a_per_layer_row(self, tmp_path):
+        path = TestViaDepthAssumption()._board(tmp_path, "via_layers", ("F.Cu", "In1.Cu"))
+        result = measure_net(path, "N1", per_layer=True)
+
+        vias = [row for row in result["per_layer"] if row["layer"] == "vias"]
+        assert len(vias) == 1
+        assert vias[0]["length_mm"] == pytest.approx(1.6, abs=1e-9)
+        assert math.fsum(row["delay_ps"] for row in result["per_layer"]) == (
+            pytest.approx(result["delay_ps"], abs=1e-6)
+        )
+
+
+class TestInvariantGuards:
+    def test_missing_tree_raises_measurement_error(self, tmp_path, monkeypatch):
+        import kcaa.router.length as length_module
+
+        path = _two_pad_board(tmp_path, name="guard_tree")
+        _append(path, emit_segment_nodes([_segment(0.0, 0.0, 10.0, 0.0)]))
+        monkeypatch.setattr(length_module, "_connect_terminals", lambda *a, **k: None)
+
+        with pytest.raises(length_module.MeasurementError):
+            measure_net(path, "N1", pad_to_pad=True)
+
+    def test_require_unit_rejects_none(self):
+        from kcaa.router.meander import MeanderError, _require_unit
+
+        with pytest.raises(MeanderError):
+            _require_unit(None, 0.5, "trombone")
+
+
+class TestSharedArcLength:
+    def test_non_trivial_angle_270_degrees(self):
+        from kcaa.router.length import arc_length_mm
+
+        start = (2.0, 0.0)
+        mid = (-math.sqrt(2.0), math.sqrt(2.0))
+        end = (0.0, -2.0)
+        assert arc_length_mm(start, mid, end) == pytest.approx(3.0 * math.pi, abs=1e-9)
+
+    def test_degenerate_collinear_points_fall_back_to_the_chord(self):
+        from kcaa.router.length import arc_length_mm
+
+        assert arc_length_mm((0.0, 0.0), (1.0, 0.0), (2.0, 0.0)) == pytest.approx(2.0)
+
+    def test_measure_net_uses_the_same_270_degree_arc_length(self, tmp_path):
+        pads = [("A", "1", 2.0, 0.0, "N1", "F.Cu"), ("B", "1", 0.0, -2.0, "N1", "F.Cu")]
+        path = _write_board(tmp_path, pads, name="arc270")
+        _append(
+            path,
+            emit_arc_nodes(
+                [
+                    OutputArc(
+                        start=(2.0, 0.0),
+                        mid=(-math.sqrt(2.0), math.sqrt(2.0)),
+                        end=(0.0, -2.0),
+                        width=0.25,
+                        layer="F.Cu",
+                        net="N1",
+                    )
+                ]
+            ),
+        )
+        result = measure_net(path, "N1")
+        assert result["arc_length_mm"] == pytest.approx(3.0 * math.pi, abs=1e-6)
+        assert result["length_mm"] == pytest.approx(3.0 * math.pi, abs=1e-6)

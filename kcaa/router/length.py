@@ -38,6 +38,15 @@ layer), else :data:`DEFAULT_EPS_R`.  A via barrel uses the mean dielectric
 This is a transmission-line approximation, not a field solver:
 impedance, eye diagrams and loss are out of scope.
 
+Limitations
+-----------
+
+Connectivity is computed from written track segments, arcs, vias and pad
+copper only.  Copper poured into a **zone** is not parsed, so a net that
+is connected only through a pour can be reported as ``unrouted`` with
+``unrouted_reason: "no_copper"``.  Pours are a deferred capability, not a
+measurement of this module.
+
 Routing state
 -------------
 
@@ -64,12 +73,14 @@ __all__ = [
     "DEFAULT_BOARD_THICKNESS_MM",
     "DEFAULT_EPS_R",
     "PS_PER_MM",
+    "arc_length_mm",
     "board_nets",
     "measure_board",
     "measure_net",
     "measure_nets",
     "net_polylines",
     "net_segments",
+    "pad_to_pad_segments",
     "read_stackup",
 ]
 
@@ -82,6 +93,11 @@ DEFAULT_EPS_R = 4.5
 #: Board thickness when neither a stackup nor ``(general (thickness))``
 #: declares one.
 DEFAULT_BOARD_THICKNESS_MM = 1.6
+
+
+class MeasurementError(ValueError):
+    """The measurement model reached an impossible state."""
+
 
 # Two copper points closer than this are the same electrical node.  KiCad
 # writes four decimals, so this is far below any real feature and far above
@@ -313,6 +329,10 @@ class CopperSegment:
     net: str
     length_mm: float
     width: float = 0.0
+    # Set when this record is a sub-run of another straight segment: the
+    # tuner replaces ``source`` (the file record) but places its meander
+    # window on this sub-run only.
+    source: CopperSegment | None = None
 
 
 @dataclass(frozen=True)
@@ -408,6 +428,28 @@ def _pad_copper_layers(pad: list[Any], copper_layers: list[str]) -> frozenset[st
     if "*.Cu" in names:
         return frozenset(copper_layers) or frozenset({"F.Cu", "B.Cu"})
     return frozenset(name for name in names if name.endswith(".Cu"))
+
+
+def arc_length_mm(
+    start: tuple[float, float],
+    mid: tuple[float, float],
+    end: tuple[float, float],
+) -> float:
+    """Exact arc length ``r * |dtheta|`` for KiCad's 3-point arc form.
+
+    The chord is returned only for a degenerate arc (collinear or
+    zero-radius points), which has no curvature to measure.
+    """
+    chord = math.hypot(end[0] - start[0], end[1] - start[1])
+    try:
+        arc = ArcSeg(start=start, mid=mid, end=end, radius=0.0)
+        centre = arc.center()
+    except ValueError:
+        return chord
+    radius = math.hypot(start[0] - centre[0], start[1] - centre[1])
+    if radius <= 1e-9:
+        return chord
+    return abs(ArcSeg(start=start, mid=mid, end=end, radius=radius).total_sweep() * radius)
 
 
 def _arc_geometry(node: list[Any]) -> tuple[float, float] | None:
@@ -530,15 +572,14 @@ def _build_geometry(pcb_path: str, data: list[Any] | None) -> _Geometry:
                 continue
             parsed = _arc_geometry(item)
             mid = _node_xy(item, "mid") or start
+            length = arc_length_mm(start, mid, end)
             if parsed is not None:
                 radius, sweep = parsed
                 center = ArcSeg(start=start, mid=mid, end=end, radius=radius).center()
-                length = abs(radius * sweep)
             else:
                 center = None
                 radius = 0.0
                 sweep = 0.0
-                length = math.hypot(end[0] - start[0], end[1] - start[1])
             geom.arcs.setdefault(net, []).append(
                 CopperArc(
                     start=start,
@@ -621,6 +662,7 @@ class _Edge:
     length_mm: float
     layer: str | None  # None for via barrels and pad connectors
     kind: str  # "segment" | "arc" | "via" | "pad"
+    source: CopperSegment | None = None
 
 
 # Coarse grid (mm) for "which copper points lie inside this pad" queries.
@@ -644,6 +686,7 @@ class _NetGraph:
         self.arc_by_layer: dict[str, float] = {}
         self.via_length_mm = 0.0
         self.via_count = 0
+        self.vias_assumed_through = False
         self.copper_items = 0
 
     def node(self, layer: str, x: float, y: float) -> int:
@@ -681,9 +724,17 @@ class _NetGraph:
                         found.append(node)
         return found
 
-    def connect(self, a: int, b: int, length_mm: float, layer: str | None, kind: str) -> None:
+    def connect(
+        self,
+        a: int,
+        b: int,
+        length_mm: float,
+        layer: str | None,
+        kind: str,
+        source: CopperSegment | None = None,
+    ) -> None:
         edge_id = len(self.edges)
-        self.edges.append(_Edge(length_mm=length_mm, layer=layer, kind=kind))
+        self.edges.append(_Edge(length_mm=length_mm, layer=layer, kind=kind, source=source))
         self.adj[a].append((b, edge_id))
         self.adj[b].append((a, edge_id))
         self.dsu.union(a, b)
@@ -694,26 +745,131 @@ class _NetGraph:
         arcs: list[CopperArc],
         vias: list[CopperVia],
         thickness_mm: float,
+        pads: list[Pad] | None = None,
     ) -> None:
+        # Touch points per layer: every record endpoint, via site and pad
+        # centre.  A record whose *interior* contains one of them is split
+        # there, so a track ending on another track's body (a T-junction) is
+        # one copper island — KiCad connects copper that touches, and the
+        # graph must not call such a net unrouted.
+        touch: dict[str, list[tuple[float, float]]] = {}
+
+        def add_touch(layer: str, point: tuple[float, float]) -> None:
+            touch.setdefault(layer, []).append((float(point[0]), float(point[1])))
+
+        for seg in segments:
+            add_touch(seg.layer, seg.start)
+            add_touch(seg.layer, seg.end)
+        for arc in arcs:
+            add_touch(arc.layer, arc.start)
+            add_touch(arc.layer, arc.end)
+        for via in vias:
+            for layer in via.layers:
+                add_touch(layer, (via.x, via.y))
+        for pad in pads or []:
+            for layer in pad.layers:
+                add_touch(layer, (pad.x, pad.y))
+
         for seg in segments:
             self.copper_items += 1
             self.track_by_layer[seg.layer] = self.track_by_layer.get(seg.layer, 0.0) + seg.length_mm
-            a = self.node(seg.layer, *seg.start)
-            b = self.node(seg.layer, *seg.end)
-            if a != b:
-                self.connect(a, b, seg.length_mm, seg.layer, "segment")
+            self._split_linear(
+                seg.start,
+                seg.end,
+                seg.length_mm,
+                seg.layer,
+                touch.get(seg.layer, ()),
+                "segment",
+                source=seg,
+            )
         for arc in arcs:
             self.copper_items += 1
             self.arc_by_layer[arc.layer] = self.arc_by_layer.get(arc.layer, 0.0) + arc.length_mm
-            a = self.node(arc.layer, *arc.start)
-            b = self.node(arc.layer, *arc.end)
-            if a != b:
-                self.connect(a, b, arc.length_mm, arc.layer, "arc")
+            self._split_arc(arc, touch.get(arc.layer, ()))
         for via in vias:
             self.copper_items += 1
             self.via_count += 1
             self.via_length_mm += thickness_mm
             self._add_via(via, thickness_mm)
+
+    def _split_linear(
+        self,
+        start: tuple[float, float],
+        end: tuple[float, float],
+        length_mm: float,
+        layer: str,
+        points: Any,
+        kind: str,
+        source: CopperSegment | None = None,
+    ) -> None:
+        """Add a straight edge, split at every touch point on its interior."""
+        a = self.node(layer, *start)
+        b = self.node(layer, *end)
+        if a == b or length_mm <= 0:
+            return
+        ux, uy = _unit(start, end)
+        splits: list[tuple[float, tuple[float, float]]] = []
+        for point in points:
+            dx, dy = point[0] - start[0], point[1] - start[1]
+            along = dx * ux + dy * uy
+            perpendicular = abs(dx * uy - dy * ux)
+            if (
+                perpendicular <= _COINCIDENT_MM
+                and _COINCIDENT_MM < along < length_mm - _COINCIDENT_MM
+            ):
+                splits.append((along, point))
+        splits.sort(key=lambda item: item[0])
+        previous = a
+        previous_s = 0.0
+        for along, point in splits:
+            if along - previous_s <= _COINCIDENT_MM:
+                continue
+            node = self.node(layer, *point)
+            if node != previous:
+                self.connect(previous, node, along - previous_s, layer, kind, source=source)
+            previous, previous_s = node, along
+        if length_mm - previous_s > _COINCIDENT_MM and previous != b:
+            self.connect(previous, b, length_mm - previous_s, layer, kind, source=source)
+
+    def _split_arc(self, arc: CopperArc, points: Any) -> None:
+        """Add an arc edge, split at every touch point on its interior."""
+        centre = arc.center
+        if centre is None or arc.radius <= 0 or arc.sweep_rad == 0:
+            # Degenerate 3-point arc: the copper is the chord.
+            self._split_linear(arc.start, arc.end, arc.length_mm, arc.layer, points, "arc")
+            return
+        a = self.node(arc.layer, *arc.start)
+        b = self.node(arc.layer, *arc.end)
+        if a == b:
+            return
+        cx, cy = centre
+        radius = arc.radius
+        sweep = arc.sweep_rad
+        a0 = math.atan2(arc.start[1] - cy, arc.start[0] - cx)
+        tolerance = _COINCIDENT_MM / radius
+        splits: list[tuple[float, tuple[float, float]]] = []
+        for point in points:
+            distance = math.hypot(point[0] - cx, point[1] - cy)
+            if abs(distance - radius) > _COINCIDENT_MM:
+                continue
+            angle = math.atan2(point[1] - cy, point[0] - cx)
+            delta = (angle - a0) % (2.0 * math.pi)
+            if sweep < 0:
+                delta = (2.0 * math.pi - delta) % (2.0 * math.pi)
+            if tolerance < delta < abs(sweep) - tolerance:
+                splits.append((delta, point))
+        splits.sort(key=lambda item: item[0])
+        previous = a
+        previous_d = 0.0
+        for delta, point in splits:
+            if delta - previous_d <= tolerance:
+                continue
+            node = self.node(arc.layer, *point)
+            if node != previous:
+                self.connect(previous, node, (delta - previous_d) * radius, arc.layer, "arc")
+            previous, previous_d = node, delta
+        if abs(sweep) - previous_d > tolerance and previous != b:
+            self.connect(previous, b, (abs(sweep) - previous_d) * radius, arc.layer, "arc")
 
     def _add_via(self, via: CopperVia, thickness_mm: float) -> None:
         via_layers = [layer for layer in via.layers if layer in self.copper_layers]
@@ -725,6 +881,11 @@ class _NetGraph:
             span = via_layers
         if not span:
             return
+        # Every via is counted as one full board thickness.  When its
+        # declared span is narrower than the copper stack (blind/buried),
+        # the depth is an assumption: flag it in the result.
+        if self.copper_layers and set(span) != set(self.copper_layers):
+            self.vias_assumed_through = True
         # A through-via's barrel totals one board thickness; the span's
         # layer nodes are chained so an inner-layer track at the via site is
         # electrically joined too.
@@ -760,6 +921,14 @@ class _NetGraph:
     def all_pads_connected(self) -> bool:
         roots = {self.dsu.find(node) for node in self.terminal_nodes()}
         return len(roots) <= 1
+
+
+def _unit(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    n = math.hypot(dx, dy)
+    if n < 1e-12:
+        return (1.0, 0.0)
+    return (dx / n, dy / n)
 
 
 def _dijkstra_to_tree(
@@ -869,8 +1038,6 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
     tree_edges: set[int] | None = None
     if not unrouted and pad_to_pad:
         tree_edges = _connect_terminals(graph.adj, graph.edges, terminals)
-        if tree_edges is None:  # pragma: no cover - guarded by all_pads_connected
-            unrouted, reason = True, "incomplete_connection"
 
     measured_mm: float | None
     delay_ps: float | None
@@ -878,7 +1045,8 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
         measured_mm = None
         delay_ps = None
     elif pad_to_pad:
-        assert tree_edges is not None
+        if tree_edges is None:
+            raise MeasurementError("pad-to-pad tree missing for a net whose pads are connected")
         measured_mm = math.fsum(graph.edges[e].length_mm for e in tree_edges)
         delay_ps = math.fsum(_edge_delay_ps(graph.edges[e], stackup) for e in tree_edges)
     else:
@@ -916,6 +1084,7 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
         "arc_length_mm": _dvalue(arc_total),
         "via_length_mm": _dvalue(graph.via_length_mm),
         "via_count": graph.via_count,
+        "vias_assumed_through": graph.vias_assumed_through,
         "copper_items": graph.copper_items,
         "delay_ps": None if delay_ps is None else _dvalue(delay_ps),
         "unconnected_pads": unconnected,
@@ -923,6 +1092,7 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
 
     if per_layer:
         routed_by_layer: dict[str, float] = {}
+        routed_via_mm = 0.0
         if tree_edges is not None:
             for edge_id in tree_edges:
                 edge = graph.edges[edge_id]
@@ -930,27 +1100,51 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
                     routed_by_layer[edge.layer] = (
                         routed_by_layer.get(edge.layer, 0.0) + edge.length_mm
                     )
+                elif edge.kind == "via":
+                    routed_via_mm += edge.length_mm
+        elif not unrouted:
+            routed_by_layer = dict(graph.track_by_layer)
+            for layer, length in graph.arc_by_layer.items():
+                routed_by_layer[layer] = routed_by_layer.get(layer, 0.0) + length
+            routed_via_mm = graph.via_length_mm
         layers: list[dict[str, Any]] = []
         for layer in _layer_order(graph, graph.copper_layers):
             track = graph.track_by_layer.get(layer, 0.0)
             arc = graph.arc_by_layer.get(layer, 0.0)
             eps = stackup.eps_for(layer)
-            if unrouted:
-                measured: float | None = None
-            elif pad_to_pad:
-                measured = routed_by_layer.get(layer, 0.0)
-            else:
-                measured = track + arc
+            measured: float | None = None if unrouted else routed_by_layer.get(layer, 0.0)
+            # The per-layer rows describe the *measured* length (so their
+            # delays sum to the net's delay); track_mm/arc_mm and
+            # copper_delay_ps describe all written copper on the layer.
             layers.append(
                 {
                     "layer": layer,
-                    "length_mm": _dvalue(track + arc),
+                    "length_mm": None if measured is None else _dvalue(measured),
                     "track_mm": _dvalue(track),
                     "arc_mm": _dvalue(arc),
                     "measured_mm": None if measured is None else _dvalue(measured),
-                    "delay_ps": _dvalue(PS_PER_MM * (track + arc) * math.sqrt(eps)),
+                    "delay_ps": (
+                        None if measured is None else _dvalue(PS_PER_MM * measured * math.sqrt(eps))
+                    ),
+                    "copper_delay_ps": _dvalue(PS_PER_MM * (track + arc) * math.sqrt(eps)),
                     "eps_r": eps,
                     "eps_source": stackup.eps_source_for(layer),
+                }
+            )
+        if routed_via_mm > 0 and not unrouted:
+            layers.append(
+                {
+                    "layer": "vias",
+                    "length_mm": _dvalue(routed_via_mm),
+                    "track_mm": 0.0,
+                    "arc_mm": 0.0,
+                    "measured_mm": _dvalue(routed_via_mm),
+                    "delay_ps": _dvalue(PS_PER_MM * routed_via_mm * math.sqrt(stackup.via_eps_r)),
+                    "copper_delay_ps": _dvalue(
+                        PS_PER_MM * graph.via_length_mm * math.sqrt(stackup.via_eps_r)
+                    ),
+                    "eps_r": stackup.via_eps_r,
+                    "eps_source": ("stackup" if stackup.eps_source == "stackup" else "default"),
                 }
             )
         result["per_layer"] = layers
@@ -972,6 +1166,7 @@ def _measure_all(
             geom.arcs.get(net, []),
             geom.vias.get(net, []),
             geom.stackup.thickness_mm,
+            pads=geom.pads.get(net, []),
         )
         graph.add_pads(geom.pads.get(net, []))
         out.append(_measure(graph, net, pad_to_pad, per_layer))
@@ -1027,6 +1222,43 @@ def net_segments(pcb_path: str, net: str, *, data: list[Any] | None = None) -> l
     exact identity (endpoints, layer, width) to delete and re-emit them.
     """
     return list(_build_geometry(pcb_path, data).segments.get(net, []))
+
+
+def pad_to_pad_segments(
+    pcb_path: str, net: str, *, data: list[Any] | None = None
+) -> list[CopperSegment]:
+    """Straight segments whose copper lies on the net's pad-to-pad tree.
+
+    ``measure_net(pad_to_pad=True)`` builds a minimum copper tree joining
+    the pad centres; adding copper on a segment outside that tree cannot
+    change the measured length.  The length tuner uses this to stay on the
+    path it is tuning.  Returns ``[]`` when the net is unrouted or has
+    fewer than two pads.
+    """
+    geom = _build_geometry(pcb_path, data)
+    graph = _NetGraph(geom.stackup, geom.copper_layers)
+    graph.add_copper(
+        geom.segments.get(net, []),
+        geom.arcs.get(net, []),
+        geom.vias.get(net, []),
+        geom.stackup.thickness_mm,
+        pads=geom.pads.get(net, []),
+    )
+    graph.add_pads(geom.pads.get(net, []))
+    terminals = graph.terminal_nodes()
+    if len(terminals) < 2 or not graph.all_pads_connected():
+        return []
+    tree = _connect_terminals(graph.adj, graph.edges, terminals)
+    if tree is None:
+        return []
+    out: list[CopperSegment] = []
+    seen: set[int] = set()
+    for edge_id in tree:
+        source = graph.edges[edge_id].source
+        if source is not None and id(source) not in seen:
+            seen.add(id(source))
+            out.append(source)
+    return out
 
 
 def board_nets(pcb_path: str, *, data: list[Any] | None = None) -> list[str]:
