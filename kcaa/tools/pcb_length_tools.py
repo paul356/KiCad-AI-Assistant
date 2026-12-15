@@ -228,6 +228,8 @@ def _settings_context(
 def _resolve_pairs(
     pcb_path: str,
     names: list[str],
+    *,
+    data: list | None = None,
 ) -> tuple[list[tuple[str, str, str]], str | None]:
     """Resolve requested pair identifiers.
 
@@ -240,7 +242,7 @@ def _resolve_pairs(
 
     Returns ``([(label, net_p, net_n), ...], None)`` or ``([], error)``.
     """
-    board_names = set(board_nets(pcb_path))
+    board_names = set(board_nets(pcb_path, data=data))
     net_to_class, classes, _, _ = _settings_context(pcb_path)
     infos = pair_infos(list(board_names), net_to_class, classes)
 

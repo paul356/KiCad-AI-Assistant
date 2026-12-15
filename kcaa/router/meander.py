@@ -749,6 +749,7 @@ def plan_tuning(
     amplitude_mm: float | None = None,
     spacing_mm: float = 0.0,
     data: list | None = None,
+    segments: list[CopperSegment] | None = None,
     cancel: CancelToken | None = None,
 ) -> MeanderPlan | None:
     """Plan the meanders for one net.
@@ -761,6 +762,9 @@ def plan_tuning(
         amplitude_mm: Explicit amplitude cap; ``None`` lets the fitter use
             the measured clearance maximum.
         spacing_mm: Straight baseline between units.
+        segments: Restrict meander placement to these segments (used by the
+            diff-pair skew tuner, which may only touch uncoupled spans).
+            ``None`` considers every straight segment of the net.
 
     Returns:
         A :class:`MeanderPlan`, or ``None`` when the net is already inside
@@ -784,27 +788,37 @@ def plan_tuning(
             f"({current_mm:.6f} mm); shortening a net by deleting vias is "
             "out of scope for this issue"
         )
-    all_segments = net_segments(pcb_path, item.net, data=data)
+    all_segments = (
+        list(segments) if segments is not None else net_segments(pcb_path, item.net, data=data)
+    )
     if not all_segments:
-        raise MeanderError(f"net {item.net!r} has no written track segments to tune.")
-    segments = [
+        raise MeanderRefused(
+            f"net {item.net!r} has no eligible segment to tune.",
+            max_amplitude_mm=0.0,
+            shortfall_mm=round(max(delta, 0.0), 6),
+        )
+    candidates = [
         seg
         for seg in all_segments
         if seg.length_mm > 2.0 * max(_END_MARGIN_FACTOR * (seg.width or 0.0), _MIN_END_MARGIN_MM)
     ]
-    if not segments:
-        raise MeanderError(f"net {item.net!r} has no segment long enough for a meander.")
+    if not candidates:
+        raise MeanderRefused(
+            f"net {item.net!r} has no segment long enough for a meander.",
+            max_amplitude_mm=0.0,
+            shortfall_mm=round(max(delta, 0.0), 6),
+        )
     foreign, outline = _foreign_geometry(pcb_path, item.net, data)
     region_box = box(*item.region) if item.region is not None else None
 
-    width = max((seg.width for seg in segments if seg.width > 0), default=0.0)
+    width = max((seg.width for seg in candidates if seg.width > 0), default=0.0)
     if width <= 0:
         raise MeanderError(f"net {item.net!r} has no track width on its segments.")
     clearance = _default_clearance(pcb_path, net=item.net)
 
     measured: list[tuple[float, _SegmentFit]] = []
     best_amp = 0.0
-    for seg in segments:
+    for seg in candidates:
         check_cancel(cancel, "meander-window")
         try:
             fit = _measure_segment(
