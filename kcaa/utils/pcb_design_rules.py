@@ -566,8 +566,8 @@ def _parse_constraint(item: list[Any]) -> dict[str, Any]:
 
     Handles the dru form ``(constraint clearance (min 0.4mm) (max 0.5mm))``
     where a constraint may carry any number of bounds, and the legacy flat
-    form ``(constraint clearance min 0.4)``.  Every element that is neither
-    a known bound nor its value is kept under ``args`` in file order.
+    form ``(constraint clearance min 0.4)``.  Every other element is kept
+    under ``args``, rendered as a string, in file order.
     """
     con: dict[str, Any] = {"type": _str_symbol(item[1])}
     elems = item[2:]

@@ -167,6 +167,15 @@ def _write_dru(content: str, dir_: str, stem: str = "test_board") -> str:
     return path
 
 
+def _dru_with_constraint(constraint: str) -> str:
+    """Build a one-rule dru body around a raw ``(constraint ...)`` form."""
+    return (
+        '(version 1)\n(rule "Shape"\n'
+        '\t(condition "A.Type == \'track\'")\n'
+        f"\t{constraint}\n)\n"
+    )
+
+
 def _make_mcp():
     """Register tools against a minimal MCP stand-in and capture them by name."""
 
@@ -347,6 +356,8 @@ class TestGetEffectiveDesignRules:
         assert result["custom_rules"] == []
         assert "Cannot read custom rules" in result["note"]
         assert result["design_rules"]["min_clearance"] == 0.2
+        assert result["design_rules"]["min_track_width"] == 0.15
+        assert len(result["net_classes"]) == 1
         assert result["net_classes"][0]["name"] == "Default"
 
     def test_tool_returns_dict_for_broken_dru(self, tmp_path):
@@ -669,6 +680,39 @@ class TestGetCustomRules:
         (rule,) = result["rules"]
         assert rule["constraints"] == [{"type": "disallow", "args": ["track", "via"]}]
 
+    def test_nested_non_bound_list_goes_to_args(self, tmp_path):
+        """A sub-list whose head is not a bound is kept as one stringified arg."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_dru_with_constraint("(constraint clearance (foo 1))"), str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["rules"]
+        assert rule["constraints"] == [{"type": "clearance", "args": ["[Symbol('foo'), 1]"]}]
+
+    def test_trailing_bound_key_without_value_goes_to_args(self, tmp_path):
+        """A bare ``min`` with no following value is kept, not dropped."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_dru_with_constraint("(constraint clearance min)"), str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["rules"]
+        assert rule["constraints"] == [{"type": "clearance", "args": ["min"]}]
+
+    def test_three_element_constraint_reports_value_as_arg(self, tmp_path):
+        """``(constraint clearance 0.4)`` keeps 0.4 under ``args`` as a string."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_dru_with_constraint("(constraint clearance 0.4)"), str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["rules"]
+        assert rule["constraints"] == [{"type": "clearance", "args": ["0.4"]}]
+
     def test_rule_without_constraint_has_no_constraints_key(self, tmp_path):
         """A rule with no ``(constraint ...)`` child omits the key entirely."""
         pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
@@ -689,7 +733,7 @@ class TestGetCustomRules:
         result = get_custom_rules_from_file(pcb)
 
         assert result["success"] is False
-        assert result["error"]
+        assert "Not enough closing brackets" in result["error"]
 
     def test_non_numeric_bound_returns_error(self, tmp_path):
         """A bound whose value is not a number does not escape as an exception."""
