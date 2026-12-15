@@ -157,16 +157,15 @@ class TestScopes:
         assert result["totals"]["routed_nets"] == 1
         assert result["totals"]["unrouted_nets"] == 1
 
-    def test_pair_scope_is_rejected_with_reason(self, tools, routed_board):
+    def test_pair_scope_requires_a_recognised_pair(self, tools, routed_board):
+        """An unpaired net is an error, not an empty success."""
         result = tools["pcb_get_length_report"](
             pcb_path=routed_board, ctx=None, scope="pair", names=["N1"]
         )
 
         assert result["success"] is False
         assert result["scope"] == "pair"
-        assert "pair" in result["error"]
-        assert "pair routing" in result["error"]
-        assert "not available yet" in result["error"]
+        assert "differential-pair partner" in result["error"]
 
     def test_group_scope_is_rejected_with_reason(self, tools, routed_board):
         result = tools["pcb_get_length_report"](pcb_path=routed_board, ctx=None, scope="group")
@@ -179,7 +178,7 @@ class TestScopes:
         result = tools["pcb_get_length_report"](pcb_path=routed_board, ctx=None, scope="everything")
 
         assert result["success"] is False
-        assert "'net' or 'board'" in result["error"]
+        assert "'net', 'pair' or 'board'" in result["error"]
 
     def test_board_scope_rejects_names(self, tools, routed_board):
         result = tools["pcb_get_length_report"](
@@ -223,6 +222,7 @@ class TestOptions:
             "per_layer": False,
             "with_rules": True,
             "render": False,
+            "max_uncoupled_mm": None,
         }
         assert "per_layer" not in result["nets"][0]
 
@@ -280,8 +280,11 @@ class TestOptions:
         assert layer["track_mm"] == pytest.approx(10.0, abs=1e-6)
         assert layer["measured_mm"] == pytest.approx(10.0, abs=1e-6)
 
-    def test_render_flag_is_honest_about_not_rendering(self, tools, routed_board):
-        result = tools["pcb_get_length_report"](
+    def test_render_returns_an_image_content_block(self, tools, routed_board):
+        """render=True now really renders and returns (json_text, Image)."""
+        from fastmcp.utilities.types import Image
+
+        raw = tools["pcb_get_length_report"](
             pcb_path=routed_board,
             ctx=None,
             scope="net",
@@ -289,10 +292,15 @@ class TestOptions:
             options={"render": True},
         )
 
-        assert result["success"] is True
-        assert result["render"]["requested"] is True
-        assert result["render"]["rendered"] is False
-        assert "P1" in result["render"]["reason"]
+        assert isinstance(raw, tuple) and len(raw) == 2
+        payload = json.loads(raw[0])
+        assert payload["success"] is True
+        assert payload["render"]["requested"] is True
+        assert payload["render"]["rendered"] is True
+        assert payload["render"]["bytes"] > 0
+        image = raw[1]
+        assert isinstance(image, Image)
+        assert image.data[:8] == b"\x89PNG\r\n\x1a\n"
 
     def test_stackup_reports_where_the_numbers_came_from(self, tools, routed_board):
         result = tools["pcb_get_length_report"](
@@ -432,3 +440,282 @@ class TestReadOnly:
 
         assert open(routed_board, "rb").read() == before
         assert not os.path.exists(bak)
+
+
+# ---------------------------------------------------------------------------
+# scope="pair"
+# ---------------------------------------------------------------------------
+
+
+def _pair_board(tmp_path, *, name="pair_report", blocker=False):
+    """Write a routed differential-pair board (product writers only)."""
+    from kcaa.router.pair import PairRouteRequest, route_diff_pair
+    from kcaa.router.path_postprocess import emit_arc_nodes, emit_segment_nodes
+    from kcaa.utils.net_settings import set_net_class_in_pro
+
+    pcb = tmp_path / f"{name}.kicad_pcb"
+    pad = (
+        '\t\t(pad "1" smd rect (at 0 -1.6) (size 0.5 0.5) (layers "F.Cu") (net "USB_P"))\n'
+        '\t\t(pad "2" smd rect (at 0 1.6) (size 0.5 0.5) (layers "F.Cu") (net "USB_N"))\n'
+    )
+    board = (
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "pcbnew")\n'
+        '\t(generator_version "10.0")\n'
+        "\t(general\n\t\t(thickness 1.6)\n\t)\n"
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(31 "B.Cu" signal)\n'
+        '\t\t(44 "Edge.Cuts" user)\n'
+        "\t)\n"
+        '\t(net "USB_P")\n'
+        '\t(net "USB_N")\n'
+        '\t(net "GND")\n'
+        f'\t(footprint "Test:J1"\n\t\t(layer "F.Cu")\n\t\t(at 0 0)\n'
+        f'\t\t(property "Reference" "J1")\n{pad}\t)\n'
+        f'\t(footprint "Test:J2"\n\t\t(layer "F.Cu")\n\t\t(at 20 0)\n'
+        f'\t\t(property "Reference" "J2")\n{pad}\t)\n'
+    )
+    if blocker:
+        board += (
+            '\t(footprint "Test:BLOCK"\n\t\t(layer "F.Cu")\n\t\t(at 10 0)\n'
+            '\t\t(property "Reference" "D1")\n'
+            '\t\t(pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "F.Cu") '
+            '(net "GND"))\n\t)\n'
+        )
+    board += (
+        "\t(gr_rect (start -5 -5) (end 25 5) (stroke (width 0.1) (type solid)) "
+        '(fill none) (layer "Edge.Cuts"))\n)\n'
+    )
+    pcb.write_text(board, encoding="utf-8")
+    save_pcb(str(pcb), load_pcb(str(pcb)))
+    if os.path.exists(str(pcb) + ".bak"):
+        os.remove(str(pcb) + ".bak")
+
+    pro = tmp_path / f"{name}.kicad_pro"
+    pro.write_text(
+        json.dumps(
+            {
+                "board": {
+                    "design_settings": {
+                        "rules": {
+                            "min_clearance": 0.2,
+                            "min_track_width": 0.15,
+                            "min_via_size": 0.5,
+                            "min_through_drill": 0.25,
+                        }
+                    }
+                },
+                "net_settings": {
+                    "classes": [
+                        {
+                            "name": "Default",
+                            "clearance": 0.2,
+                            "track_width": 0.2,
+                            "via_diameter": 0.6,
+                            "via_drill": 0.3,
+                        }
+                    ],
+                    "netclass_patterns": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    set_net_class_in_pro(
+        str(pro),
+        "Default",
+        {
+            "diff_pair_width": 0.2,
+            "diff_pair_gap": 0.2,
+            "diff_pair_via_gap": 0.2,
+        },
+    )
+
+    result = route_diff_pair(
+        PairRouteRequest(
+            pcb_path=str(pcb),
+            ref_p="J1",
+            pad_p="1",
+            ref_n="J2",
+            pad_n="2",
+            net_p="USB_P",
+            net_n="USB_N",
+        )
+    )
+    data = load_pcb(str(pcb))
+    data.extend(emit_segment_nodes(result.segments))
+    data.extend(emit_arc_nodes(result.arcs))
+    save_pcb(str(pcb), data)
+    return str(pcb), result
+
+
+def _independent_lengths(pcb_path):
+    """Recompute per-net copper lengths from the file, without length.py."""
+    import math
+
+    from kcaa.utils.sexp_utils import sym_str as _sym
+
+    def _net(item):
+        for sub in item:
+            if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "net":
+                return _sym(sub[1]) if isinstance(sub[1], str) else None
+        return None
+
+    def _point(item, tag):
+        for sub in item:
+            if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == tag:
+                return (float(sub[1]), float(sub[2]))
+        return None
+
+    totals = {"USB_P": 0.0, "USB_N": 0.0}
+    for item in load_pcb(pcb_path):
+        if not (isinstance(item, list) and item):
+            continue
+        tag = _sym(item[0])
+        net = _net(item)
+        if net not in totals:
+            continue
+        if tag == "segment":
+            (x1, y1), (x2, y2) = _point(item, "start"), _point(item, "end")
+            totals[net] += math.hypot(x2 - x1, y2 - y1)
+        elif tag == "arc":
+            start, mid, end = _point(item, "start"), _point(item, "mid"), _point(item, "end")
+            ax, ay = start
+            bx, by = mid
+            cx, cy = end
+            d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+            assert abs(d) > 1e-12
+            ux = (
+                (ax * ax + ay * ay) * (by - cy)
+                + (bx * bx + by * by) * (cy - ay)
+                + (cx * cx + cy * cy) * (ay - by)
+            ) / d
+            uy = (
+                (ax * ax + ay * ay) * (cx - bx)
+                + (bx * bx + by * by) * (ax - cx)
+                + (cx * cx + cy * cy) * (bx - ax)
+            ) / d
+            radius = math.hypot(ax - ux, ay - uy)
+            a0 = math.atan2(ay - uy, ax - ux)
+            am = math.atan2(by - uy, bx - ux)
+            a1 = math.atan2(cy - uy, cx - ux)
+            tau = 2.0 * math.pi
+            ccw = (a1 - a0) % tau
+            mid_off = (am - a0) % tau
+            sweep = ccw if mid_off <= ccw else ccw - tau
+            totals[net] += abs(sweep) * radius
+    return totals
+
+
+class TestPairScope:
+    def test_reports_skew_from_written_geometry(self, tools, tmp_path):
+        """Acceptance 2: skew equals an independent file recomputation."""
+        pcb, routed = _pair_board(tmp_path, name="report_detour", blocker=True)
+
+        result = tools["pcb_get_length_report"](
+            pcb_path=pcb, ctx=None, scope="pair", names=["USB_P"]
+        )
+
+        assert result["success"] is True
+        assert result["pair_count"] == 1
+        (pair,) = result["pairs"]
+        assert pair["name"] == "USB_P/USB_N"
+        assert pair["nets"] == ["USB_P", "USB_N"]
+
+        totals = _independent_lengths(pcb)
+        independent_skew = abs(totals["USB_P"] - totals["USB_N"])
+        assert pair["skew_mm"] == pytest.approx(independent_skew, abs=1e-6)
+        assert pair["length_p_mm"] == pytest.approx(totals["USB_P"], abs=1e-6)
+        assert pair["length_n_mm"] == pytest.approx(totals["USB_N"], abs=1e-6)
+        assert pair["skew_mm"] > 0  # the detour really is asymmetric
+
+    def test_reports_coupling_at_netclass_gap(self, tools, tmp_path):
+        pcb, routed = _pair_board(tmp_path, name="report_coupled")
+
+        result = tools["pcb_get_length_report"](
+            pcb_path=pcb, ctx=None, scope="pair", names=["USB_P"]
+        )
+
+        (pair,) = result["pairs"]
+        assert pair["gap_mm"] == pytest.approx(0.2)
+        assert pair["width_mm"] == pytest.approx(0.2)
+        assert pair["measured_gap_mm"] == pytest.approx(0.2, abs=5e-6)
+        assert pair["coupled_mm"] == pytest.approx(20.0, abs=1e-3)
+        assert pair["uncoupled_mm"] == pytest.approx(2.8, abs=1e-3)
+        assert pair["coupled_ratio"] == pytest.approx(20.0 / 22.8, abs=1e-3)
+        assert pair["max_uncoupled_mm"] is None
+        assert pair["uncoupled_within_limit"] is None
+
+    def test_uncoupled_limit_option_is_evaluated(self, tools, tmp_path):
+        pcb, routed = _pair_board(tmp_path, name="report_limit")
+
+        result = tools["pcb_get_length_report"](
+            pcb_path=pcb,
+            ctx=None,
+            scope="pair",
+            names=["USB_P"],
+            options={"max_uncoupled_mm": 2.0},
+        )
+
+        (pair,) = result["pairs"]
+        assert pair["max_uncoupled_mm"] == pytest.approx(2.0)
+        assert pair["uncoupled_within_limit"] is False
+
+    def test_slash_form_names_the_same_pair(self, tools, tmp_path):
+        pcb, routed = _pair_board(tmp_path, name="report_slash")
+
+        result = tools["pcb_get_length_report"](
+            pcb_path=pcb, ctx=None, scope="pair", names=["USB_N/USB_P"]
+        )
+
+        (pair,) = result["pairs"]
+        assert pair["name"] == "USB_P/USB_N"
+        assert pair["skew_mm"] == pytest.approx(0.0, abs=1e-6)
+
+    def test_unknown_or_unpaired_identifiers_are_errors(self, tools, tmp_path):
+        pcb, routed = _pair_board(tmp_path, name="report_errors", blocker=True)
+
+        unpaired = tools["pcb_get_length_report"](
+            pcb_path=pcb, ctx=None, scope="pair", names=["NOPE"]
+        )
+        assert unpaired["success"] is False
+        assert "Unknown net" in unpaired["error"]
+
+        bogus = tools["pcb_get_length_report"](
+            pcb_path=pcb, ctx=None, scope="pair", names=["USB_P/GND"]
+        )
+        assert bogus["success"] is False
+        assert "not a recognised differential pair" in bogus["error"]
+
+    def test_max_uncoupled_is_pair_scope_only(self, tools, tmp_path):
+        pcb, routed = _pair_board(tmp_path, name="report_scope_only")
+
+        result = tools["pcb_get_length_report"](
+            pcb_path=pcb,
+            ctx=None,
+            scope="net",
+            names=["USB_P"],
+            options={"max_uncoupled_mm": 2.0},
+        )
+        assert result["success"] is False
+        assert "only valid with scope='pair'" in result["error"]
+
+    def test_pair_scope_render_returns_image(self, tools, tmp_path):
+        from fastmcp.utilities.types import Image
+
+        pcb, routed = _pair_board(tmp_path, name="report_render")
+
+        raw = tools["pcb_get_length_report"](
+            pcb_path=pcb,
+            ctx=None,
+            scope="pair",
+            names=["USB_P"],
+            options={"render": True},
+        )
+
+        assert isinstance(raw, tuple)
+        payload = json.loads(raw[0])
+        assert payload["render"]["rendered"] is True
+        assert isinstance(raw[1], Image)

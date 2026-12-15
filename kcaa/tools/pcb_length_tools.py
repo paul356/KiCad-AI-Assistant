@@ -6,33 +6,53 @@ Read-only: measures written track/arc/via geometry (see
 ``length`` / ``skew`` constraints from the board's ``.kicad_dru``.  Nothing
 here writes the board file.
 
-Scope availability follows the issue's phasing: ``"net"`` and ``"board"``
-ship now; ``"pair"`` and ``"group"`` arrive with pair routing and length
-tuning and are rejected with a structured error instead of being emulated.
+Scopes: ``"net"`` and ``"board"`` measure copper length; ``"pair"`` reports
+per-pair skew and coupling (using the same written geometry) and
+``"group"`` arrives with the length-tuning round.  ``render=True`` renders
+the board (with the measured traces highlighted when the scope names
+them) and returns the image content block.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import json
+import math
 import os
 import re
 from typing import Any
 
 from fastmcp import Context, FastMCP
+from fastmcp.utilities.types import Image
 
-from kcaa.router.length import board_nets, measure_board, measure_nets, read_stackup
-from kcaa.utils.net_pairs import load_net_settings, resolve_net_classes
+from kcaa.router.length import (
+    board_nets,
+    measure_board,
+    measure_nets,
+    net_polylines,
+    read_stackup,
+)
+from kcaa.router.pair import pair_skew_from_file
+from kcaa.tools.render_route_state import render_route_attempt
+from kcaa.utils.net_pairs import (
+    load_net_settings,
+    pair_infos,
+    resolve_net_classes,
+)
 from kcaa.utils.pcb_design_rules import get_custom_rules_from_file
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.project_resolution import find_project_file
 
-#: Option keys accepted in ``options`` with their defaults.
+#: Boolean option keys accepted in ``options`` with their defaults.
 _OPTION_DEFAULTS: dict[str, bool] = {
     "pad_to_pad": True,
     "per_layer": False,
     "with_rules": True,
     "render": False,
 }
+
+#: Numeric option keys accepted in ``options`` with their defaults.
+_NUMERIC_OPTIONS: dict[str, float | None] = {"max_uncoupled_mm": None}
 
 #: Constraint types this report can reason about.
 _LENGTH_CONSTRAINTS = frozenset({"length", "skew"})
@@ -42,10 +62,7 @@ _BOUNDS = ("min", "max", "opt")
 
 _QUOTED_RE = re.compile(r"'([^']*)'|\"([^\"]*)\"")
 
-_REASON_RENDER = (
-    "rendering a length report arrives with pair routing (P1); this round is measurement-only"
-)
-_REASON_SKEW = "skew needs both members of a measured pair; pair length tuning arrives with P1/P3"
+_REASON_SKEW = "skew needs both members of a measured pair; pair length tuning arrives with P2/P3"
 
 
 def _quoted_tokens(condition: str) -> list[str]:
@@ -125,10 +142,7 @@ def _evaluate_rules(
     class_names: set[str],
     board_names: set[str],
 ) -> dict[str, Any]:
-    """Attach applicable constraint checks to each measured net.
-
-    Returns the summary dict; each net dict gains a ``rules`` list.
-    """
+    """Attach applicable constraint checks to each measured net."""
     passed = failed = skipped = 0
     for net in nets:
         name = net["name"]
@@ -196,6 +210,116 @@ def _totals(nets: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _settings_context(
+    pcb_path: str,
+) -> tuple[dict[str, str], dict[str, dict[str, Any]], set[str], dict[str, Any]]:
+    """Net→class map, class table, class names, raw net_settings."""
+    pro_path = find_project_file(pcb_path)
+    settings = (load_net_settings(pro_path) if pro_path is not None else None) or {}
+    nets = board_nets(pcb_path)
+    net_to_class = resolve_net_classes(settings, nets)
+    classes: dict[str, dict[str, Any]] = {}
+    for entry in settings.get("classes", []):
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            classes[entry["name"]] = entry
+    return net_to_class, classes, set(classes), settings
+
+
+def _resolve_pairs(
+    pcb_path: str,
+    names: list[str],
+) -> tuple[list[tuple[str, str, str]], str | None]:
+    """Resolve requested pair identifiers.
+
+    Accepted forms (the same pair naming ``list_nets(pairs=True)``
+    reports):
+
+    * a net name that participates in a pair — its partner is resolved
+      from the ``_P``/``_N`` suffix or the explicit netclass marking;
+    * ``"<net_a>/<net_b>"`` where the two nets are each other's pair.
+
+    Returns ``([(label, net_p, net_n), ...], None)`` or ``([], error)``.
+    """
+    board_names = set(board_nets(pcb_path))
+    net_to_class, classes, _, _ = _settings_context(pcb_path)
+    infos = pair_infos(list(board_names), net_to_class, classes)
+
+    pairs: list[tuple[str, str, str]] = []
+    seen: set[frozenset[str]] = set()
+    for raw in dict.fromkeys(names):
+        if not isinstance(raw, str) or not raw.strip():
+            return [], "'names' entries must be non-empty pair identifiers."
+        if "/" in raw:
+            left, _, right = raw.partition("/")
+            left, right = left.strip(), right.strip()
+            if not left or not right or left == right:
+                return [], f"Invalid pair identifier {raw!r}; expected '<net_a>/<net_b>'."
+            missing = [net for net in (left, right) if net not in board_names]
+            if missing:
+                return [], f"Unknown net(s) in pair {raw!r}: {', '.join(missing)}."
+            if infos.get(left, {}).get("pair") != right or infos.get(right, {}).get("pair") != left:
+                return [], f"{raw!r} is not a recognised differential pair."
+            net_p, net_n = (right, left) if infos[left].get("role") == "N" else (left, right)
+        else:
+            if raw not in board_names:
+                return [], f"Unknown net {raw!r}."
+            partner = infos.get(raw, {}).get("pair")
+            if not partner:
+                return [], (
+                    f"Net {raw!r} has no differential-pair partner; pass a "
+                    "paired net name or '<net_a>/<net_b>'."
+                )
+            net_p, net_n = (partner, raw) if infos[raw].get("role") == "N" else (raw, partner)
+        key = frozenset((net_p, net_n))
+        if key in seen:
+            continue
+        seen.add(key)
+        pairs.append((f"{net_p}/{net_n}", net_p, net_n))
+    if not pairs:
+        return [], "No pairs resolved from 'names'."
+    return pairs, None
+
+
+def _chain_polylines(polylines: list[list[tuple[float, float]]]) -> list[tuple[float, float]]:
+    """Greedily chain unordered polylines into one continuous path."""
+    remaining = [list(line) for line in polylines if len(line) >= 2]
+    if not remaining:
+        return []
+    chain = remaining.pop(0)
+    while remaining:
+        end = chain[-1]
+        best_index = min(
+            range(len(remaining)),
+            key=lambda i: min(
+                math.hypot(remaining[i][0][0] - end[0], remaining[i][0][1] - end[1]),
+                math.hypot(remaining[i][-1][0] - end[0], remaining[i][-1][1] - end[1]),
+            ),
+        )
+        line = remaining.pop(best_index)
+        if math.hypot(line[-1][0] - end[0], line[-1][1] - end[1]) < math.hypot(
+            line[0][0] - end[0], line[0][1] - end[1]
+        ):
+            line.reverse()
+        chain.extend(line)
+    return chain
+
+
+def _render_report(
+    pcb_path: str,
+    attempted_path: list[tuple[float, float]] | None,
+) -> tuple[bytes | None, str | None]:
+    """Render the board (optionally with highlighted traces)."""
+    try:
+        _lines, png, _report = render_route_attempt(
+            pcb_path,
+            attempted_path=attempted_path or None,
+            min_width_px=1024,
+        )
+        return png, None
+    except Exception as exc:  # noqa: BLE001 - render failure must not mask the report
+        return None, str(exc)
+
+
 def register_pcb_length_tools(mcp: FastMCP) -> None:
     """Register copper-length measurement tools with the MCP server."""
 
@@ -206,18 +330,30 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
         scope: str,
         names: list[str] | None = None,
         options: dict | None = None,
-    ) -> dict[str, Any]:
-        """Measure written copper length for nets on a KiCad PCB.
+    ) -> dict[str, Any] | tuple[str, Image]:
+        """Measure written copper length for nets and differential pairs.
 
         Read-only: the ``.kicad_pcb`` file is never modified.  Lengths come
         from the board's own track segments, track arcs (measured as
         ``r * dtheta``, never the chord) and through-vias (one board
         thickness each); nothing is derived from a routing search grid.
 
-        ``scope="net"`` requires *names*; ``scope="board"`` measures every
-        net and rejects *names*.  ``"pair"`` and ``"group"`` are not
-        available yet — they arrive with pair routing / length tuning and
-        are rejected with ``success: false`` rather than emulated.
+        Scopes:
+
+        * ``"net"`` — requires *names*; measures the named nets.
+        * ``"pair"`` — requires *names* of differential pairs.  Each name is
+          either a net name that participates in a pair (the partner is
+          resolved exactly as ``list_nets(pairs=True)`` reports it, from the
+          ``_P``/``_N`` suffix or explicit netclass marking) or
+          ``"<net_a>/<net_b>"`` for two nets that are each other's pair.
+          The response adds a ``pairs`` list with ``skew_mm``,
+          ``coupled_mm``, ``uncoupled_mm``, ``max_uncoupled_mm``,
+          ``coupled_ratio`` and ``measured_gap_mm`` alongside the per-net
+          lengths.  ``skew_mm`` is ``|length_p - length_n|`` measured through
+          :mod:`kcaa.router.length` from the written geometry.
+        * ``"board"`` — measures every net; *names* must be ``None``.
+        * ``"group"`` — not available yet; it arrives with length tuning
+          (P2/P3) and is rejected with ``success: false``.
 
         ``options`` (all optional, default ``{}``):
 
@@ -231,49 +367,52 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
           the applicable ``length`` / ``skew`` constraints from the board's
           ``.kicad_dru``.  ``length`` bounds are evaluated pass/fail; ``skew``
           bounds are reported with their limits but ``pass: null`` because
-          skew needs a measured pair (arrives with P1/P3) — never faked.
-        * ``render`` (default ``False``): accepted for forward
-          compatibility; rendering arrives with P1 and the report says so.
+          skew needs a measured pair (pair tuning arrives with P2/P3) —
+          never faked.
+        * ``render`` (default ``False``): render the board with the measured
+          traces highlighted and return it as the image content block.  The
+          JSON envelope then reports ``render.rendered``.
+        * ``max_uncoupled_mm`` (pair scope): optional audit limit compared
+          against each pair's measured uncoupled length.
 
         Coordinates are mm, +X right, +Y down.
 
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
             ctx: MCP context (unused; the measurement is synchronous).
-            scope: ``"net"`` or ``"board"``.
-            names: Net names; required for ``"net"``, must be ``None`` for
-                ``"board"``.
+            scope: ``"net"``, ``"pair"`` or ``"board"``.
+            names: Net names (``"net"``), pair identifiers (``"pair"``), or
+                ``None`` (``"board"``).
             options: Optional dict of the flags listed above.
 
         Returns:
-            dict with ``success``, ``scope``, ``options``, ``stackup``
-            (``thickness_mm``/``thickness_source``, per-layer ``eps_r`` and
-            its source), ``nets`` (each with ``length_mm``, ``copper_length_mm``,
-            per-kind lengths, ``unrouted``/``unrouted_reason``, ``delay_ps``
-            and optional ``per_layer``/``rules``), ``count``, ``totals`` and
-            the ``rules`` summary.  ``length_mm`` is ``None`` for an unrouted
-            net — never a short length that looks routed.
+            dict with ``success``, ``scope``, ``options``, ``stackup``,
+            ``nets``, ``count``, ``totals``, optional ``pairs`` and the
+            ``rules`` summary.  ``length_mm`` is ``None`` for an unrouted
+            net — never a short length that looks routed.  With
+            ``render=True`` the result is ``(json_text, Image)``; if the
+            render fails the dict is returned with ``render.rendered:
+            false`` and the reason.
         """
         del ctx  # synchronous, read-only measurement
 
         if not os.path.isfile(pcb_path):
             return {"success": False, "error": f"PCB not found: {pcb_path}"}
 
-        if scope in ("pair", "group"):
-            feature = "pair routing (P1)" if scope == "pair" else "length tuning (P2/P3)"
+        if scope == "group":
             return {
                 "success": False,
                 "scope": scope,
                 "error": (
-                    f"scope '{scope}' is not available yet; it arrives with {feature}. "
-                    "Use scope 'net' or 'board' for now."
+                    "scope 'group' is not available yet; it arrives with length "
+                    "tuning (P2/P3). Use scope 'net', 'pair' or 'board' for now."
                 ),
             }
-        if scope not in ("net", "board"):
+        if scope not in ("net", "pair", "board"):
             return {
                 "success": False,
                 "scope": scope,
-                "error": f"scope must be 'net' or 'board', got '{scope}'.",
+                "error": (f"scope must be 'net', 'pair' or 'board', got '{scope}'."),
             }
         if scope == "board" and names is not None:
             return {
@@ -281,40 +420,61 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
                 "scope": scope,
                 "error": "scope 'board' measures every net; 'names' must be None.",
             }
-        if scope == "net":
+        if scope in ("net", "pair"):
             if not names:
                 return {
                     "success": False,
                     "scope": scope,
-                    "error": "scope 'net' requires a non-empty 'names' list.",
+                    "error": f"scope '{scope}' requires a non-empty 'names' list.",
                 }
             if not all(isinstance(name, str) and name for name in names):
                 return {
                     "success": False,
                     "scope": scope,
-                    "error": "'names' entries must be non-empty net names.",
+                    "error": "'names' entries must be non-empty strings.",
                 }
 
-        opts = dict(_OPTION_DEFAULTS)
+        opts: dict[str, Any] = {**_OPTION_DEFAULTS, **_NUMERIC_OPTIONS}
         if options is not None:
             if not isinstance(options, dict):
                 return {"success": False, "error": "'options' must be a dict."}
-            unknown = sorted(set(options) - set(_OPTION_DEFAULTS))
+            unknown = sorted(set(options) - set(opts))
             if unknown:
                 return {
                     "success": False,
                     "error": (
                         f"Unknown option(s): {', '.join(unknown)}. "
-                        f"Valid options: {', '.join(sorted(_OPTION_DEFAULTS))}."
+                        f"Valid options: {', '.join(sorted(opts))}."
                     ),
                 }
             for key, value in options.items():
-                if not isinstance(value, bool):
-                    return {
-                        "success": False,
-                        "error": f"Option '{key}' must be a boolean.",
-                    }
-                opts[key] = value
+                if key in _NUMERIC_OPTIONS:
+                    if value is None:
+                        continue
+                    if isinstance(value, bool) or not isinstance(value, int | float):
+                        return {
+                            "success": False,
+                            "error": f"Option '{key}' must be a number.",
+                        }
+                    number = float(value)
+                    if not math.isfinite(number) or number < 0:
+                        return {
+                            "success": False,
+                            "error": f"Option '{key}' must be a finite non-negative number.",
+                        }
+                    opts[key] = number
+                else:
+                    if not isinstance(value, bool):
+                        return {
+                            "success": False,
+                            "error": f"Option '{key}' must be a boolean.",
+                        }
+                    opts[key] = value
+        if opts["max_uncoupled_mm"] is not None and scope != "pair":
+            return {
+                "success": False,
+                "error": "'max_uncoupled_mm' is only valid with scope='pair'.",
+            }
 
         try:
             data = load_pcb(pcb_path)
@@ -322,8 +482,13 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
             return {"success": False, "error": f"Cannot read PCB: {exc}"}
 
         net_names = board_nets(pcb_path, data=data)
-
-        if scope == "net":
+        pairs: list[tuple[str, str, str]] = []
+        if scope == "pair":
+            pairs, error = _resolve_pairs(pcb_path, list(names))
+            if error is not None:
+                return {"success": False, "scope": scope, "error": error}
+            selected = [net for _, net_p, net_n in pairs for net in (net_p, net_n)]
+        elif scope == "net":
             selected = list(dict.fromkeys(names))
             unknown = [name for name in selected if name not in net_names]
             if unknown:
@@ -332,14 +497,10 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
                     "scope": scope,
                     "error": f"Unknown net(s): {', '.join(unknown)}.",
                 }
-            nets = measure_nets(
-                pcb_path,
-                selected,
-                pad_to_pad=opts["pad_to_pad"],
-                per_layer=opts["per_layer"],
-                data=data,
-            )
         else:
+            selected = net_names
+
+        if scope == "board":
             board = measure_board(
                 pcb_path,
                 pad_to_pad=opts["pad_to_pad"],
@@ -347,6 +508,14 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
                 data=data,
             )
             nets = board["nets"]
+        else:
+            nets = measure_nets(
+                pcb_path,
+                list(dict.fromkeys(selected)),
+                pad_to_pad=opts["pad_to_pad"],
+                per_layer=opts["per_layer"],
+                data=data,
+            )
 
         result: dict[str, Any] = {
             "success": True,
@@ -359,6 +528,25 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
             "totals": _totals(nets),
         }
 
+        if scope == "pair":
+            limit = opts["max_uncoupled_mm"]
+            pair_reports: list[dict[str, Any]] = []
+            for label, net_p, net_n in pairs:
+                metrics = pair_skew_from_file(pcb_path, net_p, net_n, data=data)
+                uncoupled = metrics.get("uncoupled_mm")
+                within = None if limit is None or uncoupled is None else uncoupled <= limit + 1e-9
+                pair_reports.append(
+                    {
+                        "name": label,
+                        "nets": [net_p, net_n],
+                        **metrics,
+                        "max_uncoupled_mm": limit,
+                        "uncoupled_within_limit": within,
+                    }
+                )
+            result["pairs"] = pair_reports
+            result["pair_count"] = len(pair_reports)
+
         if opts["with_rules"]:
             custom = get_custom_rules_from_file(pcb_path)
             if not custom.get("success"):
@@ -367,14 +555,7 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
                     "reason": f"Cannot read custom rules: {custom.get('error')}",
                 }
             else:
-                pro_path = find_project_file(pcb_path)
-                net_settings = (load_net_settings(pro_path) if pro_path is not None else None) or {}
-                net_to_class = resolve_net_classes(net_settings, net_names)
-                class_names = {
-                    entry["name"]
-                    for entry in net_settings.get("classes", [])
-                    if isinstance(entry, dict) and isinstance(entry.get("name"), str)
-                }
+                net_to_class, _, class_names, _ = _settings_context(pcb_path)
                 board_names = set(net_names) | class_names
                 result["rules"] = _evaluate_rules(
                     nets,
@@ -385,10 +566,25 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
                 )
 
         if opts["render"]:
+            highlight: list[tuple[float, float]] = []
+            for net in selected if scope != "board" else []:
+                try:
+                    highlight.extend(_chain_polylines(net_polylines(pcb_path, net, data=data)))
+                except Exception:  # noqa: BLE001 - render must not mask the report
+                    continue
+            png, reason = _render_report(pcb_path, highlight or None)
+            if png is None:
+                result["render"] = {
+                    "requested": True,
+                    "rendered": False,
+                    "reason": reason or "render unavailable",
+                }
+                return result
             result["render"] = {
                 "requested": True,
-                "rendered": False,
-                "reason": _REASON_RENDER,
+                "rendered": True,
+                "bytes": len(png),
             }
+            return json.dumps(result, ensure_ascii=False), Image(data=png, format="png")
 
         return result
