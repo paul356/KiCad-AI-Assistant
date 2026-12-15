@@ -11,19 +11,34 @@ Negotiated congestion
 Subnets are routed one at a time in a canonical order.  For a same-layer
 region edge ``e`` with capacity ``c(e)`` and integer usage ``u(e)``::
 
-    overflow(e) = max(0.0, u(e) - c(e))
-    cost(e)     = pitch_mm * (1.0 + present_penalty * overflow(e)) + history[e]
+    overflow_self(e) = max(0.0, u(e) + 1 - c(e))
+    p(e)             = 1.0 + pres_fac * overflow_self(e)
+    base(e)          = pitch_mm
+    cost(e)          = (base(e) + history[e]) * p(e)
 
-A layer transition (a via) costs ``via_penalty_mm`` instead of a region
-step.  After every full iteration (every subnet ripped up and rerouted
-once), history is updated for every capacity-bearing edge::
+The ``+ 1`` charges the subnet currently being routed for the share it is
+about to add, so it sees the congestion it creates rather than only the
+congestion already committed.  A layer transition (a via) substitutes for
+a region step: its base is ``via_penalty_mm`` and it is multiplied by the
+present factor at that node, derived from the capacity edges incident to
+the node (sum of their usage and capacity).  History is added inside the
+present multiplier, never outside it.
 
-    history[e] += history_growth * pitch_mm * overflow(e)
+``pres_fac`` is a schedule, not a constant.  For iteration index ``i``
+(starting at 0)::
 
-The loop stops when the sum of ``overflow(e)`` over all edges is zero or
-``max_iterations`` full iterations have run.  An edge whose capacity is
-zero is removed from the search graph entirely: a fully blocked boundary
-cannot carry a track, at any price.
+    pres_fac(i) = min(pres_fac_cap, pres_fac_init * pres_fac_mult ** i)
+
+The loop stops when the sum of over-subscription over all capacity edges
+is zero or ``max_iterations`` full iterations have run.  After every full
+iteration (every subnet ripped up and rerouted once), history is updated
+for every capacity-bearing edge::
+
+    history[e] += history_growth * pitch_mm * max(0.0, usage[e] - capacity[e])
+
+``history`` never decreases, is never reset, and is never decayed.  An
+edge whose capacity is zero is removed from the search graph entirely: a
+fully blocked boundary cannot carry a track, at any price.
 
 Determinism
 -----------
@@ -76,9 +91,11 @@ from kcaa.utils.sexp_utils import sym_str
 
 DEFAULT_VIA_DIAMETER_MM = 0.6
 DEFAULT_VIA_PENALTY_MM = 2.0
-DEFAULT_PRESENT_PENALTY = 1.0
 DEFAULT_HISTORY_GROWTH = 0.5
 DEFAULT_MAX_ITERATIONS = 30
+DEFAULT_PRES_FAC_INIT = 1.0
+DEFAULT_PRES_FAC_MULT = 1.3
+DEFAULT_PRES_FAC_CAP = 100.0
 
 
 @dataclass(frozen=True)
@@ -134,14 +151,13 @@ class _SearchGraph:
         clearance_mm: float,
         via_diameter_mm: float,
         pitch_mm: float,
-        present_penalty: float,
         history_growth: float,
     ) -> None:
         self.layer_names: tuple[str, ...] = tuple(map_payload["layers"])
         self.layer_index = {name: index for index, name in enumerate(self.layer_names)}
         self.pitch_mm = pitch_mm
-        self.present_penalty = present_penalty
         self.history_growth = history_growth
+        self.pres_fac = 1.0
 
         self.nodes: set[tuple[int, int, int]] = set()
         self.capacity: dict[tuple[int, tuple[int, int], tuple[int, int]], float] = {}
@@ -163,6 +179,14 @@ class _SearchGraph:
                 self.capacity[edge_id] = edge["capacity"]
                 self.usage[edge_id] = 0
                 self.history[edge_id] = 0.0
+
+        self.node_edges: dict[
+            tuple[int, int, int], list[tuple[int, tuple[int, int], tuple[int, int]]]
+        ] = {node: [] for node in self.nodes}
+        for edge_id in self.capacity:
+            layer_index, a, b = edge_id
+            self.node_edges[(layer_index, a[0], a[1])].append(edge_id)
+            self.node_edges[(layer_index, b[0], b[1])].append(edge_id)
 
         origin_x, origin_y = map_payload["origin"]
         blocked = {layer: blocked_area(model, layer, clearance_mm) for layer in self.layer_names}
@@ -198,8 +222,23 @@ class _SearchGraph:
 
     def move_cost(self, edge_id: tuple[int, tuple[int, int], tuple[int, int]]) -> float:
         capacity = self.capacity[edge_id]
-        overflow = max(0.0, self.usage[edge_id] - capacity)
-        return self.pitch_mm * (1.0 + self.present_penalty * overflow) + self.history[edge_id]
+        overflow_self = max(0.0, self.usage[edge_id] + 1 - capacity)
+        present = 1.0 + self.pres_fac * overflow_self
+        return (self.pitch_mm + self.history[edge_id]) * present
+
+    def node_present(self, node: tuple[int, int, int]) -> float:
+        """Present-sharing factor at a node, from its incident capacity edges.
+
+        A via substitutes for a region step at this node, so it uses the
+        node's aggregate over-subscription rather than a flat penalty.
+        """
+        edges = self.node_edges.get(node, ())
+        if not edges:
+            return 1.0
+        usage = sum(self.usage[edge_id] for edge_id in edges)
+        capacity = sum(self.capacity[edge_id] for edge_id in edges)
+        overflow = max(0.0, usage - capacity)
+        return 1.0 + self.pres_fac * overflow
 
     def total_overflow(self) -> float:
         return sum(
@@ -438,7 +477,7 @@ def _find_path(
             neighbour = (target_layer, col, row)
             if neighbour not in graph.nodes:
                 continue
-            new_cost = cost + via_penalty_mm
+            new_cost = cost + via_penalty_mm * graph.node_present(node)
             if new_cost < distance.get(neighbour, math.inf):
                 distance[neighbour] = new_cost
                 previous[neighbour] = (node, None)
@@ -482,9 +521,11 @@ def assign_subnets(
     clearance_mm: float,
     via_diameter_mm: float = DEFAULT_VIA_DIAMETER_MM,
     via_penalty_mm: float = DEFAULT_VIA_PENALTY_MM,
-    present_penalty: float = DEFAULT_PRESENT_PENALTY,
     history_growth: float = DEFAULT_HISTORY_GROWTH,
     max_iterations: int = DEFAULT_MAX_ITERATIONS,
+    pres_fac_init: float = DEFAULT_PRES_FAC_INIT,
+    pres_fac_mult: float = DEFAULT_PRES_FAC_MULT,
+    pres_fac_cap: float = DEFAULT_PRES_FAC_CAP,
     data: list[Any] | None = None,
     cancel: CancelToken | None = None,
 ) -> dict[str, Any]:
@@ -505,15 +546,21 @@ def assign_subnets(
             coarse via-legality distance.
         via_diameter_mm: Coarse via diameter; the via centre must be at
             least ``clearance_mm + via_diameter_mm / 2`` from obstacles.
-        via_penalty_mm: Cost of a layer transition.
-        present_penalty: Dimensionless multiplier on present overflow.
+        via_penalty_mm: Base cost of a layer transition; multiplied by the
+            present factor at the transition node.
         history_growth: Multiplier on accumulated history per iteration.
         max_iterations: Maximum number of full negotiation iterations.
+        pres_fac_init: Initial present-sharing factor (iteration 0).
+        pres_fac_mult: Per-iteration growth multiplier, ``>= 1.0``.
+            Exactly ``1.0`` is a constant schedule.
+        pres_fac_cap: Upper bound on the present-sharing factor.
         data: Optional pre-parsed S-expression tree.
         cancel: Optional cooperative cancellation token.
 
     Returns:
-        The Stage-B assignment payload.
+        The Stage-B assignment payload.  ``pres_fac_final`` is the present
+        factor used on the last iteration actually run, or
+        ``pres_fac_init`` when no iteration ran.
 
     Raises:
         ValueError: For invalid arguments, an unknown net, or a non-string
@@ -525,9 +572,13 @@ def assign_subnets(
     clearance_mm = _positive_float(clearance_mm, "clearance_mm")
     via_diameter_mm = _positive_float(via_diameter_mm, "via_diameter_mm")
     via_penalty_mm = _positive_float(via_penalty_mm, "via_penalty_mm")
-    present_penalty = _non_negative_float(present_penalty, "present_penalty")
     history_growth = _non_negative_float(history_growth, "history_growth")
     max_iterations = _positive_int(max_iterations, "max_iterations")
+    pres_fac_init = _non_negative_float(pres_fac_init, "pres_fac_init")
+    pres_fac_mult = _non_negative_float(pres_fac_mult, "pres_fac_mult")
+    if pres_fac_mult < 1.0:
+        raise ValueError(f"pres_fac_mult must be >= 1.0, got {pres_fac_mult!r}")
+    pres_fac_cap = _non_negative_float(pres_fac_cap, "pres_fac_cap")
 
     tree = data if data is not None else load_pcb(pcb_path)
     model = build_world_model(pcb_path, data=tree, cancel=cancel)
@@ -550,7 +601,6 @@ def assign_subnets(
         clearance_mm=clearance_mm,
         via_diameter_mm=via_diameter_mm,
         pitch_mm=pitch_mm,
-        present_penalty=present_penalty,
         history_growth=history_growth,
     )
     origin_x, origin_y = congestion_map["origin"]
@@ -574,9 +624,12 @@ def assign_subnets(
     unrouted_reasons: dict[int, str] = {}
     iterations = 0
     converged = not subnets
+    pres_fac_final = pres_fac_init
 
     if subnets:
-        for _iteration in range(max_iterations):
+        for iteration in range(max_iterations):
+            graph.pres_fac = min(pres_fac_cap, pres_fac_init * (pres_fac_mult**iteration))
+            pres_fac_final = graph.pres_fac
             check_cancel(cancel, "global-route")
             for index, (subnet, starts, targets, static_reason) in enumerate(start_targets):
                 previous_path = paths.pop(index, None)
@@ -663,4 +716,5 @@ def assign_subnets(
         "overflow_edges": overflow_edges,
         "subnets": routed_subnets,
         "unrouted": unrouted,
+        "pres_fac_final": pres_fac_final,
     }

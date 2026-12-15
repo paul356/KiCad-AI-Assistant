@@ -11,7 +11,7 @@ import pytest
 from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
-from kcaa.router.global_route import _find_path, assign_subnets
+from kcaa.router.global_route import _find_path, _SearchGraph, assign_subnets
 from kcaa.router.router import _find_pad_center
 from kcaa.router.world_model import build_world_model
 from kcaa.utils.cancellation import CancelToken, RouteCancelled
@@ -28,6 +28,9 @@ _VIA_DIAMETER = 0.6
 _VIA_PENALTY = 2.0
 _WALL_LAYERS = ("F.Cu", "B.Cu", "In1.Cu", "In2.Cu")
 _WALL_SEGMENTS = ((20, 40), (43, 44), (45, 60))
+_WALL_SEGMENTS_SEALED = ((20, 44), (45, 60))
+_CONVERGENCE_NETS = ["CH1", "CH2", "CH3", "CH5", "CH6"]
+_RESIDUAL_NETS = ["CH1", "CH2", "CH3", "CH4", "CH5", "CH6"]
 
 
 def _assign(
@@ -89,14 +92,17 @@ def _footprint(ref: str, pads: list[str]) -> str:
     )
 
 
-def _write_oversubscribed(tmp_path: Path, *, reverse_pads: bool = False) -> Path:
-    """Real routing board plus a wall, two gaps, pads and a sealed pad.
+def _write_oversubscribed(
+    tmp_path: Path, *, reverse_pads: bool = False, wide_gap: bool = True
+) -> Path:
+    """Real routing board plus a wall, gaps, pads and a sealed pad.
 
-    The wall is ``x in [44, 45]`` on all four copper layers with a
-    one-row (1 mm) gap at ``y in [44, 45]`` and a three-row gap at
-    ``y in [40, 43]``.  Three CH nets cross the narrow gap; the wide gap
-    is a longer alternative.  The sealed target sits inside a keepout
-    window ``(64,54)-(66,56)`` on all layers.
+    The wall is ``x in [44, 45]`` on all four copper layers.  With
+    ``wide_gap=True`` it has a one-row (1 mm) gap at ``y in [44, 45]``
+    and a three-row gap at ``y in [40, 43]``; with ``wide_gap=False`` the
+    wide gap is sealed and only the narrow one remains.  The sealed
+    target sits inside a keepout window ``(64,54)-(66,56)`` on all
+    layers.
     """
     text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
     assert text.endswith(")")
@@ -116,21 +122,28 @@ def _write_oversubscribed(tmp_path: Path, *, reverse_pads: bool = False) -> Path
         ("X5", [_pad(1, 30, 56, "SINGLE")]),
         ("X6", [_pad(1, 30, 50, "ML"), _pad(2, 60, 50, "ML", "B.Cu")]),
         ("X7", [_pad(1, 30, 58, "SEALED"), _pad(2, 65, 55, "SEALED")]),
+        ("X8", [_pad(1, 30, 54, "CH5"), _pad(2, 60, 54, "CH5")]),
+        ("X9", [_pad(1, 30, 34, "CH6"), _pad(2, 60, 34, "CH6")]),
     ]
     if reverse_pads:
         groups = [(ref, list(reversed(pads))) for ref, pads in reversed(groups)]
 
     nodes: list[str] = []
+    segments = _WALL_SEGMENTS if wide_gap else _WALL_SEGMENTS_SEALED
     for layer in _WALL_LAYERS:
-        for y0, y1 in _WALL_SEGMENTS:
+        for y0, y1 in segments:
             nodes.append(_zone(layer, 44, y0, 45, y1))
     nodes.extend(_footprint(ref, pads) for ref, pads in groups)
     for layer in _WALL_LAYERS:
         nodes.append(_zone(layer, 64, 54, 66, 56))
 
-    path = tmp_path / (
-        "oversubscribed_reversed.kicad_pcb" if reverse_pads else "oversubscribed.kicad_pcb"
-    )
+    if reverse_pads:
+        name = "oversubscribed_reversed.kicad_pcb"
+    elif wide_gap:
+        name = "oversubscribed.kicad_pcb"
+    else:
+        name = "residual.kicad_pcb"
+    path = tmp_path / name
     path.write_text(text[:-1] + "\n" + "".join(nodes) + ")\n", encoding="utf-8")
     return path
 
@@ -141,12 +154,18 @@ def oversubscribed_board(tmp_path_factory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def oversubscribed_assignment(oversubscribed_board: Path) -> dict:
-    return _assign(
-        oversubscribed_board,
-        nets=["CH1", "CH2", "CH3"],
-        max_iterations=30,
-    )
+def convergence_assignment(oversubscribed_board: Path) -> dict:
+    return _assign(oversubscribed_board, nets=_CONVERGENCE_NETS, max_iterations=30)
+
+
+@pytest.fixture(scope="module")
+def residual_board(tmp_path_factory) -> Path:
+    return _write_oversubscribed(tmp_path_factory.mktemp("residual"), wide_gap=False)
+
+
+@pytest.fixture(scope="module")
+def residual_assignment(residual_board: Path) -> dict:
+    return _assign(residual_board, nets=_RESIDUAL_NETS, max_iterations=30)
 
 
 @pytest.fixture(scope="module")
@@ -187,8 +206,7 @@ class TestShuffleInvariance:
         self, oversubscribed_board: Path, tmp_path: Path
     ):
         orders = [
-            list(order)
-            for order in itertools.islice(itertools.permutations(["CH1", "CH2", "CH3"]), 5)
+            list(order) for order in itertools.islice(itertools.permutations(_CONVERGENCE_NETS), 5)
         ]
         assert len(orders) == 5
         baseline = _assign(oversubscribed_board, nets=orders[0], max_iterations=1)
@@ -203,30 +221,80 @@ class TestShuffleInvariance:
 
 
 # ---------------------------------------------------------------------------
-# Criterion 2 — over-subscribed residual, pinned
+# Criterion 1 — convergence to zero overflow
 # ---------------------------------------------------------------------------
 
 
-class TestOversubscribedResidual:
-    def test_pinned_residual_names_every_offending_edge(self, oversubscribed_assignment: dict):
-        payload = oversubscribed_assignment
+class TestConvergence:
+    def test_negotiation_reaches_zero_overflow_and_uses_wide_gap(
+        self, convergence_assignment: dict
+    ):
+        payload = convergence_assignment
+        assert payload["converged"] is True
+        assert payload["total_overflow"] == 0.0
+        assert payload["overflow_edges"] == []
+        # Read from a real run: iteration 0 uses p=1.0, iteration 1 p=1.3
+        # and clears the contention.
+        assert payload["iterations"] == 2
+        assert payload["pres_fac_final"] == pytest.approx(1.3, rel=1e-12)
+        assert payload["iterations"] > 1
+
+        # Wide gap: y in [40,43] is region rows 20..22 (origin y=20,
+        # pitch 1).  Require the guide to use the wall cell there, not
+        # merely touch a row on one side.
+        wide_rows = {20, 21, 22}
+        assert any(
+            node["row"] in wide_rows and 23 <= node["col"] <= 25
+            for subnet in payload["subnets"]
+            for node in subnet["path"]
+        )
+
+
+class TestSequentialVersusNegotiated:
+    def test_sequential_greedy_overflows_where_negotiated_converges(
+        self, oversubscribed_board: Path
+    ):
+        negotiated = _assign(oversubscribed_board, nets=_CONVERGENCE_NETS, max_iterations=30)
+        sequential = _assign(
+            oversubscribed_board,
+            nets=_CONVERGENCE_NETS,
+            max_iterations=1,
+            history_growth=0.0,
+            pres_fac_init=0.0,
+            pres_fac_mult=1.0,
+        )
+        assert negotiated["converged"] is True
+        assert negotiated["total_overflow"] == 0.0
+        assert sequential["iterations"] == 1
+        assert sequential["converged"] is False
+        # Read from a real run on the same board object.
+        assert sequential["total_overflow"] == pytest.approx(34.666666666666714, rel=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# Criterion 4 — residual on a provably infeasible fixture
+# ---------------------------------------------------------------------------
+
+
+class TestResidual:
+    def test_sealed_wide_gap_residual_names_every_offending_edge(self, residual_assignment: dict):
+        payload = residual_assignment
         assert payload["converged"] is False
         assert payload["iterations"] == 30
-        assert payload["total_overflow"] == pytest.approx(2 * (2 - 4 / 3), rel=1e-9)
+        assert payload["pres_fac_final"] == pytest.approx(100.0, rel=1e-12)
+        assert payload["total_overflow"] == pytest.approx(4 * (2 - 4 / 3), rel=1e-9)
 
         offending = {
-            (
-                edge["layer"],
-                tuple(edge["a"]),
-                tuple(edge["b"]),
-            )
+            (edge["layer"], tuple(edge["a"]), tuple(edge["b"]))
             for edge in payload["overflow_edges"]
         }
         assert offending == {
             ("B.Cu", (23, 24), (24, 24)),
             ("B.Cu", (24, 24), (25, 24)),
+            ("F.Cu", (23, 24), (24, 24)),
+            ("F.Cu", (24, 24), (25, 24)),
         }
-        assert len(payload["overflow_edges"]) == 2
+        assert len(payload["overflow_edges"]) == 4
         for edge in payload["overflow_edges"]:
             assert edge["usage"] == 2
             assert edge["capacity"] == pytest.approx(4 / 3, rel=1e-9)
@@ -237,15 +305,72 @@ class TestOversubscribedResidual:
 
 
 # ---------------------------------------------------------------------------
+# Schedule observability
+# ---------------------------------------------------------------------------
+
+
+class TestSchedule:
+    def test_constant_multiplier_keeps_pres_fac_at_init(self, residual_board: Path):
+        payload = _assign(
+            residual_board,
+            nets=_RESIDUAL_NETS,
+            max_iterations=5,
+            pres_fac_init=1.0,
+            pres_fac_mult=1.0,
+        )
+        assert payload["iterations"] == 5
+        assert payload["pres_fac_final"] == pytest.approx(1.0, rel=1e-12)
+
+    def test_default_schedule_hits_the_cap(self, residual_assignment: dict):
+        assert residual_assignment["pres_fac_final"] == pytest.approx(100.0, rel=1e-12)
+
+    def test_one_iteration_uses_pres_fac_init(self, oversubscribed_board: Path):
+        payload = _assign(oversubscribed_board, nets=_CONVERGENCE_NETS, max_iterations=1)
+        assert payload["iterations"] == 1
+        assert payload["pres_fac_final"] == pytest.approx(1.0, rel=1e-12)
+
+    def test_constant_small_init_does_not_converge_where_defaults_do(
+        self, oversubscribed_board: Path
+    ):
+        default = _assign(oversubscribed_board, nets=_CONVERGENCE_NETS, max_iterations=2)
+        constant = _assign(
+            oversubscribed_board,
+            nets=_CONVERGENCE_NETS,
+            max_iterations=2,
+            pres_fac_init=0.0,
+            pres_fac_mult=1.0,
+        )
+        assert default["converged"] is True
+        assert default["total_overflow"] == 0.0
+        assert default["pres_fac_final"] == pytest.approx(1.3, rel=1e-12)
+        assert constant["converged"] is False
+        assert constant["total_overflow"] > 0.0
+        assert constant["pres_fac_final"] == 0.0
+
+
+# ---------------------------------------------------------------------------
 # Criterion 3 — zero-capacity edges are never used
 # ---------------------------------------------------------------------------
 
 
 class TestZeroCapacity:
-    def test_no_guide_uses_a_zero_capacity_edge(self, oversubscribed_assignment: dict):
-        payload = oversubscribed_assignment
+    def test_no_guide_uses_a_zero_capacity_edge(
+        self, convergence_assignment: dict, oversubscribed_board: Path
+    ):
+        payload = convergence_assignment
         capacities = _capacity_map(payload["congestion_map"])
         assert any(capacity <= 0.0 for capacity in capacities.values())
+
+        model = build_world_model(str(oversubscribed_board))
+        graph = _SearchGraph(
+            payload["congestion_map"],
+            model,
+            clearance_mm=_CLEARANCE,
+            via_diameter_mm=_VIA_DIAMETER,
+            pitch_mm=_PITCH,
+            history_growth=0.5,
+        )
+        assert all(capacity > 0.0 for capacity in graph.capacity.values())
 
         for subnet in payload["subnets"]:
             path = subnet["path"]
@@ -298,7 +423,7 @@ class TestViaLegality:
 
 
 class TestPathInvariants:
-    @pytest.mark.parametrize("fixture_name", ["multilayer", "oversubscribed"])
+    @pytest.mark.parametrize("fixture_name", ["multilayer", "convergence"])
     def test_paths_are_contiguous_and_land_in_endpoint_regions(
         self,
         fixture_name: str,
@@ -347,12 +472,64 @@ class TestPathInvariants:
 
 
 class TestCostModel:
-    def test_first_iteration_cost_is_pitch_per_step_plus_via_penalty(self):
-        payload = _assign(_INTEGRATION_FIXTURE, nets=["VCC"], max_iterations=1)
+    def test_vcc_base_cost_with_present_factor_disabled_is_32(self):
+        payload = _assign(
+            _INTEGRATION_FIXTURE,
+            nets=["VCC"],
+            max_iterations=1,
+            pres_fac_init=0.0,
+        )
         subnet = payload["subnets"][0]
         moves = len(subnet["path"]) - 1
         expected = moves * _PITCH + len(subnet["vias"]) * _VIA_PENALTY
+        assert moves == 32
+        assert subnet["cost"] == pytest.approx(32.0, rel=1e-12)
         assert subnet["cost"] == pytest.approx(expected, rel=1e-12)
+
+    def test_vcc_default_cost_charges_its_low_capacity_pad_edge(self):
+        payload = _assign(_INTEGRATION_FIXTURE, nets=["VCC"], max_iterations=1)
+        subnet = payload["subnets"][0]
+        capacities = _capacity_map(payload["congestion_map"])
+        expected = 0.0
+        for before, after in zip(subnet["path"], subnet["path"][1:]):
+            if before["layer"] != after["layer"]:
+                expected += _VIA_PENALTY
+                continue
+            a = (before["col"], before["row"])
+            b = (after["col"], after["row"])
+            if b < a:
+                a, b = b, a
+            capacity = capacities[(before["layer"], a, b)]
+            # Usage is zero and history is zero on this single first pass.
+            overflow_self = max(0.0, 1.0 - capacity)
+            expected += _PITCH * (1.0 + overflow_self)
+        assert len(subnet["path"]) - 1 == 32
+        # One pad-adjacent boundary has capacity 0.2222..., so the new
+        # `+ 1` makes its present factor 1.7777... and the total 32.7777...
+        # (read from the capacity map and hand-checked).
+        assert expected == pytest.approx(32.77777777777777, rel=1e-12)
+        assert subnet["cost"] == pytest.approx(expected, rel=1e-12)
+
+    def test_gnd_uncongested_path_stays_at_one_pitch_per_step(self):
+        payload = _assign(_INTEGRATION_FIXTURE, nets=["GND"], max_iterations=1)
+        subnet = payload["subnets"][0]
+        capacities = _capacity_map(payload["congestion_map"])
+        region_moves = 0
+        vias = 0
+        for before, after in zip(subnet["path"], subnet["path"][1:]):
+            if before["layer"] != after["layer"]:
+                vias += 1
+                continue
+            region_moves += 1
+            a = (before["col"], before["row"])
+            b = (after["col"], after["row"])
+            if b < a:
+                a, b = b, a
+            assert capacities[(before["layer"], a, b)] > 1.0
+        assert subnet["cost"] == pytest.approx(
+            region_moves * _PITCH + vias * _VIA_PENALTY, rel=1e-12
+        )
+        assert subnet["cost"] == pytest.approx(51.0, rel=1e-12)
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +552,7 @@ class TestSubnetCount:
         assert payload["converged"] is True
         assert payload["total_overflow"] == 0.0
         assert payload["iterations"] == 0
+        assert payload["pres_fac_final"] == pytest.approx(1.0, rel=1e-12)
 
     def test_three_pad_net_yields_two_subnets(self, oversubscribed_board: Path):
         payload = _assign(oversubscribed_board, nets=["CH4"], max_iterations=1)
@@ -414,6 +592,9 @@ class _TinyGraph:
     def move_cost(self, edge_id):
         return 1.0
 
+    def node_present(self, node):
+        return 1.0
+
 
 # ---------------------------------------------------------------------------
 # Criterion 7 — determinism
@@ -422,8 +603,8 @@ class _TinyGraph:
 
 class TestDeterminism:
     def test_two_identical_runs_are_byte_identical(self, oversubscribed_board: Path):
-        first = _assign(oversubscribed_board, nets=["CH1", "CH2", "CH3"], max_iterations=1)
-        second = _assign(oversubscribed_board, nets=["CH1", "CH2", "CH3"], max_iterations=1)
+        first = _assign(oversubscribed_board, nets=_CONVERGENCE_NETS, max_iterations=2)
+        second = _assign(oversubscribed_board, nets=_CONVERGENCE_NETS, max_iterations=2)
         assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
 
         edge_keys = [
@@ -502,7 +683,7 @@ class TestCancellation:
         with pytest.raises(RouteCancelled):
             _assign(
                 oversubscribed_board,
-                nets=["CH1", "CH2", "CH3"],
+                nets=_CONVERGENCE_NETS,
                 max_iterations=10,
                 cancel=token,
             )
@@ -541,13 +722,23 @@ class TestValidation:
         with pytest.raises(ValueError, match=name):
             assign_subnets(str(_INTEGRATION_FIXTURE), **kwargs)
 
-    @pytest.mark.parametrize("name", ["present_penalty", "history_growth"])
+    @pytest.mark.parametrize("name", ["history_growth", "pres_fac_init", "pres_fac_cap"])
     @pytest.mark.parametrize("value", _INVALID_NON_NEGATIVE)
     def test_non_negative_float_knobs_reject_invalid_values(self, name, value):
         kwargs = {"track_width_mm": 0.25, "clearance_mm": 0.2}
         kwargs[name] = value
         with pytest.raises(ValueError, match=name):
             assign_subnets(str(_INTEGRATION_FIXTURE), **kwargs)
+
+    @pytest.mark.parametrize("value", [0.0, 0.5, -1.0, True, "1.3", float("nan"), float("inf")])
+    def test_pres_fac_mult_rejects_values_below_one(self, value):
+        with pytest.raises(ValueError, match="pres_fac_mult"):
+            assign_subnets(
+                str(_INTEGRATION_FIXTURE),
+                track_width_mm=0.25,
+                clearance_mm=0.2,
+                pres_fac_mult=value,
+            )
 
     @pytest.mark.parametrize("value", [0, -1, True, 1.5, "3"])
     def test_max_iterations_rejects_invalid_values(self, value):
@@ -569,15 +760,18 @@ class TestValidation:
                 max_iterations=1,
             )
 
-    def test_zero_present_and_history_penalties_are_accepted(self):
+    def test_zero_schedule_and_history_are_accepted(self):
         payload = _assign(
             _INTEGRATION_FIXTURE,
             nets=["VCC"],
             max_iterations=1,
-            present_penalty=0.0,
+            pres_fac_init=0.0,
+            pres_fac_mult=1.0,
+            pres_fac_cap=0.0,
             history_growth=0.0,
         )
         assert len(payload["subnets"]) + len(payload["unrouted"]) == 1
+        assert payload["pres_fac_final"] == 0.0
 
 
 # ---------------------------------------------------------------------------
