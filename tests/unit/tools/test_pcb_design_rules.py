@@ -57,6 +57,67 @@ _DRU_WITH_RULES = """(version 1)
 )
 """
 
+# A rule whose constraint carries all three bounds (KiCad length tuning shape).
+_DRU_MULTI_BOUND = """(version 1)
+(rule "Length match"
+\t(condition "A.Type == 'track'")
+\t(constraint length (min 42.5mm) (max 43.5mm) (opt 43mm))
+)
+"""
+
+# One rule declaring three separate constraints, as the KiCad vme-wren demo does.
+_DRU_MULTI_CONSTRAINT = """(version 1)
+(rule "VME bus"
+\t(condition "A.NetClass == 'VME'")
+\t(constraint clearance (min 0.2mm))
+\t(constraint hole_size (min 0.3mm))
+\t(constraint via_diameter (min 0.6mm))
+\t(severity error)
+)
+"""
+
+# KiCad's real exporter emits a leading space before some bound names.
+_DRU_SPACED_BOUND = """(version 1)
+(rule "Diff pair"
+\t(condition "A.Type == 'track'")
+\t(constraint diff_pair_gap (min 0.1mm) ( max 1mm) (opt 0.16mm))
+)
+"""
+
+# Legacy flat constraint syntax: key and value as siblings.
+_DRU_LEGACY_FLAT = """(version 1)
+(rule "Legacy single"
+\t(condition "A.Type == 'track'")
+\t(constraint clearance min 0.3)
+)
+(rule "Legacy multi"
+\t(condition "A.Type == 'via'")
+\t(constraint clearance min 0.3 max 0.5)
+)
+"""
+
+# Constraint with no numeric bounds at all.
+_DRU_DISALLOW = """(version 1)
+(rule "No tracks or vias"
+\t(condition "A.NetClass == 'MECH'")
+\t(constraint disallow track via)
+)
+"""
+
+# Malformed files: unbalanced parentheses, and a bound that is not a number.
+_DRU_UNCLOSED = """(version 1)
+(rule "Broken"
+\t(condition "A.Type == 'track'")
+\t(constraint clearance (min 0.2mm))
+"""
+
+_DRU_NON_NUMERIC = """(version 1)
+(rule "Bad value"
+\t(condition "A.Type == 'track'")
+\t(constraint clearance (min foobar))
+)
+"""
+
 # A PCB file with NO setup section at all.
 _PCB_NO_SETUP = """(kicad_pcb
 \t(version 20260206)
@@ -104,6 +165,28 @@ def _write_dru(content: str, dir_: str, stem: str = "test_board") -> str:
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(content)
     return path
+
+
+def _dru_with_constraint(constraint: str) -> str:
+    """Build a one-rule dru body around a raw ``(constraint ...)`` form."""
+    return f'(version 1)\n(rule "Shape"\n\t(condition "A.Type == \'track\'")\n\t{constraint}\n)\n'
+
+
+def _make_mcp():
+    """Register tools against a minimal MCP stand-in and capture them by name."""
+
+    class _MockMCP:
+        def __init__(self):
+            self.tools: dict = {}
+
+        def tool(self):
+            def decorator(fn):
+                self.tools[fn.__name__] = fn
+                return fn
+
+            return decorator
+
+    return _MockMCP()
 
 
 def _make_pro_rules(**kwargs: float) -> dict:
@@ -257,6 +340,38 @@ class TestGetEffectiveDesignRules:
         assert result["success"] is True
         assert result["design_rules"]["min_clearance"] == 0.2
         assert "unknown_field" not in result["design_rules"]
+
+    def test_broken_dru_keeps_project_rules(self, tmp_path):
+        """An unparseable dru yields empty custom_rules and a note, not failure."""
+        pcb = _write_pcb_and_pro(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_DRU_UNCLOSED, str(tmp_path))
+
+        result = get_effective_design_rules_from_file(pcb)
+
+        assert result["success"] is True
+        assert result["custom_rules"] == []
+        assert "Cannot read custom rules" in result["note"]
+        assert result["design_rules"]["min_clearance"] == 0.2
+        assert result["design_rules"]["min_track_width"] == 0.15
+        assert len(result["net_classes"]) == 1
+        assert result["net_classes"][0]["name"] == "Default"
+
+    def test_tool_returns_dict_for_broken_dru(self, tmp_path):
+        """The registered MCP tool reports the failure instead of raising."""
+        from kcaa.tools.drc_tools import register_drc_tools
+
+        mcp = _make_mcp()
+        register_drc_tools(mcp)
+        _write_pcb_and_pro(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_DRU_UNCLOSED, str(tmp_path))
+
+        result = mcp.tools["get_effective_design_rules"](
+            project_path=os.path.join(str(tmp_path), "test_board.kicad_pro")
+        )
+
+        assert isinstance(result, dict)
+        assert result["success"] is True
+        assert result["custom_rules"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -489,13 +604,142 @@ class TestGetCustomRules:
         r0 = result["rules"][0]
         assert r0["name"] == "High voltage"
         assert r0["condition"] == "A.NetClass == 'HV'"
-        assert r0["constraint"]["type"] == "clearance"
-        assert r0["constraint"]["min"] == 1.0
+        assert r0["constraints"][0]["type"] == "clearance"
+        assert r0["constraints"][0]["min"] == 1.0
         assert r0["severity"] == "error"
+        assert "constraint" not in r0
 
         r1 = result["rules"][1]
         assert r1["name"] == "Fine tracks"
         assert r1["severity"] == "warning"
+
+    def test_parses_all_bounds_of_one_constraint(self, tmp_path):
+        """A min/max/opt constraint yields all three bounds, not a ValueError."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_DRU_MULTI_BOUND, str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["rules"]
+        assert rule["constraints"] == [{"type": "length", "min": 42.5, "max": 43.5, "opt": 43.0}]
+
+    def test_keeps_every_constraint_of_a_rule_in_order(self, tmp_path):
+        """Three constraints in one rule are all reported, in declaration order."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_DRU_MULTI_CONSTRAINT, str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["rules"]
+        constraints = rule["constraints"]
+        assert [(c["type"], c["min"]) for c in constraints] == [
+            ("clearance", 0.2),
+            ("hole_size", 0.3),
+            ("via_diameter", 0.6),
+        ]
+
+    def test_parses_bound_with_leading_space(self, tmp_path):
+        """``( max 1mm)`` — KiCad's real export shape — still yields max."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_DRU_SPACED_BOUND, str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["rules"]
+        assert rule["constraints"] == [
+            {"type": "diff_pair_gap", "min": 0.1, "max": 1.0, "opt": 0.16}
+        ]
+
+    def test_parses_legacy_flat_constraints(self, tmp_path):
+        """Legacy ``min 0.3`` siblings parse, with and without more bounds."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_DRU_LEGACY_FLAT, str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        single, multi = result["rules"]
+        assert single["constraints"] == [{"type": "clearance", "min": 0.3}]
+        assert multi["constraints"] == [{"type": "clearance", "min": 0.3, "max": 0.5}]
+
+    def test_keeps_non_numeric_constraint_args(self, tmp_path):
+        """``disallow track via`` is reported under ``args``, not dropped."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_DRU_DISALLOW, str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["rules"]
+        assert rule["constraints"] == [{"type": "disallow", "args": ["track", "via"]}]
+
+    def test_nested_non_bound_list_goes_to_args(self, tmp_path):
+        """A sub-list whose head is not a bound is kept as one stringified arg."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_dru_with_constraint("(constraint clearance (foo 1))"), str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["rules"]
+        assert rule["constraints"] == [{"type": "clearance", "args": ["[Symbol('foo'), 1]"]}]
+
+    def test_trailing_bound_key_without_value_goes_to_args(self, tmp_path):
+        """A bare ``min`` with no following value is kept, not dropped."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_dru_with_constraint("(constraint clearance min)"), str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["rules"]
+        assert rule["constraints"] == [{"type": "clearance", "args": ["min"]}]
+
+    def test_three_element_constraint_reports_value_as_arg(self, tmp_path):
+        """``(constraint clearance 0.4)`` keeps 0.4 under ``args`` as a string."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_dru_with_constraint("(constraint clearance 0.4)"), str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["rules"]
+        assert rule["constraints"] == [{"type": "clearance", "args": ["0.4"]}]
+
+    def test_rule_without_constraint_has_no_constraints_key(self, tmp_path):
+        """A rule with no ``(constraint ...)`` child omits the key entirely."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(
+            '(version 1)\n(rule "Bare"\n\t(condition "A.Type == \'track\'")\n)\n', str(tmp_path)
+        )
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is True
+        assert result["rules"] == [{"name": "Bare", "condition": "A.Type == 'track'"}]
+
+    def test_unclosed_parentheses_returns_error(self, tmp_path):
+        """A syntactically broken dru returns an error dict instead of raising."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_DRU_UNCLOSED, str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is False
+        assert "Not enough closing brackets" in result["error"]
+
+    def test_non_numeric_bound_returns_error(self, tmp_path):
+        """A bound whose value is not a number does not escape as an exception."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(_DRU_NON_NUMERIC, str(tmp_path))
+
+        result = get_custom_rules_from_file(pcb)
+
+        assert result["success"] is False
+        assert "Bad value" in result["error"]
 
     def test_no_custom_rules(self, tmp_path):
         """When no .kicad_dru file, returns empty list."""

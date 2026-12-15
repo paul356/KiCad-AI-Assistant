@@ -289,7 +289,7 @@ in kipy is UNVERIFIED): `"pcbnew.InspectionTool.clearMarkers"`,
 |------|-----------|
 | KiCad not running / no board open | `run_drc_via_ipc` returns `{"success": False, "error": ...}` naming the connection failure |
 | FreeRouting `-dr` flag may conflict with DSN-embedded rules | Test empirically, prefer DSN preprocessing if CLI flag causes issues |
-| Custom rules can't be round-tripped perfectly | Only expose the stable subset (name + condition + single constraint), warn on complex rules |
+| Custom rules can't be round-tripped perfectly | Read side reports every constraint of a rule (`constraints` list with `type` and `min`/`max`/`opt`/`args`) as written in the `.kicad_dru`; write side (`add_custom_rule`) still emits a single `(min ...)` bound, so edits remain a lowest-common-denominator subset |
 
 ---
 

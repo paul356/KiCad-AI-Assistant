@@ -65,12 +65,15 @@ def register_drc_tools(mcp: FastMCP) -> None:
         Returns a unified view with three sections:
 
         * ``design_rules`` — global minimums (clearance, track width,
-          via sizes, etc.) from the PCB file's design rules. These are
-          checked against **all** objects during DRC.
+          via sizes, etc.) from the project file's
+          ``board.design_settings.rules`` section (``.kicad_pro``). These
+          are checked against **all** objects during DRC.
         * ``net_classes`` — per-netclass working values (clearance, track
           width, via sizes, diff-pair dimensions). Each entry includes a
           ``nets`` list of assigned net names.
-        * ``custom_rules`` — additional conditional DRC rules.
+        * ``custom_rules`` — additional conditional DRC rules. Each rule
+          carries a ``constraints`` list (every constraint the rule
+          declares, with its ``type`` and ``min``/``max``/``opt``/``args``).
 
         **All layers are checked independently during DRC** — violating
         any one triggers an error.
@@ -256,7 +259,7 @@ def register_drc_tools(mcp: FastMCP) -> None:
         value: float,
         severity: str = "error",
     ) -> dict[str, Any]:
-        """Add a custom design rule to the PCB file.
+        """Add a custom design rule to the ``.kicad_dru`` file.
 
         Custom rules use KiCad's constraint DSL to target specific objects
         (nets, layers, etc.).  Common constraint types include
@@ -291,7 +294,7 @@ def register_drc_tools(mcp: FastMCP) -> None:
 
     @mcp.tool()
     def del_custom_rule(project_path: str, rule_name: str) -> dict[str, Any]:
-        """Remove a custom design rule by name from the PCB file.
+        """Remove a custom design rule by name from the ``.kicad_dru`` file.
 
         A ``.bak`` backup is created automatically.
 
