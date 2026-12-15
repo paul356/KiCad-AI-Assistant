@@ -28,6 +28,7 @@ from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
 import sexpdata
 
+from kcaa.router.pair import PairRouteRequest, pair_anchors, route_diff_pair
 from kcaa.router.path_postprocess import OutputArc, OutputSegment, OutputVia
 from kcaa.router.pns.shove import TrackObstacle
 from kcaa.router.router import (
@@ -422,6 +423,244 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             }
             png_bytes = result.route_png
             return _route_payload(resp, png_bytes)
+        finally:
+            if acquired:
+                owner.release_from_loop()
+
+    @mcp.tool()
+    async def pcb_route_diff_pair(
+        pcb_path: str,
+        ref_p: str,
+        pad_p: str,
+        ref_n: str,
+        pad_n: str,
+        net_p: str,
+        net_n: str,
+        ctx: Context | None,
+        width: float | None = None,
+        gap: float | None = None,
+        waypoints: list[dict] | None = None,
+        dry_run: bool = False,
+        options: dict | None = None,
+    ) -> tuple[str, Image] | str:
+        """Route a differential pair as one corridor with two coupled traces.
+
+        Endpoint convention: ``ref_p``/``pad_p`` is the P-net pad on the
+        **start** footprint and ``ref_n``/``pad_n`` is the N-net pad on the
+        **end** footprint.  The partner pad at each station is the pad on
+        that footprint carrying the other net, closest to the named pad.
+        A station without both nets is a hard failure — the two nets need
+        not follow the ``_P``/``_N`` naming convention, and no partner is
+        invented.
+
+        Geometry: one centreline is routed between the two pad-station
+        midpoints with the pair envelope (``2 * width + gap``) using the
+        same PNS search as single-net routing.  The centreline expands into
+        two traces at ``(width + gap) / 2`` from the axis, so the
+        edge-to-edge coupled gap is exactly ``gap``.  Bends use cocircular
+        corners (both traces turn about the same fillet centre).  Straight
+        fanouts neck the traces down to the pad centres.  A layer change
+        (via waypoint) places both vias at one station, ``via_gap`` apart
+        edge-to-edge, and validates them together (hole-to-hole included).
+        Routing the two nets separately is not offered — that would destroy
+        the coupling.
+
+        Read-only inputs otherwise: netclass values are author-owned, and
+        nothing is written until the whole pair validates.
+
+        ``options``:
+
+        * ``max_uncoupled_mm``: audit limit.  When the measured uncoupled
+          length exceeds it the call **fails**, returns the render and
+          writes nothing; it never relaxes the geometry.  ``None`` (default)
+          measures and reports uncoupled length without a limit.
+        * ``via_gap``: edge-to-edge via gap; ``None`` resolves
+          ``diff_pair_via_gap`` from the netclass, else the resolved pair
+          ``gap``.
+        * ``layer_hint``: preferred copper layer, same meaning as the
+          single-net tool.  Ignored when the pads do not carry it.
+
+        ``width=None`` resolves the netclass ``diff_pair_width``, falling
+        back to the same track width single-net routing would use;
+        ``gap=None`` resolves ``diff_pair_gap``, falling back to the same
+        clearance single-net routing would use.  The response reports
+        ``width_source`` / ``gap_source`` / ``via_gap_source``.  An explicit
+        ``width``/``gap`` always wins.  ``True``/``False`` is rejected in
+        every numeric slot.
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            ref_p: Reference of the start footprint.
+            pad_p: P-net pad number on ``ref_p``.
+            ref_n: Reference of the end footprint.
+            pad_n: N-net pad number on ``ref_n``.
+            net_p: P net name.
+            net_n: N net name.
+            ctx: MCP context (unused).
+            width: Explicit track width (mm), overriding the netclass.
+            gap: Explicit edge-to-edge pair gap (mm), overriding netclass.
+            waypoints: Centreline anchor chain, same schema as
+                ``pcb_route_pad_to_pad``: ``{"kind": "waypoint", "pos":
+                [x, y], "tol_mm": ...}`` (soft, unreachable anchors are
+                reported and skipped) or ``{"kind": "via", "pos": [x, y],
+                "to_layer": "B.Cu"}`` (paired vias at that station).
+            dry_run: Route and return geometry/metrics/render without
+                writing; the board stays byte-identical.
+            options: Optional dict (``max_uncoupled_mm``, ``via_gap``,
+                ``layer_hint``).
+
+        Returns:
+            JSON text plus (when rendering is enabled) a PNG image block,
+            on success and on a handled failure.  The envelope carries the
+            pair names, resolved width/gap sources, segments/arcs/vias,
+            layers, per-net lengths, ``skew_mm``, ``coupled_mm``,
+            ``uncoupled_mm``, ``coupled_ratio`` and ``measured_gap_mm``
+            (edge-to-edge, from the written geometry).  A handled failure
+            carries ``error`` (plus ``failed_path`` when the router has
+            one) and the same render convention.  The board either gains
+            the complete pair or is byte-identical.
+        """
+        del ctx  # synchronous routing worker; no progress reporting
+        opts: dict[str, Any] = {
+            "max_uncoupled_mm": None,
+            "via_gap": None,
+            "layer_hint": None,
+        }
+        if options is not None:
+            if not isinstance(options, dict):
+                return {"error": "'options' must be a dict."}
+            unknown = sorted(set(options) - set(opts))
+            if unknown:
+                return {
+                    "error": (
+                        f"Unknown option(s): {', '.join(unknown)}. "
+                        f"Valid options: {', '.join(sorted(opts))}."
+                    )
+                }
+            opts.update(options)
+        req = PairRouteRequest(
+            pcb_path=pcb_path,
+            ref_p=ref_p,
+            pad_p=pad_p,
+            ref_n=ref_n,
+            pad_n=pad_n,
+            net_p=net_p,
+            net_n=net_n,
+            width=width,
+            gap=gap,
+            via_gap=opts["via_gap"],
+            max_uncoupled_mm=opts["max_uncoupled_mm"],
+            layer_hint=opts["layer_hint"],
+            waypoints=list(waypoints or []),
+            dry_run=dry_run,
+        )
+
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
+        acquired = False
+        try:
+            await _acquire_route_lock(lock)
+            acquired = True
+            identity = await _identify_board(pcb_path)
+            try:
+                route_future = asyncio.ensure_future(
+                    _to_thread(_pair_route_with_lock, req, cancel, owner)
+                )
+                route_future.add_done_callback(_consume_future_exception)
+                result, rendered = await asyncio.shield(route_future)
+            except asyncio.CancelledError:
+                cancel.cancel()
+                owner.handoff_to_worker()
+                raise
+            if result is None:
+                return rendered
+
+            backup_path: str | None = None
+            if not dry_run:
+                if await _identify_board(pcb_path) != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                data, digest = await _load_with_identity(pcb_path)
+                if digest != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                for seg in result.segments:
+                    data.append(_segment_to_sexp(seg))
+                for arc in result.arcs:
+                    data.append(_arc_to_sexp(arc))
+                for via in result.vias:
+                    data.append(_via_to_sexp(via))
+                _apply_shoved_tracks(data, result.moved_pairs)
+                if _board_identity(pcb_path) != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                try:
+                    backup_path = save_pcb(pcb_path, data)
+                except OSError as exc:
+                    return {"error": f"Failed to write PCB file: {exc}"}
+
+            resp = {
+                "pair": {"p": net_p, "n": net_n},
+                "width": result.width,
+                "width_source": result.width_source,
+                "gap": result.gap,
+                "gap_source": result.gap_source,
+                "via_gap": result.via_gap,
+                "via_gap_source": result.via_gap_source,
+                "segment_count": len(result.segments),
+                "segments": [
+                    {
+                        "x1": s.x1,
+                        "y1": s.y1,
+                        "x2": s.x2,
+                        "y2": s.y2,
+                        "width": s.width,
+                        "layer": s.layer,
+                        "net": s.net,
+                    }
+                    for s in result.segments
+                ],
+                "arc_count": len(result.arcs),
+                "arcs": [
+                    {
+                        "start": list(a.start),
+                        "mid": list(a.mid),
+                        "end": list(a.end),
+                        "width": a.width,
+                        "layer": a.layer,
+                        "net": a.net,
+                    }
+                    for a in result.arcs
+                ],
+                "via_count": len(result.vias),
+                "vias": [
+                    {
+                        "x": v.x,
+                        "y": v.y,
+                        "diameter": v.diameter,
+                        "drill": v.drill,
+                        "layers": [v.layers[0], v.layers[1]],
+                        "net": v.net,
+                    }
+                    for v in result.vias
+                ],
+                "via_sites": result.via_sites,
+                "layers_used": list(result.layers_used),
+                "start": list(result.start),
+                "end": list(result.end),
+                "length_p_mm": result.length_p_mm,
+                "length_n_mm": result.length_n_mm,
+                "skew_mm": result.skew_mm,
+                "coupled_mm": result.coupled_mm,
+                "uncoupled_mm": result.uncoupled_mm,
+                "coupled_ratio": result.coupled_ratio,
+                "measured_gap_mm": result.measured_gap_mm,
+                "max_uncoupled_mm": result.max_uncoupled_mm,
+                "waypoint_violated": result.waypoint_violated,
+                "violated_waypoints": [list(pt) for pt in result.violated_waypoints],
+                "backup_path": backup_path,
+                "pcb_path": pcb_path,
+                "dry_run": dry_run,
+            }
+            return _route_payload(resp, rendered)
         finally:
             if acquired:
                 owner.release_from_loop()
@@ -1752,6 +1991,77 @@ def _route_sync(req: RouteRequest, cancel: CancelToken) -> tuple[Any, Any]:
             {"error": f"Routing input error: {exc}"},
             png_bytes,
         )
+
+
+def _pair_success_png(pcb_path: str, result: Any) -> bytes | None:
+    """Best-effort success render for the pair (bytes only, no temp file)."""
+    if not render_route_png_enabled():
+        return None
+    try:
+        _lines, png, _report = render_route_attempt(
+            pcb_path,
+            attempted_path=result.p_points or None,
+            anchors=result.anchors or None,
+            min_width_px=1024,
+        )
+        return png
+    except Exception:  # noqa: BLE001 - rendering must never mask the result
+        return None
+
+
+def _pair_failure_evidence(
+    pcb_path: str, req: PairRouteRequest, failed_path: list | None
+) -> bytes | None:
+    """Best-effort failure-evidence PNG; never raises."""
+    if not render_route_png_enabled():
+        return None
+    try:
+        _lines, png, _report = render_route_attempt(
+            pcb_path,
+            attempted_path=failed_path or None,
+            anchors=pair_anchors(req) or None,
+            min_width_px=1024,
+        )
+        return png
+    except Exception:  # noqa: BLE001 - evidence must not mask the failure
+        return None
+
+
+def _pair_route_sync(req: PairRouteRequest, cancel: CancelToken) -> tuple[Any, Any]:
+    """Run one pair route plus rendering on a worker thread.
+
+    Returns ``(result, png)`` on success or ``(None, payload)`` for a
+    rendered failure.  ``RouteCancelled`` propagates: cancellation never
+    renders evidence and never touches the board.
+    """
+    try:
+        result = route_diff_pair(req, cancel=cancel)
+    except RouteFailure as exc:
+        png = _pair_failure_evidence(req.pcb_path, req, exc.last_path)
+        payload: dict = {
+            "error": str(exc),
+            "pair": {"p": req.net_p, "n": req.net_n},
+        }
+        if exc.last_path:
+            payload["failed_path"] = [{"x": x, "y": y} for x, y in exc.last_path]
+        return None, _route_payload(payload, png)
+    except (FileNotFoundError, ValueError) as exc:
+        png = _pair_failure_evidence(req.pcb_path, req, None)
+        return None, _route_payload(
+            {"error": f"Pair routing input error: {exc}"},
+            png,
+        )
+    return result, _pair_success_png(req.pcb_path, result)
+
+
+def _pair_route_with_lock(
+    req: PairRouteRequest, cancel: CancelToken, owner: _RouteLockOwner
+) -> tuple[Any, Any]:
+    """Run ``_pair_route_sync`` and release the lock when the worker stops."""
+    try:
+        return _pair_route_sync(req, cancel)
+    finally:
+        owner.worker_finished()
 
 
 async def _acquire_route_lock(lock: threading.Lock) -> None:
