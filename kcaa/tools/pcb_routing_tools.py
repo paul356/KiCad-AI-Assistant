@@ -1090,19 +1090,6 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 item["status"] = "error"
                 item["error"] = "; ".join(item["errors"])
 
-        seen_nets: set[str] = set()
-        for item in items:
-            if item.get("status") == "error":
-                continue
-            net = item.get("net")
-            if not isinstance(net, str) or not net:
-                continue
-            if net in seen_nets:
-                item["status"] = "error"
-                item["error"] = f"duplicate tuning item for net {net!r}"
-            else:
-                seen_nets.add(net)
-
         lock = route_lock_for(pcb_path)
         cancel = CancelToken()
         owner = _RouteLockOwner(lock)
