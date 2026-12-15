@@ -158,8 +158,13 @@ axis, so the edge-to-edge gap is exactly the netclass `diff_pair_gap`;
 bends use cocircular corners (both traces turn about the same fillet
 centre) and straight fanouts neck the traces down to the pad centres.  A
 layer change places both vias at one station, at least `via_gap` apart
-edge-to-edge (a bend widens the separation until both rings clear the
-opposite trace), validated together.
+edge-to-edge.  `via_gap` is a **lower bound, never a cap**: any station
+whose requested separation is below the geometric minimum — a straight
+run as much as a bend — is widened until both rings clear the opposite
+trace.  The response echoes the request in `via_gap` and reports the
+achieved ring-to-ring separation per station in
+`via_sites[].edge_gap_mm`; the vias are validated together (hole-to-hole
+included).
 
 `width=None` resolves `diff_pair_width`, falling back to the same track
 width single-net routing would use; `gap=None` resolves `diff_pair_gap`,
@@ -199,12 +204,18 @@ is a hard limit: if the needed meander would push the short side's
 uncoupled length over it the item is refused.  No legal uncoupled window
 refuses with the same insufficient-amplitude shape as
 `pcb_tune_length`, and the call is all-or-nothing (any refusal or error
-means nothing is written).  A post-write measurement that violates the
-band restores the pre-call bytes and reports `written: false`.  A pair
-already inside `max_skew_mm` is a
-no-op, so repeated calls leave the board byte-identical.  The measured
-post-write skew is re-checked against the band: a violation is reported
-as a failure rather than a success with a violating number.
+means nothing is written).  A pair already inside `max_skew_mm` is a
+no-op, so repeated calls leave the board byte-identical.
+
+Both tuning tools re-measure the board after writing.  A
+`pcb_tune_length` item whose pad-to-pad length did not grow by `added_mm`
+within its tolerance, and a skew item whose measured skew exceeds its
+band, restore the exact pre-call bytes and report `written: false`; a
+pre-existing `.bak` is left byte-identical (and its path reported), while
+a `.bak` the call created is removed.  The number describing the board
+that remains keeps its usual name — `achieved_mm` for tune,
+`skew_after_mm` for skew — and the discarded write's measurement is kept
+separately as `written_length_mm` / `written_skew_mm`.
 
 ## Single-layer routing
 
