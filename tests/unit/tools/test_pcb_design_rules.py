@@ -8,6 +8,8 @@ No KiCad process is required.
 import json
 import os
 
+import pytest
+
 from kcaa.utils.pcb_design_rules import (
     add_custom_rule_to_file,
     get_custom_rules_from_file,
@@ -834,3 +836,197 @@ class TestAddCustomRule:
 
 
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Tests: add_custom_rule_to_file — min/max bounds
+# ---------------------------------------------------------------------------
+
+
+class TestAddCustomRuleBounds:
+    """``min``/``max`` bounds on a custom rule, and the single-value contract."""
+
+    def test_both_bounds_round_trip_through_effective_rules(self, tmp_path):
+        pcb = _write_pcb_and_pro(_PCB_TEMPLATE, str(tmp_path))
+
+        result = add_custom_rule_to_file(
+            pcb,
+            "Length match",
+            "A.Net == 'N1'",
+            "length",
+            min=40.0,
+            max=42.0,
+        )
+
+        assert result["success"] is True
+        assert result["rule"]["constraint"] == {"type": "length", "min": 40.0, "max": 42.0}
+
+        effective = get_effective_design_rules_from_file(pcb)
+        assert effective["success"] is True
+        (rule,) = effective["custom_rules"]
+        assert rule["constraints"] == [{"type": "length", "min": 40.0, "max": 42.0}]
+
+    def test_min_only_omits_max(self, tmp_path):
+        pcb = _write_pcb_and_pro(_PCB_TEMPLATE, str(tmp_path))
+
+        result = add_custom_rule_to_file(pcb, "At least", "A.Net == 'N1'", "length", min=40.0)
+
+        assert result["success"] is True
+        rules = get_custom_rules_from_file(pcb)
+        assert rules["rules"][0]["constraints"] == [{"type": "length", "min": 40.0}]
+
+    def test_max_only_omits_min(self, tmp_path):
+        pcb = _write_pcb_and_pro(_PCB_TEMPLATE, str(tmp_path))
+
+        result = add_custom_rule_to_file(pcb, "At most", "A.Net == 'N1'", "length", max=42.0)
+
+        assert result["success"] is True
+        rules = get_custom_rules_from_file(pcb)
+        assert rules["rules"][0]["constraints"] == [{"type": "length", "max": 42.0}]
+
+    def test_single_value_form_is_unchanged(self, tmp_path):
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+
+        result = add_custom_rule_to_file(pcb, "Single", "A.NetClass == 'HV'", "clearance", 0.4)
+
+        assert result["success"] is True
+        assert result["rule"]["constraint"] == {"type": "clearance", "min": 0.4}
+        text = open(os.path.join(str(tmp_path), "test_board.kicad_dru"), encoding="utf-8").read()
+        assert "(constraint clearance (min 0.4mm))" in text
+
+    def test_positional_value_and_severity_still_work(self, tmp_path):
+        """Existing positional callers keep their binding."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+
+        result = add_custom_rule_to_file(
+            pcb, "Legacy call", "A.NetClass == 'Power'", "track_width", 0.25, "warning"
+        )
+
+        assert result["success"] is True
+        (rule,) = get_custom_rules_from_file(pcb)["rules"]
+        assert rule["constraints"] == [{"type": "track_width", "min": 0.25}]
+        assert rule["severity"] == "warning"
+
+    def test_value_with_bounds_is_a_hard_error_and_writes_nothing(self, tmp_path):
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        dru = _write_dru(_DRU_WITH_RULES, str(tmp_path))
+        before = open(dru, "rb").read()
+
+        result = add_custom_rule_to_file(
+            pcb, "Conflict", "A.Net == 'N1'", "length", value=41.0, min=40.0
+        )
+
+        assert result["success"] is False
+        assert "not both" in result["error"]
+        assert open(dru, "rb").read() == before
+
+    def test_no_value_and_no_bounds_is_a_hard_error(self, tmp_path):
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        dru = _write_dru(_DRU_WITH_RULES, str(tmp_path))
+        before = open(dru, "rb").read()
+
+        result = add_custom_rule_to_file(pcb, "Empty", "A.Net == 'N1'", "length")
+
+        assert result["success"] is False
+        assert "min" in result["error"] and "max" in result["error"]
+        assert open(dru, "rb").read() == before
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"value": True},
+            {"min": False},
+            {"max": True},
+        ],
+    )
+    def test_booleans_are_not_numbers(self, tmp_path, kwargs):
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        dru = _write_dru(_DRU_WITH_RULES, str(tmp_path))
+        before = open(dru, "rb").read()
+
+        result = add_custom_rule_to_file(pcb, "Boolean", "A.Net == 'N1'", "length", **kwargs)
+
+        assert result["success"] is False
+        assert "boolean" in result["error"]
+        assert open(dru, "rb").read() == before
+
+    def test_tool_keeps_value_and_severity_in_place(self, tmp_path):
+        """The public tool appends ``min``/``max``; it never moves ``severity``."""
+        import inspect
+
+        from kcaa.tools.drc_tools import register_drc_tools
+
+        mcp = _make_mcp()
+        register_drc_tools(mcp)
+        fn = mcp.tools["add_custom_rule"]
+        params = list(inspect.signature(fn).parameters)
+        assert params == [
+            "project_path",
+            "name",
+            "condition",
+            "constraint_type",
+            "value",
+            "severity",
+            "min",
+            "max",
+        ]
+
+        pcb = _write_pcb_and_pro(_PCB_TEMPLATE, str(tmp_path))
+        pro = os.path.join(str(tmp_path), "test_board.kicad_pro")
+        result = fn(pro, "Tool rule", "A.Net == 'N1'", "length", None, "error", 40.0, 42.0)
+        assert result["success"] is True
+        (rule,) = get_custom_rules_from_file(pcb)["rules"]
+        assert rule["constraints"] == [{"type": "length", "min": 40.0, "max": 42.0}]
+
+
+# ---------------------------------------------------------------------------
+# Tests: length bounds through the effective-rules reader (acceptance pin)
+# ---------------------------------------------------------------------------
+
+
+class TestLengthConstraintBounds:
+    def test_length_bounds_read_back_as_min_and_max(self, tmp_path):
+        """``(constraint length (min 40mm) (max 42mm))`` → {min: 40, max: 42}."""
+        pcb = _write_pcb_and_pro(_PCB_TEMPLATE, str(tmp_path))
+        _write_dru(
+            '(version 1)\n(rule "Length match"\n'
+            "\t(condition \"A.Net == 'N1'\")\n"
+            "\t(constraint length (min 40mm) (max 42mm))\n)\n",
+            str(tmp_path),
+        )
+
+        result = get_effective_design_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (rule,) = result["custom_rules"]
+        (constraint,) = rule["constraints"]
+        assert constraint["type"] == "length"
+        assert constraint["min"] == 40
+        assert constraint["max"] == 42
+
+
+class TestNetClassDiffPairFields:
+    def test_diff_pair_fields_reach_effective_rules(self, tmp_path):
+        """Netclass diff-pair dimensions are part of the effective-rules view."""
+        pcb = _write_pcb(_PCB_TEMPLATE, str(tmp_path))
+        _write_pro(
+            str(tmp_path),
+            classes=[
+                {
+                    "name": "Default",
+                    "clearance": 0.2,
+                    "track_width": 0.25,
+                    "diff_pair_width": 0.2,
+                    "diff_pair_gap": 0.2,
+                    "diff_pair_via_gap": 0.25,
+                }
+            ],
+        )
+
+        result = get_effective_design_rules_from_file(pcb)
+
+        assert result["success"] is True
+        (default,) = result["net_classes"]
+        assert default["diff_pair_width"] == 0.2
+        assert default["diff_pair_gap"] == 0.2
+        assert default["diff_pair_via_gap"] == 0.25

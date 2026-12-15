@@ -256,30 +256,45 @@ def register_drc_tools(mcp: FastMCP) -> None:
         name: str,
         condition: str,
         constraint_type: str,
-        value: float,
+        value: float | None = None,
         severity: str = "error",
+        min: float | None = None,
+        max: float | None = None,
     ) -> dict[str, Any]:
         """Add a custom design rule to the ``.kicad_dru`` file.
 
         Custom rules use KiCad's constraint DSL to target specific objects
         (nets, layers, etc.).  Common constraint types include
         ``clearance``, ``track_width``, ``hole_size``, ``annular_width``,
-        and ``courtyard_clearance``.
+        ``courtyard_clearance``, ``length``, and ``skew``.
 
         Example condition: ``"A.NetClass == 'HV'"`` (apply to nets in
         the HV net class).
+
+        Write a rule in exactly one of two shapes:
+
+        * ``value`` only — a single ``(min <value>mm)`` constraint, as before.
+        * ``min`` and/or ``max`` — explicit bounds, e.g.
+          ``(constraint length (min 40mm) (max 42mm))``.
+
+        Passing both ``value`` and a bound, or neither, is a hard error and
+        nothing is written.  ``True``/``False`` is not accepted as a number.
 
         Args:
             project_path: Path to the KiCad project file (.kicad_pro)
             name: Human-readable name for the rule
             condition: Lisp-style condition expression
             constraint_type: Type of constraint to enforce
-            value: Constraint value in millimeters
+            value: Constraint value in millimeters (single-value form).
+                Mutually exclusive with ``min``/``max``.
             severity: ``"error"``, ``"warning"``, ``"ignore"``, or
                       ``"exclusion"`` (default: ``"error"``)
+            min: Lower bound in millimeters
+            max: Upper bound in millimeters
 
         Returns:
-            Dictionary with the created rule and ``backup_path``.
+            Dictionary with the created rule and ``backup_path``, or a
+            structured ``success: false`` error with nothing written.
         """
         if not os.path.exists(project_path):
             return {"success": False, "error": f"Project not found: {project_path}"}
@@ -289,7 +304,14 @@ def register_drc_tools(mcp: FastMCP) -> None:
             return {"success": False, "error": "PCB file not found in project"}
 
         return add_custom_rule_to_file(
-            files["pcb"], name, condition, constraint_type, value, severity
+            files["pcb"],
+            name,
+            condition,
+            constraint_type,
+            value=value,
+            severity=severity,
+            min=min,
+            max=max,
         )
 
     @mcp.tool()

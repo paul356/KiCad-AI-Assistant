@@ -9,6 +9,7 @@ or kicad-cli is required.
 
 import json as _json
 import logging
+import math
 import os
 from typing import Any
 
@@ -434,18 +435,50 @@ def get_custom_rules_from_file(pcb_file: str) -> dict[str, Any]:
     return {"success": True, "rules": rules}
 
 
+def _coerce_rule_number(label: str, value: Any) -> tuple[float | None, str | None]:
+    """Validate one numeric rule slot.
+
+    ``bool`` is rejected even though it is an ``int`` subclass: ``True``
+    would otherwise silently write ``1mm``.  Non-finite values are
+    rejected too — ``nanmm``/``infmm`` would corrupt the file.
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        return None, f"{label} must be a number, not a boolean."
+    if not isinstance(value, int | float):
+        return None, f"{label} must be a number, got {type(value).__name__}."
+    number = float(value)
+    if not math.isfinite(number):
+        return None, f"{label} must be a finite number."
+    return number, None
+
+
 def add_custom_rule_to_file(
     pcb_file: str,
     name: str,
     condition: str,
     constraint_type: str,
-    value: float,
+    value: float | None = None,
     severity: str = "error",
+    min: float | None = None,
+    max: float | None = None,
 ) -> dict[str, Any]:
     """Append a custom design rule to the ``.kicad_dru`` file.
 
     KiCad 10.0 stores custom DRC rules in .kicad_dru.  If the file does
     not exist yet, it is created with a ``(version 1)`` header.
+
+    Two mutually exclusive shapes are written:
+
+    * ``value`` alone — ``(constraint <type> (min <value>mm))``, byte-identical
+      to the single-value form this writer has always produced.
+    * ``min`` and/or ``max`` — ``(constraint <type> (min <v>mm) (max <v>mm))``,
+      omitting whichever bound was not given.  Both together are the
+      length-tuning shape.
+
+    Passing both ``value`` and a bound, or none of them, is a hard error and
+    nothing is written.
 
     Args:
         pcb_file: Absolute path to the ``.kicad_pcb`` file (used to
@@ -454,9 +487,12 @@ def add_custom_rule_to_file(
         condition: Lisp-style condition expression (e.g.
                    ``"A.NetClass == 'HV'"``).
         constraint_type: One of ``clearance``, ``track_width``, ``hole_size``,
-                         ``annular_width``, ``courtyard_clearance``, etc.
-        value: Constraint value in millimeters.
-        severity: ``"error"``, ``"warning"``, or ``"ignore"``.
+                         ``annular_width``, ``length``, ``skew``, etc.
+        value: Single constraint value in millimeters.  Mutually exclusive
+            with ``min``/``max``.
+        severity: ``"error"``, ``"warning"``, ``"ignore"``, or ``"exclusion"``.
+        min: Lower bound in millimeters.
+        max: Upper bound in millimeters.
 
     Returns:
         ``{"success": True, "rule": {...}, ...}`` or an error dict.
@@ -466,6 +502,32 @@ def add_custom_rule_to_file(
         return {
             "success": False,
             "error": f"Invalid severity '{severity}'. Must be one of {sorted(valid_severities)}.",
+        }
+
+    single_value, err = _coerce_rule_number("value", value)
+    if err:
+        return {"success": False, "error": err}
+    lower, err = _coerce_rule_number("min", min)
+    if err:
+        return {"success": False, "error": err}
+    upper, err = _coerce_rule_number("max", max)
+    if err:
+        return {"success": False, "error": err}
+
+    has_value = single_value is not None
+    has_bounds = lower is not None or upper is not None
+    if has_value and has_bounds:
+        return {
+            "success": False,
+            "error": (
+                "Provide either 'value' or 'min'/'max', not both: "
+                "a rule constraint carries one single value or explicit bounds."
+            ),
+        }
+    if not has_value and not has_bounds:
+        return {
+            "success": False,
+            "error": "Provide 'value', or at least one of 'min'/'max'.",
         }
 
     dru_file = _dru_path(pcb_file)
@@ -481,15 +543,28 @@ def add_custom_rule_to_file(
 
     # Build the new rule sexp in dru format:
     # (rule Name (condition "...") (constraint type (min 0.4mm)) (severity error))
+    if has_bounds:
+        bounds: list[Any] = []
+        if lower is not None:
+            bounds.append([sexpdata.Symbol("min"), _format_dru_value(lower)])
+        if upper is not None:
+            bounds.append([sexpdata.Symbol("max"), _format_dru_value(upper)])
+        constraint_node: list[Any] = [
+            sexpdata.Symbol("constraint"),
+            sexpdata.Symbol(constraint_type),
+            *bounds,
+        ]
+    else:
+        constraint_node = [
+            sexpdata.Symbol("constraint"),
+            sexpdata.Symbol(constraint_type),
+            [sexpdata.Symbol("min"), _format_dru_value(single_value)],
+        ]
     rule_sexp: list[Any] = [
         sexpdata.Symbol("rule"),
         sexpdata.Symbol(name),
         [sexpdata.Symbol("condition"), condition],
-        [
-            sexpdata.Symbol("constraint"),
-            sexpdata.Symbol(constraint_type),
-            [sexpdata.Symbol("min"), _format_dru_value(value)],
-        ],
+        constraint_node,
         [sexpdata.Symbol("severity"), sexpdata.Symbol(severity)],
     ]
     tree.append(rule_sexp)
@@ -499,10 +574,18 @@ def add_custom_rule_to_file(
     except OSError as exc:
         return {"success": False, "error": f"Failed to save dru file: {exc}"}
 
+    constraint: dict[str, Any] = {"type": constraint_type}
+    if has_bounds:
+        if lower is not None:
+            constraint["min"] = lower
+        if upper is not None:
+            constraint["max"] = upper
+    else:
+        constraint["min"] = single_value
     rule_dict = {
         "name": name,
         "condition": condition,
-        "constraint": {"type": constraint_type, "min": value},
+        "constraint": constraint,
         "severity": severity,
     }
     return {"success": True, "rule": rule_dict, "backup_path": bak_path}
