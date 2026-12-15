@@ -351,9 +351,10 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
           ``coupled_ratio`` and ``measured_gap_mm`` alongside the per-net
           lengths.  ``skew_mm`` is ``|length_p - length_n|`` measured through
           :mod:`kcaa.router.length` from the written geometry.
+        * ``"group"`` — requires *names*; measures the named nets as one
+          group and adds ``group`` with each member's length, the longest
+          net and the spread (max - min).
         * ``"board"`` — measures every net; *names* must be ``None``.
-        * ``"group"`` — not available yet; it arrives with length tuning
-          (P2/P3) and is rejected with ``success: false``.
 
         ``options`` (all optional, default ``{}``):
 
@@ -380,7 +381,7 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
             ctx: MCP context (unused; the measurement is synchronous).
-            scope: ``"net"``, ``"pair"`` or ``"board"``.
+            scope: ``"net"``, ``"pair"``, ``"group"`` or ``"board"``.
             names: Net names (``"net"``), pair identifiers (``"pair"``), or
                 ``None`` (``"board"``).
             options: Optional dict of the flags listed above.
@@ -399,20 +400,11 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
         if not os.path.isfile(pcb_path):
             return {"success": False, "error": f"PCB not found: {pcb_path}"}
 
-        if scope == "group":
+        if scope not in ("net", "pair", "group", "board"):
             return {
                 "success": False,
                 "scope": scope,
-                "error": (
-                    "scope 'group' is not available yet; it arrives with length "
-                    "tuning (P2/P3). Use scope 'net', 'pair' or 'board' for now."
-                ),
-            }
-        if scope not in ("net", "pair", "board"):
-            return {
-                "success": False,
-                "scope": scope,
-                "error": (f"scope must be 'net', 'pair' or 'board', got '{scope}'."),
+                "error": (f"scope must be 'net', 'pair', 'group' or 'board', got '{scope}'."),
             }
         if scope == "board" and names is not None:
             return {
@@ -420,7 +412,7 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
                 "scope": scope,
                 "error": "scope 'board' measures every net; 'names' must be None.",
             }
-        if scope in ("net", "pair"):
+        if scope in ("net", "pair", "group"):
             if not names:
                 return {
                     "success": False,
@@ -488,7 +480,7 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
             if error is not None:
                 return {"success": False, "scope": scope, "error": error}
             selected = [net for _, net_p, net_n in pairs for net in (net_p, net_n)]
-        elif scope == "net":
+        elif scope in ("net", "group"):
             selected = list(dict.fromkeys(names))
             unknown = [name for name in selected if name not in net_names]
             if unknown:
@@ -527,6 +519,20 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
             "count": len(nets),
             "totals": _totals(nets),
         }
+
+        if scope == "group":
+            measured = {net["name"]: net["length_mm"] for net in nets if not net["unrouted"]}
+            unrouted = [net["name"] for net in nets if net["unrouted"]]
+            lengths = [length for length in measured.values() if length is not None]
+            result["group"] = {
+                "names": [net["name"] for net in nets],
+                "lengths": measured,
+                "longest": (
+                    max(measured, key=lambda name: measured[name] or 0.0) if measured else None
+                ),
+                "spread_mm": (round(max(lengths) - min(lengths), 6) if lengths else None),
+                "unrouted": unrouted,
+            }
 
         if scope == "pair":
             limit = opts["max_uncoupled_mm"]

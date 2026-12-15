@@ -167,18 +167,18 @@ class TestScopes:
         assert result["scope"] == "pair"
         assert "differential-pair partner" in result["error"]
 
-    def test_group_scope_is_rejected_with_reason(self, tools, routed_board):
+    def test_group_scope_requires_names(self, tools, routed_board):
         result = tools["pcb_get_length_report"](pcb_path=routed_board, ctx=None, scope="group")
 
         assert result["success"] is False
         assert result["scope"] == "group"
-        assert "length tuning" in result["error"]
+        assert "names" in result["error"]
 
     def test_unknown_scope_is_rejected(self, tools, routed_board):
         result = tools["pcb_get_length_report"](pcb_path=routed_board, ctx=None, scope="everything")
 
         assert result["success"] is False
-        assert "'net', 'pair' or 'board'" in result["error"]
+        assert "'net', 'pair', 'group' or 'board'" in result["error"]
 
     def test_board_scope_rejects_names(self, tools, routed_board):
         result = tools["pcb_get_length_report"](
@@ -715,6 +715,126 @@ class TestPairScope:
             options={"render": True},
         )
 
+        assert isinstance(raw, tuple)
+        payload = json.loads(raw[0])
+        assert payload["render"]["rendered"] is True
+        assert isinstance(raw[1], Image)
+
+
+# ---------------------------------------------------------------------------
+# scope="group"
+# ---------------------------------------------------------------------------
+
+
+def _group_board(tmp_path, name="group"):
+    """Two routed nets of different lengths (20 mm and 15 mm)."""
+    from kcaa.utils.net_settings import set_net_class_in_pro
+
+    pcb = tmp_path / f"{name}.kicad_pcb"
+    pcb.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "pcbnew")\n'
+        '\t(generator_version "10.0")\n'
+        "\t(general\n\t\t(thickness 1.6)\n\t)\n"
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(31 "B.Cu" signal)\n'
+        '\t\t(44 "Edge.Cuts" user)\n'
+        "\t)\n"
+        '\t(net "N1")\n'
+        '\t(net "N2")\n'
+        '\t(footprint "Test:J1"\n\t\t(layer "F.Cu")\n\t\t(at 0 0)\n'
+        '\t\t(property "Reference" "J1")\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))\n\t)\n'
+        '\t(footprint "Test:J2"\n\t\t(layer "F.Cu")\n\t\t(at 20 0)\n'
+        '\t\t(property "Reference" "J2")\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))\n\t)\n'
+        '\t(footprint "Test:K1"\n\t\t(layer "F.Cu")\n\t\t(at 0 5)\n'
+        '\t\t(property "Reference" "K1")\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N2"))\n\t)\n'
+        '\t(footprint "Test:K2"\n\t\t(layer "F.Cu")\n\t\t(at 15 5)\n'
+        '\t\t(property "Reference" "K2")\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N2"))\n\t)\n'
+        '\t(segment (start 0 0) (end 20 0) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+        '\t(segment (start 0 5) (end 15 5) (width 0.2) (layer "F.Cu") (net "N2"))\n'
+        "\t(gr_rect (start -10 -10) (end 30 15) (stroke (width 0.1) (type solid)) "
+        '(fill none) (layer "Edge.Cuts"))\n)\n',
+        encoding="utf-8",
+    )
+    save_pcb(str(pcb), load_pcb(str(pcb)))
+    if os.path.exists(str(pcb) + ".bak"):
+        os.remove(str(pcb) + ".bak")
+    pro = tmp_path / f"{name}.kicad_pro"
+    pro.write_text(
+        json.dumps(
+            {
+                "board": {"design_settings": {"rules": {"min_clearance": 0.2}}},
+                "net_settings": {
+                    "classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.2}],
+                    "netclass_patterns": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    set_net_class_in_pro(str(pro), "Default", {"track_width": 0.2})
+    return str(pcb)
+
+
+class TestGroupScope:
+    def test_reports_spread_and_longest(self, tools, tmp_path):
+        pcb = _group_board(tmp_path)
+
+        result = tools["pcb_get_length_report"](
+            pcb_path=pcb, ctx=None, scope="group", names=["N1", "N2"]
+        )
+
+        assert result["success"] is True
+        group = result["group"]
+        assert group["names"] == ["N1", "N2"]
+        assert group["lengths"] == {
+            "N1": pytest.approx(20.0, abs=1e-6),
+            "N2": pytest.approx(15.0, abs=1e-6),
+        }
+        assert group["longest"] == "N1"
+        assert group["spread_mm"] == pytest.approx(5.0, abs=1e-6)
+        assert group["unrouted"] == []
+        by_name = {net["name"]: net for net in result["nets"]}
+        assert by_name["N1"]["length_mm"] == pytest.approx(20.0, abs=1e-6)
+        assert by_name["N2"]["length_mm"] == pytest.approx(15.0, abs=1e-6)
+
+    def test_single_member_spread_is_zero(self, tools, tmp_path):
+        pcb = _group_board(tmp_path, name="group_single")
+        result = tools["pcb_get_length_report"](pcb_path=pcb, ctx=None, scope="group", names=["N2"])
+        assert result["group"]["longest"] == "N2"
+        assert result["group"]["spread_mm"] == pytest.approx(0.0)
+
+    def test_names_are_required(self, tools, tmp_path):
+        pcb = _group_board(tmp_path, name="group_no_names")
+        result = tools["pcb_get_length_report"](pcb_path=pcb, ctx=None, scope="group")
+        assert result["success"] is False
+        assert "names" in result["error"]
+
+    def test_unknown_net_is_an_error(self, tools, tmp_path):
+        pcb = _group_board(tmp_path, name="group_unknown")
+        result = tools["pcb_get_length_report"](
+            pcb_path=pcb, ctx=None, scope="group", names=["N1", "NOPE"]
+        )
+        assert result["success"] is False
+        assert "NOPE" in result["error"]
+
+    def test_group_render_returns_image(self, tools, tmp_path):
+        from fastmcp.utilities.types import Image
+
+        pcb = _group_board(tmp_path, name="group_render")
+        raw = tools["pcb_get_length_report"](
+            pcb_path=pcb,
+            ctx=None,
+            scope="group",
+            names=["N1", "N2"],
+            options={"render": True},
+        )
         assert isinstance(raw, tuple)
         payload = json.loads(raw[0])
         assert payload["render"]["rendered"] is True
