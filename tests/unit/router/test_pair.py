@@ -379,3 +379,45 @@ class TestLengthModuleReuse:
             result.gap,
         )
         assert metrics["measured_gap_mm"] == pytest.approx(0.2, abs=5e-6)
+
+
+class TestSoftWaypoints:
+    def test_soft_waypoint_splits_the_corridor_without_a_via(self, tmp_path):
+        """A soft waypoint makes multiple legs joined on one layer (no via)."""
+        pcb = write_pair_board(tmp_path, name="soft_wp", blocker=False)
+        result = route_diff_pair(
+            _request(pcb, waypoints=[{"kind": "waypoint", "pos": [10.0, 3.0], "tol_mm": 0.5}])
+        )
+
+        assert result.via_sites == []
+        assert len(result.vias) == 0
+        assert result.layers_used == ["F.Cu"]
+        assert result.waypoint_violated is False
+        assert result.segments
+        # The joined traces are continuous: every side reaches both pads.
+        assert result.p_points[0] == pytest.approx((0.0, -1.6))
+        assert result.p_points[-1] == pytest.approx((20.0, -1.6))
+        assert result.n_points[0] == pytest.approx((0.0, 1.6))
+        assert result.n_points[-1] == pytest.approx((20.0, 1.6))
+        # Some copper reaches the waypoint's neighbourhood.
+        assert any(
+            math.hypot(point[0] - 10.0, point[1] - 3.0) <= 1.0 for point in result.centre_points
+        )
+
+    def test_soft_waypoint_traces_measure_after_write(self, tmp_path):
+        from kcaa.router.path_postprocess import emit_arc_nodes, emit_segment_nodes
+
+        pcb = write_pair_board(tmp_path, name="soft_wp_write")
+        result = route_diff_pair(
+            _request(pcb, waypoints=[{"kind": "waypoint", "pos": [10.0, 3.0], "tol_mm": 0.5}])
+        )
+        data = load_pcb(pcb)
+        data.extend(emit_segment_nodes(result.segments))
+        data.extend(emit_arc_nodes(result.arcs))
+        save_pcb(pcb, data)
+
+        p = measure_net(pcb, "USB_P", pad_to_pad=True)
+        n = measure_net(pcb, "USB_N", pad_to_pad=True)
+        assert p["unrouted"] is False and n["unrouted"] is False
+        assert p["length_mm"] == pytest.approx(result.length_p_mm, abs=1e-6)
+        assert n["length_mm"] == pytest.approx(result.length_n_mm, abs=1e-6)

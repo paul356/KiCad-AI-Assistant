@@ -993,6 +993,9 @@ def route_diff_pair(
     layer = layer0
     violated: list[tuple[float, float]] = []
     via_sites: list[dict] = []
+    # What separates consecutive legs: an explicit via station or a soft
+    # waypoint (same layer, no via).
+    boundaries: list[dict] = []
     layer_sequence = [layer0]
     for index in range(1, len(stations)):
         station = stations[index]
@@ -1026,6 +1029,7 @@ def route_diff_pair(
                 violated.append(station.pos)
                 continue
             legs.append(leg)
+            boundaries.append({"kind": "waypoint"})
             pos = target
         elif station.kind == "via":
             normal = _normal_hint(pos, b_station.pos)
@@ -1075,6 +1079,7 @@ def route_diff_pair(
                 via_to=station.via_to or layer,
             )
             layer_sequence.append(station.via_to or layer)
+            boundaries.append({"kind": "via", "p": p_via, "n": n_via})
             via_sites.append(
                 {
                     "pos": [station_pos[0], station_pos[1]],
@@ -1166,15 +1171,23 @@ def route_diff_pair(
             if len(trace_points) < 2:
                 raise PairRouteFailure("pair offset produced no geometry.")
             if leg_index > 0:
-                via = via_sites[leg_index - 1]["p" if net == req.net_p else "n"]
-                via_pt = (float(via[0]), float(via[1]))
-                jog = _emit_line(points[-1], via_pt, width, offsets[leg_index - 1].layer, net)
-                if jog is not None:
-                    segments.append(jog)
-                points.append(via_pt)
-                jog = _emit_line(via_pt, trace_points[0], width, off.layer, net)
-                if jog is not None:
-                    segments.append(jog)
+                boundary = boundaries[leg_index - 1]
+                if boundary["kind"] == "via":
+                    via = boundary["p" if net == req.net_p else "n"]
+                    via_pt = (float(via[0]), float(via[1]))
+                    jog = _emit_line(points[-1], via_pt, width, offsets[leg_index - 1].layer, net)
+                    if jog is not None:
+                        segments.append(jog)
+                    points.append(via_pt)
+                    jog = _emit_line(via_pt, trace_points[0], width, off.layer, net)
+                    if jog is not None:
+                        segments.append(jog)
+                else:
+                    # Soft waypoint: same layer, straight join between the
+                    # previous leg's offset end and this leg's offset start.
+                    jog = _emit_line(points[-1], trace_points[0], width, off.layer, net)
+                    if jog is not None:
+                        segments.append(jog)
             else:
                 jog = _emit_line(points[-1], trace_points[0], width, off.layer, net)
                 if jog is not None:
