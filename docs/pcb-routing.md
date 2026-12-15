@@ -6,6 +6,268 @@ with an obstacle-avoiding track; the default ``"shove"`` strategy
 anchored endpoints pinned) when a detour alone cannot clear the
 corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
 
+## Measuring copper length
+
+`pcb_get_length_report` measures what the board file actually contains —
+never a routing search-grid metric — and is strictly read-only:
+
+```python
+await pcb_get_length_report(
+    pcb_path="/path/to/board.kicad_pcb",
+    scope="pair",                # "net" | "pair" | "board"
+    names=["USB_P"],             # pair identifiers, or None for scope="board"
+    options={
+        "pad_to_pad": True,      # minimum copper tree joining pad centres
+        "per_layer": True,       # per-copper-layer breakdown
+        "with_rules": True,      # compare with .kicad_dru length/skew rules
+        "render": True,          # board render as an image content block
+        "max_uncoupled_mm": 5,   # pair scope: audit limit for uncoupled length
+    },
+)
+```
+
+* Segments contribute their Euclidean length; **arcs contribute
+  `r * dtheta`**, never the chord; each via contributes one board
+  thickness.  Thickness comes from the board stackup, else
+  `(general (thickness ...))`, else a documented 1.6 mm default — the
+  response reports `thickness_source`.  A blind/buried via's actual
+  barrel depth is not derived from the stackup; the result flags
+  `vias_assumed_through` when a via's span is narrower than the copper
+  stack.
+* `delay_ps = 3.3356 * length_mm * sqrt(eps_r_eff)` per layer, with
+  `eps_r` read from the stackup when present and the FR-4 default 4.5
+  otherwise (marked as an assumption in the response).  This is a
+  transmission-line approximation, not a field solver.
+* A net whose pads are not all in one copper island is
+  `unrouted: true` with `length_mm: null`; `unrouted_reason`
+  distinguishes `no_copper` from `incomplete_connection`.  The raw
+  written copper length remains available as `copper_length_mm`.
+  Connectivity is computed from tracks, arcs, vias and pad copper only:
+  **zone pours are not modelled**, so a net connected only through a pour
+  can be reported as unrouted.
+* `scope="group"` reports the named nets as one group: each member's
+  length, the `longest` net and the `spread_mm` (max - min); `names` is
+  required.
+* `scope="pair"` reports per-pair `skew_mm` (from the written geometry),
+  `coupled_mm`, `uncoupled_mm`, `coupled_ratio` and `measured_gap_mm`.
+  Pair identifiers are either a net name that participates in a pair (the
+  partner is resolved exactly as `list_nets(pairs=True)` reports it) or
+  `"<net_a>/<net_b>"` for two nets that are each other's pair.
+* `per_layer` rows describe the **measured** length (so their `delay_ps`
+  sums to the net's `delay_ps`, with a `vias` row for barrel delay);
+  `track_mm`, `arc_mm` and `copper_delay_ps` describe all written copper
+  on that layer.
+* `render=True` returns `(json_text, Image)`; each measured net is drawn
+  as its own polyline (never one line joining two nets).  A net whose
+  trace cannot be measured for the render is recorded under
+  `render.errors` and the rest of the report still succeeds.
+
+`list_nets(..., pairs=True)` reports differential-pair membership:
+`pair`, `role` (`"P"`/`"N"`), and the netclass `diff_pair_gap` /
+`diff_pair_width`.  Pairs are recognised from the `_P`/`_N` net-name
+suffix **and** from explicit netclass marking (a `_P`/`_N` netclass pair,
+or one `DIFF`/`PAIR` netclass holding exactly two nets); a suffix with no
+partner is not a pair.
+
+Custom rules support explicit bounds through `add_custom_rule`:
+
+```python
+await add_custom_rule(
+    project_path="/path/to/project.kicad_pro",
+    name="Match CLK",
+    condition="A.Net == 'CLK'",
+    constraint_type="length",
+    min=40.0,
+    max=42.0,
+)
+```
+
+`value` (single `(min ...)` form) and `min`/`max` (explicit bounds) are
+mutually exclusive; passing both, or neither, is a hard error and writes
+nothing.  Existing positional callers that pass `value` after
+`constraint_type` keep working: `min`/`max` are appended at the end of the
+signature so `severity` stays in place.
+
+## Length tuning
+
+`pcb_tune_length` tunes single nets to an absolute copper length, or
+matches a group to its longest member, by inserting arc-based meanders:
+
+```python
+await pcb_tune_length(
+    pcb_path="/path/to/board.kicad_pcb",
+    nets=[
+        {"net": "CLK", "target_mm": 55.0, "tolerance_mm": 0.05},
+        {"net": "DATA", "target_mm": "longest", "tolerance_mm": 0.05,
+         "region": [10.0, 20.0, 40.0, 30.0]},
+    ],
+    options={"style": "trombone"},
+)
+```
+
+Every item uses the same schema; `target_mm` is either a number or
+`"longest"`, which targets the longest net **in the submitted list**.
+`current_mm`, `target_mm` and `achieved_mm` are **pad-to-pad** lengths
+(the same basis as `pcb_get_length_report`'s default); each item also
+reports `copper_length_mm` (all written copper).  Meanders are placed only
+on pad-to-pad tree segments; an item that could only be tuned on off-tree
+copper is refused with `reason: "segment_not_on_pad_to_pad_path"`.  A pad
+pair can reach the same file record along more than one branch, so
+`pad_to_pad_segments` may return several pieces of one record.  A record
+hosts **at most one meander window**: the longest piece is used and the
+rest of the record is re-emitted as a straight prefix/suffix from the
+source endpoints.  Copying the units onto every piece (or onto a window
+merged from them) would move the units to the pieces' shared boundary and
+leave a same-net branch that touches there as an island, so the tuner
+uses one window per record; a refusal whose cause is this rule carries
+`hint: "record hosts at most one meander window; other on-tree pieces of
+the same record are not used"`.
+`region` is per item (`[x_min, y_min, x_max, y_max]`, board mm) because
+two nets rarely share a legal tuning window. `tolerance_mm` is required.
+
+Each meander is a G1-rounded half-ring trombone (tangent entry quarter,
+half-ring reversal, exit quarter) emitted as the router's existing
+3-point arcs; `added_mm` is recomputed from the generated copper minus the
+track it replaces, so it is the exact geometric delta. The tuner measures
+the amplitude that fits against the board clearance before generating
+anything and runs a local clearance audit before the write. A net already
+inside its tolerance is a no-op, so repeating a call leaves the board
+byte-identical.
+
+The call is all-or-nothing: if any item cannot reach its target
+(unroutable, asked to shorten, or insufficient amplitude) nothing is
+written and every item's status is reported. An impossible target refuses
+with `{"success": false, "reason": "insufficient amplitude",
+"max_amplitude_mm": ..., "shortfall_mm": ...}` plus the render.
+Styles: `trombone` (default), `accordion` (alternating sides) and `round`
+(largest rounded loops). Shortening a net by deleting vias is out of
+scope for the whole issue.
+
+## Differential-pair routing
+
+`pcb_route_diff_pair` routes a pair as **one corridor**, then expands it
+into two coupled traces:
+
+```python
+await pcb_route_diff_pair(
+    pcb_path="/path/to/board.kicad_pcb",
+    ref_p="J1", pad_p="1",       # P pad on the start footprint
+    ref_n="J2", pad_n="2",       # N pad on the end footprint
+    net_p="USB_P", net_n="USB_N",
+    options={"max_uncoupled_mm": 3.0, "via_gap": 0.2},
+)
+```
+
+The partner pad at each station is the pad on that footprint carrying the
+other net, closest to the named pad; a station without both nets fails
+(the two nets do not need to use a `_P`/`_N` naming convention).  The
+centreline is routed through the existing PNS search with the pair
+envelope (`2 * width + gap`); the pair's own copper is not an obstacle —
+the pair is one object.  Two traces sit at `(width + gap) / 2` from the
+axis, so the edge-to-edge gap is exactly the netclass `diff_pair_gap`;
+bends use cocircular corners (both traces turn about the same fillet
+centre) and straight fanouts neck the traces down to the pad centres.  A
+layer change places both vias at one station, at least `via_gap` apart
+edge-to-edge.  `via_gap` is a **lower bound, never a cap**: any station
+whose requested separation is below the geometric minimum — a straight
+run as much as a bend — is widened until both rings clear the opposite
+trace.  The response echoes the request in `via_gap` and reports the
+achieved ring-to-ring separation per station in
+`via_sites[].edge_gap_mm`; the vias are validated together (hole-to-hole
+included).
+
+`width=None` resolves `diff_pair_width`, falling back to the same track
+width single-net routing would use; `gap=None` resolves `diff_pair_gap`,
+falling back to the clearance single-net routing would use; `via_gap=None`
+resolves `diff_pair_via_gap`, else the resolved gap.  Explicit values
+always win, and the response reports each source.  `max_uncoupled_mm` is
+an audit limit measured on the worse of the two traces (`uncoupled_side`
+says which): exceeding it fails the call and returns the render — never
+relaxes the geometry.  The board gains the complete pair or stays
+byte-identical (including on cancellation and DRC rejection).
+
+### Pair skew tuning
+
+`pcb_tune_diff_pair_skew` lengthens **only the short side** of a pair to
+bring `|skew|` inside a per-item band:
+
+```python
+await pcb_tune_diff_pair_skew(
+    pcb_path="/path/to/board.kicad_pcb",
+    pairs=[{"pair": "USB_P", "max_skew_mm": 0.05,
+            "region": [10.0, 20.0, 40.0, 30.0]}],
+    options={"max_uncoupled_mm": 5.0, "style": "trombone"},
+)
+```
+
+`pair` accepts the same identifier form as `list_nets(pairs=True)` and
+`pcb_get_length_report(scope="pair")`: a net name that participates in a
+pair, or `"<net_a>/<net_b>"`.  Meanders are fitted only into the short
+side's **uncoupled sub-runs**: a record counts as coupled when at least
+80% of its length sits at the target centreline distance
+(`width + gap`) within 10 µm, so a partly coupled record contributes only
+its uncoupled part as the placement window.  The coupled **copper
+geometry** is preserved — records may be split at the meander window
+boundary into prefix + units + suffix — and the long side is never
+touched.  `max_uncoupled_mm`
+is a hard limit: if the needed meander would push the short side's
+uncoupled length over it the item is refused.  No legal uncoupled window
+refuses with the same insufficient-amplitude shape as
+`pcb_tune_length`, and the call is all-or-nothing (any refusal or error
+means nothing is written).  A pair already inside `max_skew_mm` is a
+no-op, so repeated calls leave the board byte-identical.
+
+Both tuning tools re-measure the board after writing.  A
+`pcb_tune_length` item whose pad-to-pad length did not grow by `added_mm`
+within its tolerance or whose net's copper islands split, and a skew item
+whose measured skew exceeds its band or whose net's copper islands split,
+restore the exact pre-call bytes and report `written: false`; a pre-existing
+`.bak` is left byte-identical (and its path reported), while a `.bak` the
+call created is removed.  The island check compares the net's connected
+copper components before and after the write: pad-to-pad length cannot
+see a pad-less same-net branch that the write cut from the rest of the
+net, and neither can `unconnected_pads`.  The comparison is a partition,
+not a count: every surviving node of one pre-write island must map into
+one post-write island, so a cut is caught even when another merge keeps
+the number of islands the same.  Copper connects where the records touch
+(their half-widths overlap), so a branch 0.15 mm off a 0.2 mm track is
+part of the net and a branch that a write moves away from its track is a
+new island.
+
+The number describing the board that remains keeps its usual name —
+`achieved_mm` for tune, `skew_after_mm` for skew — and the discarded
+write's measurement is kept separately as `written_length_mm` /
+`written_skew_mm`.  A call that writes nothing — a failed save, or a
+validation failure that was rolled back — does not leave an item `tuned`:
+every item that had a plan becomes `status: "error"` with `added_mm: 0.0`,
+the discarded plan's copper is kept in `planned_added_mm`, and
+`total_added_mm` is 0.
+`written_length_mm` is `null` when no write happened.  The payload
+`error` carries the reason the write was undone, including the per-item
+measurement failure.
+
+A rollback can itself fail.  When the board cannot be restored, the
+written board stays on disk (`written: true`) and the items keep the
+status their validation gave them — they are **not** relabelled as
+rolled back, because the tuned copper is what the caller now has.  The
+pre-call bytes survive in the `.bak` `save_pcb` wrote, the payload
+`warning` always says so (naming that file, whether or not a `.bak`
+existed before the call), and a pre-existing `.bak` is not restored,
+because its bytes are then the only copy of the pre-call board.  The
+caller's own backup bytes are not dropped: a pre-existing `.bak` is
+copied to `<backup>.recovered` (or `<backup>.recovered.1`, `.2`, … when
+that name is taken — an existing recovery file is never overwritten) and
+`warning` names the file that holds them, saying when an older recovery
+file was left in place.
+
+A `.bak` restore that fails never silently loses the caller's bytes
+either: the same non-colliding `<backup>.recovered[.N]` step is used, and
+`warning` names that path and says when an existing recovery file was
+left in place.  A failed backup removal or an unreadable pre-existing
+backup is reported the same way.  When the board itself is restored,
+`written` is `false`; `warning` is absent unless a backup operation had to
+be reported.
+
 ## Single-layer routing
 
 ```python

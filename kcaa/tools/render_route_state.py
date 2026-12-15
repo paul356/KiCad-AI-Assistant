@@ -123,6 +123,7 @@ def render_route_attempt(
     pcb_path: str,
     *,
     attempted_path: list[tuple[float, float]] | None = None,
+    attempted_paths: list[list[tuple[float, float]]] | None = None,
     blocking_items: list[BlockingEvidence] | None = None,
     anchors: list[tuple[float, float]] | None = None,
     dpi: int = 200,
@@ -132,6 +133,9 @@ def render_route_attempt(
 
     * ``attempted_path`` — grey semi-transparent polyline: the skeleton the
       engine walked before failing.
+    * ``attempted_paths`` — several grey polylines drawn separately.  A
+      multi-net highlight must use this: concatenating two nets into one
+      path would draw a spurious connecting segment.
     * ``blocking_items`` — red highlights at the obstacles that blocked the
       route, each with a ``ref / net`` text label.
     * ``anchors`` — green dots numbered 1..N at pad/waypoint/via positions.
@@ -147,14 +151,20 @@ def render_route_attempt(
     the actual rendered width as ``render_width_px``.
     """
     board = parse_board(pcb_path)
+    paths: list[list[tuple[float, float]]] = []
+    if attempted_path:
+        paths.append(attempted_path)
+    if attempted_paths:
+        paths.extend(path for path in attempted_paths if path)
 
     # Frame: board bounds, widened to include any overlay geometry.
     xmin, ymin, xmax, ymax = _bounds(board, [])
     xs_ovl: list[float] = []
     ys_ovl: list[float] = []
-    for pt in attempted_path or []:
-        xs_ovl.append(pt[0])
-        ys_ovl.append(pt[1])
+    for path in paths:
+        for pt in path:
+            xs_ovl.append(pt[0])
+            ys_ovl.append(pt[1])
     for b in blocking_items or []:
         xs_ovl.append(b.point[0])
         ys_ovl.append(b.point[1])
@@ -175,9 +185,10 @@ def render_route_attempt(
 
     _draw_board_layers(ax, board, layer=None, show_pad_labels=False)
 
-    # Grey attempted skeleton — above the board, below the evidence.
-    pts = attempted_path or []
-    if len(pts) >= 2:
+    # Grey attempted skeleton(s) — above the board, below the evidence.
+    for pts in paths:
+        if len(pts) < 2:
+            continue
         ax.plot(
             [pt[0] for pt in pts],
             [pt[1] for pt in pts],
@@ -218,13 +229,14 @@ def render_route_attempt(
         "pads": len(board.pads),
         "render_width_px": render_width_px,
         "copper_layers": board.copper_layers,
-        "attempted_path_points": len(pts),
+        "attempted_path_points": sum(len(path) for path in paths),
+        "attempted_paths": len(paths),
         "blocking_items": len(blocking),
         "anchors": len(anchors_),
     }
     lines = [
         f"Rendered route attempt on {os.path.basename(pcb_path)}: "
-        f"{len(board.pads)} pads, skeleton points={len(pts)}, "
+        f"{len(board.pads)} pads, skeleton points={sum(len(path) for path in paths)}, "
         f"blocking items={len(blocking)}, anchors={len(anchors_)}."
     ]
     for item in blocking:

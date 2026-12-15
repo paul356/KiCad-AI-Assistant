@@ -1894,3 +1894,53 @@ class TestRouteFailurePayload:
         assert board.read_bytes() == before
         assert os.stat(board).st_mtime_ns == mtime
         assert not Path(str(board) + ".bak").exists()
+
+
+# ---------------------------------------------------------------------------
+# Single-net byte-for-byte golden
+# ---------------------------------------------------------------------------
+
+_GOLDEN_BOARD = os.path.join(FIXTURE_DIR, "single_net_route_golden.kicad_pcb")
+
+
+def _golden_fixture(tmp_path):
+    """The golden comparison board: a checked-in KiCad 10 fixture plus pro."""
+    board = tmp_path / "golden.kicad_pcb"
+    shutil.copy(BOARD_FIXTURE, board)
+    pro = tmp_path / "golden.kicad_pro"
+    pro.write_text(_CLEAR_PRO, encoding="utf-8")
+    return str(board)
+
+
+class TestSingleNetGolden:
+    """The pair work must not perturb single-net routing output at all.
+
+    The golden board was produced by the same call with the same fixture
+    on the commit this branch forked from; any byte difference is a
+    regression in the single-net path.
+    """
+
+    def test_single_net_route_matches_base_golden(self, tools, tmp_path, monkeypatch):
+        monkeypatch.delenv("KICAD_MCP_RENDER_ROUTE_PNG", raising=False)
+        board = _golden_fixture(tmp_path)
+
+        result = _run(
+            tools["pcb_route_pad_to_pad"](
+                pcb_path=board,
+                ref_a="R1",
+                pad_a="1",
+                ref_b="C1",
+                pad_b="1",
+                net="VCC",
+                ctx=None,
+                width=0.2,
+                algorithm="pns",
+            )
+        )
+
+        assert "error" not in result
+        with open(board, "rb") as fh:
+            written = fh.read()
+        with open(_GOLDEN_BOARD, "rb") as fh:
+            golden = fh.read()
+        assert written == golden, "single-net routing output drifted from the base tree"

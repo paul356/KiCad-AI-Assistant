@@ -1195,3 +1195,179 @@ class TestGetFootprintText:
         assert set(by_field) == {"Reference", "NAME"}
         assert by_field["Reference"]["text"] == "R1"
         assert by_field["NAME"]["text"] == "NAME"
+
+
+# ---------------------------------------------------------------------------
+# list_nets(pairs=True)
+# ---------------------------------------------------------------------------
+
+
+def _write_multi_net_board(path, nets):
+    """Write a minimal board with one single-pad footprint per net."""
+    pads = "".join(
+        f'\t\t(pad "{index + 1}" smd rect\n'
+        f"\t\t\t(at {index * 2} 0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu")\n'
+        f'\t\t\t(net "{net}")\n'
+        "\t\t)\n"
+        for index, net in enumerate(nets)
+    )
+    net_sexps = "".join(f'\t(net "{net}")\n' for net in nets)
+    path.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "pcbnew")\n'
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(31 "B.Cu" signal)\n'
+        "\t)\n"
+        f"{net_sexps}"
+        '\t(footprint "Test:PAIR"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(property "Reference" "J1")\n'
+        f"{pads}"
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def _write_net_settings(tmp_path, stem, classes, patterns):
+    import json
+
+    pro = {
+        "net_settings": {
+            "classes": classes,
+            "netclass_patterns": [
+                {"netclass": netclass, "pattern": pattern} for netclass, pattern in patterns
+            ],
+        }
+    }
+    (tmp_path / f"{stem}.kicad_pro").write_text(json.dumps(pro), encoding="utf-8")
+
+
+class TestListNetsPairs:
+    def test_pairs_false_adds_no_pair_fields(self, tools):
+        result = _run(tools["list_nets"](pcb_path=BOARD_FIXTURE, ctx=None))
+        for net in result["nets"]:
+            assert "pair" not in net
+            assert "role" not in net
+
+    def test_name_suffix_pair_with_netclass_dimensions(self, tools, tmp_path):
+        board = _write_multi_net_board(tmp_path / "pairs.kicad_pcb", ["USB_P", "USB_N"])
+        _write_net_settings(
+            tmp_path,
+            "pairs",
+            [{"name": "Default", "diff_pair_gap": 0.2, "diff_pair_width": 0.15}],
+            [],
+        )
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["USB_P"]["pair"] == "USB_N"
+        assert nets["USB_P"]["role"] == "P"
+        assert nets["USB_P"]["pair_source"] == "name"
+        assert nets["USB_N"]["pair"] == "USB_P"
+        assert nets["USB_N"]["role"] == "N"
+        # Unassigned nets live in the Default netclass in KiCad.
+        assert nets["USB_P"]["gap"] == pytest.approx(0.2)
+        assert nets["USB_P"]["width"] == pytest.approx(0.15)
+
+    def test_suffix_without_partner_is_not_a_pair(self, tools, tmp_path, isolated_project_search):
+        board = _write_multi_net_board(tmp_path / "lonely.kicad_pcb", ["CLK_P", "CLK"])
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["CLK_P"]["pair"] is None
+        assert nets["CLK_P"]["role"] is None
+        assert nets["CLK"]["pair"] is None
+        assert nets["CLK_P"]["gap"] is None
+        assert nets["CLK_P"]["width"] is None
+
+    def test_split_netclasses_mark_a_pair(self, tools, tmp_path):
+        board = _write_multi_net_board(tmp_path / "split.kicad_pcb", ["TXP", "TXN"])
+        _write_net_settings(
+            tmp_path,
+            "split",
+            [
+                {"name": "Default"},
+                {"name": "USB_P", "diff_pair_gap": 0.1, "diff_pair_width": 0.2},
+                {"name": "USB_N", "diff_pair_gap": 0.1, "diff_pair_width": 0.2},
+            ],
+            [("USB_P", "TXP"), ("USB_N", "TXN")],
+        )
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["TXP"]["pair"] == "TXN"
+        assert nets["TXP"]["role"] == "P"
+        assert nets["TXP"]["pair_source"] == "netclass"
+        assert nets["TXN"]["pair"] == "TXP"
+        assert nets["TXN"]["role"] == "N"
+        assert nets["TXP"]["gap"] == pytest.approx(0.1)
+        assert nets["TXP"]["width"] == pytest.approx(0.2)
+
+    def test_single_diff_netclass_holding_two_nets_marks_a_pair(self, tools, tmp_path):
+        board = _write_multi_net_board(tmp_path / "diff.kicad_pcb", ["USB_DP", "USB_DM"])
+        _write_net_settings(
+            tmp_path,
+            "diff",
+            [
+                {"name": "Default"},
+                {
+                    "name": "USB_DIFF",
+                    "diff_pair_gap": 0.15,
+                    "diff_pair_width": 0.25,
+                },
+            ],
+            [("USB_DIFF", "USB_DP"), ("USB_DIFF", "USB_DM")],
+        )
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["USB_DP"]["pair"] == "USB_DM"
+        assert nets["USB_DP"]["role"] is None
+        assert nets["USB_DP"]["pair_source"] == "netclass"
+        assert nets["USB_DP"]["gap"] == pytest.approx(0.15)
+        assert nets["USB_DP"]["width"] == pytest.approx(0.25)
+
+    def test_both_conventions_agree(self, tools, tmp_path):
+        board = _write_multi_net_board(tmp_path / "agree.kicad_pcb", ["USB_P", "USB_N"])
+        _write_net_settings(
+            tmp_path,
+            "agree",
+            [{"name": "Default"}, {"name": "USB_DIFF"}],
+            [("USB_DIFF", "USB_P"), ("USB_DIFF", "USB_N")],
+        )
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["USB_P"]["pair"] == "USB_N"
+        assert nets["USB_P"]["role"] == "P"
+        assert nets["USB_P"]["pair_source"] == "name+netclass"
+        assert "pair_conflict" not in nets["USB_P"]
+
+    def test_classify_and_pairs_are_independent(self, tools, tmp_path):
+        board = _write_multi_net_board(tmp_path / "both.kicad_pcb", ["USB_P", "USB_N"])
+        _write_net_settings(
+            tmp_path,
+            "both",
+            [{"name": "Default"}, {"name": "USB_DIFF", "diff_pair_gap": 0.1}],
+            [("USB_DIFF", "USB_P"), ("USB_DIFF", "USB_N")],
+        )
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, classify=True, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["USB_P"]["netclass"] == "USB_DIFF"
+        assert nets["USB_P"]["type"] == "signal"
+        assert nets["USB_P"]["pair"] == "USB_N"
+        assert nets["USB_P"]["gap"] == pytest.approx(0.1)

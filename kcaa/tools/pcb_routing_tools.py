@@ -15,12 +15,14 @@ call with a different layer.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
 import math
+import os
 import threading
 from typing import Any
 
@@ -28,7 +30,33 @@ from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
 import sexpdata
 
+from kcaa.router.length import (
+    CopperSegment,
+    board_nets,
+    copper_components,
+    measure_net,
+    measure_nets,
+    net_polylines,
+    net_segments,
+    pad_to_pad_segments,
+)
+from kcaa.router.meander import (
+    MeanderError,
+    MeanderRefused,
+    TuneItem,
+    apply_plans,
+    plan_tuning,
+    segment_can_host_meander,
+)
+from kcaa.router.pair import (
+    PairRouteRequest,
+    couple_metrics,
+    pair_anchors,
+    pair_skew_from_file,
+    route_diff_pair,
+)
 from kcaa.router.path_postprocess import OutputArc, OutputSegment, OutputVia
+from kcaa.router.pns.direction45 import ArcSeg
 from kcaa.router.pns.shove import TrackObstacle
 from kcaa.router.router import (
     RouteFailure,
@@ -38,10 +66,12 @@ from kcaa.router.router import (
     connect_with_via,
 )
 from kcaa.router.via_check import ProposedVia, check_vias
-from kcaa.tools.render_board_tools import estimate_image_token_cost
+from kcaa.tools.pcb_length_tools import _resolve_pairs
+from kcaa.tools.render_board_tools import _validate_region, estimate_image_token_cost
 from kcaa.tools.render_route_state import render_route_attempt
+from kcaa.utils.atomic_io import atomic_write_with
 from kcaa.utils.board_locks import route_lock_for
-from kcaa.utils.cancellation import CancelToken
+from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.config import (
     model_supports_vision,
     render_route_png_enabled,
@@ -422,6 +452,887 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             }
             png_bytes = result.route_png
             return _route_payload(resp, png_bytes)
+        finally:
+            if acquired:
+                owner.release_from_loop()
+
+    @mcp.tool()
+    async def pcb_route_diff_pair(
+        pcb_path: str,
+        ref_p: str,
+        pad_p: str,
+        ref_n: str,
+        pad_n: str,
+        net_p: str,
+        net_n: str,
+        ctx: Context | None,
+        width: float | None = None,
+        gap: float | None = None,
+        waypoints: list[dict] | None = None,
+        dry_run: bool = False,
+        options: dict | None = None,
+    ) -> tuple[str, Image] | str:
+        """Route a differential pair as one corridor with two coupled traces.
+
+        Endpoint convention: ``ref_p``/``pad_p`` is the P-net pad on the
+        **start** footprint and ``ref_n``/``pad_n`` is the N-net pad on the
+        **end** footprint.  The partner pad at each station is the pad on
+        that footprint carrying the other net, closest to the named pad.
+        A station without both nets is a hard failure — the two nets need
+        not follow the ``_P``/``_N`` naming convention, and no partner is
+        invented.
+
+        Geometry: one centreline is routed between the two pad-station
+        midpoints with the pair envelope (``2 * width + gap``) using the
+        same PNS search as single-net routing.  The centreline expands into
+        two traces at ``(width + gap) / 2`` from the axis, so the
+        edge-to-edge coupled gap is exactly ``gap``.  Bends use cocircular
+        corners (both traces turn about the same fillet centre).  Straight
+        fanouts neck the traces down to the pad centres.  A layer change
+        (via waypoint) places both vias at one station at least
+        ``via_gap`` apart edge-to-edge, then validates them together
+        (hole-to-hole included).  ``via_gap`` is a **lower bound, never a
+        cap**: any station whose requested separation is below the
+        geometric minimum — a straight run as much as a direction change —
+        is widened until both rings clear the opposite trace.  The response
+        echoes the requested ``via_gap`` and reports each station's
+        achieved ring-to-ring separation as ``via_sites[].edge_gap_mm``.
+        Routing the two nets separately is not offered — that would destroy
+        the coupling.
+
+        Read-only inputs otherwise: netclass values are author-owned, and
+        nothing is written until the whole pair validates.
+
+        ``options``:
+
+        * ``max_uncoupled_mm``: audit limit.  When the measured uncoupled
+          length exceeds it the call **fails**, returns the render and
+          writes nothing; it never relaxes the geometry.  ``None`` (default)
+          measures and reports uncoupled length without a limit.
+        * ``via_gap``: **minimum** edge-to-edge via gap; ``None`` resolves
+          ``diff_pair_via_gap`` from the netclass, else the resolved pair
+          ``gap``.  The written separation may be larger (see
+          ``via_sites[].edge_gap_mm``).
+        * ``layer_hint``: preferred copper layer, same meaning as the
+          single-net tool.  Ignored when the pads do not carry it.
+
+        ``width=None`` resolves the netclass ``diff_pair_width``, falling
+        back to the same track width single-net routing would use;
+        ``gap=None`` resolves ``diff_pair_gap``, falling back to the same
+        clearance single-net routing would use.  The response reports
+        ``width_source`` / ``gap_source`` / ``via_gap_source``.  An explicit
+        ``width``/``gap`` always wins.  ``True``/``False`` is rejected in
+        every numeric slot.
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            ref_p: Reference of the start footprint.
+            pad_p: P-net pad number on ``ref_p``.
+            ref_n: Reference of the end footprint.
+            pad_n: N-net pad number on ``ref_n``.
+            net_p: P net name.
+            net_n: N net name.
+            ctx: MCP context (unused).
+            width: Explicit track width (mm), overriding the netclass.
+            gap: Explicit edge-to-edge pair gap (mm), overriding netclass.
+            waypoints: Centreline anchor chain, same schema as
+                ``pcb_route_pad_to_pad``: ``{"kind": "waypoint", "pos":
+                [x, y], "tol_mm": ...}`` (soft, unreachable anchors are
+                reported and skipped) or ``{"kind": "via", "pos": [x, y],
+                "to_layer": "B.Cu"}`` (paired vias at that station).
+            dry_run: Route and return geometry/metrics/render without
+                writing; the board stays byte-identical.
+            options: Optional dict (``max_uncoupled_mm``, ``via_gap``,
+                ``layer_hint``).
+
+        Returns:
+            JSON text plus (when rendering is enabled) a PNG image block,
+            on success and on a handled failure.  The envelope carries the
+            pair names, resolved width/gap sources, segments/arcs/vias,
+            layers, per-net lengths, ``skew_mm``, ``coupled_mm``,
+            ``uncoupled_mm``, ``coupled_ratio`` and ``measured_gap_mm``
+            (edge-to-edge, from the written geometry).  A handled failure
+            carries ``error`` (plus ``failed_path`` when the router has
+            one) and the same render convention.  The board either gains
+            the complete pair or is byte-identical.
+        """
+        del ctx  # synchronous routing worker; no progress reporting
+        opts: dict[str, Any] = {
+            "max_uncoupled_mm": None,
+            "via_gap": None,
+            "layer_hint": None,
+        }
+        if options is not None:
+            if not isinstance(options, dict):
+                return {"error": "'options' must be a dict."}
+            unknown = sorted(set(options) - set(opts))
+            if unknown:
+                return {
+                    "error": (
+                        f"Unknown option(s): {', '.join(unknown)}. "
+                        f"Valid options: {', '.join(sorted(opts))}."
+                    )
+                }
+            opts.update(options)
+        req = PairRouteRequest(
+            pcb_path=pcb_path,
+            ref_p=ref_p,
+            pad_p=pad_p,
+            ref_n=ref_n,
+            pad_n=pad_n,
+            net_p=net_p,
+            net_n=net_n,
+            width=width,
+            gap=gap,
+            via_gap=opts["via_gap"],
+            max_uncoupled_mm=opts["max_uncoupled_mm"],
+            layer_hint=opts["layer_hint"],
+            waypoints=list(waypoints or []),
+        )
+
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
+        acquired = False
+        try:
+            await _acquire_route_lock(lock)
+            acquired = True
+            identity = await _identify_board(pcb_path)
+            try:
+                route_future = asyncio.ensure_future(
+                    _to_thread(_pair_route_with_lock, req, cancel, owner)
+                )
+                route_future.add_done_callback(_consume_future_exception)
+                result, rendered = await asyncio.shield(route_future)
+            except asyncio.CancelledError:
+                cancel.cancel()
+                owner.handoff_to_worker()
+                raise
+            if result is None:
+                return rendered
+
+            backup_path: str | None = None
+            if not dry_run:
+                if await _identify_board(pcb_path) != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                data, digest = await _load_with_identity(pcb_path)
+                if digest != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                for seg in result.segments:
+                    data.append(_segment_to_sexp(seg))
+                for arc in result.arcs:
+                    data.append(_arc_to_sexp(arc))
+                for via in result.vias:
+                    data.append(_via_to_sexp(via))
+                _apply_shoved_tracks(data, result.moved_pairs)
+                if _board_identity(pcb_path) != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                try:
+                    backup_path = save_pcb(pcb_path, data)
+                except OSError as exc:
+                    return {"error": f"Failed to write PCB file: {exc}"}
+
+            resp = {
+                "pair": {"p": net_p, "n": net_n},
+                "width": result.width,
+                "width_source": result.width_source,
+                "gap": result.gap,
+                "gap_source": result.gap_source,
+                "via_gap": result.via_gap,
+                "via_gap_source": result.via_gap_source,
+                "segment_count": len(result.segments),
+                "segments": [
+                    {
+                        "x1": s.x1,
+                        "y1": s.y1,
+                        "x2": s.x2,
+                        "y2": s.y2,
+                        "width": s.width,
+                        "layer": s.layer,
+                        "net": s.net,
+                    }
+                    for s in result.segments
+                ],
+                "arc_count": len(result.arcs),
+                "arcs": [
+                    {
+                        "start": list(a.start),
+                        "mid": list(a.mid),
+                        "end": list(a.end),
+                        "width": a.width,
+                        "layer": a.layer,
+                        "net": a.net,
+                    }
+                    for a in result.arcs
+                ],
+                "via_count": len(result.vias),
+                "vias": [
+                    {
+                        "x": v.x,
+                        "y": v.y,
+                        "diameter": v.diameter,
+                        "drill": v.drill,
+                        "layers": [v.layers[0], v.layers[1]],
+                        "net": v.net,
+                    }
+                    for v in result.vias
+                ],
+                "via_sites": result.via_sites,
+                "layers_used": list(result.layers_used),
+                "start": list(result.start),
+                "end": list(result.end),
+                "length_p_mm": result.length_p_mm,
+                "length_n_mm": result.length_n_mm,
+                "skew_mm": result.skew_mm,
+                "coupled_mm": result.coupled_mm,
+                "uncoupled_mm": result.uncoupled_mm,
+                "uncoupled_side": result.uncoupled_side,
+                "coupled_ratio": result.coupled_ratio,
+                "measured_gap_mm": result.measured_gap_mm,
+                "max_uncoupled_mm": result.max_uncoupled_mm,
+                "waypoint_violated": result.waypoint_violated,
+                "violated_waypoints": [list(pt) for pt in result.violated_waypoints],
+                "backup_path": backup_path,
+                "pcb_path": pcb_path,
+                "dry_run": dry_run,
+            }
+            return _route_payload(resp, rendered)
+        finally:
+            if acquired:
+                owner.release_from_loop()
+
+    @mcp.tool()
+    async def pcb_tune_length(
+        pcb_path: str,
+        nets: list[dict],
+        ctx: Context | None,
+        dry_run: bool = False,
+        options: dict | None = None,
+    ) -> tuple[str, Image] | str:
+        """Tune single-net copper length with arc-based meanders.
+
+        One homogeneous item schema (no ``kind`` discriminator)::
+
+            {"net": "CLK", "target_mm": 55.0, "tolerance_mm": 0.05,
+             "region": [x_min, y_min, x_max, y_max]}
+
+        ``target_mm`` is an absolute copper length or the literal
+        ``"longest"``.  ``"longest"`` turns the call into group matching:
+        the target is the longest net **in the submitted list** measured
+        from written geometry, and every other item is tuned to it (the
+        longest itself is a no-op; a single-item ``"longest"`` is a no-op
+        success).  ``tolerance_mm`` is the acceptance band around the
+        target and is required (> 0); there is no invented default.
+        ``region`` is optional, **per item**, ``[x_min, y_min, x_max,
+        y_max]`` in board mm (+Y down) — the same box shape the render
+        tools use; meanders are placed inside it.
+
+        Geometry: each meander is a G1-rounded half-ring trombone — a
+        tangent entry quarter, a half-ring reversal, an exit quarter and
+        straight legs, emitted as the router's existing 3-point arcs.
+        Added length is recomputed from the generated copper minus the
+        track it replaces, so it is the geometric delta of the write.  The
+        tuner measures the available amplitude against the board's
+        clearance before generating anything; when the legal window cannot
+        add enough it refuses with exactly
+        ``{"success": false, "reason": "insufficient amplitude",
+        "max_amplitude_mm": ..., "shortfall_mm": ...}`` plus the render and
+        writes nothing.
+
+        Lengths are **pad-to-pad** — the same basis as
+        ``pcb_get_length_report``'s default — for ``current_mm``,
+        ``target_mm`` and ``achieved_mm``; each item also reports
+        ``copper_length_mm`` (all written copper, stubs included).  After
+        the write the pad-to-pad length is measured again: if it did not
+        grow by the planned ``added_mm`` within the item's tolerance, or if
+        the net's copper islands split — a cut branch adds an island, or one
+        island's nodes end up in more than one — the pre-call bytes are
+        restored, the item reports ``error`` and ``written: false``.
+        On that failure ``achieved_mm`` describes the restored board and
+        ``written_length_mm`` keeps the discarded write's measurement (the
+        same rule as the skew tool's
+        ``skew_after_mm`` / ``written_skew_mm``); every item of a call that
+        wrote nothing becomes ``error`` with ``added_mm: 0.0`` and its plan's
+        copper in ``planned_added_mm``.  A rollback that itself
+        fails reports ``written: true`` plus a ``warning`` naming where the
+        pre-call bytes are.  A pad pair may reach one file record along
+        several branches; the tuner keeps **one window per record** (the
+        longest piece) and refuses with a ``hint`` when that rule is the
+        reason the target is out of reach.
+        Meanders are placed only on straight segments that lie on the
+        pad-to-pad tree; if only off-tree copper could host the needed
+        meander the item is refused with
+        ``reason: "segment_not_on_pad_to_pad_path"`` (adding copper on a
+        stub cannot change the pad-to-pad length).
+
+        **All-or-nothing per call:** if any item cannot reach its target
+        (refused, invalid, unrouted, or asked to shorten), the whole call
+        writes nothing and reports every item's status.  A net already
+        inside its tolerance is a no-op, so a second identical call changes
+        nothing (byte-identical board).
+
+        ``options``: ``style`` (``trombone`` default, ``accordion``,
+        ``round``), ``amplitude_mm`` (cap; an explicit value wins but must
+        still pass the clearance audit), ``spacing_mm`` (straight baseline
+        between units; default 0).
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            nets: One or more tuning items (schema above).
+            ctx: MCP context (unused).
+            dry_run: Plan and render without writing.
+            options: Optional style/amplitude/spacing overrides.
+
+        Returns:
+            JSON text plus (when rendering is enabled) a PNG image block,
+            on success and on a handled failure.  The envelope carries
+            per-item status (``tuned``/``noop``/``refused``/``error``),
+            ``current_mm``/``target_mm``/``achieved_mm``/``added_mm``, and
+            ``written``.  Cancellation raises ``RouteCancelled`` and writes
+            nothing.
+        """
+        del ctx  # synchronous planning worker; no progress reporting
+
+        opts: dict[str, Any] = {"style": "trombone", "amplitude_mm": None, "spacing_mm": None}
+        if options is not None:
+            if not isinstance(options, dict):
+                return {"success": False, "error": "'options' must be a dict."}
+            unknown = sorted(set(options) - set(opts))
+            if unknown:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Unknown option(s): {', '.join(unknown)}. "
+                        f"Valid options: {', '.join(sorted(opts))}."
+                    ),
+                }
+            opts.update(options)
+        style = opts["style"]
+        if style not in ("trombone", "accordion", "round"):
+            return {
+                "success": False,
+                "error": (f"style must be 'trombone', 'accordion' or 'round', got {style!r}."),
+            }
+        for key in ("amplitude_mm", "spacing_mm"):
+            value = opts[key]
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                return {"success": False, "error": f"Option '{key}' must be a number."}
+            if value < 0 or value != value or value in (float("inf"), float("-inf")):
+                return {
+                    "success": False,
+                    "error": f"Option '{key}' must be a finite non-negative number.",
+                }
+            opts[key] = float(value)
+        spacing = opts["spacing_mm"] if opts["spacing_mm"] is not None else 0.0
+        amplitude = opts["amplitude_mm"]
+
+        if not isinstance(nets, list) or not nets:
+            return {"success": False, "error": "'nets' must be a non-empty list of items."}
+
+        items: list[dict[str, Any]] = []
+        for index, raw in enumerate(nets):
+            item: dict[str, Any] = {"index": index, "errors": []}
+            items.append(item)
+            if not isinstance(raw, dict):
+                item["errors"].append(f"item {index} must be a dict")
+                continue
+            unknown = sorted(set(raw) - {"net", "target_mm", "tolerance_mm", "region"})
+            if unknown:
+                item["errors"].append(f"unknown key(s): {', '.join(unknown)}")
+            net = raw.get("net")
+            if not isinstance(net, str) or not net:
+                item["errors"].append("'net' must be a non-empty string")
+            item["net"] = net if isinstance(net, str) else None
+            target = raw.get("target_mm")
+            if target == "longest":
+                item["target"] = "longest"
+            elif isinstance(target, bool) or not isinstance(target, int | float):
+                item["errors"].append("'target_mm' must be a number or 'longest'")
+                item["target"] = None
+            elif not (target == target and abs(float(target)) != float("inf")):
+                item["errors"].append("'target_mm' must be finite")
+                item["target"] = None
+            else:
+                item["target"] = float(target)
+            tolerance = raw.get("tolerance_mm")
+            if isinstance(tolerance, bool) or not isinstance(tolerance, int | float):
+                item["errors"].append("'tolerance_mm' is required and must be a number")
+                item["tolerance"] = None
+            elif tolerance <= 0 or tolerance != tolerance or tolerance == float("inf"):
+                item["errors"].append("'tolerance_mm' must be a finite number > 0")
+                item["tolerance"] = None
+            else:
+                item["tolerance"] = float(tolerance)
+            region = raw.get("region")
+            if region is None:
+                item["region"] = None
+            else:
+                try:
+                    if isinstance(region, list) and any(
+                        isinstance(v, bool) or not isinstance(v, int | float) for v in region
+                    ):
+                        raise ValueError("region entries must be numbers")
+                    item["region"] = _validate_region(region)
+                except (TypeError, ValueError) as exc:
+                    item["errors"].append(str(exc))
+                    item["region"] = None
+            if item["errors"]:
+                item["status"] = "error"
+                item["error"] = "; ".join(item["errors"])
+
+        seen_nets: set[str] = set()
+        for item in items:
+            if item.get("status") == "error":
+                continue
+            net = item.get("net")
+            if not isinstance(net, str) or not net:
+                continue
+            if net in seen_nets:
+                item["status"] = "error"
+                item["error"] = f"duplicate tuning item for net {net!r}"
+            else:
+                seen_nets.add(net)
+
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
+        acquired = False
+        try:
+            await _acquire_route_lock(lock)
+            acquired = True
+            identity = await _identify_board(pcb_path)
+            try:
+                future = asyncio.ensure_future(
+                    _to_thread(
+                        _tune_with_lock,
+                        pcb_path,
+                        items,
+                        style,
+                        amplitude,
+                        spacing,
+                        cancel,
+                        owner,
+                    )
+                )
+                future.add_done_callback(_consume_future_exception)
+                outcome, rendered = await asyncio.shield(future)
+            except asyncio.CancelledError:
+                cancel.cancel()
+                owner.handoff_to_worker()
+                raise
+            if outcome is None:
+                return rendered
+
+            backup_path: str | None = None
+            commit_error: str | None = None
+            warning: str | None = None
+            wrote = False
+            if outcome.plans and not dry_run:
+                if await _identify_board(pcb_path) != identity:
+                    return {"error": "board changed during tuning; nothing written"}
+                data, digest = await _load_with_identity(pcb_path)
+                if digest != identity:
+                    return {"error": "board changed during tuning; nothing written"}
+                try:
+                    apply_plans(data, outcome.plans)
+                except MeanderError as exc:
+                    return {"error": str(exc), "written": False}
+                tuned_items = [item for item in outcome.items if item.get("status") == "tuned"]
+                for item in tuned_items:
+                    # Stable field: null means the write never happened.
+                    item.setdefault("written_length_mm", None)
+                # Pad-to-pad length alone cannot see a same-net branch that
+                # is not on the tree: the tuner could cut it and still measure
+                # the target.  Compare the copper partitions so that fails.
+                islands_before = {
+                    item["net"]: copper_components(pcb_path, item["net"]) for item in tuned_items
+                }
+
+                def _validate_tuned_lengths() -> tuple[bool, str]:
+                    failures: list[str] = []
+                    for item in tuned_items:
+                        measured = measure_net(pcb_path, item["net"], pad_to_pad=True)
+                        actual = measured["length_mm"]
+                        expected = item["current_mm"] + item["added_mm"]
+                        item["written_length_mm"] = (
+                            None if actual is None else round(float(actual), 6)
+                        )
+                        if actual is None or abs(actual - expected) > item["tolerance"] + 1e-9:
+                            item["status"] = "error"
+                            item["error"] = (
+                                "post-write pad-to-pad length "
+                                f"{actual} mm does not match the reported achieved "
+                                f"{expected} mm (tolerance {item['tolerance']} mm)"
+                            )
+                            failures.append(f"{item['net']}: {item['error']}")
+                            continue
+                        split = _connectivity_error(
+                            islands_before[item["net"]],
+                            copper_components(pcb_path, item["net"]),
+                            item["net"],
+                        )
+                        if split is not None:
+                            item["status"] = "error"
+                            item["error"] = split
+                            failures.append(f"{item['net']}: {item['error']}")
+                    return (not failures, "; ".join(failures))
+
+                commit = _commit_board_with_postcheck(
+                    pcb_path, data, identity, _validate_tuned_lengths
+                )
+                wrote = commit["written"]
+                backup_path = commit["backup_path"]
+                warning = commit["warning"]
+                commit_message = commit["error"]
+                commit_error = commit_message
+                if commit_message is not None and commit["restored"]:
+                    commit_error = (
+                        "post-write validation failed; the board was restored "
+                        f"to its pre-call bytes: {commit_message}"
+                    )
+                if commit_message is not None and not commit["written"]:
+                    # Nothing was written: the plan is not a result.  Every
+                    # item that had been tuned is rolled back, and added_mm
+                    # stops describing copper that is not on the board.
+                    for item in tuned_items:
+                        item["planned_added_mm"] = item.get("added_mm")
+                        item["added_mm"] = 0.0
+                        item["status"] = "error"
+                        if not item.get("error"):
+                            item["error"] = f"rolled back; nothing written: {commit_message}"
+                # Report the board that actually exists: after a rollback the
+                # achieved value is the restored length, while
+                # written_length_mm keeps the discarded write.
+                for item in tuned_items:
+                    measured_pad = measure_net(pcb_path, item["net"], pad_to_pad=True)
+                    item["achieved_mm"] = measured_pad["length_mm"]
+
+            payload = {
+                "success": commit_error is None,
+                "written": wrote,
+                "dry_run": dry_run,
+                "style": style,
+                "items": outcome.items,
+                "total_added_mm": round(
+                    sum(item.get("added_mm") or 0.0 for item in outcome.items), 6
+                ),
+                "backup_path": backup_path,
+                "pcb_path": pcb_path,
+            }
+            if commit_error is not None:
+                payload["error"] = commit_error
+            if warning is not None:
+                payload["warning"] = warning
+            return _route_payload(payload, rendered)
+        finally:
+            if acquired:
+                owner.release_from_loop()
+
+    @mcp.tool()
+    async def pcb_tune_diff_pair_skew(
+        pcb_path: str,
+        pairs: list[dict],
+        ctx: Context | None,
+        dry_run: bool = False,
+        options: dict | None = None,
+    ) -> tuple[str, Image] | str:
+        """Lengthen the short side of a differential pair to bound skew.
+
+        Item schema::
+
+            {"pair": "USB_P", "max_skew_mm": 0.05,
+             "region": [x_min, y_min, x_max, y_max]}
+
+        ``pair`` accepts the same identifier form as
+        ``list_nets(pairs=True)`` / ``pcb_get_length_report(scope="pair")``:
+        a net name that participates in a pair (its partner is resolved from
+        the ``_P``/``_N`` suffix or explicit netclass marking), or
+        ``"<net_a>/<net_b>"`` for two nets that are each other's pair.
+        ``region`` is per item, the same ``[x_min, y_min, x_max, y_max]``
+        board-mm box the tune/length tools use.
+
+        Invariants, in priority order:
+
+        * **Only the short side is lengthened.**  The long side is never
+          shortened, re-routed, or touched, and no via is removed.
+        * **Coupled copper stays byte-identical.**  Meanders are fitted only
+          into the short side's **uncoupled sub-runs**.  A record counts as
+          part of the coupled span when at least 80% of its length sits at
+          the target centreline distance (``width + gap``) within 10 µm;
+          such a record is never replaced.  A partly coupled record still
+          contributes its uncoupled part as the placement window, so a span
+          with a long coupled portion stays tunable on its uncoupled run.
+          A tuner that re-routes the pair would change the coupled record
+          set even with the right total length.
+        * ``max_skew_mm`` is the acceptance band: ``|skew| <= max_skew_mm``
+          after the write.  A pair already inside it is a no-op.
+        * ``max_uncoupled_mm`` (option) is a hard limit on the short side's
+          uncoupled length after tuning.  If the needed meander would push
+          it over, the item is refused — the limit is never relaxed.
+
+        ``options`` (same meander knobs as ``pcb_tune_length``):
+        ``style`` (``trombone`` default, ``accordion``, ``round``),
+        ``amplitude_mm``, ``spacing_mm`` and ``max_uncoupled_mm``.
+
+        **All-or-nothing per call:** if any item cannot meet its invariants
+        (unknown pair, unrouted pair, no legal uncoupled window, uncoupled
+        limit, unable to land inside the skew band), the whole call writes
+        nothing and reports every item's status.  A post-write re-measure
+        that violates the band, or that splits either net's copper islands
+        (compared as partitions, not counts), restores the pre-call bytes
+        and fails the item: ``skew_after_mm`` describes the board that
+        remains (the restored board on failure) while ``written_skew_mm``
+        keeps the discarded write's measurement.  Every item of a call that
+        wrote nothing becomes ``error`` with ``added_mm: 0.0`` and its plan's
+        copper in
+        ``planned_added_mm``; a rollback that itself fails reports
+        ``written: true`` plus a ``warning`` naming where the pre-call bytes
+        are.  A pair inside the band is a no-op.
+        No legal window refuses with the P2 insufficient-amplitude shape.  ``True``/``False`` is
+        rejected in every numeric slot.  ``dry_run`` plans, measures and
+        renders without writing; cancellation raises ``RouteCancelled`` and
+        writes nothing.
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            pairs: One or more skew items (schema above).
+            ctx: MCP context (unused).
+            dry_run: Plan and render without writing.
+            options: Optional style/amplitude/spacing/uncoupled overrides.
+
+        Returns:
+            JSON text plus (when rendering is enabled) a PNG image block, on
+            success and handled failure.  Each item reports its pair, both
+            net lengths, ``skew_before_mm``/``skew_after_mm``, ``added_mm``,
+            ``uncoupled_mm`` and status (``tuned``/``noop``/``refused``/
+            ``error``); ``written`` says whether the board changed.
+        """
+        del ctx  # synchronous planning worker; no progress reporting
+
+        opts: dict[str, Any] = {
+            "style": "trombone",
+            "amplitude_mm": None,
+            "spacing_mm": None,
+            "max_uncoupled_mm": None,
+        }
+        if options is not None:
+            if not isinstance(options, dict):
+                return {"success": False, "error": "'options' must be a dict."}
+            unknown = sorted(set(options) - set(opts))
+            if unknown:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Unknown option(s): {', '.join(unknown)}. "
+                        f"Valid options: {', '.join(sorted(opts))}."
+                    ),
+                }
+            opts.update(options)
+        style = opts["style"]
+        if style not in ("trombone", "accordion", "round"):
+            return {
+                "success": False,
+                "error": (f"style must be 'trombone', 'accordion' or 'round', got {style!r}."),
+            }
+        for key in ("amplitude_mm", "spacing_mm", "max_uncoupled_mm"):
+            value = opts[key]
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                return {"success": False, "error": f"Option '{key}' must be a number."}
+            if value < 0 or value != value or value == float("inf"):
+                return {
+                    "success": False,
+                    "error": f"Option '{key}' must be a finite non-negative number.",
+                }
+            opts[key] = float(value)
+        spacing = opts["spacing_mm"] if opts["spacing_mm"] is not None else 0.0
+
+        if not isinstance(pairs, list) or not pairs:
+            return {"success": False, "error": "'pairs' must be a non-empty list of items."}
+
+        items: list[dict[str, Any]] = []
+        for index, raw in enumerate(pairs):
+            item: dict[str, Any] = {"index": index, "errors": []}
+            items.append(item)
+            if not isinstance(raw, dict):
+                item["errors"].append(f"item {index} must be a dict")
+                item["status"] = "error"
+                item["error"] = "; ".join(item["errors"])
+                continue
+            unknown = sorted(set(raw) - {"pair", "max_skew_mm", "region"})
+            if unknown:
+                item["errors"].append(f"unknown key(s): {', '.join(unknown)}")
+            identifier = raw.get("pair")
+            if not isinstance(identifier, str) or not identifier:
+                item["errors"].append("'pair' must be a non-empty pair identifier")
+                item["pair"] = None
+            else:
+                item["pair"] = identifier
+            skew = raw.get("max_skew_mm")
+            if isinstance(skew, bool) or not isinstance(skew, int | float):
+                item["errors"].append("'max_skew_mm' is required and must be a number")
+                item["max_skew"] = None
+            elif skew <= 0 or skew != skew or skew == float("inf"):
+                item["errors"].append("'max_skew_mm' must be a finite number > 0")
+                item["max_skew"] = None
+            else:
+                item["max_skew"] = float(skew)
+            region = raw.get("region")
+            if region is None:
+                item["region"] = None
+            else:
+                try:
+                    if isinstance(region, list) and any(
+                        isinstance(v, bool) or not isinstance(v, int | float) for v in region
+                    ):
+                        raise ValueError("region entries must be numbers")
+                    item["region"] = _validate_region(region)
+                except (TypeError, ValueError) as exc:
+                    item["errors"].append(str(exc))
+                    item["region"] = None
+            if item["errors"]:
+                item["status"] = "error"
+                item["error"] = "; ".join(item["errors"])
+
+        # Duplicate detection runs on the resolved pair, not the raw
+        # identifier: ``USB_P`` and ``USB_N/USB_P`` name the same pair.
+        seen_pairs: set[frozenset[str]] = set()
+        for item in items:
+            if item.get("status") == "error":
+                continue
+            pair = item.get("pair")
+            if not isinstance(pair, str) or not pair:
+                continue
+            resolved, _error = _resolve_pairs(pcb_path, [pair])
+            if len(resolved) != 1:
+                continue  # the worker reports the identifier error per item
+            _label, net_p, net_n = resolved[0]
+            key = frozenset((net_p, net_n))
+            if key in seen_pairs:
+                item["status"] = "error"
+                item["error"] = (
+                    f"duplicate pair item for {pair!r} (already requested as {net_p}/{net_n})"
+                )
+            else:
+                seen_pairs.add(key)
+
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
+        acquired = False
+        try:
+            await _acquire_route_lock(lock)
+            acquired = True
+            identity = await _identify_board(pcb_path)
+            try:
+                future = asyncio.ensure_future(
+                    _to_thread(
+                        _skew_with_lock,
+                        pcb_path,
+                        items,
+                        style,
+                        opts["amplitude_mm"],
+                        spacing,
+                        opts["max_uncoupled_mm"],
+                        cancel,
+                        owner,
+                    )
+                )
+                future.add_done_callback(_consume_future_exception)
+                outcome, rendered = await asyncio.shield(future)
+            except asyncio.CancelledError:
+                cancel.cancel()
+                owner.handoff_to_worker()
+                raise
+            if outcome is None:
+                return rendered
+
+            backup_path: str | None = None
+            commit_error: str | None = None
+            warning: str | None = None
+            wrote = False
+            if outcome.plans and not dry_run:
+                if await _identify_board(pcb_path) != identity:
+                    return {"error": "board changed during tuning; nothing written"}
+                data, digest = await _load_with_identity(pcb_path)
+                if digest != identity:
+                    return {"error": "board changed during tuning; nothing written"}
+                try:
+                    apply_plans(data, outcome.plans)
+                except MeanderError as exc:
+                    return {"error": str(exc), "written": False}
+                tuned_items = [item for item in outcome.items if item.get("status") == "tuned"]
+                islands_before = {
+                    net: copper_components(pcb_path, net)
+                    for item in tuned_items
+                    for net in (item.get("net_p"), item.get("net_n"))
+                    if isinstance(net, str)
+                }
+
+                def _validate_skew() -> tuple[bool, str]:
+                    failures: list[str] = []
+                    for item in _measure_written_skew(pcb_path, tuned_items):
+                        failures.append(f"{item.get('pair')}: {item.get('error')}")
+                    for item in tuned_items:
+                        if item.get("status") == "error":
+                            continue
+                        for net in (item.get("net_p"), item.get("net_n")):
+                            if not isinstance(net, str):
+                                continue
+                            split = _connectivity_error(
+                                islands_before[net],
+                                copper_components(pcb_path, net),
+                                net,
+                            )
+                            if split is not None:
+                                item["status"] = "error"
+                                item["error"] = split
+                                failures.append(f"{item.get('pair')}: {item['error']}")
+                                break
+                    return (not failures, "; ".join(failures))
+
+                commit = _commit_board_with_postcheck(pcb_path, data, identity, _validate_skew)
+                wrote = commit["written"]
+                backup_path = commit["backup_path"]
+                warning = commit["warning"]
+                commit_message = commit["error"]
+                commit_error = commit_message
+                if commit_message is not None and commit["restored"]:
+                    commit_error = (
+                        "post-write validation failed; the board was restored "
+                        f"to its pre-call bytes: {commit_message}"
+                    )
+                if commit_message is not None and not commit["written"]:
+                    for item in tuned_items:
+                        item["planned_added_mm"] = item.get("added_mm")
+                        item["added_mm"] = 0.0
+                        item["status"] = "error"
+                        if not item.get("error"):
+                            item["error"] = f"rolled back; nothing written: {commit_message}"
+                # skew_after_mm describes the board that remains; a rolled-back
+                # call keeps its discarded measurement in written_skew_mm.
+                _finalize_skew_metrics(pcb_path, outcome.items)
+
+            payload = {
+                "success": commit_error is None,
+                "written": wrote,
+                "dry_run": dry_run,
+                "style": style,
+                "items": outcome.items,
+                "total_added_mm": round(
+                    sum(item.get("added_mm") or 0.0 for item in outcome.items), 6
+                ),
+                "backup_path": backup_path,
+                "pcb_path": pcb_path,
+            }
+            if commit_error is not None:
+                payload["error"] = commit_error
+            if warning is not None:
+                payload["warning"] = warning
+            return _route_payload(payload, rendered)
         finally:
             if acquired:
                 owner.release_from_loop()
@@ -1752,6 +2663,895 @@ def _route_sync(req: RouteRequest, cancel: CancelToken) -> tuple[Any, Any]:
             {"error": f"Routing input error: {exc}"},
             png_bytes,
         )
+
+
+def _pair_success_png(pcb_path: str, result: Any) -> bytes | None:
+    """Best-effort success render for the pair (bytes only, no temp file)."""
+    if not render_route_png_enabled():
+        return None
+    try:
+        _lines, png, _report = render_route_attempt(
+            pcb_path,
+            attempted_path=result.p_points or None,
+            anchors=result.anchors or None,
+            min_width_px=1024,
+        )
+        return png
+    except Exception:  # noqa: BLE001 - rendering must never mask the result
+        return None
+
+
+def _pair_failure_evidence(
+    pcb_path: str, req: PairRouteRequest, failed_path: list | None
+) -> bytes | None:
+    """Best-effort failure-evidence PNG; never raises."""
+    if not render_route_png_enabled():
+        return None
+    try:
+        _lines, png, _report = render_route_attempt(
+            pcb_path,
+            attempted_path=failed_path or None,
+            anchors=pair_anchors(req) or None,
+            min_width_px=1024,
+        )
+        return png
+    except Exception:  # noqa: BLE001 - evidence must not mask the failure
+        return None
+
+
+def _pair_route_sync(req: PairRouteRequest, cancel: CancelToken) -> tuple[Any, Any]:
+    """Run one pair route plus rendering on a worker thread.
+
+    Returns ``(result, png)`` on success or ``(None, payload)`` for a
+    rendered failure.  ``RouteCancelled`` propagates: cancellation never
+    renders evidence and never touches the board.
+    """
+    try:
+        result = route_diff_pair(req, cancel=cancel)
+    except RouteFailure as exc:
+        png = _pair_failure_evidence(req.pcb_path, req, exc.last_path)
+        payload: dict = {
+            "error": str(exc),
+            "pair": {"p": req.net_p, "n": req.net_n},
+        }
+        if exc.last_path:
+            payload["failed_path"] = [{"x": x, "y": y} for x, y in exc.last_path]
+        return None, _route_payload(payload, png)
+    except (FileNotFoundError, ValueError) as exc:
+        png = _pair_failure_evidence(req.pcb_path, req, None)
+        return None, _route_payload(
+            {"error": f"Pair routing input error: {exc}"},
+            png,
+        )
+    return result, _pair_success_png(req.pcb_path, result)
+
+
+def _pair_route_with_lock(
+    req: PairRouteRequest, cancel: CancelToken, owner: _RouteLockOwner
+) -> tuple[Any, Any]:
+    """Run ``_pair_route_sync`` and release the lock when the worker stops."""
+    try:
+        return _pair_route_sync(req, cancel)
+    finally:
+        owner.worker_finished()
+
+
+@dataclass
+class _TuneOutcome:
+    plans: list
+    items: list[dict]
+    points: list[tuple[float, float]]
+
+
+def _tune_png(pcb_path: str, points: list[tuple[float, float]] | None) -> bytes | None:
+    """Best-effort tune render (meanders highlighted); gated like routes."""
+    if not render_route_png_enabled():
+        return None
+    try:
+        _lines, png, _report = render_route_attempt(
+            pcb_path,
+            attempted_path=points or None,
+            min_width_px=1024,
+        )
+        return png
+    except Exception:  # noqa: BLE001 - rendering must never mask the result
+        return None
+
+
+def _tune_sync(
+    pcb_path: str,
+    items: list[dict],
+    style: str,
+    amplitude: float | None,
+    spacing: float,
+    cancel: CancelToken,
+) -> tuple[_TuneOutcome | None, Any]:
+    """Plan every item; returns ``(outcome, None)`` or ``(None, payload)``."""
+    try:
+        data = load_pcb(pcb_path)
+    except (OSError, ValueError) as exc:
+        return None, _route_payload({"error": f"Cannot read PCB: {exc}"}, None)
+    known = set(board_nets(pcb_path, data=data))
+    names = [item["net"] for item in items if item.get("net")]
+    try:
+        measured = {
+            m["name"]: m
+            for m in measure_nets(pcb_path, list(dict.fromkeys(names)), pad_to_pad=True, data=data)
+        }
+    except (OSError, ValueError) as exc:
+        return None, _route_payload({"error": f"Cannot measure PCB: {exc}"}, None)
+
+    for item in items:
+        if item.get("status") == "error":
+            continue
+        net = item["net"]
+        if net not in known:
+            item["status"] = "error"
+            item["error"] = f"net {net!r} does not exist on this board"
+            continue
+        entry = measured.get(net)
+        length = None if entry is None else entry.get("length_mm")
+        if length is None:
+            item["status"] = "error"
+            item["error"] = f"net {net!r} has no routed copper to tune"
+            continue
+        item["current_mm"] = round(float(length), 6)
+        item["copper_length_mm"] = (
+            None if entry is None else round(float(entry.get("copper_length_mm") or 0.0), 6)
+        )
+
+    longest = None
+    current_values = [item["current_mm"] for item in items if item.get("current_mm") is not None]
+    if current_values:
+        longest = max(current_values)
+    for item in items:
+        if item.get("status") == "error":
+            continue
+        target = item.get("target")
+        if target == "longest":
+            if longest is None:
+                item["status"] = "error"
+                item["error"] = "no measurable net for target 'longest'"
+                continue
+            target = longest
+        if not isinstance(target, int | float):
+            item["status"] = "error"
+            item["error"] = "no numeric target"
+            continue
+        item["target_mm"] = round(float(target), 6)
+
+    plans: list = []
+    points: list[tuple[float, float]] = []
+    for item in items:
+        if item.get("status") == "error":
+            continue
+        check_cancel(cancel, "tune-item")
+        required = max(item["target_mm"] - item["current_mm"], 0.0)
+        tree_segments = pad_to_pad_segments(pcb_path, item["net"], data=data)
+        if not tree_segments:
+            item["status"] = "refused"
+            item["reason"] = "segment_not_on_pad_to_pad_path"
+            item["shortfall_mm"] = round(required, 6)
+            continue
+        if not any(segment_can_host_meander(seg) for seg in tree_segments):
+            tree_keys = {(tuple(seg.start), tuple(seg.end), seg.layer) for seg in tree_segments}
+            off_tree_long = any(
+                segment_can_host_meander(seg)
+                and (tuple(seg.start), tuple(seg.end), seg.layer) not in tree_keys
+                and (tuple(seg.end), tuple(seg.start), seg.layer) not in tree_keys
+                for seg in net_segments(pcb_path, item["net"], data=data)
+            )
+            if off_tree_long:
+                item["status"] = "refused"
+                item["reason"] = "segment_not_on_pad_to_pad_path"
+                item["shortfall_mm"] = round(required, 6)
+                continue
+        try:
+            plan = plan_tuning(
+                pcb_path,
+                TuneItem(
+                    net=item["net"],
+                    target_mm=item["target_mm"],
+                    tolerance_mm=item["tolerance"],
+                    region=item.get("region"),
+                ),
+                item["current_mm"],
+                style=style,
+                amplitude_mm=amplitude,
+                spacing_mm=spacing,
+                data=data,
+                segments=tree_segments,
+                cancel=cancel,
+            )
+        except MeanderRefused as exc:
+            item["status"] = "refused"
+            item["reason"] = exc.reason
+            item["max_amplitude_mm"] = exc.max_amplitude_mm
+            item["shortfall_mm"] = exc.shortfall_mm
+            if exc.hint is not None:
+                item["hint"] = exc.hint
+            continue
+        except MeanderError as exc:
+            item["status"] = "error"
+            item["error"] = str(exc)
+            continue
+        if plan is None:
+            item["status"] = "noop"
+            item["achieved_mm"] = item["current_mm"]
+            item["added_mm"] = 0.0
+            continue
+        item["status"] = "tuned"
+        item["achieved_mm"] = plan.achieved_mm
+        item["added_mm"] = plan.added_mm
+        item["amplitude_mm"] = plan.amplitude_mm
+        item["style"] = style
+        plans.append(plan)
+        points.extend(plan.points)
+
+    failures = [item for item in items if item.get("status") in ("error", "refused")]
+    if failures:
+        refused = [item for item in failures if item["status"] == "refused"]
+        payload: dict[str, Any] = {
+            "success": False,
+            "written": False,
+            "style": style,
+            "items": items,
+        }
+        amplitude_refusals = [
+            item for item in refused if item.get("reason") == "insufficient amplitude"
+        ]
+        if amplitude_refusals:
+            worst = max(amplitude_refusals, key=lambda it: it.get("shortfall_mm") or 0.0)
+            payload["reason"] = "insufficient amplitude"
+            payload["max_amplitude_mm"] = worst.get("max_amplitude_mm")
+            payload["shortfall_mm"] = worst.get("shortfall_mm")
+        errors = [item for item in failures if item["status"] == "error"]
+        if errors:
+            payload["error"] = "; ".join(
+                f"{item.get('net')}: {item.get('error')}" for item in errors
+            )
+        elif refused:
+            payload["error"] = "; ".join(
+                f"{item.get('net')}: {item.get('reason')}" for item in refused
+            )
+        return None, _route_payload(payload, _tune_png(pcb_path, points or None))
+
+    return (
+        _TuneOutcome(plans=plans, items=items, points=points),
+        _tune_png(pcb_path, points or None),
+    )
+
+
+def _tune_with_lock(
+    pcb_path: str,
+    items: list[dict],
+    style: str,
+    amplitude: float | None,
+    spacing: float,
+    cancel: CancelToken,
+    owner: _RouteLockOwner,
+) -> tuple[Any, Any]:
+    """Run ``_tune_sync`` and release the lock when the worker stops."""
+    try:
+        return _tune_sync(pcb_path, items, style, amplitude, spacing, cancel)
+    finally:
+        owner.worker_finished()
+
+
+# ---------------------------------------------------------------------------
+# Differential-pair skew tuning
+# ---------------------------------------------------------------------------
+
+# A record is "coupled" when at least this fraction of its length sits at the
+# target centreline distance (width + gap) from the other trace.
+_COUPLED_RECORD_FRACTION = 0.8
+_COUPLED_TOL_MM = 0.01
+_COUPLED_SAMPLE_MM = 0.1
+
+
+def _multi_line(lines: list[list[tuple[float, float]]]):
+    from shapely.geometry import MultiLineString
+
+    usable = [line for line in lines if len(line) >= 2]
+    if not usable:
+        return None
+    return MultiLineString(usable)
+
+
+def _coupled_fraction(segment: Any, other_geom: Any, target_distance: float) -> float:
+    """Fraction of a straight segment running at the pair's target gap."""
+    from shapely.geometry import LineString
+
+    line = LineString([segment.start, segment.end])
+    if other_geom is None or other_geom.is_empty or line.length <= 1e-12:
+        return 0.0
+    steps = max(4, int(math.ceil(line.length / _COUPLED_SAMPLE_MM)))
+    step = line.length / steps
+    coupled = 0.0
+    for k in range(steps):
+        point = line.interpolate((k + 0.5) * step)
+        if abs(point.distance(other_geom) - target_distance) <= _COUPLED_TOL_MM:
+            coupled += step
+    return coupled / line.length
+
+
+def _uncoupled_segments(
+    pcb_path: str,
+    short_net: str,
+    long_net: str,
+    width: float,
+    gap: float,
+    data: list | None,
+) -> list[CopperSegment]:
+    """The short net's *uncoupled sub-runs*, clipped out of each record.
+
+    Eligibility is per sample: a record that is partly at the target gap
+    (a fanout transitioning into the coupled run) contributes only its
+    uncoupled part as a placement window.  Each returned record carries
+    ``source`` = the file record the tuner must replace.  The separate
+    ``_COUPLED_RECORD_FRACTION`` (0.8) threshold classifies a whole record
+    as part of the coupled span for the invariant guard.
+    """
+    from shapely.geometry import LineString
+
+    long_geom = _multi_line([list(line) for line in net_polylines(pcb_path, long_net, data=data)])
+    target = width + gap
+    out: list[CopperSegment] = []
+    for segment in net_segments(pcb_path, short_net, data=data):
+        if long_geom is None or long_geom.is_empty:
+            out.append(segment)
+            continue
+        line = LineString([segment.start, segment.end])
+        if line.length <= 1e-9:
+            continue
+        steps = max(4, int(math.ceil(line.length / _COUPLED_SAMPLE_MM)))
+        step = line.length / steps
+        uncoupled: list[bool] = []
+        for k in range(steps):
+            point = line.interpolate((k + 0.5) * step)
+            uncoupled.append(abs(point.distance(long_geom) - target) > _COUPLED_TOL_MM)
+        run_start: int | None = None
+        for k, is_uncoupled in enumerate([*uncoupled, False]):
+            if is_uncoupled and run_start is None:
+                run_start = k
+            elif not is_uncoupled and run_start is not None:
+                start_s, end_s = run_start * step, k * step
+                if end_s - start_s > 1e-9:
+                    p0 = line.interpolate(start_s)
+                    p1 = line.interpolate(end_s)
+                    out.append(
+                        CopperSegment(
+                            start=(p0.x, p0.y),
+                            end=(p1.x, p1.y),
+                            layer=segment.layer,
+                            net=segment.net,
+                            length_mm=end_s - start_s,
+                            width=segment.width,
+                            source=segment,
+                        )
+                    )
+                run_start = None
+    return out
+
+
+def _arc_points(arc: Any) -> list[tuple[float, float]]:
+    try:
+        raw = ArcSeg(start=arc.start, mid=arc.mid, end=arc.end, radius=0.0)
+        centre = raw.center()
+        radius = math.hypot(arc.start[0] - centre[0], arc.start[1] - centre[1])
+        return ArcSeg(start=arc.start, mid=arc.mid, end=arc.end, radius=radius).as_polyline(n=32)
+    except ValueError:
+        return [arc.start, arc.end]
+
+
+def _short_after_plan(
+    pcb_path: str, short_net: str, plan: Any, data: list | None
+) -> list[list[tuple[float, float]]]:
+    """Short-side polylines with the plan's replaced segments swapped in."""
+    lines = [list(line) for line in net_polylines(pcb_path, short_net, data=data)]
+    for removed in plan.removed:
+        for index, line in enumerate(lines):
+            if len(line) != 2:
+                continue
+            forward = (
+                abs(line[0][0] - removed.start[0]) <= 1e-6
+                and abs(line[0][1] - removed.start[1]) <= 1e-6
+                and abs(line[1][0] - removed.end[0]) <= 1e-6
+                and abs(line[1][1] - removed.end[1]) <= 1e-6
+            )
+            backward = (
+                abs(line[0][0] - removed.end[0]) <= 1e-6
+                and abs(line[0][1] - removed.end[1]) <= 1e-6
+                and abs(line[1][0] - removed.start[0]) <= 1e-6
+                and abs(line[1][1] - removed.start[1]) <= 1e-6
+            )
+            if forward or backward:
+                lines.pop(index)
+                break
+        else:
+            raise MeanderError(
+                f"replaced segment {removed.start} -> {removed.end} is not in the measured geometry"
+            )
+    for segment in plan.segments:
+        lines.append([(segment.x1, segment.y1), (segment.x2, segment.y2)])
+    for arc in plan.arcs:
+        lines.append(_arc_points(arc))
+    return lines
+
+
+def _measure_written_skew(pcb_path: str, items: list[dict]) -> list[dict]:
+    """Measure the board just written; return the band violations.
+
+    ``written_skew_mm`` / ``written_uncoupled_mm`` describe that board, so a
+    later rollback can still report what the discarded write measured.
+    """
+    violations: list[dict] = []
+    for item in items:
+        if item.get("status") != "tuned":
+            continue
+        net_p, net_n = item.get("net_p"), item.get("net_n")
+        if not isinstance(net_p, str) or not isinstance(net_n, str):
+            continue
+        metrics = pair_skew_from_file(pcb_path, net_p, net_n)
+        item["written_skew_mm"] = metrics.get("skew_mm")
+        short_net, long_net = item.get("short_net"), item.get("long_net")
+        width, gap = item.get("width_mm"), item.get("gap_mm")
+        if (
+            isinstance(short_net, str)
+            and isinstance(long_net, str)
+            and width is not None
+            and gap is not None
+        ):
+            item["written_uncoupled_mm"] = couple_metrics(
+                [list(line) for line in net_polylines(pcb_path, short_net)],
+                [list(line) for line in net_polylines(pcb_path, long_net)],
+                width,
+                gap,
+            )["uncoupled_mm"]
+        limit = item.get("max_skew_mm")
+        after = item.get("written_skew_mm")
+        if limit is not None and after is not None and after > limit + 1e-9:
+            item["status"] = "error"
+            item["error"] = (
+                f"post-write skew {after:.6f} mm exceeds max_skew_mm {limit} mm "
+                "(measured from the written board)"
+            )
+            violations.append(item)
+    return violations
+
+
+def _finalize_skew_metrics(pcb_path: str, items: list[dict]) -> None:
+    """Report the board that actually remains after the write/rollback."""
+    for item in items:
+        if item.get("status") not in ("tuned", "error"):
+            continue
+        net_p, net_n = item.get("net_p"), item.get("net_n")
+        if not isinstance(net_p, str) or not isinstance(net_n, str):
+            continue
+        metrics = pair_skew_from_file(pcb_path, net_p, net_n)
+        if metrics.get("length_p_mm") is not None:
+            item["length_p_mm"] = metrics["length_p_mm"]
+        if metrics.get("length_n_mm") is not None:
+            item["length_n_mm"] = metrics["length_n_mm"]
+        if metrics.get("skew_mm") is not None:
+            item["skew_after_mm"] = metrics["skew_mm"]
+        short_net, long_net = item.get("short_net"), item.get("long_net")
+        width, gap = item.get("width_mm"), item.get("gap_mm")
+        if (
+            isinstance(short_net, str)
+            and isinstance(long_net, str)
+            and width is not None
+            and gap is not None
+        ):
+            item["uncoupled_mm"] = couple_metrics(
+                [list(line) for line in net_polylines(pcb_path, short_net)],
+                [list(line) for line in net_polylines(pcb_path, long_net)],
+                width,
+                gap,
+            )["uncoupled_mm"]
+
+
+def _skew_sync(
+    pcb_path: str,
+    items: list[dict],
+    style: str,
+    amplitude: float | None,
+    spacing: float,
+    max_uncoupled: float | None,
+    cancel: CancelToken,
+) -> tuple[_TuneOutcome | None, Any]:
+    """Plan each pair's short-side meander; all-or-nothing per call."""
+    try:
+        data = load_pcb(pcb_path)
+    except (OSError, ValueError) as exc:
+        return None, _route_payload({"error": f"Cannot read PCB: {exc}"}, None)
+
+    plans: list = []
+    points: list[tuple[float, float]] = []
+    for item in items:
+        if item.get("status") == "error":
+            continue
+        check_cancel(cancel, "skew-item")
+        resolved, error = _resolve_pairs(pcb_path, [item["pair"]], data=data)
+        if error is not None:
+            item["status"] = "error"
+            item["error"] = error
+            continue
+        label, net_p, net_n = resolved[0]
+        item["pair_label"] = label
+        item["net_p"] = net_p
+        item["net_n"] = net_n
+        base = pair_skew_from_file(pcb_path, net_p, net_n, data=data)
+        length_p, length_n = base.get("length_p_mm"), base.get("length_n_mm")
+        width, gap = base.get("width_mm"), base.get("gap_mm")
+        if length_p is None or length_n is None:
+            item["status"] = "error"
+            item["error"] = f"pair {label!r} is not fully routed"
+            continue
+        if width is None or gap is None:
+            item["status"] = "error"
+            item["error"] = f"pair {label!r} has no netclass diff_pair_width/diff_pair_gap"
+            continue
+        item["length_p_mm"] = length_p
+        item["length_n_mm"] = length_n
+        item["width_mm"] = width
+        item["gap_mm"] = gap
+        item["max_skew_mm"] = item["max_skew"]
+        item["max_uncoupled_mm"] = max_uncoupled
+        item["skew_before_mm"] = round(abs(length_p - length_n), 6)
+
+        if abs(length_p - length_n) <= item["max_skew"] + 1e-9:
+            item["status"] = "noop"
+            item["added_mm"] = 0.0
+            item["skew_after_mm"] = item["skew_before_mm"]
+            item["uncoupled_mm"] = couple_metrics(
+                [list(line) for line in net_polylines(pcb_path, net_p, data=data)],
+                [list(line) for line in net_polylines(pcb_path, net_n, data=data)],
+                width,
+                gap,
+            )["uncoupled_mm"]
+            continue
+
+        if length_p < length_n:
+            short_net, long_net, short_len, long_len = net_p, net_n, length_p, length_n
+        else:
+            short_net, long_net, short_len, long_len = net_n, net_p, length_n, length_p
+        item["short_net"] = short_net
+        item["long_net"] = long_net
+        long_lines = [list(line) for line in net_polylines(pcb_path, long_net, data=data)]
+        short_lines = [list(line) for line in net_polylines(pcb_path, short_net, data=data)]
+        item["uncoupled_mm"] = couple_metrics(short_lines, long_lines, width, gap)["uncoupled_mm"]
+
+        eligible = _uncoupled_segments(pcb_path, short_net, long_net, width, gap, data)
+        try:
+            plan = plan_tuning(
+                pcb_path,
+                TuneItem(
+                    net=short_net,
+                    target_mm=long_len,
+                    tolerance_mm=item["max_skew"],
+                    region=item.get("region"),
+                ),
+                short_len,
+                style=style,
+                amplitude_mm=amplitude,
+                spacing_mm=spacing,
+                data=data,
+                segments=eligible,
+                cancel=cancel,
+            )
+        except MeanderRefused as exc:
+            item["status"] = "refused"
+            item["reason"] = exc.reason
+            item["max_amplitude_mm"] = exc.max_amplitude_mm
+            item["shortfall_mm"] = exc.shortfall_mm
+            if exc.hint is not None:
+                item["hint"] = exc.hint
+            continue
+        except MeanderError as exc:
+            item["status"] = "error"
+            item["error"] = str(exc)
+            continue
+        if plan is None:
+            item["status"] = "noop"
+            item["added_mm"] = 0.0
+            item["skew_after_mm"] = item["skew_before_mm"]
+            continue
+
+        # The defining invariant: never meander a coupled span.  The guard
+        # checks the exact sub-runs the plan used, not the whole record.
+        long_geom = _multi_line(long_lines)
+        target_distance = width + gap
+        for replaced in plan.replacements:
+            if _coupled_fraction(replaced, long_geom, target_distance) >= _COUPLED_RECORD_FRACTION:
+                item["status"] = "error"
+                item["error"] = "internal: meander placement would replace coupled copper"
+                break
+        if item.get("status") == "error":
+            continue
+
+        new_short = _short_after_plan(pcb_path, short_net, plan, data)
+        predicted = couple_metrics(new_short, long_lines, width, gap)
+        if max_uncoupled is not None and predicted["uncoupled_mm"] > max_uncoupled + 1e-9:
+            item["status"] = "refused"
+            item["reason"] = "uncoupled limit exceeded"
+            item["uncoupled_mm"] = predicted["uncoupled_mm"]
+            item["max_uncoupled_mm"] = max_uncoupled
+            continue
+
+        item["status"] = "tuned"
+        item["added_mm"] = plan.added_mm
+        item["amplitude_mm"] = plan.amplitude_mm
+        item["style"] = style
+        item["uncoupled_mm"] = predicted["uncoupled_mm"]
+        item["skew_after_mm"] = round(abs(long_len - (short_len + plan.added_mm)), 6)
+        plans.append(plan)
+        points.extend(plan.points)
+
+    failures = [item for item in items if item.get("status") in ("error", "refused")]
+    if failures:
+        refused = [item for item in failures if item["status"] == "refused"]
+        payload: dict[str, Any] = {
+            "success": False,
+            "written": False,
+            "style": style,
+            "items": items,
+        }
+        amplitude_refusals = [
+            item for item in refused if item.get("reason") == "insufficient amplitude"
+        ]
+        if amplitude_refusals:
+            worst = max(amplitude_refusals, key=lambda it: it.get("shortfall_mm") or 0.0)
+            payload["reason"] = "insufficient amplitude"
+            payload["max_amplitude_mm"] = worst.get("max_amplitude_mm")
+            payload["shortfall_mm"] = worst.get("shortfall_mm")
+        errors = [item for item in failures if item["status"] == "error"]
+        if errors:
+            payload["error"] = "; ".join(
+                f"{item.get('pair')}: {item.get('error')}" for item in errors
+            )
+        elif refused:
+            payload["error"] = "; ".join(
+                f"{item.get('pair')}: {item.get('reason')}" for item in refused
+            )
+        return None, _route_payload(payload, _tune_png(pcb_path, points or None))
+
+    return (
+        _TuneOutcome(plans=plans, items=items, points=points),
+        _tune_png(pcb_path, points or None),
+    )
+
+
+def _skew_with_lock(
+    pcb_path: str,
+    items: list[dict],
+    style: str,
+    amplitude: float | None,
+    spacing: float,
+    max_uncoupled: float | None,
+    cancel: CancelToken,
+    owner: _RouteLockOwner,
+) -> tuple[Any, Any]:
+    """Run ``_skew_sync`` and release the lock when the worker stops."""
+    try:
+        return _skew_sync(pcb_path, items, style, amplitude, spacing, max_uncoupled, cancel)
+    finally:
+        owner.worker_finished()
+
+
+def _connectivity_error(
+    before: list[frozenset[tuple[str, float, float]]],
+    after: list[frozenset[tuple[str, float, float]]],
+    net: str,
+) -> str | None:
+    """The item error when a pre-write copper island split, else ``None``.
+
+    A rising island count is the plain symptom.  The partition comparison
+    is the general rule: one island that a write splits into two must fail
+    even when another merge cancels the count, which is why the counts
+    alone are not enough.  Nodes that the rewrite removed are absent from
+    *after* and simply do not map; every surviving node of one pre-write
+    island must stay in one post-write island.
+    """
+    if len(after) > len(before):
+        return (
+            "post-write connectivity check failed: net "
+            f"{net!r} has {len(after)} copper islands, was {len(before)}; "
+            "a same-net branch was cut from the rest of the net"
+        )
+    target_of = {node: index for index, island in enumerate(after) for node in island}
+    for island in before:
+        targets = {target_of[node] for node in island if node in target_of}
+        if len(targets) > 1:
+            return (
+                "post-write connectivity check failed: net "
+                f"{net!r} had one copper island that is now {len(targets)}; "
+                "a same-net branch was cut from the rest of the net"
+            )
+    return None
+
+
+def _atomic_write_bytes(path: str, payload: bytes) -> None:
+    """Atomically replace *path* with *payload* (no backup)."""
+
+    def _write(tmp: str) -> None:
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+
+    atomic_write_with(path, _write, create_backup=False)
+
+
+def _preserve_recovery(payload: bytes, backup_name: str) -> tuple[str, str | None]:
+    """Write *payload* to a free ``<backup>.recovered[.N]`` path.
+
+    An existing recovery file is never replaced: the first free name is
+    used and the caller is told when an older recovery was left in place.
+
+    Returns:
+        ``(path, note)`` where *note* is a sentence to append to the
+        warning when a pre-existing recovery file was not reused.
+    """
+    base = backup_name + ".recovered"
+    target = base
+    suffix = 0
+    while os.path.exists(target):
+        suffix += 1
+        target = f"{base}.{suffix}"
+    _atomic_write_bytes(target, payload)
+    if target == base:
+        return target, None
+    return target, f"the existing recovery file {base!r} was left in place"
+
+
+def _commit_board_with_postcheck(
+    pcb_path: str,
+    data: list,
+    identity: Any,
+    validate: Callable[[], tuple[bool, str]],
+) -> dict[str, Any]:
+    """Final identity check, one save, then a caller-supplied post-write check.
+
+    On a validation failure the exact pre-call board bytes are restored
+    atomically.  A ``.bak`` that existed before the call is restored
+    byte-for-byte; a ``.bak`` this call created is removed.  When the
+    rollback of the board fails, the written board stays (the pre-call board
+    survives only in the ``.bak`` that ``save_pcb`` wrote), the returned
+    ``warning`` always names that file, and a pre-existing ``.bak`` is then
+    not restored, because its bytes are the only copy of the pre-call
+    board; the caller's older backup bytes are preserved next to it.
+
+    A caller's backup is never silently lost or overwritten: it is written
+    to ``<bak>.recovered``, or the first free ``<bak>.recovered.N``, and the
+    returned ``warning`` names that path and says when an older recovery
+    file was left in place.
+
+    Returns:
+        ``{"written", "backup_path", "error", "warning", "restored"}`` —
+        ``written`` describes the board that remains on disk.
+    """
+    if _board_identity(pcb_path) != identity:
+        return {
+            "written": False,
+            "backup_path": None,
+            "error": "board changed during tuning; nothing written",
+            "warning": None,
+            "restored": False,
+        }
+    backup_name = pcb_path + ".bak"
+    backup_existed = os.path.exists(backup_name)
+    old_backup: bytes | None = None
+    if backup_existed:
+        try:
+            with open(backup_name, "rb") as fh:
+                old_backup = fh.read()
+        except OSError:
+            old_backup = None
+    try:
+        with open(pcb_path, "rb") as fh:
+            original_bytes = fh.read()
+    except OSError as exc:
+        return {
+            "written": False,
+            "backup_path": None,
+            "error": f"Failed to read PCB file: {exc}",
+            "warning": None,
+            "restored": False,
+        }
+    try:
+        backup_path = save_pcb(pcb_path, data)
+    except OSError as exc:
+        return {
+            "written": False,
+            "backup_path": None,
+            "error": f"Failed to write PCB file: {exc}",
+            "warning": None,
+            "restored": False,
+        }
+    try:
+        ok, message = validate()
+    except Exception as exc:  # noqa: BLE001 - never strand a written board
+        ok, message = False, f"post-write validation raised: {exc}"
+    if ok:
+        return {
+            "written": True,
+            "backup_path": backup_path,
+            "error": None,
+            "warning": None,
+            "restored": False,
+        }
+
+    try:
+        _atomic_write_bytes(pcb_path, original_bytes)
+    except OSError as exc:
+        # The written board stays; the .bak save_pcb wrote is now the only
+        # copy of the pre-call board.  A pre-existing .bak held the caller's
+        # own backup before this call overwrote it, so preserve those bytes
+        # too instead of dropping them with the failed restore.
+        parts = [f"{message}; board could not be restored: {exc}"]
+        if backup_path is not None:
+            parts.append(f"{backup_path!r} now holds the pre-call board")
+        if backup_existed:
+            if old_backup is None:
+                parts.append(
+                    f"the pre-existing backup {backup_name!r} could not be read "
+                    "before the write, so the caller's backup was lost"
+                )
+            else:
+                try:
+                    recovery, note = _preserve_recovery(old_backup, backup_name)
+                except OSError as exc2:
+                    parts.append(f"the caller's older backup could not be preserved ({exc2})")
+                else:
+                    parts.append(f"the caller's older backup was preserved at {recovery!r}")
+                    if note is not None:
+                        parts.append(note)
+        return {
+            "written": True,
+            "backup_path": backup_path,
+            "error": f"{message}; board could not be restored: {exc}",
+            "warning": "; ".join(parts),
+            "restored": False,
+        }
+    # A rolled-back call must leave a pre-existing backup untouched; a
+    # backup this call created must not survive the rollback.
+    warning: str | None = None
+    if backup_existed:
+        if old_backup is None:
+            warning = (
+                f"the pre-existing backup {backup_name!r} could not be read "
+                "before the write, so its contents were not restored"
+            )
+        else:
+            try:
+                _atomic_write_bytes(backup_name, old_backup)
+            except OSError as exc:
+                try:
+                    recovery, note = _preserve_recovery(old_backup, backup_name)
+                except OSError as exc2:
+                    warning = (
+                        f"the pre-existing backup {backup_name!r} could not be "
+                        f"restored ({exc}) and its bytes could not be preserved "
+                        f"({exc2})"
+                    )
+                else:
+                    warning = (
+                        f"the pre-existing backup {backup_name!r} could not be "
+                        f"restored ({exc}); its bytes were written to {recovery!r}"
+                    )
+                    if note is not None:
+                        warning = f"{warning}; {note}"
+    elif os.path.exists(backup_name):
+        try:
+            os.remove(backup_name)
+        except OSError as exc:
+            warning = f"the backup {backup_name!r} created by this call could not be removed: {exc}"
+    return {
+        "written": False,
+        "backup_path": backup_name if backup_existed else None,
+        "error": message,
+        "warning": warning,
+        "restored": True,
+    }
 
 
 async def _acquire_route_lock(lock: threading.Lock) -> None:

@@ -248,6 +248,7 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "get_footprint_text": ToolPolicy(kind="query"),
     "list_nets": ToolPolicy(kind="query"),
     "get_ratsnest": ToolPolicy(kind="query"),
+    "pcb_get_length_report": ToolPolicy(kind="query"),
     "score_placement": ToolPolicy(kind="query"),
     "suggest_placement_order": ToolPolicy(kind="query"),
     "export_pcb_layer_image": ToolPolicy(kind="query"),
@@ -417,6 +418,24 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     ),
     # PCB routing tools
     "pcb_route_pad_to_pad": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_route_diff_pair": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_tune_length": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_tune_diff_pair_skew": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
         auto_snapshot=True,
