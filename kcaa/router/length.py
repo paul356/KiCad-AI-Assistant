@@ -1268,6 +1268,29 @@ def net_segments(pcb_path: str, net: str, *, data: list[Any] | None = None) -> l
     return list(_build_geometry(pcb_path, data).segments.get(net, []))
 
 
+def copper_component_count(pcb_path: str, net: str, *, data: list[Any] | None = None) -> int:
+    """Number of disjoint copper islands of *net*.
+
+    Records and pads belong to one island when their copper touches — the
+    same half-width rule :func:`measure_net` uses.  A tuner that replaces a
+    record must not raise this number: a same-net branch that is not on the
+    pad-to-pad tree can be cut without changing the measured length, and
+    the length check alone would then report success over an island.
+    """
+    geom = _build_geometry(pcb_path, data)
+    graph = _NetGraph(geom.stackup, geom.copper_layers)
+    pads = geom.pads.get(net, [])
+    graph.add_copper(
+        geom.segments.get(net, []),
+        geom.arcs.get(net, []),
+        geom.vias.get(net, []),
+        geom.stackup.thickness_mm,
+        pads=pads,
+    )
+    graph.add_pads(pads)
+    return len({graph.dsu.find(node) for node in range(len(graph.adj))})
+
+
 def pad_to_pad_segments(
     pcb_path: str, net: str, *, data: list[Any] | None = None
 ) -> list[CopperSegment]:

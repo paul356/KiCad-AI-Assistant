@@ -19,6 +19,7 @@ from kcaa.router.length import (
     DEFAULT_EPS_R,
     PS_PER_MM,
     board_nets,
+    copper_component_count,
     measure_board,
     measure_net,
     read_stackup,
@@ -348,6 +349,45 @@ class TestBoardMeasurement:
         n2 = next(net for net in bundle["nets"] if net["name"] == "N2")
         assert n2["unrouted"] is True
         assert n2["length_mm"] is None
+
+
+class TestCopperComponents:
+    """Same-net copper that touches is one component; a cut branch is two."""
+
+    def test_a_connected_net_is_one_component(self, tmp_path):
+        path = _two_pad_board(tmp_path)
+        _append(path, emit_segment_nodes([_segment(0.0, 0.0, 10.0, 0.0)]))
+
+        assert copper_component_count(path, "N1") == 1
+
+    def test_a_branch_within_the_half_widths_is_connected(self, tmp_path):
+        path = _two_pad_board(tmp_path)
+        _append(
+            path,
+            emit_segment_nodes(
+                [
+                    _segment(0.0, 0.0, 10.0, 0.0),
+                    _segment(5.0, 0.15, 5.0, 5.0),
+                ]
+            ),
+        )
+
+        # 0.15 mm is inside the two half-widths (0.125 + 0.125).
+        assert copper_component_count(path, "N1") == 1
+
+    def test_a_pad_less_branch_away_from_the_track_is_a_second_island(self, tmp_path):
+        path = _two_pad_board(tmp_path)
+        _append(
+            path,
+            emit_segment_nodes(
+                [
+                    _segment(0.0, 0.0, 10.0, 0.0),
+                    _segment(5.0, 0.5, 5.0, 5.0),
+                ]
+            ),
+        )
+
+        assert copper_component_count(path, "N1") == 2
 
 
 class TestTouchingCopper:
