@@ -917,6 +917,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
             backup_path: str | None = None
             commit_error: str | None = None
+            warning: str | None = None
             wrote = False
             if outcome.plans and not dry_run:
                 if await _identify_board(pcb_path) != identity:
@@ -954,6 +955,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 )
                 wrote = commit["written"]
                 backup_path = commit["backup_path"]
+                warning = commit["warning"]
                 commit_error = commit["error"]
                 if commit_error is not None and commit["restored"]:
                     commit_error = (
@@ -981,6 +983,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             }
             if commit_error is not None:
                 payload["error"] = commit_error
+            if warning is not None:
+                payload["warning"] = warning
             return _route_payload(payload, rendered)
         finally:
             if acquired:
@@ -1202,6 +1206,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
             backup_path: str | None = None
             commit_error: str | None = None
+            warning: str | None = None
             wrote = False
             if outcome.plans and not dry_run:
                 if await _identify_board(pcb_path) != identity:
@@ -1227,6 +1232,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 commit = _commit_board_with_postcheck(pcb_path, data, identity, _validate_skew)
                 wrote = commit["written"]
                 backup_path = commit["backup_path"]
+                warning = commit["warning"]
                 commit_error = commit["error"]
                 if commit_error is not None and commit["restored"]:
                     commit_error = (
@@ -1251,6 +1257,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             }
             if commit_error is not None:
                 payload["error"] = commit_error
+            if warning is not None:
+                payload["warning"] = warning
             return _route_payload(payload, rendered)
         finally:
             if acquired:
@@ -3265,18 +3273,25 @@ def _commit_board_with_postcheck(
     On a validation failure the exact pre-call board bytes are restored
     atomically.  A ``.bak`` that existed before the call is restored
     byte-for-byte; a ``.bak`` this call created is removed.  When the
-    rollback itself fails the written board stays, and its backup path is
-    still reported.
+    rollback of the board fails, the written board stays (the pre-call board
+    survives only in the ``.bak`` that ``save_pcb`` wrote) and the backup is
+    reported; a pre-existing ``.bak`` is then not restored, because its
+    bytes are the only copy of the pre-call board.
+
+    A backup restore that fails is never swallowed: the original bytes are
+    written to ``<bak>.recovered`` when possible and the returned
+    ``warning`` says which path holds them.
 
     Returns:
-        ``{"written", "backup_path", "error", "restored"}`` — ``written``
-        describes the board that remains on disk.
+        ``{"written", "backup_path", "error", "warning", "restored"}`` —
+        ``written`` describes the board that remains on disk.
     """
     if _board_identity(pcb_path) != identity:
         return {
             "written": False,
             "backup_path": None,
             "error": "board changed during tuning; nothing written",
+            "warning": None,
             "restored": False,
         }
     backup_name = pcb_path + ".bak"
@@ -3296,6 +3311,7 @@ def _commit_board_with_postcheck(
             "written": False,
             "backup_path": None,
             "error": f"Failed to read PCB file: {exc}",
+            "warning": None,
             "restored": False,
         }
     try:
@@ -3305,6 +3321,7 @@ def _commit_board_with_postcheck(
             "written": False,
             "backup_path": None,
             "error": f"Failed to write PCB file: {exc}",
+            "warning": None,
             "restored": False,
         }
     try:
@@ -3316,6 +3333,7 @@ def _commit_board_with_postcheck(
             "written": True,
             "backup_path": backup_path,
             "error": None,
+            "warning": None,
             "restored": False,
         }
 
@@ -3328,33 +3346,64 @@ def _commit_board_with_postcheck(
             pcb_path, lambda tmp: _write_bytes(tmp, original_bytes), create_backup=False
         )
     except OSError as exc:
+        warning = (
+            f"the pre-existing backup {backup_name!r} now holds the pre-call "
+            "board because the board could not be restored"
+            if backup_existed
+            else None
+        )
         return {
             "written": True,
             "backup_path": backup_path,
             "error": f"{message}; board could not be restored: {exc}",
+            "warning": warning,
             "restored": False,
         }
-    # A failed/rolled-back call must leave a pre-existing backup untouched;
-    # a backup this call created must not survive the rollback.
+    # A rolled-back call must leave a pre-existing backup untouched; a
+    # backup this call created must not survive the rollback.
+    warning: str | None = None
     if backup_existed:
-        if old_backup is not None:
+        if old_backup is None:
+            warning = (
+                f"the pre-existing backup {backup_name!r} could not be read "
+                "before the write, so its contents were not restored"
+            )
+        else:
             try:
                 atomic_write_with(
                     backup_name,
                     lambda tmp: _write_bytes(tmp, old_backup),
                     create_backup=False,
                 )
-            except OSError:
-                pass
+            except OSError as exc:
+                recovery = backup_name + ".recovered"
+                try:
+                    atomic_write_with(
+                        recovery,
+                        lambda tmp: _write_bytes(tmp, old_backup),
+                        create_backup=False,
+                    )
+                except OSError as exc2:
+                    warning = (
+                        f"the pre-existing backup {backup_name!r} could not be "
+                        f"restored ({exc}) and its bytes could not be preserved "
+                        f"({exc2})"
+                    )
+                else:
+                    warning = (
+                        f"the pre-existing backup {backup_name!r} could not be "
+                        f"restored ({exc}); its bytes were written to {recovery!r}"
+                    )
     elif os.path.exists(backup_name):
         try:
             os.remove(backup_name)
-        except OSError:
-            pass
+        except OSError as exc:
+            warning = f"the backup {backup_name!r} created by this call could not be removed: {exc}"
     return {
         "written": False,
         "backup_path": backup_name if backup_existed else None,
         "error": message,
+        "warning": warning,
         "restored": True,
     }
 
