@@ -734,6 +734,77 @@ class TestViaAfterWaypoint:
             assert p_copper is not None and n_copper is not None
             assert p_copper.distance(n_copper) == pytest.approx(0.2, abs=1e-4)
 
+    def test_a_via_drc_failure_at_one_scale_is_retried_wider(self, tmp_path, monkeypatch):
+        """P2-D: a third net that rejects the first via layout must not refuse.
+
+        ``check_vias`` is the other rejection source inside the scale loop;
+        the first call is the via-station selection, the rest are the layout
+        attempts.
+        """
+        import kcaa.router.pair as pair_module
+        from kcaa.router.via_check import Violation
+
+        real_check = pair_module.check_vias
+        calls = []
+
+        def failing_after_station_selection(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                return [Violation(index=0, kind="track", message="simulated foreign track")]
+            return real_check(*args, **kwargs)
+
+        monkeypatch.setattr(pair_module, "check_vias", failing_after_station_selection)
+        pcb = write_pair_board(tmp_path, name="retry_via_drc", tht=True)
+        result = route_diff_pair(
+            _request(
+                pcb,
+                waypoints=[
+                    {"kind": "waypoint", "pos": [10.0, 3.0], "tol_mm": 0.0},
+                    {"kind": "via", "pos": [15.0, 0.0], "to_layer": "B.Cu"},
+                ],
+                via_gap=0.0,
+            )
+        )
+        _write_route(pcb, result)
+
+        # The first layout (edge gap 0.265914) was rejected; the next scale is
+        # 5 % wider and its layout is what the caller gets.
+        (site,) = result.via_sites
+        assert site["edge_gap_mm"] == pytest.approx(0.309210, abs=1e-5)
+        assert len(calls) >= 3
+
+    def test_via_drc_that_never_clears_refuses_the_pair(self, tmp_path, monkeypatch):
+        """P2-D: the retry terminates with the DRC reason, not a bogus layout."""
+        import kcaa.router.pair as pair_module
+        from kcaa.router.via_check import Violation
+
+        real_check = pair_module.check_vias
+        calls = []
+
+        def dirty_after_station_selection(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                return real_check(*args, **kwargs)
+            return [Violation(index=0, kind="track", message="simulated foreign track")]
+
+        monkeypatch.setattr(pair_module, "check_vias", dirty_after_station_selection)
+        pcb = write_pair_board(tmp_path, name="via_drc_never", tht=True)
+        with pytest.raises(PairRouteFailure) as excinfo:
+            route_diff_pair(
+                _request(
+                    pcb,
+                    waypoints=[
+                        {"kind": "waypoint", "pos": [10.0, 3.0], "tol_mm": 0.0},
+                        {"kind": "via", "pos": [15.0, 0.0], "to_layer": "B.Cu"},
+                    ],
+                    via_gap=0.0,
+                )
+            )
+
+        assert "not DRC-clean" in str(excinfo.value)
+        assert "simulated foreign track" in str(excinfo.value)
+        assert len(calls) > 2
+
     def test_over_sharp_corner_names_the_real_cause(self, tmp_path):
         pcb = write_pair_board(tmp_path, name="over_sharp", tht=True)
         with pytest.raises(PairRouteFailure) as excinfo:
