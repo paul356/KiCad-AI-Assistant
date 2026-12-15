@@ -14,12 +14,14 @@ never a routing search-grid metric — and is strictly read-only:
 ```python
 await pcb_get_length_report(
     pcb_path="/path/to/board.kicad_pcb",
-    scope="net",                 # or "board"
-    names=["USB_P", "USB_N"],    # must be None for scope="board"
+    scope="pair",                # "net" | "pair" | "board"
+    names=["USB_P"],             # pair identifiers, or None for scope="board"
     options={
         "pad_to_pad": True,      # minimum copper tree joining pad centres
         "per_layer": True,       # per-copper-layer breakdown
         "with_rules": True,      # compare with .kicad_dru length/skew rules
+        "render": True,          # board render as an image content block
+        "max_uncoupled_mm": 5,   # pair scope: audit limit for uncoupled length
     },
 )
 ```
@@ -37,9 +39,15 @@ await pcb_get_length_report(
   `unrouted: true` with `length_mm: null`; `unrouted_reason`
   distinguishes `no_copper` from `incomplete_connection`.  The raw
   written copper length remains available as `copper_length_mm`.
-* `scope="pair"` and `scope="group"` are reserved for the pair-routing /
-  length-tuning rounds and are rejected with `success: false` rather than
-  emulated.
+* `scope="pair"` reports per-pair `skew_mm` (from the written geometry),
+  `coupled_mm`, `uncoupled_mm`, `coupled_ratio` and `measured_gap_mm`.
+  Pair identifiers are either a net name that participates in a pair (the
+  partner is resolved exactly as `list_nets(pairs=True)` reports it) or
+  `"<net_a>/<net_b>"` for two nets that are each other's pair.
+  `scope="group"` is reserved for the length-tuning round and is rejected
+  with `success: false`.
+* `render=True` returns `(json_text, Image)`; on a render failure the
+  dict is returned with `render.rendered: false` and the reason.
 
 `list_nets(..., pairs=True)` reports differential-pair membership:
 `pair`, `role` (`"P"`/`"N"`), and the netclass `diff_pair_gap` /
@@ -66,6 +74,42 @@ mutually exclusive; passing both, or neither, is a hard error and writes
 nothing.  Existing positional callers that pass `value` after
 `constraint_type` keep working: `min`/`max` are appended at the end of the
 signature so `severity` stays in place.
+
+## Differential-pair routing
+
+`pcb_route_diff_pair` routes a pair as **one corridor**, then expands it
+into two coupled traces:
+
+```python
+await pcb_route_diff_pair(
+    pcb_path="/path/to/board.kicad_pcb",
+    ref_p="J1", pad_p="1",       # P pad on the start footprint
+    ref_n="J2", pad_n="2",       # N pad on the end footprint
+    net_p="USB_P", net_n="USB_N",
+    options={"max_uncoupled_mm": 3.0, "via_gap": 0.2},
+)
+```
+
+The partner pad at each station is the pad on that footprint carrying the
+other net, closest to the named pad; a station without both nets fails
+(the two nets do not need to use a `_P`/`_N` naming convention).  The
+centreline is routed through the existing PNS search with the pair
+envelope (`2 * width + gap`); the pair's own copper is not an obstacle —
+the pair is one object.  Two traces sit at `(width + gap) / 2` from the
+axis, so the edge-to-edge gap is exactly the netclass `diff_pair_gap`;
+bends use cocircular corners (both traces turn about the same fillet
+centre) and straight fanouts neck the traces down to the pad centres.  A
+layer change places both vias at one station, `via_gap` apart
+edge-to-edge, validated together.
+
+`width=None` resolves `diff_pair_width`, falling back to the same track
+width single-net routing would use; `gap=None` resolves `diff_pair_gap`,
+falling back to the clearance single-net routing would use; `via_gap=None`
+resolves `diff_pair_via_gap`, else the resolved gap.  Explicit values
+always win, and the response reports each source.  `max_uncoupled_mm` is
+an audit limit: exceeding it fails the call and returns the render —
+never relaxes the geometry.  The board gains the complete pair or stays
+byte-identical (including on cancellation and DRC rejection).
 
 ## Single-layer routing
 
