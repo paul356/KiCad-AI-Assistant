@@ -169,11 +169,7 @@ def _write_dru(content: str, dir_: str, stem: str = "test_board") -> str:
 
 def _dru_with_constraint(constraint: str) -> str:
     """Build a one-rule dru body around a raw ``(constraint ...)`` form."""
-    return (
-        '(version 1)\n(rule "Shape"\n'
-        '\t(condition "A.Type == \'track\'")\n'
-        f"\t{constraint}\n)\n"
-    )
+    return f'(version 1)\n(rule "Shape"\n\t(condition "A.Type == \'track\'")\n\t{constraint}\n)\n'
 
 
 def _make_mcp():
