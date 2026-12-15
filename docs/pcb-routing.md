@@ -152,6 +152,32 @@ an audit limit: exceeding it fails the call and returns the render —
 never relaxes the geometry.  The board gains the complete pair or stays
 byte-identical (including on cancellation and DRC rejection).
 
+### Pair skew tuning
+
+`pcb_tune_diff_pair_skew` lengthens **only the short side** of a pair to
+bring `|skew|` inside a per-item band:
+
+```python
+await pcb_tune_diff_pair_skew(
+    pcb_path="/path/to/board.kicad_pcb",
+    pairs=[{"pair": "USB_P", "max_skew_mm": 0.05,
+            "region": [10.0, 20.0, 40.0, 30.0]}],
+    options={"max_uncoupled_mm": 5.0, "style": "trombone"},
+)
+```
+
+`pair` accepts the same identifier form as `list_nets(pairs=True)` and
+`pcb_get_length_report(scope="pair")`: a net name that participates in a
+pair, or `"<net_a>/<net_b>"`.  Meanders are fitted only into the short
+side's **uncoupled** straight spans, so the coupled segment/arc records
+stay byte-identical; the long side is never touched.  `max_uncoupled_mm`
+is a hard limit: if the needed meander would push the short side's
+uncoupled length over it the item is refused.  No legal uncoupled window
+refuses with the same insufficient-amplitude shape as
+`pcb_tune_length`, and the call is all-or-nothing (any refusal or error
+means nothing is written).  A pair already inside `max_skew_mm` is a
+no-op, so repeated calls leave the board byte-identical.
+
 ## Single-layer routing
 
 ```python
