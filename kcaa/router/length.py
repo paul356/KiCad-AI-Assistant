@@ -1,0 +1,1017 @@
+"""
+Copper length measurement over **written board geometry**.
+
+Nothing here looks at a search grid or at
+:attr:`kcaa.router.grid_a_star.AStarResult.path_length_mm`; the measured
+length is what the ``.kicad_pcb`` file actually contains — track segments,
+track arcs and through-vias — plus, with ``pad_to_pad=True``, the
+minimum copper tree that joins the net's pads.
+
+Geometry semantics
+------------------
+
+* **Segments** contribute their Euclidean length.
+* **Arcs** contribute ``r * dtheta`` (the arc, never its chord).  Centre,
+  radius and sweep are reconstructed from KiCad's 3-point arc form with
+  :class:`kcaa.router.pns.direction45.ArcSeg`, the same helper the world
+  model uses.
+* **Vias** contribute one board thickness each — a through-via traverses
+  the whole board.  The thickness comes from the board's ``(stackup ...)``
+  when the file declares one, else from ``(general (thickness ...))``,
+  else from :data:`DEFAULT_BOARD_THICKNESS_MM`; the chosen source is
+  reported in ``thickness_source``.
+* **Pads** are copper: a track endpoint inside a same-net pad's copper
+  attaches to that pad's centre at zero additional length, and a plated
+  pad joins the layers it declares.  That is what makes ``pad_to_pad=True``
+  measure pad-centre to pad-centre along the copper.
+
+Electrical length
+-----------------
+
+``delay_ps = 3.3356 * length_mm * sqrt(eps_r_eff)`` (3.3356 ps/mm is the
+vacuum propagation constant).  ``eps_r_eff`` is read per copper layer from
+the stackup's dielectric ``epsilon_r`` when present (a copper layer uses
+the dielectric below it, or the one above when it is the bottom copper
+layer), else :data:`DEFAULT_EPS_R`.  A via barrel uses the mean dielectric
+``epsilon_r``.
+
+This is a transmission-line approximation, not a field solver:
+impedance, eye diagrams and loss are out of scope.
+
+Routing state
+-------------
+
+A net whose pads are not all in one copper island is ``unrouted: True``
+with ``length_mm: None`` — never a short number that looks routed.
+``unrouted_reason`` distinguishes ``"no_copper"`` (no track/via at all)
+from ``"incomplete_connection"`` (copper exists but does not join every
+pad) and ``"no_pads"``.  The raw written copper length is still reported
+as ``copper_length_mm``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import heapq
+import math
+from typing import Any
+
+from kcaa.router.pns.direction45 import ArcSeg
+from kcaa.utils.pcb_sexp_utils import load_pcb
+from kcaa.utils.sexp_utils import sym_str as _sym
+
+__all__ = [
+    "DEFAULT_BOARD_THICKNESS_MM",
+    "DEFAULT_EPS_R",
+    "PS_PER_MM",
+    "board_nets",
+    "measure_board",
+    "measure_net",
+    "measure_nets",
+    "read_stackup",
+]
+
+#: Propagation constant of light in vacuum, in ps/mm (1/c).
+PS_PER_MM = 3.3356
+
+#: FR-4 default relative permittivity when the stackup declares none.
+DEFAULT_EPS_R = 4.5
+
+#: Board thickness when neither a stackup nor ``(general (thickness))``
+#: declares one.
+DEFAULT_BOARD_THICKNESS_MM = 1.6
+
+# Two copper points closer than this are the same electrical node.  KiCad
+# writes four decimals, so this is far below any real feature and far above
+# float round-off.
+_COINCIDENT_MM = 1e-3
+
+
+# ---------------------------------------------------------------------------
+# Stackup
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Stackup:
+    """Board thickness and per-copper-layer dielectric constant."""
+
+    thickness_mm: float
+    thickness_source: str  # "stackup" | "general" | "default"
+    layer_eps_r: dict[str, float]
+    eps_source: str  # "stackup" | "default"
+    via_eps_r: float
+
+    def eps_for(self, layer: str) -> float:
+        return self.layer_eps_r.get(layer, DEFAULT_EPS_R)
+
+    def eps_source_for(self, layer: str) -> str:
+        return "stackup" if layer in self.layer_eps_r else "default"
+
+
+def _dvalue(value: float) -> float:
+    """Round a reported measurement so JSON output is stable."""
+    return round(value, 6)
+
+
+def _find_top(data: list[Any], tag: str) -> list[Any] | None:
+    """Return the first top-level list whose head is *tag*."""
+    for item in data:
+        if isinstance(item, list) and item and _sym(item[0]) == tag:
+            return item
+    return None
+
+
+def _find_sub(node: list[Any], tag: str) -> list[Any] | None:
+    """Return the first direct child list of *node* whose head is *tag*."""
+    for item in node:
+        if isinstance(item, list) and len(item) >= 2 and _sym(item[0]) == tag:
+            return item
+    return None
+
+
+def _float_at(node: list[Any], index: int) -> float | None:
+    try:
+        return float(node[index])
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _copper_layers(data: list[Any]) -> list[str]:
+    """Return the board's copper layer names in stack order (front to back)."""
+    layers_node = _find_top(data, "layers")
+    if layers_node is None:
+        return []
+    out: list[str] = []
+    for entry in layers_node[1:]:
+        if not (isinstance(entry, list) and len(entry) >= 2):
+            continue
+        name = _sym(entry[1])
+        if name.endswith(".Cu") and not name.startswith("*"):
+            out.append(name)
+    return out
+
+
+def _parse_stackup(data: list[Any]) -> Stackup:
+    """Read thickness and per-layer ``epsilon_r`` from the board file."""
+    eps_by_layer: dict[str, float] = {}
+    stackup_thickness = 0.0
+    eps_values: list[float] = []
+
+    setup = _find_top(data, "setup")
+    stack = _find_sub(setup, "stackup") if setup is not None else None
+
+    if stack is not None:
+        entries: list[tuple[str, bool, bool, float | None]] = []
+        for child in stack[1:]:
+            if not (isinstance(child, list) and len(child) >= 2):
+                continue
+            if _sym(child[0]) != "layer":
+                continue
+            name = _sym(child[1])
+            layer_type = ""
+            thickness: float | None = None
+            epsilon: float | None = None
+            for sub in child[2:]:
+                if not (isinstance(sub, list) and len(sub) >= 2):
+                    continue
+                key = _sym(sub[0])
+                if key == "type":
+                    layer_type = _sym(sub[1])
+                elif key == "thickness":
+                    thickness = _float_at(sub, 1)
+                elif key == "epsilon_r":
+                    epsilon = _float_at(sub, 1)
+            is_copper = layer_type == "copper" or name.endswith(".Cu")
+            is_dielectric = layer_type in ("core", "prepreg") or name.startswith("dielectric")
+            if is_dielectric and epsilon is not None:
+                eps_values.append(epsilon)
+            if thickness is not None and (is_copper or is_dielectric):
+                stackup_thickness += thickness
+            entries.append((name, is_copper, is_dielectric, epsilon))
+
+        dielectric = [
+            (i, eps)
+            for i, (_, _, is_dielectric, eps) in enumerate(entries)
+            if is_dielectric and eps is not None
+        ]
+        # A copper layer is referenced to the dielectric below it (the next
+        # one in stack order); the bottom copper layer has none below, so it
+        # falls back to the dielectric above it.
+        for i, (name, is_copper, _, _) in enumerate(entries):
+            if not is_copper:
+                continue
+            below = next((eps for j, eps in dielectric if j > i), None)
+            above = next((eps for j, eps in reversed(dielectric) if j < i), None)
+            eps = below if below is not None else above
+            if eps is not None:
+                eps_by_layer[name] = eps
+
+    if stackup_thickness > 0:
+        thickness_mm = stackup_thickness
+        thickness_source = "stackup"
+    else:
+        general = _find_top(data, "general")
+        declared = _find_sub(general, "thickness") if general is not None else None
+        declared_mm = _float_at(declared, 1) if declared is not None else None
+        if declared_mm is not None and declared_mm > 0:
+            thickness_mm = declared_mm
+            thickness_source = "general"
+        else:
+            thickness_mm = DEFAULT_BOARD_THICKNESS_MM
+            thickness_source = "default"
+
+    via_eps = sum(eps_values) / len(eps_values) if eps_values else DEFAULT_EPS_R
+    return Stackup(
+        thickness_mm=thickness_mm,
+        thickness_source=thickness_source,
+        layer_eps_r=eps_by_layer,
+        eps_source="stackup" if eps_by_layer else "default",
+        via_eps_r=via_eps,
+    )
+
+
+def read_stackup(pcb_path: str, *, data: list[Any] | None = None) -> dict[str, Any]:
+    """Return the stackup facts this module measures with.
+
+    Args:
+        pcb_path: Absolute path to the ``.kicad_pcb`` file.
+        data: Optional pre-parsed tree of *pcb_path*.
+
+    Returns:
+        ``{"thickness_mm", "thickness_source", "layer_eps_r",
+        "layer_eps_source", "eps_source", "via_eps_r", "default_eps_r"}``.
+    """
+    tree = data if data is not None else load_pcb(pcb_path)
+    stackup = _parse_stackup(tree)
+    copper_layers = _copper_layers(tree)
+    return {
+        "thickness_mm": _dvalue(stackup.thickness_mm),
+        "thickness_source": stackup.thickness_source,
+        "layer_eps_r": {layer: stackup.eps_for(layer) for layer in copper_layers},
+        "layer_eps_source": {layer: stackup.eps_source_for(layer) for layer in copper_layers},
+        "eps_source": stackup.eps_source,
+        "via_eps_r": _dvalue(stackup.via_eps_r),
+        "default_eps_r": DEFAULT_EPS_R,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Parsed copper and pads
+# ---------------------------------------------------------------------------
+
+
+def _net_name(node: list[Any]) -> str | None:
+    """Return a node's net name.
+
+    KiCad 10 writes ``(net "NAME")``; the KiCad <=9 dialect may write
+    ``(net <id> "NAME")``.  An id-only reference carries no name and is
+    skipped — the same contract as ``kcaa.router.world_model._get_net``.
+    """
+    sub = _find_sub(node, "net")
+    if sub is None or len(sub) < 2:
+        return None
+    if len(sub) >= 3 and isinstance(sub[2], str):
+        return _sym(sub[2])
+    if isinstance(sub[1], str):
+        return _sym(sub[1])
+    return None
+
+
+def _node_xy(node: list[Any], tag: str) -> tuple[float, float] | None:
+    sub = _find_sub(node, tag)
+    if sub is None:
+        return None
+    x, y = _float_at(sub, 1), _float_at(sub, 2)
+    if x is None or y is None:
+        return None
+    return x, y
+
+
+def _layer_of(node: list[Any]) -> str | None:
+    sub = _find_sub(node, "layer")
+    if sub is None or len(sub) < 2:
+        return None
+    return _sym(sub[1])
+
+
+@dataclass(frozen=True)
+class CopperSegment:
+    start: tuple[float, float]
+    end: tuple[float, float]
+    layer: str
+    net: str
+    length_mm: float
+
+
+@dataclass(frozen=True)
+class CopperArc:
+    start: tuple[float, float]
+    end: tuple[float, float]
+    layer: str
+    net: str
+    length_mm: float
+
+
+@dataclass(frozen=True)
+class CopperVia:
+    x: float
+    y: float
+    net: str
+    layers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Pad:
+    """A copper pad on one net, in world coordinates."""
+
+    ref: str
+    number: str
+    x: float
+    y: float
+    layers: frozenset[str]
+    width: float
+    height: float
+    rotation: float
+    shape: str
+
+    def contains(self, px: float, py: float) -> bool:
+        """True when *(px, py)* lies inside this pad's copper footprint.
+
+        The pad's own ``at`` rotation is an absolute board-space angle
+        (KiCad 10), rotated back into the pad frame here.  A circular pad
+        is tested against its radius; every other shape is tested against
+        its bounding rectangle — a documented approximation for
+        oval/roundrect/custom pads.
+        """
+        dx, dy = _rotate(px - self.x, py - self.y, -self.rotation)
+        if self.shape == "circle":
+            radius = self.width / 2.0
+            return dx * dx + dy * dy <= radius * radius + 1e-9
+        return abs(dx) <= self.width / 2.0 + 1e-9 and abs(dy) <= self.height / 2.0 + 1e-9
+
+
+def _rotate(x: float, y: float, deg: float) -> tuple[float, float]:
+    """Rotate (x, y) by ``deg`` (CCW-positive on screen, KiCad convention).
+
+    Same convention as :func:`kcaa.router.world_model._rotate_ccw_on_screen`
+    and :func:`kcaa.router.router._rotate`.
+    """
+    rad = math.radians(deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return c * x + s * y, -s * x + c * y
+
+
+def _footprint_ref(fp: list[Any]) -> str:
+    for sub in fp:
+        if (
+            isinstance(sub, list)
+            and len(sub) >= 3
+            and _sym(sub[0]) == "property"
+            and _sym(sub[1]) == "Reference"
+        ):
+            return _sym(sub[2])
+    return ""
+
+
+def _footprint_at(fp: list[Any]) -> tuple[float, float, float]:
+    sub = _find_sub(fp, "at")
+    if sub is None:
+        return 0.0, 0.0, 0.0
+    return (
+        _float_at(sub, 1) or 0.0,
+        _float_at(sub, 2) or 0.0,
+        _float_at(sub, 3) or 0.0,
+    )
+
+
+def _pad_copper_layers(pad: list[Any], copper_layers: list[str]) -> frozenset[str]:
+    sub = _find_sub(pad, "layers")
+    if sub is None:
+        return frozenset()
+    names = {_sym(v) for v in sub[1:]}
+    if "*.Cu" in names:
+        return frozenset(copper_layers) or frozenset({"F.Cu", "B.Cu"})
+    return frozenset(name for name in names if name.endswith(".Cu"))
+
+
+def _arc_geometry(node: list[Any]) -> tuple[float, float] | None:
+    """Return (radius, sweep) for a 3-point board arc.
+
+    ``None`` for a degenerate (collinear or zero-radius) arc; its length is
+    then the straight endpoint distance, which is what a zero-radius arc
+    physically is.
+    """
+    start = _node_xy(node, "start")
+    mid = _node_xy(node, "mid")
+    end = _node_xy(node, "end")
+    if start is None or mid is None or end is None:
+        return None
+    try:
+        arc = ArcSeg(start=start, mid=mid, end=end, radius=0.0)
+        center = arc.center()
+    except ValueError:
+        return None
+    radius = math.hypot(start[0] - center[0], start[1] - center[1])
+    if radius <= 1e-9:
+        return None
+    return radius, arc.total_sweep()
+
+
+@dataclass
+class _Geometry:
+    stackup: Stackup
+    copper_layers: list[str]
+    segments: dict[str, list[CopperSegment]] = field(default_factory=dict)
+    arcs: dict[str, list[CopperArc]] = field(default_factory=dict)
+    vias: dict[str, list[CopperVia]] = field(default_factory=dict)
+    pads: dict[str, list[Pad]] = field(default_factory=dict)
+
+    def nets(self) -> list[str]:
+        names = set(self.segments) | set(self.arcs) | set(self.vias) | set(self.pads)
+        return sorted(names)
+
+
+def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad]]:
+    out: dict[str, list[Pad]] = {}
+    for item in data:
+        if not (isinstance(item, list) and item and _sym(item[0]) == "footprint"):
+            continue
+        ref = _footprint_ref(item)
+        fp_x, fp_y, fp_rot = _footprint_at(item)
+        for sub in item:
+            if not (isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "pad"):
+                continue
+            if _sym(sub[2]) == "np_thru_hole":
+                continue  # no copper ring
+            net = _net_name(sub)
+            if not net:
+                continue
+            layers = _pad_copper_layers(sub, copper_layers)
+            if not layers:
+                continue
+            at = _find_sub(sub, "at")
+            size = _find_sub(sub, "size")
+            if at is None or size is None:
+                continue
+            lx, ly = _float_at(at, 1), _float_at(at, 2)
+            pw, ph = _float_at(size, 1), _float_at(size, 2)
+            if lx is None or ly is None or pw is None or ph is None:
+                continue
+            pad_rot = _float_at(at, 3) or 0.0
+            ox, oy = _rotate(lx, ly, fp_rot)
+            out.setdefault(net, []).append(
+                Pad(
+                    ref=ref,
+                    number=_sym(sub[1]),
+                    x=fp_x + ox,
+                    y=fp_y + oy,
+                    layers=layers,
+                    width=pw,
+                    height=ph,
+                    rotation=pad_rot,
+                    shape=_sym(sub[3]) if len(sub) > 3 else "rect",
+                )
+            )
+    return out
+
+
+def _build_geometry(pcb_path: str, data: list[Any] | None) -> _Geometry:
+    tree = data if data is not None else load_pcb(pcb_path)
+    copper_layers = _copper_layers(tree)
+    geom = _Geometry(
+        stackup=_parse_stackup(tree),
+        copper_layers=copper_layers,
+        pads=_parse_pads(tree, copper_layers),
+    )
+    for item in tree:
+        if not (isinstance(item, list) and item):
+            continue
+        tag = _sym(item[0])
+        net = _net_name(item)
+        if not net:
+            continue
+        if tag == "segment":
+            start = _node_xy(item, "start")
+            end = _node_xy(item, "end")
+            layer = _layer_of(item)
+            if start is None or end is None or layer is None:
+                continue
+            geom.segments.setdefault(net, []).append(
+                CopperSegment(
+                    start=start,
+                    end=end,
+                    layer=layer,
+                    net=net,
+                    length_mm=math.hypot(end[0] - start[0], end[1] - start[1]),
+                )
+            )
+        elif tag == "arc":
+            start = _node_xy(item, "start")
+            end = _node_xy(item, "end")
+            layer = _layer_of(item)
+            if start is None or end is None or layer is None:
+                continue
+            parsed = _arc_geometry(item)
+            length = (
+                abs(parsed[0] * parsed[1])
+                if parsed is not None
+                else math.hypot(end[0] - start[0], end[1] - start[1])
+            )
+            geom.arcs.setdefault(net, []).append(
+                CopperArc(start=start, end=end, layer=layer, net=net, length_mm=length)
+            )
+        elif tag == "via":
+            at = _find_sub(item, "at")
+            x = _float_at(at, 1) if at is not None else None
+            y = _float_at(at, 2) if at is not None else None
+            if x is None or y is None:
+                continue
+            layers_node = _find_sub(item, "layers")
+            layers = tuple(_sym(v) for v in layers_node[1:]) if layers_node is not None else ()
+            geom.vias.setdefault(net, []).append(CopperVia(x=x, y=y, net=net, layers=layers))
+    return geom
+
+
+# ---------------------------------------------------------------------------
+# Connectivity graph
+# ---------------------------------------------------------------------------
+
+
+class _PointIndex:
+    """Spatial hash merging copper points closer than ``_COINCIDENT_MM``."""
+
+    def __init__(self) -> None:
+        self.points: list[tuple[float, float]] = []
+        self._cells: dict[tuple[int, int], list[int]] = {}
+
+    def _cell(self, x: float, y: float) -> tuple[int, int]:
+        return (math.floor(x / _COINCIDENT_MM), math.floor(y / _COINCIDENT_MM))
+
+    def add(self, x: float, y: float) -> int:
+        cx, cy = self._cell(x, y)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for idx in self._cells.get((cx + dx, cy + dy), ()):
+                    px, py = self.points[idx]
+                    if math.hypot(px - x, py - y) <= _COINCIDENT_MM:
+                        return idx
+        idx = len(self.points)
+        self.points.append((x, y))
+        self._cells.setdefault((cx, cy), []).append(idx)
+        return idx
+
+
+class _DisjointSet:
+    def __init__(self) -> None:
+        self._parent: list[int] = []
+
+    def add(self) -> int:
+        self._parent.append(len(self._parent))
+        return len(self._parent) - 1
+
+    def find(self, node: int) -> int:
+        parent = self._parent
+        root = node
+        while parent[root] != root:
+            root = parent[root]
+        while parent[node] != root:
+            parent[node], node = root, parent[node]
+        return root
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self._parent[rb] = ra
+
+
+@dataclass(frozen=True)
+class _Edge:
+    length_mm: float
+    layer: str | None  # None for via barrels and pad connectors
+    kind: str  # "segment" | "arc" | "via" | "pad"
+
+
+# Coarse grid (mm) for "which copper points lie inside this pad" queries.
+_QUERY_GRID_MM = 1.0
+
+
+class _NetGraph:
+    """Copper graph of one net, with pads as zero-cost terminals."""
+
+    def __init__(self, stackup: Stackup, copper_layers: list[str]) -> None:
+        self.stackup = stackup
+        self.copper_layers = copper_layers
+        self._index = _PointIndex()
+        self._node_of: dict[tuple[str, int], int] = {}
+        self._grid: dict[tuple[str, int, int], list[tuple[float, float, int]]] = {}
+        self.adj: list[list[tuple[int, int]]] = []  # (neighbour, edge id)
+        self.edges: list[_Edge] = []
+        self.dsu = _DisjointSet()
+        self.pads: list[tuple[Pad, list[int]]] = []
+        self.track_by_layer: dict[str, float] = {}
+        self.arc_by_layer: dict[str, float] = {}
+        self.via_length_mm = 0.0
+        self.via_count = 0
+        self.copper_items = 0
+
+    def node(self, layer: str, x: float, y: float) -> int:
+        point = self._index.add(x, y)
+        key = (layer, point)
+        node = self._node_of.get(key)
+        if node is None:
+            node = len(self.adj)
+            self._node_of[key] = node
+            self.adj.append([])
+            self.dsu.add()
+            px, py = self._index.points[point]
+            cell = (
+                layer,
+                math.floor(px / _QUERY_GRID_MM),
+                math.floor(py / _QUERY_GRID_MM),
+            )
+            self._grid.setdefault(cell, []).append((px, py, node))
+        return node
+
+    def _nodes_inside(self, pad: Pad, layer: str) -> list[int]:
+        """Nodes on *layer* whose copper point lies inside *pad*."""
+        reach = math.hypot(pad.width, pad.height) / 2.0
+        found: list[int] = []
+        for cx in range(
+            math.floor((pad.x - reach) / _QUERY_GRID_MM),
+            math.floor((pad.x + reach) / _QUERY_GRID_MM) + 1,
+        ):
+            for cy in range(
+                math.floor((pad.y - reach) / _QUERY_GRID_MM),
+                math.floor((pad.y + reach) / _QUERY_GRID_MM) + 1,
+            ):
+                for px, py, node in self._grid.get((layer, cx, cy), ()):
+                    if pad.contains(px, py):
+                        found.append(node)
+        return found
+
+    def connect(self, a: int, b: int, length_mm: float, layer: str | None, kind: str) -> None:
+        edge_id = len(self.edges)
+        self.edges.append(_Edge(length_mm=length_mm, layer=layer, kind=kind))
+        self.adj[a].append((b, edge_id))
+        self.adj[b].append((a, edge_id))
+        self.dsu.union(a, b)
+
+    def add_copper(
+        self,
+        segments: list[CopperSegment],
+        arcs: list[CopperArc],
+        vias: list[CopperVia],
+        thickness_mm: float,
+    ) -> None:
+        for seg in segments:
+            self.copper_items += 1
+            self.track_by_layer[seg.layer] = self.track_by_layer.get(seg.layer, 0.0) + seg.length_mm
+            a = self.node(seg.layer, *seg.start)
+            b = self.node(seg.layer, *seg.end)
+            if a != b:
+                self.connect(a, b, seg.length_mm, seg.layer, "segment")
+        for arc in arcs:
+            self.copper_items += 1
+            self.arc_by_layer[arc.layer] = self.arc_by_layer.get(arc.layer, 0.0) + arc.length_mm
+            a = self.node(arc.layer, *arc.start)
+            b = self.node(arc.layer, *arc.end)
+            if a != b:
+                self.connect(a, b, arc.length_mm, arc.layer, "arc")
+        for via in vias:
+            self.copper_items += 1
+            self.via_count += 1
+            self.via_length_mm += thickness_mm
+            self._add_via(via, thickness_mm)
+
+    def _add_via(self, via: CopperVia, thickness_mm: float) -> None:
+        via_layers = [layer for layer in via.layers if layer in self.copper_layers]
+        if len(via_layers) >= 2 and self.copper_layers:
+            lo = self.copper_layers.index(via_layers[0])
+            hi = self.copper_layers.index(via_layers[-1])
+            span = self.copper_layers[min(lo, hi) : max(lo, hi) + 1]
+        else:
+            span = via_layers
+        if not span:
+            return
+        # A through-via's barrel totals one board thickness; the span's
+        # layer nodes are chained so an inner-layer track at the via site is
+        # electrically joined too.
+        nodes = [self.node(layer, via.x, via.y) for layer in span]
+        for i in range(1, len(nodes)):
+            self.connect(
+                nodes[i - 1],
+                nodes[i],
+                thickness_mm if i == 1 else 0.0,
+                None,
+                "via",
+            )
+
+    def add_pads(self, pads: list[Pad]) -> None:
+        for pad in pads:
+            if not pad.layers:
+                continue
+            layers = sorted(pad.layers)
+            nodes = [self.node(layer, pad.x, pad.y) for layer in layers]
+            for node in nodes[1:]:
+                # A plated pad joins its layers like a via barrel, at zero
+                # length (the pad itself is the copper).
+                self.connect(nodes[0], node, 0.0, None, "pad")
+            for layer, node in zip(layers, nodes):
+                for other in self._nodes_inside(pad, layer):
+                    if other != node:
+                        self.connect(node, other, 0.0, None, "pad")
+            self.pads.append((pad, nodes))
+
+    def terminal_nodes(self) -> list[int]:
+        return [nodes[0] for _, nodes in self.pads if nodes]
+
+    def all_pads_connected(self) -> bool:
+        roots = {self.dsu.find(node) for node in self.terminal_nodes()}
+        return len(roots) <= 1
+
+
+def _dijkstra_to_tree(
+    adj: list[list[tuple[int, int]]],
+    edges: list[_Edge],
+    tree: set[int],
+    targets: set[int],
+) -> tuple[int | None, dict[int, tuple[int, int]]]:
+    """Nearest *target* from any node already in *tree*.
+
+    Returns ``(target, parent)`` with ``parent[n] = (prev_node, edge_id)``.
+    The search stops as soon as a target is settled; ``target`` is ``None``
+    when no target is reachable.
+    """
+    dist: dict[int, float] = {}
+    parent: dict[int, tuple[int, int]] = {}
+    heap: list[tuple[float, int]] = []
+    for node in tree:
+        dist[node] = 0.0
+        heap.append((0.0, node))
+    heapq.heapify(heap)
+    while heap:
+        d, node = heapq.heappop(heap)
+        if d > dist.get(node, math.inf):
+            continue
+        if node in targets:
+            return node, parent
+        for neighbour, edge_id in adj[node]:
+            nd = d + edges[edge_id].length_mm
+            if nd < dist.get(neighbour, math.inf):
+                dist[neighbour] = nd
+                parent[neighbour] = (node, edge_id)
+                heapq.heappush(heap, (nd, neighbour))
+    return None, parent
+
+
+def _connect_terminals(
+    adj: list[list[tuple[int, int]]],
+    edges: list[_Edge],
+    terminals: list[int],
+) -> set[int] | None:
+    """Edge ids of a minimum copper tree joining *terminals*.
+
+    Shortest-path Steiner heuristic: grow the tree from the first terminal,
+    each round attaching the nearest not-yet-connected terminal by its
+    shortest path.  Every terminal lies in one copper island (the caller
+    checks that first); ``None`` means a terminal was unreachable.
+    """
+    unique = list(dict.fromkeys(terminals))
+    if len(unique) < 2:
+        return set()
+    tree = {unique[0]}
+    tree_edges: set[int] = set()
+    remaining = set(unique[1:])
+    while remaining:
+        target, parent = _dijkstra_to_tree(adj, edges, tree, remaining)
+        if target is None:
+            return None
+        node = target
+        while node not in tree:
+            prev, edge_id = parent[node]
+            tree_edges.add(edge_id)
+            tree.add(node)
+            node = prev
+        remaining.discard(target)
+    return tree_edges
+
+
+def _edge_delay_ps(edge: _Edge, stackup: Stackup) -> float:
+    eps = stackup.via_eps_r if edge.kind == "via" else stackup.eps_for(edge.layer or "")
+    return PS_PER_MM * edge.length_mm * math.sqrt(eps)
+
+
+# ---------------------------------------------------------------------------
+# Net measurement
+# ---------------------------------------------------------------------------
+
+
+def _layer_order(graph: _NetGraph, copper_layers: list[str]) -> list[str]:
+    present = set(graph.track_by_layer) | set(graph.arc_by_layer)
+    ordered = [layer for layer in copper_layers if layer in present]
+    ordered.extend(sorted(layer for layer in present if layer not in ordered))
+    return ordered
+
+
+def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> dict[str, Any]:
+    stackup = graph.stackup
+    pads = [pad for pad, _ in graph.pads]
+    terminals = graph.terminal_nodes()
+
+    track_total = math.fsum(graph.track_by_layer.values())
+    arc_total = math.fsum(graph.arc_by_layer.values())
+    copper_total = track_total + arc_total + graph.via_length_mm
+
+    pad_count = len(pads)
+    if pad_count == 0:
+        unrouted, reason = True, "no_pads"
+    elif pad_count == 1:
+        unrouted, reason = False, None
+    elif graph.all_pads_connected():
+        unrouted, reason = False, None
+    elif graph.copper_items == 0:
+        unrouted, reason = True, "no_copper"
+    else:
+        unrouted, reason = True, "incomplete_connection"
+
+    tree_edges: set[int] | None = None
+    if not unrouted and pad_to_pad:
+        tree_edges = _connect_terminals(graph.adj, graph.edges, terminals)
+        if tree_edges is None:  # pragma: no cover - guarded by all_pads_connected
+            unrouted, reason = True, "incomplete_connection"
+
+    measured_mm: float | None
+    delay_ps: float | None
+    if unrouted:
+        measured_mm = None
+        delay_ps = None
+    elif pad_to_pad:
+        assert tree_edges is not None
+        measured_mm = math.fsum(graph.edges[e].length_mm for e in tree_edges)
+        delay_ps = math.fsum(_edge_delay_ps(graph.edges[e], stackup) for e in tree_edges)
+    else:
+        measured_mm = copper_total
+        delay_ps = math.fsum(
+            PS_PER_MM * length * math.sqrt(stackup.eps_for(layer))
+            for layer, length in (
+                *graph.track_by_layer.items(),
+                *graph.arc_by_layer.items(),
+            )
+        ) + PS_PER_MM * graph.via_length_mm * math.sqrt(stackup.via_eps_r)
+
+    unconnected: list[dict[str, Any]] = []
+    if unrouted and pad_count > 1:
+        main_root = graph.dsu.find(terminals[0]) if terminals else None
+        for pad, nodes in graph.pads:
+            if nodes and graph.dsu.find(nodes[0]) != main_root:
+                unconnected.append(
+                    {
+                        "ref": pad.ref,
+                        "pad": pad.number,
+                        "x": _dvalue(pad.x),
+                        "y": _dvalue(pad.y),
+                    }
+                )
+
+    result: dict[str, Any] = {
+        "name": net,
+        "pad_count": pad_count,
+        "unrouted": unrouted,
+        "unrouted_reason": reason,
+        "length_mm": None if measured_mm is None else _dvalue(measured_mm),
+        "copper_length_mm": _dvalue(copper_total),
+        "track_length_mm": _dvalue(track_total),
+        "arc_length_mm": _dvalue(arc_total),
+        "via_length_mm": _dvalue(graph.via_length_mm),
+        "via_count": graph.via_count,
+        "copper_items": graph.copper_items,
+        "delay_ps": None if delay_ps is None else _dvalue(delay_ps),
+        "unconnected_pads": unconnected,
+    }
+
+    if per_layer:
+        routed_by_layer: dict[str, float] = {}
+        if tree_edges is not None:
+            for edge_id in tree_edges:
+                edge = graph.edges[edge_id]
+                if edge.layer is not None:
+                    routed_by_layer[edge.layer] = (
+                        routed_by_layer.get(edge.layer, 0.0) + edge.length_mm
+                    )
+        layers: list[dict[str, Any]] = []
+        for layer in _layer_order(graph, graph.copper_layers):
+            track = graph.track_by_layer.get(layer, 0.0)
+            arc = graph.arc_by_layer.get(layer, 0.0)
+            eps = stackup.eps_for(layer)
+            if unrouted:
+                measured: float | None = None
+            elif pad_to_pad:
+                measured = routed_by_layer.get(layer, 0.0)
+            else:
+                measured = track + arc
+            layers.append(
+                {
+                    "layer": layer,
+                    "length_mm": _dvalue(track + arc),
+                    "track_mm": _dvalue(track),
+                    "arc_mm": _dvalue(arc),
+                    "measured_mm": None if measured is None else _dvalue(measured),
+                    "delay_ps": _dvalue(PS_PER_MM * (track + arc) * math.sqrt(eps)),
+                    "eps_r": eps,
+                    "eps_source": stackup.eps_source_for(layer),
+                }
+            )
+        result["per_layer"] = layers
+
+    return result
+
+
+def _measure_all(
+    geom: _Geometry,
+    nets: list[str],
+    pad_to_pad: bool,
+    per_layer: bool,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for net in nets:
+        graph = _NetGraph(geom.stackup, geom.copper_layers)
+        graph.add_copper(
+            geom.segments.get(net, []),
+            geom.arcs.get(net, []),
+            geom.vias.get(net, []),
+            geom.stackup.thickness_mm,
+        )
+        graph.add_pads(geom.pads.get(net, []))
+        out.append(_measure(graph, net, pad_to_pad, per_layer))
+    return out
+
+
+def board_nets(pcb_path: str, *, data: list[Any] | None = None) -> list[str]:
+    """Return every net that owns pads or written copper on the board."""
+    return _build_geometry(pcb_path, data).nets()
+
+
+def measure_nets(
+    pcb_path: str,
+    nets: list[str],
+    *,
+    pad_to_pad: bool = True,
+    per_layer: bool = False,
+    data: list[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Measure each net in *nets*; see :func:`measure_net`."""
+    return _measure_all(_build_geometry(pcb_path, data), nets, pad_to_pad, per_layer)
+
+
+def measure_net(
+    pcb_path: str,
+    net: str,
+    *,
+    pad_to_pad: bool = True,
+    per_layer: bool = False,
+    data: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Measure one net's written copper.
+
+    Args:
+        pcb_path: Absolute path to the ``.kicad_pcb`` file.
+        net: Net name.
+        pad_to_pad: ``True`` (default) measures the minimum copper tree
+            joining the net's pad centres (dangling stubs excluded);
+            ``False`` measures every written segment/arc/via on the net.
+        per_layer: When ``True``, also break the totals down by copper layer.
+        data: Optional pre-parsed tree of *pcb_path*.
+
+    Returns:
+        A measurement dict; see the module docstring for the routing-state
+        fields.  ``length_mm`` is ``None`` whenever the net is unrouted.
+    """
+    return measure_nets(pcb_path, [net], pad_to_pad=pad_to_pad, per_layer=per_layer, data=data)[0]
+
+
+def measure_board(
+    pcb_path: str,
+    *,
+    pad_to_pad: bool = True,
+    per_layer: bool = False,
+    data: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Measure every net on the board.
+
+    Returns:
+        ``{"nets": [...], "count": n, "totals": {...}}``.  Totals sum only
+        routed nets for ``length_mm``/``delay_ps``; ``copper_length_mm``
+        sums all written copper, routed or not.
+    """
+    geom = _build_geometry(pcb_path, data)
+    nets = _measure_all(geom, geom.nets(), pad_to_pad, per_layer)
+    routed = [n for n in nets if not n["unrouted"]]
+    totals = {
+        "length_mm": _dvalue(math.fsum(n["length_mm"] or 0.0 for n in routed)),
+        "copper_length_mm": _dvalue(math.fsum(n["copper_length_mm"] for n in nets)),
+        "delay_ps": _dvalue(math.fsum(n["delay_ps"] or 0.0 for n in routed)),
+        "routed_nets": len(routed),
+        "unrouted_nets": len(nets) - len(routed),
+    }
+    return {"nets": nets, "count": len(nets), "totals": totals}
