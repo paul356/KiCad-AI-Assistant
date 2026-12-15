@@ -657,6 +657,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         pcb_path: str,
         ctx: Context | None,
         classify: bool = False,
+        pairs: bool = False,
     ) -> dict[str, Any]:
         """List all nets in a KiCad PCB board.
 
@@ -665,16 +666,30 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         ``netclass_patterns``) and **type** (``"power"`` /
         ``"ground"`` / ``"signal"``).
 
+        When *pairs* is ``True``, each net also includes its
+        differential-pair membership: ``pair`` (partner net name or
+        ``None``), ``role`` (``"P"`` / ``"N"`` / ``None``), and the
+        resolved netclass ``diff_pair_gap`` / ``diff_pair_width`` as
+        ``gap`` / ``width`` (``None`` when the class leaves them unset).
+        Pairs are recognised from the ``_P`` / ``_N`` net-name suffix and
+        from explicit netclass marking (two ``<base>_P``/``<base>_N``
+        netclasses, or one ``DIFF``/``PAIR`` netclass holding exactly two
+        nets).  A suffix with no partner is not a pair — no partner is
+        invented.  ``classify`` and ``pairs`` are independent.
+
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
             ctx: MCP context for progress reporting.
             classify: When ``True``, also resolve netclass and type.
                 Requires a ``.kicad_pro`` next to the ``.kicad_pcb``.
                 Default ``False`` for efficiency.
+            pairs: When ``True``, also resolve differential-pair
+                membership and netclass pair dimensions.
 
         Returns:
             dict with nets: list of {net_id, name, pad_count,
-             netclass (str or None), type (str or None)}.
+             netclass (str or None), type (str or None), pair, role,
+             gap, width, pair_source}.
         """
         data = load_pcb(pcb_path)
 
@@ -708,6 +723,10 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         # Optional: resolve netclass & type from .kicad_pro
         if classify:
             _resolve_net_data(nets_by_name, pcb_path)
+
+        # Optional: resolve differential-pair membership (independent flag)
+        if pairs:
+            _resolve_pair_data(nets_by_name, pcb_path)
 
         nets = sorted(nets_by_name.values(), key=_net_sort_key)
 
@@ -1666,62 +1685,32 @@ def _resolve_net_data(
 ) -> None:
     """Augment each net in *nets_by_name* with ``netclass`` and ``type``.
 
-    Reads the matching ``.kicad_pro`` JSON, resolves net→netclass via
-    ``netclass_patterns``, and classifies each net as power/ground/signal.
+    Reads the matching ``.kicad_pro`` JSON, resolves net→netclass via the
+    explicit per-net table and ``netclass_patterns``, and classifies each
+    net as power/ground/signal.
 
-    If the ``.kicad_pro`` cannot be found or parsed, the helper silently
-    returns (the extra fields remain as ``None``).
+    If the ``.kicad_pro`` cannot be found or parsed, the extra fields remain
+    as ``None``.
     """
-    import json
     import os
     import re
 
-    pro_path = find_project_file(pcb_path)
+    from kcaa.utils.net_pairs import load_net_settings, resolve_net_classes
 
     # Always set netclass/type (to None if .kicad_pro unavailable)
     for net_name in nets_by_name:
         nets_by_name[net_name].setdefault("netclass", None)
         nets_by_name[net_name].setdefault("type", None)
 
+    pro_path = find_project_file(pcb_path)
     if pro_path is None or not os.path.isfile(pro_path):
         return
 
-    try:
-        with open(pro_path, encoding="utf-8") as fh:
-            pro_data = json.load(fh)
-    except (json.JSONDecodeError, OSError):
+    net_settings = load_net_settings(pro_path)
+    if net_settings is None:
         return
 
-    ns = pro_data.get("net_settings", {}) if isinstance(pro_data, dict) else {}
-    if not isinstance(ns, dict):
-        return
-
-    # Build net→netclass map (explicit table + pattern matching)
-    net_to_class: dict[str, str | None] = {}
-    for net_name in nets_by_name:
-        net_to_class[net_name] = None
-
-    # Explicit per-net assignments
-    for n in ns.get("nets", []):
-        if isinstance(n, dict):
-            name = n.get("name")
-            nc = n.get("netclass") or n.get("class")
-            if isinstance(name, str) and isinstance(nc, str) and name in net_to_class:
-                net_to_class[name] = nc
-
-    # Pattern-based assignments (first match wins)
-    import fnmatch
-
-    for p in ns.get("netclass_patterns", []):
-        if not isinstance(p, dict):
-            continue
-        pat = p.get("pattern")
-        nc = p.get("netclass")
-        if not isinstance(pat, str) or not isinstance(nc, str):
-            continue
-        for net_name in net_to_class:
-            if net_to_class[net_name] is None and fnmatch.fnmatchcase(net_name, pat):
-                net_to_class[net_name] = nc
+    net_to_class = resolve_net_classes(net_settings, list(nets_by_name))
 
     # Regex for signal integrity type
     _POWER_RE = re.compile(
@@ -1738,6 +1727,36 @@ def _resolve_net_data(
             entry["type"] = "power"
         else:
             entry["type"] = "signal"
+
+
+def _resolve_pair_data(
+    nets_by_name: dict[str, dict[str, Any]],
+    pcb_path: str,
+) -> None:
+    """Augment each net in *nets_by_name* with differential-pair fields.
+
+    Every entry gains ``pair``, ``role``, ``gap``, ``width`` and
+    ``pair_source``.  Without a readable project file only the net-name
+    convention can apply and the netclass dimensions stay ``None``.
+    """
+    import os
+
+    from kcaa.utils.net_pairs import load_net_settings, pair_infos, resolve_net_classes
+
+    net_names = list(nets_by_name)
+    net_to_class: dict[str, str] = {}
+    classes: dict[str, dict[str, Any]] = {}
+
+    pro_path = find_project_file(pcb_path)
+    if pro_path is not None and os.path.isfile(pro_path):
+        net_settings = load_net_settings(pro_path) or {}
+        net_to_class = resolve_net_classes(net_settings, net_names)
+        for entry in net_settings.get("classes", []):
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                classes[entry["name"]] = entry
+
+    for net_name, info in pair_infos(net_names, net_to_class, classes).items():
+        nets_by_name[net_name].update(info)
 
 
 # ---------------------------------------------------------------------------
