@@ -6,6 +6,67 @@ with an obstacle-avoiding track; the default ``"shove"`` strategy
 anchored endpoints pinned) when a detour alone cannot clear the
 corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
 
+## Measuring copper length
+
+`pcb_get_length_report` measures what the board file actually contains —
+never a routing search-grid metric — and is strictly read-only:
+
+```python
+await pcb_get_length_report(
+    pcb_path="/path/to/board.kicad_pcb",
+    scope="net",                 # or "board"
+    names=["USB_P", "USB_N"],    # must be None for scope="board"
+    options={
+        "pad_to_pad": True,      # minimum copper tree joining pad centres
+        "per_layer": True,       # per-copper-layer breakdown
+        "with_rules": True,      # compare with .kicad_dru length/skew rules
+    },
+)
+```
+
+* Segments contribute their Euclidean length; **arcs contribute
+  `r * dtheta`**, never the chord; each through-via contributes one board
+  thickness.  Thickness comes from the board stackup, else
+  `(general (thickness ...))`, else a documented 1.6 mm default — the
+  response reports `thickness_source`.
+* `delay_ps = 3.3356 * length_mm * sqrt(eps_r_eff)` per layer, with
+  `eps_r` read from the stackup when present and the FR-4 default 4.5
+  otherwise (marked as an assumption in the response).  This is a
+  transmission-line approximation, not a field solver.
+* A net whose pads are not all in one copper island is
+  `unrouted: true` with `length_mm: null`; `unrouted_reason`
+  distinguishes `no_copper` from `incomplete_connection`.  The raw
+  written copper length remains available as `copper_length_mm`.
+* `scope="pair"` and `scope="group"` are reserved for the pair-routing /
+  length-tuning rounds and are rejected with `success: false` rather than
+  emulated.
+
+`list_nets(..., pairs=True)` reports differential-pair membership:
+`pair`, `role` (`"P"`/`"N"`), and the netclass `diff_pair_gap` /
+`diff_pair_width`.  Pairs are recognised from the `_P`/`_N` net-name
+suffix **and** from explicit netclass marking (a `_P`/`_N` netclass pair,
+or one `DIFF`/`PAIR` netclass holding exactly two nets); a suffix with no
+partner is not a pair.
+
+Custom rules support explicit bounds through `add_custom_rule`:
+
+```python
+await add_custom_rule(
+    project_path="/path/to/project.kicad_pro",
+    name="Match CLK",
+    condition="A.Net == 'CLK'",
+    constraint_type="length",
+    min=40.0,
+    max=42.0,
+)
+```
+
+`value` (single `(min ...)` form) and `min`/`max` (explicit bounds) are
+mutually exclusive; passing both, or neither, is a hard error and writes
+nothing.  Existing positional callers that pass `value` after
+`constraint_type` keep working: `min`/`max` are appended at the end of the
+signature so `severity` stays in place.
+
 ## Single-layer routing
 
 ```python
