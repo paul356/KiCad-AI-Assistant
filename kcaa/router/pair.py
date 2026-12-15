@@ -761,6 +761,12 @@ def _route_leg(
     )
 
 
+def _edge_gap(half: float, diameter_p: float, diameter_n: float) -> float:
+    """Ring-to-ring separation at a paired-via station (never ``-0.0``)."""
+    gap = round(2.0 * abs(half) - (diameter_p + diameter_n) / 2.0, 6)
+    return 0.0 if gap == 0 else gap
+
+
 def _place_paired_vias(
     requested: tuple[float, float],
     normal: tuple[float, float],
@@ -1369,6 +1375,10 @@ def route_diff_pair(
                     "n": [n_via[0], n_via[1]],
                     "from_layer": boundary["from_layer"],
                     "to_layer": boundary["to_layer"],
+                    # Actual separation at this scale; ``via_gap`` is the
+                    # requested lower bound, widened when the rings need room
+                    # to clear the opposite trace.
+                    "edge_gap_mm": _edge_gap(half, via_diameter_p, via_diameter_n),
                 }
             )
         return sites
@@ -1437,13 +1447,9 @@ def route_diff_pair(
             if not via_boundaries:
                 raise
             continue
-        break
-    else:
-        if last_failure is not None:
-            raise last_failure
-        raise PairRouteFailure("paired via layout could not be validated.")
-
-    if via_boundaries:
+        # Foreign obstacles take part in the scale choice: a widened via that
+        # clears the partner trace but hits a third net tries the next scale
+        # instead of refusing the whole call.
         proposed = [
             ProposedVia(
                 x=via.x,
@@ -1460,12 +1466,31 @@ def route_diff_pair(
         if hard is not None:
             raise PairRouteFailure(f"cannot DRC-check the paired vias: {hard.message}")
         if violations:
-            raise PairRouteFailure(
+            last_failure = PairRouteFailure(
                 "paired vias are not DRC-clean at "
                 f"{[site['pos'] for site in via_sites]}: "
                 + "; ".join(v.message for v in violations[:3]),
                 last_path=[point for leg in legs for point in leg.points],
             )
+            if not via_boundaries:
+                raise last_failure
+            continue
+        break
+    else:
+        if last_failure is not None:
+            if via_boundaries and "nets touching" in str(last_failure):
+                stations = [
+                    [round(boundary["station"][0], 6), round(boundary["station"][1], 6)]
+                    for boundary in via_boundaries
+                ]
+                raise PairRouteFailure(
+                    f"paired vias at {stations} cannot clear both traces: the "
+                    "corner is too sharp for a paired via station (the widened "
+                    "jogs cross the opposite trace)",
+                    last_path=[point for leg in legs for point in leg.points],
+                ) from last_failure
+            raise last_failure
+        raise PairRouteFailure("paired via layout could not be validated.")
 
     # --- engine DRC audit on both traces ----------------------------------
     moved_pairs = [pair for leg in legs for pair in leg.moved_pairs]

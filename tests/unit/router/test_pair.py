@@ -63,6 +63,7 @@ def write_pair_board(
     blocker=False,
     bind_gap=True,
     p_negative=True,
+    hole_to_hole=None,
 ):
     """Write a two-station pair board and a netclass project; return pcb path."""
     pcb = tmp_path / f"{name}.kicad_pcb"
@@ -106,6 +107,11 @@ def write_pair_board(
                             "min_track_width": 0.15,
                             "min_via_size": 0.5,
                             "min_through_drill": 0.25,
+                            **(
+                                {"min_hole_to_hole": hole_to_hole}
+                                if hole_to_hole is not None
+                                else {}
+                            ),
                         }
                     }
                 },
@@ -277,6 +283,34 @@ class TestPairedVias:
         edge_gap = centre_gap - (p_via.diameter / 2 + n_via.diameter / 2)
         assert edge_gap == pytest.approx(0.2, abs=1e-6)
         assert result.via_sites[0]["pos"] == pytest.approx([10.0, 0.0])
+
+    @pytest.mark.parametrize(
+        ("requested", "achieved"),
+        [(0.1, 0.2), (0.2, 0.2), (0.5, 0.5)],
+    )
+    def test_via_gap_is_a_lower_bound_and_reports_the_achieved_gap(
+        self, tmp_path, requested, achieved
+    ):
+        """The request is echoed; the achieved edge gap is measured per site."""
+        pcb = write_pair_board(tmp_path, name=f"via_gap_{requested}", tht=True)
+        result = route_diff_pair(
+            _request(
+                pcb,
+                waypoints=[{"kind": "via", "pos": [10.0, 0.0], "to_layer": "B.Cu"}],
+                via_gap=requested,
+            )
+        )
+
+        assert result.via_gap == pytest.approx(requested)
+        (site,) = result.via_sites
+        p_via = next(v for v in result.vias if v.net == "USB_P")
+        n_via = next(v for v in result.vias if v.net == "USB_N")
+        measured = (
+            math.hypot(p_via.x - n_via.x, p_via.y - n_via.y)
+            - (p_via.diameter + n_via.diameter) / 2.0
+        )
+        assert measured == pytest.approx(achieved, abs=1e-6)
+        assert site["edge_gap_mm"] == pytest.approx(measured, abs=1e-6)
 
     def test_no_automatic_layer_change_without_via_anchor(self, tmp_path):
         """SMD end pads cannot terminate on a layer the corridor never reaches."""
@@ -636,3 +670,83 @@ class TestViaAfterWaypoint:
             n_copper = _written_net_layer_union(pcb, "USB_N", layer)
             assert p_copper is not None and n_copper is not None
             assert p_copper.distance(n_copper) == pytest.approx(0.2, abs=1e-4)
+
+    def test_sharp_corner_widens_until_both_traces_clear(self, tmp_path):
+        """The required-half formula widens the station at a sharp corner."""
+        pcb = write_pair_board(tmp_path, name="sharp_corner", tht=True)
+        result = route_diff_pair(
+            _request(
+                pcb,
+                waypoints=[
+                    {"kind": "waypoint", "pos": [17.5, -4.33], "tol_mm": 0.0},
+                    {"kind": "via", "pos": [15.0, 0.0], "to_layer": "B.Cu"},
+                ],
+                via_gap=0.0,
+            )
+        )
+        _write_route(pcb, result)
+
+        (site,) = result.via_sites
+        # The request was 0; the formula's half dominates and the accepted
+        # layout is far wider than the requested value.
+        assert site["edge_gap_mm"] == pytest.approx(1.490501, abs=1e-5)
+        for layer in ("F.Cu", "B.Cu"):
+            p_copper = _written_net_layer_union(pcb, "USB_P", layer)
+            n_copper = _written_net_layer_union(pcb, "USB_N", layer)
+            assert p_copper is not None and n_copper is not None
+            assert p_copper.distance(n_copper) == pytest.approx(0.2, abs=1e-4)
+
+    def test_a_failed_audit_at_one_scale_is_retried_wider(self, tmp_path, monkeypatch):
+        """The scale retry is the fallback when the first layout is unclean."""
+        import kcaa.router.pair as pair_module
+
+        real_audit = pair_module._audit_cross_net
+        calls = []
+
+        def failing_once(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise pair_module.PairRouteFailure("simulated collision at this width")
+            return real_audit(*args, **kwargs)
+
+        monkeypatch.setattr(pair_module, "_audit_cross_net", failing_once)
+        pcb = write_pair_board(tmp_path, name="retry_scale", tht=True)
+        result = route_diff_pair(
+            _request(
+                pcb,
+                waypoints=[
+                    {"kind": "waypoint", "pos": [10.0, 3.0], "tol_mm": 0.0},
+                    {"kind": "via", "pos": [15.0, 0.0], "to_layer": "B.Cu"},
+                ],
+                via_gap=0.0,
+            )
+        )
+        _write_route(pcb, result)
+
+        # The first scale (edge gap 0.265914) was rejected; the next one is
+        # 5 % wider and its layout is what the caller gets.
+        (site,) = result.via_sites
+        assert site["edge_gap_mm"] == pytest.approx(0.309210, abs=1e-5)
+        assert len(calls) >= 2
+        for layer in ("F.Cu", "B.Cu"):
+            p_copper = _written_net_layer_union(pcb, "USB_P", layer)
+            n_copper = _written_net_layer_union(pcb, "USB_N", layer)
+            assert p_copper is not None and n_copper is not None
+            assert p_copper.distance(n_copper) == pytest.approx(0.2, abs=1e-4)
+
+    def test_over_sharp_corner_names_the_real_cause(self, tmp_path):
+        pcb = write_pair_board(tmp_path, name="over_sharp", tht=True)
+        with pytest.raises(PairRouteFailure) as excinfo:
+            route_diff_pair(
+                _request(
+                    pcb,
+                    waypoints=[
+                        {"kind": "waypoint", "pos": [18.0, -2.0], "tol_mm": 0.0},
+                        {"kind": "via", "pos": [15.0, 0.0], "to_layer": "B.Cu"},
+                    ],
+                    via_gap=0.0,
+                )
+            )
+        message = str(excinfo.value)
+        assert "corner is too sharp" in message
+        assert "nets touching" not in message
