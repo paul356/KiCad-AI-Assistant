@@ -417,6 +417,7 @@ kcaa
 | `align_footprints` | Align footprints to the same axis |
 | `distribute_footprints` | Distribute footprints evenly along an axis |
 | `move_footprints_by_delta` | Translate footprints by (dx, dy) |
+| `place_components_analytic` | Global analytic placement plus overlap/outline legalization; reports the shared placement objective before and after |
 | `find_free_pcb_area` | Find an area free of existing footprints |
 
 ### PCB Groups

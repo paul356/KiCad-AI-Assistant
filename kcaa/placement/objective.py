@@ -91,6 +91,26 @@ class WorstContributor:
 
 
 @dataclass(frozen=True)
+class DecapPair:
+    """One decap supply pad paired with its nearest same-net IC power pad.
+
+    ``cap_x``/``cap_y`` are the supply pad's world position when the pair was
+    captured; ``cap_offset_x``/``cap_offset_y`` give the same pad relative to
+    the capacitor's anchor so a placement optimizer can follow the anchor when
+    it moves the capacitor.
+    """
+
+    cap_reference: str
+    net: str
+    cap_x: float
+    cap_y: float
+    cap_offset_x: float
+    cap_offset_y: float
+    ic_x: float
+    ic_y: float
+
+
+@dataclass(frozen=True)
 class ObjectiveWeights:
     """Relative importance of each normalized objective term.
 
@@ -350,16 +370,19 @@ def peak_density(data: list[Any]) -> DensityResult:
 
 def _collect_decap_metrics(
     data: list[Any],
-) -> tuple[list[tuple[str, str, float, float]], list[tuple[str, float, float]]]:
+) -> tuple[list[tuple[str, str, float, float]], list[tuple[str, str, float, float, float, float]]]:
     """Return ``(ic_power_pads, decap_supply_pads)`` in world coordinates.
 
     ICs are footprints with a ``U``/``IC`` prefix or more than
     :data:`_IC_MIN_PAD_COUNT` pads; their power pads are recorded per net.
     Decaps are ``C`` footprints with at most :data:`_DECAP_MAX_PAD_COUNT` pads;
     only the first supply-rail pad is recorded, skipping ground-return nets.
+
+    Each decap entry is ``(ref, net, x, y, offset_x, offset_y)`` where the
+    offset is the supply pad relative to the capacitor's anchor.
     """
     ic_power_pads: list[tuple[str, str, float, float]] = []  # (ref, net, x, y)
-    decap_positions: list[tuple[str, float, float]] = []  # (net, x, y)
+    decap_positions: list[tuple[str, str, float, float, float, float]] = []
 
     for item in _iter_footprints(data):
         ref = get_fp_property(item, "Reference") or ""
@@ -373,6 +396,7 @@ def _collect_decap_metrics(
                 if pad["net"] and POWER_NET_RE.search(pad["net"]):
                     ic_power_pads.append((ref, pad["net"], pad["x"], pad["y"]))
         elif prefix == "C" and pad_count <= _DECAP_MAX_PAD_COUNT:
+            anchor_x, anchor_y, _ = get_fp_at(item)
             # Record the supply-rail pad of the decoupling cap (not the GND
             # return pad).  break after the first supply pad because a decap
             # typically has exactly one supply net.
@@ -382,10 +406,53 @@ def _collect_decap_metrics(
                     and POWER_NET_RE.search(pad["net"])
                     and not GROUND_NET_RE.search(pad["net"])
                 ):
-                    decap_positions.append((pad["net"], pad["x"], pad["y"]))
+                    decap_positions.append(
+                        (
+                            ref,
+                            pad["net"],
+                            pad["x"],
+                            pad["y"],
+                            pad["x"] - anchor_x,
+                            pad["y"] - anchor_y,
+                        )
+                    )
                     break
 
     return ic_power_pads, decap_positions
+
+
+def decap_pairs(data: list[Any]) -> list[DecapPair]:
+    """Pair every decap supply pad with its nearest same-net IC power pad.
+
+    Only capacitors that share a supply net with an IC power pad produce a
+    pair, which is exactly the set that contributes to
+    :func:`decap_proximity_mm`.
+    """
+    ic_power_pads, decap_positions = _collect_decap_metrics(data)
+    if not ic_power_pads:
+        return []
+
+    pairs: list[DecapPair] = []
+    for cap_ref, cap_net, cap_x, cap_y, off_x, off_y in decap_positions:
+        same_net_pads = [(px, py) for _, pnet, px, py in ic_power_pads if pnet == cap_net]
+        if not same_net_pads:
+            continue
+        ic_x, ic_y = min(
+            same_net_pads, key=lambda point: math.hypot(cap_x - point[0], cap_y - point[1])
+        )
+        pairs.append(
+            DecapPair(
+                cap_reference=cap_ref,
+                net=cap_net,
+                cap_x=cap_x,
+                cap_y=cap_y,
+                cap_offset_x=off_x,
+                cap_offset_y=off_y,
+                ic_x=ic_x,
+                ic_y=ic_y,
+            )
+        )
+    return pairs
 
 
 def decap_proximity_mm(data: list[Any]) -> float | None:
@@ -394,19 +461,12 @@ def decap_proximity_mm(data: list[Any]) -> float | None:
     Returns ``None`` when the board has no decoupling capacitors, no IC power
     pads, or no decap shares a supply net with an IC power pad.  Unrounded.
     """
-    ic_power_pads, decap_positions = _collect_decap_metrics(data)
-    if not decap_positions or not ic_power_pads:
+    pairs = decap_pairs(data)
+    if not pairs:
         return None
-
-    distances: list[float] = []
-    for cap_net, cap_x, cap_y in decap_positions:
-        same_net_pads = [(px, py) for _, pnet, px, py in ic_power_pads if pnet == cap_net]
-        if same_net_pads:
-            distances.append(min(math.hypot(cap_x - px, cap_y - py) for px, py in same_net_pads))
-
-    if not distances:
-        return None
-    return sum(distances) / len(distances)
+    return sum(math.hypot(pair.cap_x - pair.ic_x, pair.cap_y - pair.ic_y) for pair in pairs) / len(
+        pairs
+    )
 
 
 def worst_contributors(data: list[Any], limit: int = 5) -> list[WorstContributor]:

@@ -253,6 +253,13 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "suggest_placement_order": ToolPolicy(kind="query"),
     "export_pcb_layer_image": ToolPolicy(kind="query"),
     # PCB placement tools
+    "place_components_analytic": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        dry_run_arg="dry_run",
+    ),
     "set_footprint_position": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",

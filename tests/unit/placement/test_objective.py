@@ -300,6 +300,7 @@ def test_score_placement_without_baseline_reports_legacy_keys(score_placement) -
     result = asyncio.run(score_placement(str(BOARD_FIXTURE)))
 
     assert result["objective"] is None
+    assert result["objective_terms"] == {"hpwl": None, "density": None, "decap": None}
     assert result["hpwl_mm"] == 82.61
     assert result["congestion"] == {
         "peak_density": 1,
@@ -342,6 +343,40 @@ def test_score_objective_equals_placement_objective(tmp_path: Path, score_placem
         "effective_weight_sum": expected.effective_weight_sum,
         "baseline_supplied": True,
     }
+
+
+def test_score_exposes_shared_normalized_terms(tmp_path: Path, score_placement) -> None:
+    """``objective_terms`` are the objective module's exact normalized components."""
+    path = _write_board(tmp_path)
+    baseline = {"hpwl_mm": 5.0, "peak_density": 4.0, "decap_proximity_mm": 5.0}
+    weights = {"hpwl": 1.0, "density": 0.3, "decap": 0.2}
+
+    reported = asyncio.run(score_placement(path, baseline=baseline, weights=weights))
+    expected = PlacementObjective(
+        ObjectiveWeights.from_mapping(weights),
+        ObjectiveBaseline.from_mapping(baseline),
+    ).evaluate(load_pcb(path))
+
+    assert reported["objective_terms"] == {
+        "hpwl": expected.hpwl_term,
+        "density": expected.density_term,
+        "decap": expected.decap_term,
+    }
+    assert reported["objective_terms"]["hpwl"] == pytest.approx(0.5)
+    assert reported["objective_terms"]["density"] == pytest.approx(0.5)
+    assert reported["objective_terms"]["decap"] == pytest.approx(0.5)
+
+
+def test_omitted_term_is_reported_as_none_not_zero(tmp_path: Path, score_placement) -> None:
+    """A term omitted for lack of a decap metric stays ``None``, never ``0.0``."""
+    path = _write_board(tmp_path, include_decap=False)
+    baseline = {"hpwl_mm": 2.5, "peak_density": 1.0, "decap_proximity_mm": 2.5}
+
+    reported = asyncio.run(score_placement(path, baseline=baseline))
+
+    assert reported["objective_terms"]["decap"] is None
+    assert reported["objective_terms"]["hpwl"] is not None
+    assert reported["objective_terms"]["density"] is not None
 
 
 def test_score_placement_is_deterministic(tmp_path: Path, score_placement) -> None:

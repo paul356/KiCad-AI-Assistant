@@ -1020,11 +1020,15 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         current board would make J a constant equal to the weight sum.
 
         A term is omitted (not treated as zero) when its current value or its
-        baseline is ``None`` or non-positive.  ``objective_basis`` echoes the
-        baseline, the weights, and ``effective_weight_sum`` — the sum of the
-        weights that actually contributed — so a caller can reproduce J
-        exactly.  It always reports the weights and whether a basis was
-        supplied, even when ``objective`` is ``None``.
+        baseline is ``None`` or non-positive.  ``objective_terms`` exposes the
+        three normalized components (``hpwl``, ``density``, ``decap``): each is
+        ``metric / baseline`` or ``None`` when the term was omitted.
+        ``objective_basis`` echoes the baseline, the weights, and
+        ``effective_weight_sum`` — the sum of the weights that actually
+        contributed — so a caller can reproduce J exactly.  It always reports
+        the weights and whether a basis was supplied, even when ``objective``
+        is ``None``.  Without a baseline no normalized component exists, so all
+        three ``objective_terms`` values are ``None``.
 
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
@@ -1039,7 +1043,9 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         Returns:
             dict with the legacy report keys (hpwl_mm, congestion,
             decap_proximity_mm, worst_contributors) plus ``objective`` (J
-            rounded to 6 decimals, or ``None``) and ``objective_basis``.
+            rounded to 6 decimals, or ``None``), ``objective_terms`` (the
+            three unrounded normalized components, ``None`` when omitted) and
+            ``objective_basis``.
 
         Raises:
             ValueError: *weights* or *baseline* has an unknown key or a
@@ -1056,11 +1062,21 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         weights_used = ObjectiveWeights.from_mapping(weights)
         baseline_used: ObjectiveBaseline | None = None
         objective: float | None = None
+        objective_terms: dict[str, float | None] = {
+            "hpwl": None,
+            "density": None,
+            "decap": None,
+        }
         effective_weight_sum: float | None = None
         if baseline is not None:
             baseline_used = ObjectiveBaseline.from_mapping(baseline)
             evaluated = PlacementObjective(weights_used, baseline_used).evaluate(data)
             objective = round(evaluated.j, 6)
+            objective_terms = {
+                "hpwl": evaluated.hpwl_term,
+                "density": evaluated.density_term,
+                "decap": evaluated.decap_term,
+            }
             effective_weight_sum = evaluated.effective_weight_sum
 
         return {
@@ -1080,6 +1096,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                 for contributor in contributors
             ],
             "objective": objective,
+            "objective_terms": objective_terms,
             "objective_basis": {
                 "baseline": baseline_used.as_dict() if baseline_used is not None else None,
                 "weights": weights_used.as_dict(),

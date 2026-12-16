@@ -11,6 +11,15 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
+from kcaa.placement.analytic import apply_positions
+from kcaa.placement.legalizer import PlacementLegalizationError
+from kcaa.placement.objective import (
+    ObjectiveBaseline,
+    ObjectiveResult,
+    ObjectiveWeights,
+    PlacementObjective,
+)
+from kcaa.placement.planner import plan_placement
 from kcaa.tools.pcb_placement_helpers import find_collisions, find_nearest_free_position
 from kcaa.utils.pcb_footprint_utils import (
     find_footprint,
@@ -24,6 +33,26 @@ from kcaa.utils.pcb_footprint_utils import (
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 
 log = logging.getLogger(__name__)
+
+
+def _objective_terms(result: ObjectiveResult) -> dict[str, float | None]:
+    """Return the three normalized objective components, with ``None`` preserved."""
+    return {
+        "hpwl": result.hpwl_term,
+        "density": result.density_term,
+        "decap": result.decap_term,
+    }
+
+
+def _objective_metrics(result: ObjectiveResult) -> dict[str, float | int | None]:
+    """Return the raw objective metrics for reporting."""
+    return {
+        "hpwl_mm": round(result.hpwl_mm, 3),
+        "peak_density": result.peak_density,
+        "decap_proximity_mm": (
+            None if result.decap_proximity_mm is None else round(result.decap_proximity_mm, 3)
+        ),
+    }
 
 
 def register_pcb_placement_tools(mcp: FastMCP) -> None:
@@ -540,6 +569,128 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             "dx": dx,
             "dy": dy,
             "not_found": not_found,
+            "backup_path": backup_path,
+            "pcb_path": pcb_path,
+        }
+
+    @mcp.tool()
+    async def place_components_analytic(
+        pcb_path: str,
+        weights: dict[str, float] | None = None,
+        iterations: int = 100,
+        dry_run: bool = False,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Optimize footprint placement with the analytic placer.
+
+        Runs a global analytic placement (ePlace-family: smooth wirelength plus
+        an electrostatic density potential solved on a grid) followed by a
+        deterministic legalizer that snaps footprints to the 1.27 mm layout
+        grid, removes courtyard overlaps and keeps every placed courtyard
+        inside the board outline.
+
+        The score reported before and after is the shared placement objective
+        from :mod:`kcaa.placement.objective` — the same implementation
+        ``score_placement`` reports::
+
+            J = w_hpwl * HPWL / HPWL_0
+              + w_density * peak_density / peak_0
+              + w_decap * decap_proximity / decap_0
+
+        The reference values are captured from the board as it is *before* this
+        call, so ``objective_before`` is the baseline (the sum of the
+        contributing weights) and ``objective_after`` is measured against it.
+        A term whose metric or baseline is unavailable is omitted and is
+        reported as ``null``, never as ``0.0``.
+
+        What moves:
+
+        - Tier 3/4 footprints (passives, crystals, relays) are optimized.
+        - Tier 1/2 (connectors, mounting holes, ICs, transistors, regulators)
+          are held fixed, matching ``suggest_placement_order``'s tiers.
+        - ``(locked yes)`` footprints never move.
+        - Footprints without courtyard geometry are held fixed (neither
+          density nor overlap checks can bound them).
+
+        The optimizer minimizes a smooth surrogate; the exact objective is what
+        is reported and compared.  J is expected to decrease, but the call does
+        not refuse a result that does not improve.
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            weights: Optional objective weights keyed ``hpwl``/``density``/
+                ``decap``.  Defaults to 1.0/0.3/0.2.  Negative or all-zero
+                weights are rejected.  ``density`` and ``decap`` also shape the
+                analytic surrogate.
+            iterations: Nesterov iteration budget (1-500).  More iterations
+                take longer; 100 is the default.
+            dry_run: Compute and report the plan without writing the board.
+                Default False writes the new positions and creates a ``.bak``.
+            ctx: MCP context (unused).
+
+        Returns:
+            dict with ``success``, ``improved``, ``objective_before``,
+            ``objective_after``, ``terms_before``/``terms_after`` (the three
+            normalized components, ``null`` when omitted),
+            ``metrics_before``/``metrics_after``, ``effective_weight_sum``,
+            ``placement`` (counts, displacement, analytic iterations,
+            fixed footprints that already overhang the outline),
+            ``backup_path`` and ``pcb_path``.
+
+        Raises:
+            Nothing: validation and legalization failures are returned as
+            ``{"error": ...}``.
+        """
+        if not 1 <= iterations <= 500:
+            return {"error": f"iterations must be between 1 and 500, got {iterations}"}
+
+        try:
+            weights_used = ObjectiveWeights.from_mapping(weights)
+        except ValueError as exc:
+            return {"error": str(exc)}
+
+        data = load_pcb(pcb_path)
+        baseline = ObjectiveBaseline.from_board(data)
+        objective = PlacementObjective(weights_used, baseline)
+        before = objective.evaluate(data)
+
+        try:
+            plan = plan_placement(data, iterations=iterations, weights=weights_used)
+        except PlacementLegalizationError as exc:
+            return {"error": str(exc), "pcb_path": pcb_path}
+        except ValueError as exc:
+            return {"error": str(exc), "pcb_path": pcb_path}
+
+        apply_positions(data, plan.positions)
+        after = objective.evaluate(data)
+
+        backup_path: str | None = None
+        if not dry_run:
+            try:
+                backup_path = save_pcb(pcb_path, data)
+            except OSError as exc:
+                return {"error": f"Failed to write PCB file: {exc}", "pcb_path": pcb_path}
+
+        return {
+            "success": True,
+            "improved": after.j < before.j,
+            "dry_run": dry_run,
+            "objective_before": round(before.j, 6),
+            "objective_after": round(after.j, 6),
+            "terms_before": _objective_terms(before),
+            "terms_after": _objective_terms(after),
+            "metrics_before": _objective_metrics(before),
+            "metrics_after": _objective_metrics(after),
+            "effective_weight_sum": after.effective_weight_sum,
+            "placement": {
+                "movable_count": len(plan.movable),
+                "moved_count": plan.legalization.moved,
+                "max_displacement_mm": round(plan.legalization.max_displacement_mm, 3),
+                "iterations": plan.analytic.iterations,
+                "smooth_objective_before": round(plan.analytic.smooth_objective_initial, 6),
+                "smooth_objective_after": round(plan.analytic.smooth_objective, 6),
+                "outside_fixed": list(plan.legalization.outside_fixed),
+            },
             "backup_path": backup_path,
             "pcb_path": pcb_path,
         }

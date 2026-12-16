@@ -1,0 +1,152 @@
+"""Tests for the placement legalizer's three guarantees.
+
+Each guarantee has its own test so a disabled check fails a distinct test.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import sexpdata
+
+from kcaa.placement.analytic import _build_cells, apply_positions
+from kcaa.placement.legalizer import PlacementLegalizationError, legalize_placement
+from kcaa.placement.planner import plan_placement
+from kcaa.tools.pcb_placement_helpers import (
+    _bboxes_overlap,
+    _fp_side,
+    _get_all_footprint_bboxes,
+    _get_board_bounds_or_fallback,
+    _sides_can_collide,
+)
+from kcaa.utils.pcb_footprint_utils import get_fp_property
+from kcaa.utils.pcb_sexp_utils import load_pcb
+from kcaa.utils.sexp_utils import sym_str as _sym
+
+FIXTURE = Path(__file__).parent / "fixtures" / "board_mozc_dial.kicad_pcb"
+ITERATIONS = 30
+
+
+@pytest.fixture(scope="module")
+def board() -> list:
+    return load_pcb(str(FIXTURE))
+
+
+@pytest.fixture(scope="module")
+def plan(board: list):
+    return plan_placement(board, iterations=ITERATIONS)
+
+
+def _placed_board(plan) -> list:
+    data = load_pcb(str(FIXTURE))
+    apply_positions(data, plan.positions)
+    return data
+
+
+def _footprint_node(data: list, reference: str) -> list:
+    for node in data:
+        if isinstance(node, list) and node and _sym(node[0]) == "footprint":
+            if (get_fp_property(node, "Reference") or "") == reference:
+                return node
+    raise AssertionError(f"fixture has no footprint {reference!r}")
+
+
+def test_no_courtyard_overlaps_after_legalization(plan) -> None:
+    """No two same-side footprint courtyards overlap in the legal placement."""
+    data = _placed_board(plan)
+    bboxes = _get_all_footprint_bboxes(data)
+
+    overlaps: list[tuple[str, str]] = []
+    for index, first in enumerate(bboxes):
+        for second in bboxes[index + 1 :]:
+            if not _sides_can_collide(_fp_side(first["layer"]), _fp_side(second["layer"])):
+                continue
+            if _bboxes_overlap(first, second):
+                overlaps.append((first["ref"], second["ref"]))
+
+    assert overlaps == []
+
+
+def test_every_placed_footprint_is_inside_the_outline(plan) -> None:
+    """Every footprint the legalizer places lies inside the Edge.Cuts bounds."""
+    data = _placed_board(plan)
+    bounds = _get_board_bounds_or_fallback(data)
+    bboxes = {item["ref"]: item for item in _get_all_footprint_bboxes(data)}
+
+    for reference in plan.movable:
+        bbox = bboxes[reference]
+        assert bbox["min_x"] >= bounds["min_x"] - 1e-6, reference
+        assert bbox["min_y"] >= bounds["min_y"] - 1e-6, reference
+        assert bbox["max_x"] <= bounds["max_x"] + 1e-6, reference
+        assert bbox["max_y"] <= bounds["max_y"] + 1e-6, reference
+
+
+def test_fixed_footprints_keep_their_positions(plan, board: list) -> None:
+    """Fixed footprints (anchors, semi-fixed, locked) never move."""
+    for node in board:
+        if not (isinstance(node, list) and node and _sym(node[0]) == "footprint"):
+            continue
+        reference = get_fp_property(node, "Reference") or ""
+        if reference in plan.movable:
+            continue
+        at = next(sub for sub in node if isinstance(sub, list) and _sym(sub[0]) == "at")
+        assert plan.positions[reference] == (float(at[1]), float(at[2])), reference
+
+
+def test_locked_footprint_stays_bit_identical(board: list) -> None:
+    """A locked footprint is neither targeted nor moved, even when movable by tier."""
+    data = load_pcb(str(FIXTURE))
+    cell = next(cell for cell in _build_cells(data) if cell.movable)
+    node = _footprint_node(data, cell.reference)
+    node.append([sexpdata.Symbol("locked"), sexpdata.Symbol("yes")])
+
+    locked_plan = plan_placement(data, iterations=10)
+
+    assert cell.reference not in locked_plan.movable
+    assert locked_plan.positions[cell.reference] == (cell.x, cell.y)
+
+
+def test_legalizer_rejects_targets_for_fixed_footprints(board: list) -> None:
+    """A target for a fixed reference is a caller bug and raises."""
+    anchors = [cell.reference for cell in _build_cells(board) if not cell.movable]
+    reference = anchors[0]
+
+    with pytest.raises(ValueError, match="is fixed and cannot be targeted"):
+        legalize_placement(board, {reference: (50.0, 50.0)}, set())
+
+
+def test_legalizer_resolves_severe_overlap(board: list) -> None:
+    """Every movable footprint piled on one target is separated legally."""
+    cells = [cell for cell in _build_cells(board) if cell.movable]
+    movable = {cell.reference for cell in cells}
+    targets = {cell.reference: (60.0, 60.0) for cell in cells}
+
+    result = legalize_placement(board, targets, movable)
+
+    data = load_pcb(str(FIXTURE))
+    apply_positions(data, result.positions)
+    bboxes = _get_all_footprint_bboxes(data)
+    bounds = _get_board_bounds_or_fallback(data)
+    for index, first in enumerate(bboxes):
+        if first["ref"] in movable:
+            assert first["min_x"] >= bounds["min_x"] - 1e-6
+            assert first["min_y"] >= bounds["min_y"] - 1e-6
+            assert first["max_x"] <= bounds["max_x"] + 1e-6
+            assert first["max_y"] <= bounds["max_y"] + 1e-6
+        for second in bboxes[index + 1 :]:
+            if _sides_can_collide(_fp_side(first["layer"]), _fp_side(second["layer"])):
+                assert not _bboxes_overlap(first, second), (first["ref"], second["ref"])
+
+
+def test_legalizer_raises_when_no_grid_position_is_legal(board: list) -> None:
+    """An empty candidate grid raises instead of emitting an illegal board."""
+    reference = next(cell.reference for cell in _build_cells(board) if cell.movable)
+
+    with pytest.raises(PlacementLegalizationError):
+        legalize_placement(
+            board,
+            {reference: (0.0, 0.0)},
+            {reference},
+            grid_mm=1000.0,
+        )
