@@ -6,6 +6,77 @@ with an obstacle-avoiding track; the default ``"shove"`` strategy
 anchored endpoints pinned) when a detour alone cannot clear the
 corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
 
+## Global routing (batch)
+
+`pcb_route_global` plans and optionally writes a whole batch:
+
+1. **map** — the coarse per-layer congestion map from the region graph.
+2. **assign** — each two-pin subnet gets a negotiated region guide.
+3. **refine** — each guide is translated into the router's `waypoints`
+   chain (a soft anchor at every interior region node, plus a via anchor at
+   each layer change; `tol_mm = pitch / 4`) and routed with the existing PNS
+   engine.  The routed centreline is also checked against the guide's region
+   cells with a `pitch/4` band on each side, matching the soft-anchor
+   tolerance and allowing normal 45-degree corner rounding.  At the default
+   1 mm pitch the accepted corridor is therefore roughly 1.5 cells wide; a
+   whole-cell offset is four times the band and is rejected.  This is a
+   geometric centreline audit, not a DRC-verified clearance result.  Any
+   waypoint, final-leg, via-site or region-check violation invalidates that
+   subnet's assignment and re-assigns it with a raised present cost on the
+   offending regions and carried-over history, up to `guide_retry_limit`
+   re-assignments (default `2`).  If the budget is exhausted, the subnet is
+   reported as `unrouted-in-guide` and the other subnets' committed copper
+   is kept.  An out-of-corridor path is never reported as a successful
+   in-guide route.
+4. Every emitted via is checked with `kcaa/router/via_check.py` before it is
+   written; a rejected subnet does not commit and its violations are
+   surfaced in the per-subnet record.
+
+```python
+start = await pcb_route_global(
+    pcb_path="/path/to/board.kicad_pcb",
+    nets=None,              # every net with >= 2 pads
+    dry_run=True,           # stages A+B only; writes nothing
+    options={
+        "track_width_mm": 0.25,   # required
+        "clearance_mm": 0.2,      # required
+        "pitch_mm": 1.0,
+        "max_iterations": 30,
+        "guide_retry_limit": 2,
+    },
+)
+status = await get_global_route_status(start["job_id"])
+```
+
+`dry_run=True` is the default and writes nothing (no reload/save, no `.bak`,
+board mtime unchanged).  `dry_run=False` runs Stage C and writes the refined
+copper subnet by subnet, re-reading the board between subnets.
+
+`get_global_route_status` returns `state` (`queued`, `running`, `done`,
+`cancelled`, `failed`), `phase` (`map`, `assign`, `refine`), `iteration`,
+`total_overflow`, `subnets_done` / `subnets_total`, `cancel_requested`,
+`per_subnet` and (on done) the full result.  Per-subnet statuses are `routed` (dry-run assignment),
+`pending-refine`, `refined`, `unrouted`, `unrouted-in-guide`,
+`via-violation` or `route-failure`.  During assignment `subnets_done`
+counts subnets with a currently committed guide (it saturates after the
+first iteration; use `iteration` and `total_overflow` to watch
+negotiation); during refinement it counts finalized subnets.
+
+The result keeps two distinct flags: `converged` means total edge overflow
+reached zero; `all_routed` means no subnet ended in `unrouted`.  A job can be
+`converged` while a subnet is still unrouted (for example, a sealed target).
+
+The plugin snapshots the board before `pcb_route_global` returns.  The
+background worker may write the board after that snapshot; the snapshot is
+the pre-job state, and later job writes are not reflected in it.
+
+`cancel_global_route` sets the existing cancellation token.  Cancellation
+during assignment or refinement restores the exact pre-job board bytes and
+removes the `.bak` this job created; the terminal state is `cancelled`.  If
+an external writer changed the board first, the job ends `failed`, leaves
+that save and its backup untouched, and reports the conflict instead of
+rolling over it.
+
 ## Measuring copper length
 
 `pcb_get_length_report` measures what the board file actually contains —

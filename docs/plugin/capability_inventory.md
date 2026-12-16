@@ -92,6 +92,15 @@ Empty-only deletion refuses to remove a library that still holds definitions. On
 
 ---
 
+### 1.1.1 Global routing surface
+
+The batch global-routing tools — `pcb_route_global`,
+`get_global_route_status` and `cancel_global_route` — are part of the PCB
+routing surface, not the schematic/symbol inventory counted above.  Their
+contract (phases `map`/`assign`/`refine`, dry-run, corridor enforcement,
+`unrouted-in-guide`, via checking and cancellation rollback) is documented
+in `README.md` and `docs/pcb-routing.md`.
+
 ### 1.2 Defer — valid tools outside the plugin profile (1 tool)
 
 These tools exist and are registered by the full profile, but the plugin profile does not expose them.
