@@ -65,8 +65,10 @@ runs, because an invalid ring reports false negatives.
 
 The pad outline is the pad's real shape: ``rect`` exactly, ``trapezoid``
 from the declared size with its corners moved by half ``rect_delta``,
-``circle`` as its radius, ``oval`` as a capsule, and ``roundrect`` with the
-corner radius ``roundrect_rratio * min(width, height)``.  Arcs are sampled
+``circle`` as its radius, ``oval`` as a capsule, ``roundrect`` with the
+corner radius ``roundrect_rratio * min(width, height)`` (0.25 when the token
+is absent, as KiCad loads it), and a chamfered pad's corners cut
+``chamfer_ratio * min(width, height)`` mm along each edge.  Arcs are sampled
 with inscribed chords, so the polygon never claims copper the pad does not
 have.
 
@@ -79,15 +81,14 @@ inside it is not attached; thermal spokes are not modelled, and a fill's own
 thickness and clearance are not measured.  Zone fills are only read: this
 module never writes or regenerates them.
 
-A ``custom`` pad contributes its anchor shape (``circle`` or ``rect``) only:
+A ``custom`` pad contributes its anchor shape (``circle`` or ``rect``) only,
+sized exactly as KiCad sizes it (a circle anchor's diameter is ``size.x``);
 stroked ``primitives`` are not modelled, so a pour that touches only a
 primitive is not seen — an under-connection, never an invented one.  Any pad
-shape this module does not model (``chamfered_rect`` and later additions)
-falls back to its rotated bounding rectangle, which can claim the cut corner
-of a chamfered pad; none of those shapes appears in the fixture set.  A pad
-*centre* inside another pad's copper (``Pad.contains``) is still decided on
-that bounding rectangle: that path attaches written track endpoints, not
-pours.
+shape this module does not model falls back to its rotated bounding
+rectangle; no such shape appears in the fixture set.  A pad *centre* inside
+another pad's copper (``Pad.contains``) is still decided on that bounding
+rectangle: that path attaches written track endpoints, not pours.
 
 Routing state
 -------------
@@ -453,14 +454,23 @@ class Pad:
     rotation: float
     shape: str
     #: ``(roundrect_rratio ...)``: corner radius as a fraction of the pad's
-    #: smaller dimension, so ``r = rratio * min(width, height)``.
+    #: smaller dimension, so ``r = rratio * min(width, height)``.  KiCad 10
+    #: loads an absent token as 0.25 for a ``roundrect`` pad, so the parser
+    #: applies that default; an explicitly written ``0`` stays ``0``.
     roundrect_rratio: float = 0.0
     #: ``(rect_delta dx dy)``: trapezoid corner skew in mm.  Each corner moves
     #: by half the delta, so the left edge spans ``height + dx`` and the top
     #: edge spans ``width - dy``.
     rect_delta: tuple[float, float] = (0.0, 0.0)
     #: ``(options (anchor circle|rect))`` of a custom pad; unused otherwise.
+    #: A circle anchor's diameter is the pad's ``width`` (``size.x``).
     anchor: str = ""
+    #: ``(chamfer_ratio ...)``: corner cut as a fraction of the pad's smaller
+    #: dimension, so a chamfered corner is cut ``ratio * min(width, height)``
+    #: mm along each edge.  ``0.0`` means no corner is cut.
+    chamfer_ratio: float = 0.0
+    #: ``(chamfer top_left ...)``: which corners carry that straight cut.
+    chamfer_corners: frozenset[str] = frozenset()
 
     def contains(self, px: float, py: float) -> bool:
         """True when *(px, py)* lies inside this pad's copper footprint.
@@ -499,7 +509,9 @@ def _pad_local_outline(pad: Pad) -> list[tuple[float, float]] | None:
     if shape == "custom":
         shape = pad.anchor if pad.anchor in ("circle", "rect") else "rect"
         if shape == "circle":
-            return _circle_outline(min(width, height) / 2.0)
+            # KiCad's custom circle anchor is sized by size.x, not by the
+            # smaller dimension (measured against pcbnew 10.0.6).
+            return _circle_outline(width / 2.0)
     if shape == "trapezoid":
         dx, dy = pad.rect_delta
         return [
@@ -508,11 +520,13 @@ def _pad_local_outline(pad: Pad) -> list[tuple[float, float]] | None:
             (half_w + dy / 2.0, half_h - dx / 2.0),
             (-half_w - dy / 2.0, half_h + dx / 2.0),
         ]
-    if shape == "roundrect":
-        radius = max(0.0, min(pad.roundrect_rratio * min(width, height), min(width, height) / 2.0))
-        if radius <= 0:
+    if shape in ("roundrect", "chamfered_rect"):
+        smaller = min(width, height)
+        radius = max(0.0, min(pad.roundrect_rratio * smaller, smaller / 2.0))
+        chamfer = max(0.0, pad.chamfer_ratio * smaller) if pad.chamfer_corners else 0.0
+        if radius <= 0 and chamfer <= 0:
             return [(-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h)]
-        return _roundrect_outline(half_w, half_h, radius)
+        return _roundrect_outline(half_w, half_h, radius, chamfer, pad.chamfer_corners)
     if shape == "oval":
         return _oval_outline(half_w, half_h)
     return [(-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h)]
@@ -533,16 +547,38 @@ def _arc_points(
     return points
 
 
-def _roundrect_outline(half_w: float, half_h: float, radius: float) -> list[tuple[float, float]]:
+def _roundrect_outline(
+    half_w: float,
+    half_h: float,
+    radius: float,
+    chamfer: float = 0.0,
+    chamfered: frozenset[str] = frozenset(),
+) -> list[tuple[float, float]]:
+    """A rounded rectangle, with the named corners cut straight instead.
+
+    KiCad writes a chamfered pad as ``roundrect`` plus ``(chamfer_ratio …)``
+    and ``(chamfer <corners>)``; a cut corner keeps the two points where the
+    cut meets the edges, ``chamfer`` mm from the corner along each edge
+    (measured against pcbnew 10.0.6).
+    """
     inner_x, inner_y = half_w - radius, half_h - radius
     points: list[tuple[float, float]] = []
-    for cx, cy, start, end in (
-        (-inner_x, -inner_y, 180.0, 270.0),
-        (inner_x, -inner_y, 270.0, 360.0),
-        (inner_x, inner_y, 0.0, 90.0),
-        (-inner_x, inner_y, 90.0, 180.0),
+    for sign_x, sign_y, cx, cy, start, end, vertical_first, name in (
+        (-1.0, -1.0, -inner_x, -inner_y, 180.0, 270.0, True, "top_left"),
+        (1.0, -1.0, inner_x, -inner_y, 270.0, 360.0, False, "top_right"),
+        (1.0, 1.0, inner_x, inner_y, 0.0, 90.0, True, "bottom_right"),
+        (-1.0, 1.0, -inner_x, inner_y, 90.0, 180.0, False, "bottom_left"),
     ):
-        points.extend(_arc_points(cx, cy, radius, start, end, _PAD_ARC_SEGMENTS))
+        if chamfer > 0 and name in chamfered:
+            on_vertical = (sign_x * half_w, sign_y * (half_h - chamfer))
+            on_horizontal = (sign_x * (half_w - chamfer), sign_y * half_h)
+            points.extend(
+                (on_vertical, on_horizontal) if vertical_first else (on_horizontal, on_vertical)
+            )
+        elif radius <= 0:
+            points.append((sign_x * half_w, sign_y * half_h))
+        else:
+            points.extend(_arc_points(cx, cy, radius, start, end, _PAD_ARC_SEGMENTS))
     return points
 
 
@@ -720,10 +756,36 @@ def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad
                 continue
             pad_rot = _float_at(at, 3) or 0.0
             ox, oy = _rotate(lx, ly, fp_rot)
+            shape = _sym(sub[3]) if len(sub) > 3 else "rect"
             rratio = _find_sub(sub, "roundrect_rratio")
+            declared_rratio = _float_at(rratio, 1) if rratio is not None else None
+            # KiCad 10 loads an absent roundrect_rratio as 0.25; an explicit 0
+            # stays 0, which `or` could not tell apart from absence.
+            roundrect_rratio = (
+                (0.25 if shape in ("roundrect", "chamfered_rect") else 0.0)
+                if declared_rratio is None
+                else declared_rratio
+            )
             delta = _find_sub(sub, "rect_delta")
             options = _find_sub(sub, "options")
             anchor_node = _find_sub(options, "anchor") if options is not None else None
+            chamfer = _find_sub(sub, "chamfer")
+            chamfer_corners = (
+                frozenset(_sym(value) for value in chamfer[1:])
+                if chamfer is not None and len(chamfer) >= 2
+                else frozenset()
+            )
+            chamfer_ratio_node = _find_sub(sub, "chamfer_ratio")
+            declared_chamfer_ratio = (
+                _float_at(chamfer_ratio_node, 1) if chamfer_ratio_node is not None else None
+            )
+            # KiCad 10 cuts with ratio 0.2 when (chamfer ...) is present and
+            # the ratio is not written; no selected corner means no cut.
+            chamfer_ratio = (
+                (0.2 if declared_chamfer_ratio is None else declared_chamfer_ratio)
+                if chamfer_corners
+                else 0.0
+            )
             out.setdefault(net, []).append(
                 Pad(
                     ref=ref,
@@ -734,8 +796,8 @@ def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad
                     width=pw,
                     height=ph,
                     rotation=pad_rot,
-                    shape=_sym(sub[3]) if len(sub) > 3 else "rect",
-                    roundrect_rratio=(_float_at(rratio, 1) or 0.0) if rratio is not None else 0.0,
+                    shape=shape,
+                    roundrect_rratio=roundrect_rratio,
                     rect_delta=(
                         (_float_at(delta, 1) or 0.0, _float_at(delta, 2) or 0.0)
                         if delta is not None
@@ -744,6 +806,8 @@ def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad
                     anchor=_sym(anchor_node[1])
                     if anchor_node is not None and len(anchor_node) >= 2
                     else "",
+                    chamfer_ratio=chamfer_ratio,
+                    chamfer_corners=chamfer_corners,
                 )
             )
     return out
@@ -853,18 +917,17 @@ def _pour_attaches_pad(shape: Any, layer: str, pad: Pad, copper: Any = None) -> 
     """True when the fill's copper overlaps *pad*'s copper on *layer*."""
     if layer not in pad.layers:
         return False
-    reach = math.hypot(pad.width, pad.height) / 2.0
     min_x, min_y, max_x, max_y = shape.bounds
-    if (
-        pad.x + reach < min_x
-        or pad.x - reach > max_x
-        or pad.y + reach < min_y
-        or pad.y - reach > max_y
-    ):
-        return False
     if copper is None:
         copper = _pad_copper(pad)
-    return copper is not None and shape.intersects(copper)
+    if copper is None:
+        return False
+    # Reject on the real copper's bounds, not on the pad's size: a trapezoid's
+    # ``rect_delta`` can push copper outside the size box.
+    pad_min_x, pad_min_y, pad_max_x, pad_max_y = copper.bounds
+    if pad_max_x < min_x or pad_min_x > max_x or pad_max_y < min_y or pad_min_y > max_y:
+        return False
+    return shape.intersects(copper)
 
 
 def pour_connected_pads(pcb_path: str, *, data: list[Any] | None = None) -> dict[str, list[Pad]]:

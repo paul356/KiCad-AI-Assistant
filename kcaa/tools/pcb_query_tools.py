@@ -764,8 +764,8 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             ctx: MCP context for progress reporting.
             get_connected_pads: When ``True``, also return ``connected_pads``
                 — pads that already have a track or via endpoint at their
-                centre (or are covered by a same-net zone).  Default
-                ``False`` for efficiency.
+                centre (or whose copper a same-net filled zone overlaps).
+                Default ``False`` for efficiency.
             exclude_nets: Optional list of net names (or ``fnmatch`` globs,
                 e.g. ``"GND*"``) to skip entirely.  An excluded net yields
                 no ``unconnected`` or ``connected_pads`` record, and

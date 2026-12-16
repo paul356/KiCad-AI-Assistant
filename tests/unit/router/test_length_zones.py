@@ -34,6 +34,23 @@ INVALID_RING = FIXTURES / "zone_invalid_ring.kicad_pcb"
 KEEPOUT_WITH_FILL = FIXTURES / "zone_keepout_with_fill.kicad_pcb"
 NUMBERED_NET = FIXTURES / "zone_numbered_net.kicad_pcb"
 LAYER_MISMATCH = FIXTURES / "zone_layer_mismatch.kicad_pcb"
+TRAPEZOID_OVERHANG = FIXTURES / "pad_trapezoid_overhang.kicad_pcb"
+CUSTOM_ANCHOR = FIXTURES / "pad_custom_anchor.kicad_pcb"
+ROUNDRECT_DEFAULT = FIXTURES / "pad_roundrect_default.kicad_pcb"
+CHAMFER_GAP = FIXTURES / "pad_chamfer_gap.kicad_pcb"
+EDGE_OVERLAP = FIXTURES / "pad_edge_overlap.kicad_pcb"
+
+
+def _pad_copper_and_fill(fixture, net, ref):
+    """The named pad, its copper polygon and the net's fill, from *fixture*."""
+    from shapely.geometry import Polygon
+
+    from kcaa.router.length import _build_geometry, _pad_copper
+    from kcaa.utils.pcb_sexp_utils import load_pcb
+
+    geom = _build_geometry(str(fixture), load_pcb(str(fixture)))
+    pad = next(candidate for candidate in geom.pads[net] if candidate.ref == ref)
+    return pad, _pad_copper(pad), Polygon(geom.pours[net][0].points)
 
 
 class TestPourOnlyConnection:
@@ -292,3 +309,125 @@ class TestZoneNetForms:
         assert result["unrouted"] is True
         assert result["unrouted_reason"] == "no_copper"
         assert result["unconnected_pads"] == [{"ref": "LB", "pad": "1", "x": 8.0, "y": 5.0}]
+
+
+class TestPadOutsideTheSizeBox:
+    """A trapezoid's ``rect_delta`` can push copper outside its size box.
+
+    ``pad_trapezoid_overhang`` is a 2x2 trapezoid with ``rect_delta 1.5 0``:
+    the size box ends at y = +/-1, the copper at +/-1.75.  The fill touches
+    only that protruding edge, so a pre-filter built from the size box
+    rejects the pad before the polygon test can see the overlap.
+    """
+
+    def test_fill_on_the_protruding_edge_attaches(self):
+        pad, copper, fill = _pad_copper_and_fill(TRAPEZOID_OVERHANG, "PROTRUDE", "TA")
+
+        assert pad.height / 2.0 == 1.0  # the size box
+        assert copper.bounds[3] == pytest.approx(31.75)  # the real copper
+        assert fill.intersects(copper)
+
+        result = measure_net(str(TRAPEZOID_OVERHANG), "PROTRUDE")
+
+        assert result["unrouted"] is False
+        assert result["unrouted_reason"] is None
+        assert result["unconnected_pads"] == []
+        assert result["length_mm"] is None
+        assert result["length_unavailable_reason"] == "pour_only_connection"
+
+
+class TestCustomAnchorDiameter:
+    """KiCad sizes a custom pad's circle anchor by ``size.x``, not the smaller
+    dimension: this pad is 2x1, so the anchor radius is 1 mm."""
+
+    def test_anchor_circle_uses_the_pad_width(self):
+        pad, copper, fill = _pad_copper_and_fill(CUSTOM_ANCHOR, "CUSTOMANCHOR", "CA")
+
+        assert (pad.width, pad.height) == (2.0, 1.0)
+        assert copper.bounds == pytest.approx((-1.0, 39.0, 1.0, 41.0))
+        assert fill.intersects(copper)
+
+        result = measure_net(str(CUSTOM_ANCHOR), "CUSTOMANCHOR")
+
+        assert result["unrouted"] is False
+        assert result["unconnected_pads"] == []
+        assert result["length_mm"] is None
+        assert result["length_unavailable_reason"] == "pour_only_connection"
+
+
+class TestRoundrectDefaultRatio:
+    """A ``roundrect`` without ``(roundrect_rratio ...)`` is KiCad's 0.25, and
+    an explicitly written ``0`` is still a square corner."""
+
+    def test_absent_ratio_uses_the_kicad_default(self):
+        pad, copper, fill = _pad_copper_and_fill(ROUNDRECT_DEFAULT, "ROUNDDEFAULT", "DA")
+
+        assert pad.roundrect_rratio == 0.25
+        assert not fill.intersects(copper)  # the corner is cut away
+
+        result = measure_net(str(ROUNDRECT_DEFAULT), "ROUNDDEFAULT")
+
+        assert result["unrouted"] is True
+        assert result["unrouted_reason"] == "no_copper"
+        assert result["unconnected_pads"] == [{"ref": "DA", "pad": "1", "x": 0.0, "y": 50.0}]
+
+    def test_explicit_zero_ratio_keeps_a_square_corner(self):
+        pad, copper, fill = _pad_copper_and_fill(ROUNDRECT_DEFAULT, "SQUARE", "UA")
+
+        assert pad.roundrect_rratio == 0.0
+        assert fill.intersects(copper)
+
+        result = measure_net(str(ROUNDRECT_DEFAULT), "SQUARE")
+
+        assert result["unrouted"] is False
+        assert result["unconnected_pads"] == []
+        assert result["length_unavailable_reason"] == "pour_only_connection"
+
+
+class TestChamferedPad:
+    """KiCad writes a chamfered pad as ``roundrect`` + ``(chamfer_ratio ...)``
+    and ``(chamfer <corners>)``; the cut corner is not copper."""
+
+    def test_chamfered_corner_is_not_claimed(self):
+        from shapely.geometry import Point
+
+        result = measure_net(str(CHAMFER_GAP), "CHAMFER")
+
+        assert result["unrouted"] is True
+        assert result["unrouted_reason"] == "no_copper"
+        assert result["unconnected_pads"] == [{"ref": "HA", "pad": "1", "x": 0.0, "y": 0.0}]
+
+        pad, copper, fill = _pad_copper_and_fill(CHAMFER_GAP, "CHAMFER", "HA")
+        assert pad.chamfer_ratio == 0.25
+        assert pad.chamfer_corners == frozenset(
+            {"top_left", "top_right", "bottom_left", "bottom_right"}
+        )
+        assert not copper.covers(Point(-4.0, -4.0))
+        assert fill.intersects(copper) is False
+
+
+class TestPadCentreOutsideTheFill:
+    """A pad's centre can be clear of a fill while its copper overlaps it.
+
+    ``pad_edge_overlap`` is a 2x2 roundrect whose straight right edge reaches
+    0.1 mm into the fill; the centre is 0.9 mm away.  A centre rule (boundary
+    inclusive or not) loses the connection, the copper rule keeps it.
+    """
+
+    def test_copper_overlap_connects_although_the_centre_is_clear(self):
+        from shapely.geometry import Point
+
+        pad, copper, fill = _pad_copper_and_fill(EDGE_OVERLAP, "EDGEOVERLAP", "EA")
+
+        centre = Point(pad.x, pad.y)
+        assert fill.distance(centre) == 0.9
+        assert fill.covers(centre) is False
+        assert fill.intersects(copper)
+
+        result = measure_net(str(EDGE_OVERLAP), "EDGEOVERLAP")
+
+        assert result["unrouted"] is False
+        assert result["unrouted_reason"] is None
+        assert result["unconnected_pads"] == []
+        assert result["length_mm"] is None
+        assert result["length_unavailable_reason"] == "pour_only_connection"

@@ -952,6 +952,68 @@ class TestGetRatsnestZoneCoverage:
         assert result["fully_routed"] is False
         assert measure_net(str(board), "GND")["unrouted"] is True
 
+    def test_pads_whose_centres_are_outside_the_fill_are_connected(self, tools, router_fixture):
+        """Attachment is pad-copper overlap, not centre coverage.
+
+        ``zone_thermal_relief`` is the glasgow fill between two 0402 pads:
+        both pad centres sit *on* the fill's boundary (so neither is inside
+        it) and both pads' copper overlaps it.  A centre rule reports the net
+        unconnected; the shared rule must not.
+        """
+        from shapely.geometry import Point, Polygon
+
+        from kcaa.router.length import _build_geometry
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        path = router_fixture("zone_thermal_relief.kicad_pcb")
+        geom = _build_geometry(path, load_pcb(path))
+        fill = Polygon(geom.pours["GND"][0].points)
+        pads = [(pad.ref, pad.number, pad.x, pad.y) for pad in geom.pads["GND"]]
+        assert [(ref, number) for ref, number, _x, _y in pads] == [("C72", "2"), ("C73", "2")]
+        for _ref, _number, x, y in pads:
+            assert not fill.contains(Point(x, y)), "fixture must keep the centres outside the fill"
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        assert [(p["ref"], p["pad"]) for p in result["connected_pads"]] == [
+            ("C72", "2"),
+            ("C73", "2"),
+        ]
+        assert result["unconnected"] == []
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+
+    def test_pad_copper_overlap_connects_a_centre_outside_the_fill(self, tools, router_fixture):
+        """A centre 0.9 mm clear of the fill, copper overlapping it.
+
+        ``zone_thermal_relief`` cannot pin this: its pad centres sit exactly
+        *on* the fill boundary, so a boundary-inclusive centre test still
+        passes there.  This fixture's centre is strictly outside, so any
+        centre rule loses the connection.
+        """
+        from shapely.geometry import Point, Polygon
+
+        from kcaa.router.length import _build_geometry
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        path = router_fixture("pad_edge_overlap.kicad_pcb")
+        geom = _build_geometry(path, load_pcb(path))
+        fill = Polygon(geom.pours["EDGEOVERLAP"][0].points)
+        pad = next(candidate for candidate in geom.pads["EDGEOVERLAP"] if candidate.ref == "EA")
+        centre = Point(pad.x, pad.y)
+        assert fill.distance(centre) == 0.9
+        assert fill.covers(centre) is False
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        assert [(p["ref"], p["pad"]) for p in result["connected_pads"]] == [
+            ("ES", "1"),
+            ("EA", "1"),
+        ]
+        assert result["unconnected"] == []
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+
     def test_fill_on_another_layer_does_not_attach(self, tools, router_fixture):
         """An F.Cu fill must not mark B.Cu-only pads connected."""
         path = router_fixture("zone_layer_mismatch.kicad_pcb")
