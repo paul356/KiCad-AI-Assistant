@@ -58,14 +58,19 @@ it with **cancel_global_route**.
 - ``dry_run=False`` also runs Stage C: each guide is translated into the
   router's ``waypoints`` chain, refined with the PNS engine, and the copper
   is written subnet by subnet.
-- The corridor is enforced.  A waypoint violation triggers a bounded
-  re-assignment (``options["guide_retry_limit"]``, default 2); if it still
-  will not stay in its corridor, the subnet is reported as
-  ``unrouted-in-guide`` and the other subnets' committed copper is kept.
+- The corridor is enforced with a soft anchor at every interior guide
+  region plus a region-set check on the routed centreline (half-pitch
+  corner tolerance).  A waypoint, final-leg, via-site or region-check
+  violation triggers a bounded re-assignment (``options["guide_retry_limit"]``,
+  default 2); if it still will not stay in its corridor, the subnet is
+  reported as ``unrouted-in-guide`` and the other subnets' committed copper
+  is kept.
 - Every via is checked with ``via_check`` before writing.  A rejection
   leaves that subnet uncommitted and reports the violations.
 - Cancellation during assignment or refinement restores the exact pre-job
   board bytes and removes the job's ``.bak``; the job ends ``cancelled``.
+  If an external writer changed the board first, the job ends ``failed`` and
+  leaves that save and its backup untouched.
 - Required ``options``: ``track_width_mm`` and ``clearance_mm``.  Other
   board-stable knobs: ``pitch_mm``, ``via_diameter_mm``,
   ``via_penalty_mm``, ``history_growth``, ``max_iterations``,

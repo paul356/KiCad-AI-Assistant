@@ -12,13 +12,15 @@ import time
 import pytest
 
 from kcaa.router.path_postprocess import OutputSegment
-from kcaa.router.router import RouteResult
+from kcaa.router.router import RouteFailure, RouteResult
 from kcaa.router.via_check import Violation
 import kcaa.tools.pcb_routing_tools as routing_tools
 from kcaa.utils.cancellation import CancelToken, RouteCancelled
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from tests.unit.router.test_global_route import (
     _RESIDUAL_NETS,
+    _footprint,
+    _pad,
     _write_oversubscribed,
     _zone,
 )
@@ -61,6 +63,40 @@ def residual_board(tmp_path) -> str:
     return str(_write_oversubscribed(tmp_path, wide_gap=False))
 
 
+def _adjacent_board(tmp_path) -> str:
+    text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+    footprint = _footprint(
+        "X22",
+        [_pad(1, 30, 56, "ADJ"), _pad(2, 31, 56, "ADJ")],
+    )
+    board = tmp_path / "adjacent.kicad_pcb"
+    board.write_text(text[:-1] + "\n" + footprint + ")\n", encoding="utf-8")
+    shutil.copy(
+        _INTEGRATION_FIXTURE.with_suffix(".kicad_pro"),
+        board.with_suffix(".kicad_pro"),
+    )
+    return str(board)
+
+
+def _collision_board(tmp_path) -> str:
+    text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+    aaa = _footprint(
+        "X20",
+        [_pad(1, 30, 44, "AAA"), _pad(2, 60, 44, "AAA")],
+    )
+    zzz = _footprint(
+        "X21",
+        [_pad(1, 50, 42, "ZZZ"), _pad(2, 50, 48, "ZZZ")],
+    )
+    board = tmp_path / "collision.kicad_pcb"
+    board.write_text(text[:-1] + "\n" + aaa + zzz + ")\n", encoding="utf-8")
+    shutil.copy(
+        _INTEGRATION_FIXTURE.with_suffix(".kicad_pro"),
+        board.with_suffix(".kicad_pro"),
+    )
+    return str(board)
+
+
 def _options(**overrides) -> dict:
     options = {"track_width_mm": 0.25, "clearance_mm": 0.2}
     options.update(overrides)
@@ -88,21 +124,22 @@ def _fake_route(req, *, violate: bool = False) -> RouteResult:
             waypoint_violated=True,
             violated_waypoints=[tuple(waypoint)],
         )
+    anchor = tuple(req.waypoints[0]["pos"]) if req.waypoints else (30.0, 30.0)
     return RouteResult(
         segments=[
             OutputSegment(
-                x1=30.0,
-                y1=30.0,
-                x2=31.0,
-                y2=30.0,
+                x1=anchor[0],
+                y1=anchor[1],
+                x2=anchor[0],
+                y2=anchor[1],
                 width=0.25,
-                layer="F.Cu",
+                layer=req.layer_hint or "F.Cu",
                 net=req.net,
             )
         ],
-        start=(30.0, 30.0),
-        end=(31.0, 30.0),
-        layers_used=["F.Cu"],
+        start=anchor,
+        end=anchor,
+        layers_used=[req.layer_hint or "F.Cu"],
         algorithm="pns",
     )
 
@@ -470,23 +507,23 @@ def test_live_progress_is_observable_mid_job(tools, residual_board):
     assign_running = [
         snapshot
         for snapshot in snapshots
-        if snapshot["state"] == "running"
-        and snapshot["phase"] == "assign"
-        and snapshot["subnets_total"] == 7
+        if snapshot["state"] == "running" and snapshot["phase"] == "assign"
     ]
-    assert assign_running, f"no assign snapshots with known total: {snapshots[:10]}"
+    assert assign_running, f"no assign snapshots: {snapshots[:10]}"
     # Six residual nets: CH1, CH2, CH3, CH5, CH6 are two-pin; CH4 is a
     # three-pad net and contributes two subnets -> seven subnets total.
-    assert all(snapshot["subnets_total"] == 7 for snapshot in assign_running), (
-        f"subnets_total sequence: {assign_running}"
+    # The early assign snapshot has total 0 before the subnet list is built.
+    totals = {snapshot["subnets_total"] for snapshot in assign_running}
+    assert 0 in totals and 7 in totals, f"subnets_total transition: {assign_running}"
+    assign_known = [snapshot for snapshot in assign_running if snapshot["subnets_total"] == 7]
+    assert assign_known
+    assert any(snapshot["iteration"] > 0 for snapshot in assign_known), (
+        f"iteration never advanced: {assign_known}"
     )
-    assert any(snapshot["iteration"] > 0 for snapshot in assign_running), (
-        f"iteration never advanced: {assign_running}"
-    )
-    distinct = {(snapshot["iteration"], snapshot["total_overflow"]) for snapshot in assign_running}
-    assert len(distinct) > 1, f"poll sequence did not change: {assign_running}"
+    distinct = {(snapshot["iteration"], snapshot["total_overflow"]) for snapshot in assign_known}
+    assert len(distinct) > 1, f"poll sequence did not change: {assign_known}"
     transitions: list[tuple[int, float, int, int]] = []
-    for snapshot in assign_running:
+    for snapshot in assign_known:
         key = (
             snapshot["iteration"],
             snapshot["total_overflow"],
@@ -863,14 +900,17 @@ def test_real_refine_non_blocking(tools, residual_board):
 
 def test_each_subnet_routes_against_the_previous_commits(monkeypatch, tools, board_copy):
     calls: list[str] = []
+    first_segment: list[tuple[float, float]] = []
 
     def fake_route(req, data=None, *, cancel=None):
         if not calls:
+            first_segment.append(tuple(req.waypoints[0]["pos"]))
             calls.append(req.net)
             return _fake_route(req)
         gnd_segments = _segments_for_net(data or [], "GND")
         assert any(
-            abs(segment["start"][0] - 30.0) < 1e-9 and abs(segment["start"][1] - 30.0) < 1e-9
+            abs(segment["start"][0] - first_segment[0][0]) < 1e-9
+            and abs(segment["start"][1] - first_segment[0][1]) < 1e-9
             for segment in gnd_segments
         ), "second subnet did not see the first subnet's committed copper"
         calls.append(req.net)
@@ -934,17 +974,24 @@ def test_cancel_after_final_commit_rolls_back(monkeypatch, tools, board_copy):
 
 def test_external_save_during_refinement_is_not_overwritten(monkeypatch, tools, board_copy):
     real_load = routing_tools._load_with_identity_sync
-    calls = {"count": 0}
+    real_commit = routing_tools._commit_stage_c_route
+    state = {"inject": False, "done": False}
     external: list[bytes] = []
 
+    def commit_then_mark(*args, **kwargs):
+        result = real_commit(*args, **kwargs)
+        state["inject"] = True
+        return result
+
     def load_with_external_save(path):
-        calls["count"] += 1
-        if calls["count"] == 4:
+        if state["inject"] and not state["done"]:
             current = Path(path).read_bytes()
             external.append(current + b" ")
             Path(path).write_bytes(external[0])
+            state["done"] = True
         return real_load(path)
 
+    monkeypatch.setattr(routing_tools, "_commit_stage_c_route", commit_then_mark)
     monkeypatch.setattr(routing_tools, "_load_with_identity_sync", load_with_external_save)
     monkeypatch.setattr(
         routing_tools,
@@ -1074,6 +1121,145 @@ def test_job_registry_is_bounded(monkeypatch, tools, board_copy):
 
     asyncio.run(scenario())
     assert len(routing_tools._GLOBAL_ROUTE_JOBS) <= 2
+
+
+def test_route_region_check_rejects_outside_segment():
+    guide = {
+        "path": [
+            {"layer": "F.Cu", "col": 0, "row": 0},
+            {"layer": "F.Cu", "col": 1, "row": 0},
+        ]
+    }
+    map_payload = {"origin": [0.0, 0.0], "pitch_mm": 1.0}
+    inside = RouteResult(
+        segments=[
+            OutputSegment(
+                x1=0.5,
+                y1=0.5,
+                x2=1.0,
+                y2=0.5,
+                width=0.25,
+                layer="F.Cu",
+                net="N",
+            )
+        ]
+    )
+    outside = RouteResult(
+        segments=[
+            OutputSegment(
+                x1=0.5,
+                y1=0.5,
+                x2=5.0,
+                y2=5.0,
+                width=0.25,
+                layer="F.Cu",
+                net="N",
+            )
+        ]
+    )
+    assert routing_tools._route_outside_guide(inside, guide, map_payload) is None
+    assert routing_tools._route_outside_guide(outside, guide, map_payload) is not None
+
+
+def test_failure_violation_maps_final_leg_and_via_site():
+    guide = {
+        "path": [
+            {"layer": "F.Cu", "col": 30, "row": 24},
+            {"layer": "F.Cu", "col": 31, "row": 24},
+            {"layer": "B.Cu", "col": 31, "row": 24},
+        ]
+    }
+    map_payload = {"origin": [20.0, 20.0], "pitch_mm": 1.0}
+    request = routing_tools.RouteRequest(
+        pcb_path="unused",
+        ref_a="A",
+        pad_a="1",
+        ref_b="B",
+        pad_b="1",
+        net="N",
+        waypoints=[
+            {"kind": "waypoint", "pos": [51.5, 44.5], "tol_mm": 0.25},
+            {"kind": "via", "pos": [51.5, 44.5], "to_layer": "B.Cu", "tol_mm": 0.25},
+        ],
+    )
+    violated, reason = routing_tools._failure_violation(
+        RouteFailure("PNS leg 3/3 on F.Cu is too deep"), request, guide, map_payload
+    )
+    assert violated == [(51.5, 44.5)]
+    assert reason == "final-leg failure"
+
+    violated, reason = routing_tools._failure_violation(
+        RouteFailure("no DRC-clean via spot near requested (50.5, 44.5) within tolerance 0.25mm"),
+        request,
+        guide,
+        map_payload,
+    )
+    assert violated == [(50.5, 44.5)]
+    assert reason == "via-site failure"
+
+
+def test_adjacent_pads_two_node_guide_routes(tmp_path, tools):
+    board = _adjacent_board(tmp_path)
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board,
+            nets=["ADJ"],
+            dry_run=False,
+            options=_options(max_iterations=1),
+        )
+        return await _wait_terminal(tools, start["job_id"], timeout=30.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "done", done
+    statuses = {entry["net"]: entry for entry in done["per_subnet"]}
+    assert statuses["ADJ"]["status"] == "refined"
+    assert _segments_for_net(load_pcb(board), "ADJ")
+
+
+def test_full_integration_batch_routes_both_nets(tools, board_copy):
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board_copy,
+            nets=None,
+            dry_run=False,
+            options=_options(max_iterations=1),
+        )
+        return await _wait_terminal(tools, start["job_id"], timeout=60.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "done", done
+    assert done["result"]["all_routed"] is True
+    statuses = {entry["net"]: entry["status"] for entry in done["per_subnet"]}
+    assert statuses == {"GND": "refined", "VCC": "refined"}
+
+
+def test_job_level_collision_reassigns_and_never_commits(tmp_path, tools):
+    board = _collision_board(tmp_path)
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board,
+            nets=["AAA", "ZZZ"],
+            dry_run=False,
+            options=_options(max_iterations=1, guide_retry_limit=2),
+        )
+        return await _wait_terminal(tools, start["job_id"], timeout=60.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "done", done
+    assert done["result"]["all_routed"] is False
+    statuses = {entry["net"]: entry for entry in done["per_subnet"]}
+    assert statuses["AAA"]["status"] == "refined"
+    assert statuses["ZZZ"]["status"] == "unrouted-in-guide"
+    assert statuses["ZZZ"]["retries"] > 0
+    assert statuses["ZZZ"]["violated_waypoints"] == [[50.5, 44.5]]
+    assert {entry["net"] for entry in done["result"]["subnets"]} == {"AAA"}
+    assert {entry["net"] for entry in done["result"]["unrouted"]} == {"ZZZ"}
+
+    data = load_pcb(board)
+    assert _segments_for_net(data, "AAA")
+    assert not _segments_for_net(data, "ZZZ")
 
 
 def test_options_validation(tools):

@@ -188,6 +188,12 @@ class TestCapacity:
         assert edge["capacity"] == pytest.approx(1.0 / (0.25 + 0.2), rel=1e-9)
 
 
+@pytest.mark.parametrize("value", [0.4, 1.1])
+def test_pitch_outside_issue_range_is_rejected(value):
+    with pytest.raises(ValueError, match="pitch_mm"):
+        _build(_INTEGRATION_FIXTURE, pitch_mm=value)
+
+
 def test_pad_adjacent_edge_uses_raw_pad_plus_clearance():
     payload = _build(_INTEGRATION_FIXTURE)
     edge = _edge(payload["layers"]["F.Cu"], (39, 9), (40, 9))

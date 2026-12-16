@@ -315,7 +315,7 @@ def build_congestion_map(
 
     Args:
         pcb_path: Path to the ``.kicad_pcb`` file.
-        pitch_mm: Region square size in millimetres.  Positive finite.
+        pitch_mm: Region square size in millimetres, 0.5--1.0.
         track_width_mm: Planned track width used as the capacity
             denominator.  Positive finite.
         clearance_mm: Additional clearance buffered around existing
@@ -336,6 +336,8 @@ def build_congestion_map(
         RouteCancelled: If ``cancel`` is set.
     """
     pitch_mm = _positive_float(pitch_mm, "pitch_mm")
+    if not 0.5 <= pitch_mm <= 1.0:
+        raise ValueError(f"pitch_mm must be between 0.5 and 1.0 mm, got {pitch_mm!r}")
     track_width_mm = _positive_float(track_width_mm, "track_width_mm")
     clearance_mm = _positive_float(clearance_mm, "clearance_mm")
 

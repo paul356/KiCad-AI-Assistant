@@ -359,7 +359,9 @@ def _corridor_cost(congestion_map: dict[str, Any]) -> Callable[[_Pad, _Pad], flo
     The Stage-A payload has no usage yet, so the static congestion signal is
     capacity: a step costs ``pitch * (1 + 1/capacity)``; a missing or
     zero-capacity boundary is prohibitively expensive.  The cheapest of the
-    two L-shaped rectilinear corridors is used.
+    two L-shaped rectilinear corridors is used over every pad layer that is
+    present in the map (shared layers first; otherwise all layers of either
+    pad), so a multi-layer/THT candidate is not judged by one layer only.
     """
     pitch_mm = float(congestion_map["pitch_mm"])
     origin_x, origin_y = congestion_map["origin"]
@@ -388,20 +390,17 @@ def _corridor_cost(congestion_map: dict[str, Any]) -> Callable[[_Pad, _Pad], flo
         shared = [
             layer for layer in pad_a.layers if layer in pad_b.layers and layer in edges_by_layer
         ]
-        candidates = (
-            shared
-            or [layer for layer in pad_a.layers if layer in edges_by_layer]
-            or [layer for layer in pad_b.layers if layer in edges_by_layer]
-        )
+        candidates = shared or [
+            layer for layer in edges_by_layer if layer in pad_a.layers or layer in pad_b.layers
+        ]
         if not candidates:
             return abs(pad_a.center[0] - pad_b.center[0]) + abs(pad_a.center[1] - pad_b.center[1])
-        layer = candidates[0]
         col_a = math.floor((pad_a.center[0] - origin_x) / pitch_mm)
         row_a = math.floor((pad_a.center[1] - origin_y) / pitch_mm)
         col_b = math.floor((pad_b.center[0] - origin_x) / pitch_mm)
         row_b = math.floor((pad_b.center[1] - origin_y) / pitch_mm)
 
-        def l_path(horizontal_first: bool) -> float:
+        def l_path(layer: str, horizontal_first: bool) -> float:
             total = 0.0
             col, row = col_a, row_a
             if horizontal_first:
@@ -424,7 +423,11 @@ def _corridor_cost(congestion_map: dict[str, Any]) -> Callable[[_Pad, _Pad], flo
                     col = next_col
             return total
 
-        return min(l_path(True), l_path(False))
+        return min(
+            l_path(layer, horizontal_first)
+            for layer in candidates
+            for horizontal_first in (True, False)
+        )
 
     return corridor_cost
 

@@ -688,6 +688,16 @@ class TestGuideTranslation:
             {"kind": "waypoint", "pos": [22.5, 20.5], "tol_mm": 0.25},
         ]
 
+    def test_two_node_guide_has_no_waypoints(self):
+        congestion_map = {"origin": [20.0, 20.0], "pitch_mm": 1.0}
+        subnet = {
+            "path": [
+                {"layer": "F.Cu", "col": 0, "row": 0},
+                {"layer": "F.Cu", "col": 1, "row": 0},
+            ]
+        }
+        assert guide_to_waypoints(subnet, congestion_map) == []
+
     def test_zero_tolerance_pins_the_same_anchors(self):
         congestion_map = {"origin": [20.0, 20.0], "pitch_mm": 1.0}
         subnet = {
@@ -778,6 +788,42 @@ class TestCongestionAwareDecomposition:
 
         reversed_aware = build_subnets(list(reversed(grid_pads)), ["GRID"], congestion_map)
         assert {(subnet.a.name, subnet.b.name) for subnet in reversed_aware} == aware_keys
+
+    def test_partial_capacity_flips_the_kruskal_order(self, tmp_path: Path):
+        text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+        pads = [
+            _pad(index, x, y, "GRID")
+            for index, (x, y) in enumerate(((30, 30), (40, 30), (30, 40), (40, 40)), 1)
+        ]
+        board = tmp_path / "partial.kicad_pcb"
+        board.write_text(
+            text[:-1]
+            + "\n"
+            + _footprint("X11", pads)
+            + _zone("F.Cu", 34.5, 29.8, 35.5, 30.2)
+            + ")\n",
+            encoding="utf-8",
+        )
+        congestion_map = build_congestion_map(str(board), track_width_mm=0.25, clearance_mm=0.2)
+        data = load_pcb(str(board))
+        layers = list(congestion_map["layers"])
+        all_pads = _collect_pads(data, {name: index for index, name in enumerate(layers)})
+        grid_pads = [pad for pad in all_pads if pad.net == "GRID"]
+
+        affected = [
+            edge
+            for edge in congestion_map["layers"]["F.Cu"]["edges"]
+            if edge["a"] == [14, 10] and edge["b"] == [15, 10]
+        ]
+        assert affected
+        capacity = affected[0]["capacity"]
+        assert 0.0 < capacity < 2.0
+
+        plain = build_subnets(grid_pads, ["GRID"])
+        aware = build_subnets(grid_pads, ["GRID"], congestion_map)
+        assert {(subnet.a.name, subnet.b.name) for subnet in plain} != {
+            (subnet.a.name, subnet.b.name) for subnet in aware
+        }
 
 
 # ---------------------------------------------------------------------------

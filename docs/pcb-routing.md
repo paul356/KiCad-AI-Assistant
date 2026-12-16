@@ -13,9 +13,12 @@ corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
 1. **map** — the coarse per-layer congestion map from the region graph.
 2. **assign** — each two-pin subnet gets a negotiated region guide.
 3. **refine** — each guide is translated into the router's `waypoints`
-   chain (turn and layer-change anchors; `tol_mm = pitch / 4`) and routed
-   with the existing PNS engine.  The corridor is enforced: a waypoint
-   violation re-assigns that subnet with a raised present cost on the
+   chain (a soft anchor at every interior region node, plus a via anchor at
+   each layer change; `tol_mm = pitch / 4`) and routed with the existing PNS
+   engine.  The routed centreline is also checked against the guide's region
+   cells (half-pitch tolerance for normal 45-degree corner rounding).  Any
+   waypoint, final-leg, via-site or region-check violation invalidates that
+   subnet's assignment and re-assigns it with a raised present cost on the
    offending regions and carried-over history, up to `guide_retry_limit`
    re-assignments (default `2`).  If the budget is exhausted, the subnet is
    reported as `unrouted-in-guide` and the other subnets' committed copper
@@ -66,8 +69,9 @@ the pre-job state, and later job writes are not reflected in it.
 `cancel_global_route` sets the existing cancellation token.  Cancellation
 during assignment or refinement restores the exact pre-job board bytes and
 removes the `.bak` this job created; the terminal state is `cancelled`.  If
-an external writer changed the board first, the job leaves that save and its
-backup untouched and reports the conflict instead of rolling over it.
+an external writer changed the board first, the job ends `failed`, leaves
+that save and its backup untouched, and reports the conflict instead of
+rolling over it.
 
 ## Measuring copper length
 

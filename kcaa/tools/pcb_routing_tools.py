@@ -40,6 +40,8 @@ import uuid
 from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
 import sexpdata
+from shapely.geometry import Point, box
+from shapely.ops import unary_union
 
 from kcaa.router.congestion import _positive_float, build_congestion_map
 from kcaa.router.global_route import (
@@ -323,16 +325,28 @@ def _violated_regions(
     violated: list[tuple[float, float]],
 ) -> set[tuple[str, int, int]]:
     mapping = _guide_anchor_regions(subnet, map_payload)
+    fallback = mapping
+    if not fallback:
+        path = subnet.get("path") or []
+        pitch = float(map_payload["pitch_mm"])
+        origin_x, origin_y = map_payload["origin"]
+        fallback = {
+            (
+                origin_x + (int(node["col"]) + 0.5) * pitch,
+                origin_y + (int(node["row"]) + 0.5) * pitch,
+            ): (str(node["layer"]), int(node["col"]), int(node["row"]))
+            for node in path
+        }
     offending: set[tuple[str, int, int]] = set()
     for point in violated:
         key = (float(point[0]), float(point[1]))
         region = mapping.get(key)
-        if region is None and mapping:
+        if region is None and fallback:
             nearest = min(
-                mapping,
+                fallback,
                 key=lambda candidate: (candidate[0] - key[0]) ** 2 + (candidate[1] - key[1]) ** 2,
             )
-            region = mapping[nearest]
+            region = fallback[nearest]
         if region is not None:
             offending.add(region)
     return offending
@@ -398,9 +412,43 @@ def _rollback_stage_c(pcb_path: str, pre_bytes: bytes, pre_bak_bytes: bytes | No
         _atomic_write_bytes(bak_path, pre_bak_bytes)
 
 
+def _failure_violation(
+    exc: RouteFailure,
+    request: RouteRequest,
+    guide: dict[str, Any],
+    map_payload: dict[str, Any],
+) -> tuple[list[tuple[float, float]], str]:
+    """Map a router failure to the anchor/region whose corridor failed."""
+    message = str(exc)
+    via = re.search(r"requested\s*\(([-0-9.]+)\s*,\s*([-0-9.]+)\)", message)
+    if via is not None:
+        return [(float(via.group(1)), float(via.group(2)))], "via-site failure"
+    leg = re.search(r"leg (\d+)/", message)
+    if leg is not None and request.waypoints:
+        index = int(leg.group(1)) - 1
+        if 0 <= index < len(request.waypoints):
+            return [tuple(request.waypoints[index]["pos"])], "waypoint-leg failure"
+        if index >= len(request.waypoints):
+            return [tuple(request.waypoints[-1]["pos"])], "final-leg failure"
+    path = guide.get("path") or []
+    if leg is not None and path:
+        pitch = float(map_payload["pitch_mm"])
+        origin_x, origin_y = map_payload["origin"]
+        node = path[-1]
+        return (
+            [
+                (
+                    origin_x + (int(node["col"]) + 0.5) * pitch,
+                    origin_y + (int(node["row"]) + 0.5) * pitch,
+                )
+            ],
+            "final-leg failure",
+        )
+    return [], "route failure"
+
+
 def _reassign_for_corridor(
     pcb_path: str,
-    job: _GlobalRouteJob,
     *,
     guide: dict[str, Any],
     key: tuple[str, str, str, str, str],
@@ -471,6 +519,71 @@ def _reassign_for_corridor(
             },
         )
     return {**new_guide}, new_history, retries + 1, None
+
+
+def _route_outside_guide(
+    route_result: Any,
+    guide: dict[str, Any],
+    map_payload: dict[str, Any],
+) -> tuple[float, float] | None:
+    """Return a routed centreline point outside the guide's region cells.
+
+    Dense waypoint anchors pin the interior regions.  This safety net also
+    checks the pad-to-first-anchor and last-anchor-to-pad legs (and a
+    two-node guide with no anchors).  Cells are buffered by half a pitch to
+    allow normal 45-degree corner rounding.
+    """
+    path = guide.get("path") or []
+    if not path:
+        return None
+    pitch = float(map_payload["pitch_mm"])
+    origin_x, origin_y = map_payload["origin"]
+    cells: dict[str, list[Any]] = {}
+    for node in path:
+        layer = str(node["layer"])
+        col = int(node["col"])
+        row = int(node["row"])
+        x0 = origin_x + col * pitch
+        y0 = origin_y + row * pitch
+        cells.setdefault(layer, []).append(box(x0, y0, x0 + pitch, y0 + pitch))
+    polygons = {layer: unary_union(boxes).buffer(pitch * 0.5) for layer, boxes in cells.items()}
+
+    def outside(x: float, y: float, layer: str) -> tuple[float, float] | None:
+        polygon = polygons.get(layer)
+        if polygon is None or not polygon.covers(Point(x, y)):
+            return (x, y)
+        return None
+
+    for segment in route_result.segments:
+        length = math.hypot(segment.x2 - segment.x1, segment.y2 - segment.y1)
+        steps = max(2, int(math.ceil(length / (pitch / 4.0))))
+        for index in range(steps + 1):
+            t = index / steps
+            point = outside(
+                segment.x1 + (segment.x2 - segment.x1) * t,
+                segment.y1 + (segment.y2 - segment.y1) * t,
+                segment.layer,
+            )
+            if point is not None:
+                return point
+
+    for arc in route_result.arcs:
+        for index in range(9):
+            t = index / 8.0
+            x = (
+                (1.0 - t) ** 2 * arc.start[0]
+                + 2.0 * (1.0 - t) * t * arc.mid[0]
+                + t * t * arc.end[0]
+            )
+            y = (
+                (1.0 - t) ** 2 * arc.start[1]
+                + 2.0 * (1.0 - t) * t * arc.mid[1]
+                + t * t * arc.end[1]
+            )
+            point = outside(x, y, arc.layer)
+            if point is not None:
+                return point
+    return None
 
 
 def _refine_global_route(
@@ -546,12 +659,7 @@ def _refine_global_route(
                 try:
                     route_result = auto_route_pair(request, data=current_data, cancel=cancel)
                 except RouteFailure as exc:
-                    leg = re.search(r"leg (\d+)/", str(exc))
-                    violated: list[tuple[float, float]] = []
-                    if leg is not None and request.waypoints:
-                        index = int(leg.group(1)) - 1
-                        if 0 <= index < len(request.waypoints):
-                            violated = [tuple(request.waypoints[index]["pos"])]
+                    violated, reason = _failure_violation(exc, request, guide, map_payload)
                     if not violated:
                         failure = {
                             "status": "route-failure",
@@ -560,7 +668,6 @@ def _refine_global_route(
                         break
                     new_guide, history, retries, failure = _reassign_for_corridor(
                         pcb_path,
-                        job,
                         guide=guide,
                         key=key,
                         map_payload=map_payload,
@@ -572,14 +679,10 @@ def _refine_global_route(
                         guide_retry_limit=guide_retry_limit,
                         assign_options=assign_options,
                         cancel=cancel,
-                        reason=f"waypoint-leg failure: {exc}",
+                        reason=f"{reason}: {exc}",
                     )
                     if failure is not None:
                         break
-                    if new_guide is None:
-                        raise RuntimeError(
-                            "re-assignment returned no guide without a failure"
-                        ) from None
                     guide = new_guide
                     continue
 
@@ -587,7 +690,6 @@ def _refine_global_route(
                     violated = list(route_result.violated_waypoints)
                     new_guide, history, retries, failure = _reassign_for_corridor(
                         pcb_path,
-                        job,
                         guide=guide,
                         key=key,
                         map_payload=map_payload,
@@ -603,10 +705,28 @@ def _refine_global_route(
                     )
                     if failure is not None:
                         break
-                    if new_guide is None:
-                        raise RuntimeError(
-                            "re-assignment returned no guide without a failure"
-                        ) from None
+                    guide = new_guide
+                    continue
+
+                outside = _route_outside_guide(route_result, guide, map_payload)
+                if outside is not None:
+                    new_guide, history, retries, failure = _reassign_for_corridor(
+                        pcb_path,
+                        guide=guide,
+                        key=key,
+                        map_payload=map_payload,
+                        pre_job_tree=pre_job_tree,
+                        penalties=penalties,
+                        history=history,
+                        retries=retries,
+                        violated=[outside],
+                        guide_retry_limit=guide_retry_limit,
+                        assign_options=assign_options,
+                        cancel=cancel,
+                        reason="region-corridor failure",
+                    )
+                    if failure is not None:
+                        break
                     guide = new_guide
                     continue
 
@@ -2479,16 +2599,21 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         chain, refined with the existing PNS router, and the resulting copper
         is written subnet by subnet.
 
-        Stage C enforces the corridor.  A waypoint violation triggers a
-        bounded re-assignment of that subnet through the same Stage-B
-        negotiation (with a raised present cost on the offending regions and
-        carried-over history); the subnet is never reported as a successful
-        in-guide route.  If the retry budget is exhausted, the subnet is
-        reported as ``unrouted-in-guide`` and the other subnets' committed
-        copper is kept (report-and-continue).
+        Stage C enforces the corridor.  Every interior guide region is a
+        soft waypoint anchor, and the routed centreline is also checked
+        against the guide's region cells with a half-pitch tolerance for
+        normal 45-degree corner rounding.  A waypoint, final-leg, via-site or
+        region-check violation triggers a bounded re-assignment of that subnet
+        through the same Stage-B negotiation (with a raised present cost on
+        the offending regions and carried-over history); the subnet is never
+        reported as a successful in-guide route.  If the retry budget is
+        exhausted, the subnet is reported as ``unrouted-in-guide`` and the
+        other subnets' committed copper is kept (report-and-continue).
 
         Cancellation during assignment or refinement rolls the whole job back
-        to the exact pre-job board bytes and removes the job's ``.bak``.
+        to the exact pre-job board bytes and removes the job's ``.bak``.  If
+        an external writer changed the board first, the job ends ``failed``,
+        leaves that save and its backup untouched, and reports the conflict.
 
         ``nets=None`` selects every net with two or more pads; the result's
         ``net_selection`` field states the rule that was applied.
@@ -2573,7 +2698,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         The worker observes it at the next assignment or refinement
         checkpoint.  If any copper was already committed, the worker restores
         the exact pre-job board bytes and removes the ``.bak`` this job
-        created; the terminal state is ``cancelled``, not ``failed``.
+        created; the terminal state is ``cancelled``, not ``failed``.  If an
+        external writer changed the board first, the job ends ``failed`` and
+        leaves that save and its backup untouched.
         """
         with _GLOBAL_ROUTE_JOBS_LOCK:
             job = _GLOBAL_ROUTE_JOBS.get(job_id)
