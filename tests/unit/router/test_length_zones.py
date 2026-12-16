@@ -502,6 +502,41 @@ class TestChamferOnOtherPadShapes:
         assert copper.area == pytest.approx(self.KICAD_AREA, abs=5e-3)
         assert not fill.intersects(copper)
 
+    @pytest.mark.parametrize(
+        "net,ref,sink,x",
+        [("CHAMOVAL", "SO", "SOS", 30.0), ("CHAMCIRCLE", "SC", "SCS", 40.0)],
+    )
+    def test_sink_outside_the_box_connects_through_the_upgraded_corner(self, net, ref, sink, x):
+        """The upgraded rectangle reaches copper the capsule/disc never had.
+
+        The sink sits wholly outside the pad's size box, so no pad-to-pad
+        join can explain the connection; the fill overlaps only the rounded
+        corner the upgrade adds.
+        """
+        from shapely.geometry import Point
+
+        pad, copper, fill = _pad_copper_and_fill(CHAMFER_SHAPES, net, ref)
+        sink_pad, sink_copper = _pad_and_copper(CHAMFER_SHAPES, net, sink)
+
+        assert pad.x == x
+        assert sink_pad.x + sink_pad.width / 2.0 < pad.x - pad.width / 2.0 - 0.4
+        assert not sink_copper.intersects(copper)
+        # The fill meets the upgraded rectangle and misses the pre-fix disc.
+        disc = Point(pad.x, pad.y).buffer(min(pad.width, pad.height) / 2.0, quad_segs=16)
+        assert fill.intersects(copper)
+        assert not fill.intersects(disc)
+
+        result = measure_net(str(CHAMFER_SHAPES), net)
+
+        assert result["unrouted"] is False
+        assert result["unrouted_reason"] is None
+        assert result["unconnected_pads"] == []
+        assert result["length_mm"] is None
+        assert result["length_unavailable_reason"] == "pour_only_connection"
+        # No track copper exists: only the pour can join the two pads.
+        assert result["copper_items"] == 0
+        assert result["copper_length_mm"] == 0.0
+
     @pytest.mark.parametrize("net,ref,x", [("CHAMOVAL", "SO", 30.0), ("CHAMCIRCLE", "SC", 40.0)])
     def test_rounded_shapes_lose_their_capsule_geometry(self, net, ref, x):
         from shapely.geometry import Point
@@ -515,3 +550,33 @@ class TestChamferOnOtherPadShapes:
         # upgraded pad does, and the cut corner stays empty.
         assert copper.covers(Point(x + 0.85, 0.85))
         assert not copper.covers(Point(x - 0.9, -0.9))
+
+
+class TestChamferZeroRatioCorner:
+    """``(chamfer_ratio 0)`` with a selected corner: KiCad keeps that corner
+    sharp (a 28-point polygon for this 4 mm pad) and rounds the other three
+    at the 0.25 default.  Rounding the selected corner would drop real
+    copper, so the fill in the corner must attach."""
+
+    def test_zero_ratio_corner_stays_sharp(self):
+        from shapely.geometry import Point
+
+        result = measure_net(str(CHAMFER_SHAPES), "CHAMZERO")
+
+        assert result["unrouted"] is False
+        assert result["unrouted_reason"] is None
+        assert result["unconnected_pads"] == []
+        assert result["length_mm"] is None
+        assert result["length_unavailable_reason"] == "pour_only_connection"
+        assert result["copper_items"] == 0
+
+        pad, copper, fill = _pad_copper_and_fill(CHAMFER_SHAPES, "CHAMZERO", "SZ")
+        assert pad.chamfer_ratio == 0.0
+        assert pad.chamfer_corners == frozenset({"top_left"})
+        assert pad.roundrect_rratio == 0.25
+        # The sharp corner is copper: the fill there attaches.
+        assert copper.covers(Point(pad.x - 1.95, pad.y - 1.95))
+        assert fill.intersects(copper)
+        # KiCad 10.0.6: 28-point polygon, area 15.340947 mm^2.
+        assert len(copper.exterior.coords) - 1 == 28
+        assert copper.area == pytest.approx(15.340947, abs=1e-3)
