@@ -30,6 +30,7 @@ from kcaa.utils.sexp_utils import sym_str
 
 _FIXTURE_DIRS = (
     Path(__file__).parent / "tools" / "fixtures",
+    Path(__file__).parent / "router" / "fixtures",
     Path(__file__).parent.parent / "integration" / "fixtures",
 )
 

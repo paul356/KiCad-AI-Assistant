@@ -38,14 +38,36 @@ layer), else :data:`DEFAULT_EPS_R`.  A via barrel uses the mean dielectric
 This is a transmission-line approximation, not a field solver:
 impedance, eye diagrams and loss are out of scope.
 
+Zones and pours
+---------------
+
+A ``zone`` whose ``filled_polygon`` children carry real vertices is copper
+for **connectivity**: every copper point a fill covers on that fill's own
+``layer`` (track endpoints, pad centres, via sites) is one electrical
+island, so pads joined only by a ground or power plane measure as routed.
+A pour contributes **no length** — there is no tracked path through it, and
+a straight-line distance across a plane is not a copper length.  A net whose
+pads are joined only through pours is therefore ``unrouted: False`` with
+``unconnected_pads: []``, ``length_mm: None`` and
+``length_unavailable_reason: "pour_only_connection"``.
+
+Only real fill geometry counts.  A zone that declares ``(fill yes)`` but has
+no ``filled_polygon`` vertices (an unfilled zone) contributes nothing, and a
+``(keepout ...)`` zone is not copper.  Each ``filled_polygon`` is attached on
+its own ``layer``, which differs from the zone's ``layer`` for a multi-layer
+zone, and every ``filled_polygon`` child is used.  A track attaches to a pour
+when one of its endpoints lies inside the fill; a pad attaches when the fill
+overlaps the pad's copper (a thermal-relief pad's centre can sit in the
+fill's gap while its spokes are solidly connected).
+
 Limitations
 -----------
 
-Connectivity is computed from written track segments, arcs, vias and pad
-copper only.  Copper poured into a **zone** is not parsed, so a net that
-is connected only through a pour can be reported as ``unrouted`` with
-``unrouted_reason: "no_copper"``.  Pours are a deferred capability, not a
-measurement of this module.
+Connectivity is computed from written track segments, arcs, vias, pad copper
+and filled zone polygons.  A track that crosses a pour without an endpoint
+inside it is not attached, thermal spokes are not modelled, and a fill's own
+thickness and clearance are not measured.  Zone fills are only read: this
+module never writes or regenerates them.
 
 Routing state
 -------------
@@ -56,6 +78,13 @@ with ``length_mm: None`` — never a short number that looks routed.
 from ``"incomplete_connection"`` (copper exists but does not join every
 pad) and ``"no_pads"``.  The raw written copper length is still reported
 as ``copper_length_mm``.
+
+``length_mm`` is ``None`` in exactly two states: the net is ``unrouted``, or
+it is routed but its pads are joined only through a pour
+(``length_unavailable_reason: "pour_only_connection"``).  A net with a
+written track path between its pads measures exactly what it measures
+without pours: pours extend connectivity, they never enter the measured
+tree.
 """
 
 from __future__ import annotations
@@ -64,6 +93,10 @@ from dataclasses import dataclass, field
 import heapq
 import math
 from typing import Any
+
+from shapely import prepare as _shapely_prepare
+from shapely.geometry import Point as _ShapelyPoint
+from shapely.geometry import Polygon as _ShapelyPolygon
 
 from kcaa.router.pns.direction45 import ArcSeg
 from kcaa.utils.pcb_sexp_utils import load_pcb
@@ -296,6 +329,23 @@ def _net_name(node: list[Any]) -> str | None:
     return None
 
 
+def _zone_net(node: list[Any]) -> str | None:
+    """Return the net a ``zone`` record pours, or ``None`` for no net.
+
+    A zone writes either the name-only ``(net "GND")`` form or the numbered
+    ``(net 2) (net_name "GND")`` form; both must resolve to the name the rest
+    of this module keys nets by.  ``(net 0)`` with no ``net_name`` is board
+    copper that belongs to no net and is skipped.
+    """
+    name = _net_name(node)
+    if name:
+        return name
+    sub = _find_sub(node, "net_name")
+    if sub is not None and len(sub) >= 2 and isinstance(sub[1], str):
+        return _sym(sub[1]) or None
+    return None
+
+
 def _node_xy(node: list[Any], tag: str) -> tuple[float, float] | None:
     sub = _find_sub(node, tag)
     if sub is None:
@@ -358,6 +408,14 @@ class CopperVia:
 
 
 @dataclass(frozen=True)
+class CopperPour:
+    """One ``filled_polygon``: zone copper for connectivity, never length."""
+
+    layer: str
+    points: tuple[tuple[float, float], ...]
+
+
+@dataclass(frozen=True)
 class Pad:
     """A copper pad on one net, in world coordinates."""
 
@@ -385,6 +443,25 @@ class Pad:
             radius = self.width / 2.0
             return dx * dx + dy * dy <= radius * radius + 1e-9
         return abs(dx) <= self.width / 2.0 + 1e-9 and abs(dy) <= self.height / 2.0 + 1e-9
+
+
+def _pad_copper(pad: Pad) -> Any:
+    """The pad's copper footprint as a shapely polygon, or ``None``.
+
+    Same approximation :meth:`Pad.contains` documents: a circle is its
+    radius, every other shape its rotated bounding rectangle.
+    """
+    if pad.width <= 0 or pad.height <= 0:
+        return None
+    if pad.shape == "circle":
+        return _ShapelyPoint(pad.x, pad.y).buffer(pad.width / 2.0, quad_segs=16)
+    half_w, half_h = pad.width / 2.0, pad.height / 2.0
+    corners = ((-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h))
+    points: list[tuple[float, float]] = []
+    for dx, dy in corners:
+        rx, ry = _rotate(dx, dy, pad.rotation)
+        points.append((pad.x + rx, pad.y + ry))
+    return _ShapelyPolygon(points)
 
 
 def _rotate(x: float, y: float, deg: float) -> tuple[float, float]:
@@ -484,6 +561,7 @@ class _Geometry:
     arcs: dict[str, list[CopperArc]] = field(default_factory=dict)
     vias: dict[str, list[CopperVia]] = field(default_factory=dict)
     pads: dict[str, list[Pad]] = field(default_factory=dict)
+    pours: dict[str, list[CopperPour]] = field(default_factory=dict)
 
     def nets(self) -> list[str]:
         names = set(self.segments) | set(self.arcs) | set(self.vias) | set(self.pads)
@@ -534,6 +612,49 @@ def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad
     return out
 
 
+def _parse_pours(data: list[Any]) -> dict[str, list[CopperPour]]:
+    """Parse every filled zone polygon, keyed by net.
+
+    Only real fill geometry is copper: a ``zone`` contributes through its
+    ``filled_polygon`` children, each on that child's own ``layer`` (a
+    multi-layer zone writes one fill per copper layer).  A zone that declares
+    ``(fill yes)`` but carries no fill vertices — an outline that was never
+    filled — contributes nothing, and a ``(keepout ...)`` zone is not copper
+    at all.
+    """
+    out: dict[str, list[CopperPour]] = {}
+    for item in data:
+        if not (isinstance(item, list) and item and _sym(item[0]) == "zone"):
+            continue
+        if _find_sub(item, "keepout") is not None:
+            continue
+        net = _zone_net(item)
+        if not net:
+            continue
+        zone_layer = _layer_of(item)
+        for child in item:
+            if not (isinstance(child, list) and child and _sym(child[0]) == "filled_polygon"):
+                continue
+            layer = _layer_of(child) or zone_layer
+            if layer is None:
+                continue
+            pts = _find_sub(child, "pts")
+            if pts is None:
+                continue
+            points: list[tuple[float, float]] = []
+            for entry in pts[1:]:
+                if not (isinstance(entry, list) and len(entry) >= 3 and _sym(entry[0]) == "xy"):
+                    continue
+                x, y = _float_at(entry, 1), _float_at(entry, 2)
+                if x is None or y is None:
+                    continue
+                points.append((x, y))
+            if len(points) < 3:
+                continue  # no polygon, no copper
+            out.setdefault(net, []).append(CopperPour(layer=layer, points=tuple(points)))
+    return out
+
+
 def _build_geometry(pcb_path: str, data: list[Any] | None) -> _Geometry:
     tree = data if data is not None else load_pcb(pcb_path)
     copper_layers = _copper_layers(tree)
@@ -541,6 +662,7 @@ def _build_geometry(pcb_path: str, data: list[Any] | None) -> _Geometry:
         stackup=_parse_stackup(tree),
         copper_layers=copper_layers,
         pads=_parse_pads(tree, copper_layers),
+        pours=_parse_pours(tree),
     )
     for item in tree:
         if not (isinstance(item, list) and item):
@@ -683,9 +805,13 @@ class _NetGraph:
         self._index = _PointIndex()
         self._node_of: dict[tuple[str, int], int] = {}
         self._grid: dict[tuple[str, int, int], list[tuple[float, float, int]]] = {}
+        self._points_by_layer: dict[str, list[tuple[float, float, int]]] = {}
         self.adj: list[list[tuple[int, int]]] = []  # (neighbour, edge id)
         self.edges: list[_Edge] = []
         self.dsu = _DisjointSet()
+        # Node groups a filled zone covers.  Pours are connectivity only:
+        # they never become graph edges, so no measured path runs through one.
+        self.pour_groups: list[list[int]] = []
         self.pads: list[tuple[Pad, list[int]]] = []
         self.track_by_layer: dict[str, float] = {}
         self.arc_by_layer: dict[str, float] = {}
@@ -710,6 +836,7 @@ class _NetGraph:
                 math.floor(py / _QUERY_GRID_MM),
             )
             self._grid.setdefault(cell, []).append((px, py, node))
+            self._points_by_layer.setdefault(layer, []).append((px, py, node))
         return node
 
     def _nodes_inside(self, pad: Pad, layer: str) -> list[int]:
@@ -959,12 +1086,99 @@ class _NetGraph:
                         self.connect(node, other, 0.0, None, "pad")
             self.pads.append((pad, nodes))
 
+    def add_pours(self, pours: list[CopperPour]) -> None:
+        """Record which copper each filled zone covers.
+
+        A fill joins every copper point it covers on its own layer, and every
+        pad whose copper footprint it overlaps — a track endpoint or pad
+        inside a same-net pour is connected to that pour.  Overlap, not
+        centre containment, is the pad rule: a thermal-relief pad's centre can
+        sit in the fill's gap while its spokes are solidly connected.
+
+        Nothing here becomes a graph edge, so the measured copper tree and
+        every length stay track-based.
+        """
+        if not pours:
+            return
+        fills: list[tuple[str, list[int], _ShapelyPolygon]] = []
+        for pour in pours:
+            try:
+                polygon = _ShapelyPolygon(pour.points)
+            except (TypeError, ValueError):  # degenerate vertex list
+                continue
+            if polygon.is_empty:
+                continue
+            _shapely_prepare(polygon)
+            min_x, min_y, max_x, max_y = polygon.bounds
+            nodes: list[int] = []
+            for x, y, node in self._points_by_layer.get(pour.layer, ()):
+                if min_x <= x <= max_x and min_y <= y <= max_y:
+                    if polygon.contains(_ShapelyPoint(x, y)):
+                        nodes.append(node)
+            fills.append((pour.layer, nodes, polygon))
+
+        for pad, pad_nodes in self.pads:
+            if not pad_nodes:
+                continue
+            reach = math.hypot(pad.width, pad.height) / 2.0
+            shape = None
+            for layer, nodes, polygon in fills:
+                if layer not in pad.layers:
+                    continue
+                min_x, min_y, max_x, max_y = polygon.bounds
+                if (
+                    pad.x + reach < min_x
+                    or pad.x - reach > max_x
+                    or pad.y + reach < min_y
+                    or pad.y - reach > max_y
+                ):
+                    continue
+                if shape is None:
+                    shape = _pad_copper(pad)
+                    if shape is None:
+                        break
+                if polygon.intersects(shape):
+                    nodes.append(pad_nodes[0])
+
+        for _, nodes, _ in fills:
+            if len(nodes) > 1:
+                self.pour_groups.append(nodes)
+
+    def connectivity(self) -> _DisjointSet:
+        """Union-find over track copper *and* filled pours.
+
+        ``self.dsu`` holds only written track/arc/via/pad joints; a pour
+        bridges islands without contributing an edge, so the two are
+        combined here rather than in the graph the length runs on.  With no
+        pour on the net the track partition is already the answer.
+        """
+        if not self.pour_groups:
+            return self.dsu
+        dsu = _DisjointSet()
+        for _ in self.adj:
+            dsu.add()
+        for node in range(len(self.adj)):
+            dsu.union(node, self.dsu.find(node))
+        for group in self.pour_groups:
+            for other in group[1:]:
+                dsu.union(group[0], other)
+        return dsu
+
     def terminal_nodes(self) -> list[int]:
         return [nodes[0] for _, nodes in self.pads if nodes]
 
     def all_pads_connected(self) -> bool:
-        roots = {self.dsu.find(node) for node in self.terminal_nodes()}
-        return len(roots) <= 1
+        """True when every pad is in one island, pours included."""
+        return _terminals_joined(self.terminal_nodes(), self.connectivity())
+
+    def track_connected(self) -> bool:
+        """True when written track copper alone joins every pad."""
+        return _terminals_joined(self.terminal_nodes(), self.dsu)
+
+
+def _terminals_joined(terminals: list[int], dsu: _DisjointSet) -> bool:
+    roots = {dsu.find(node) for node in terminals}
+    return len(roots) <= 1
 
 
 def _unit(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
@@ -1068,24 +1282,34 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
     copper_total = track_total + arc_total + graph.via_length_mm
 
     pad_count = len(pads)
+    combined = graph.connectivity()
     if pad_count == 0:
         unrouted, reason = True, "no_pads"
     elif pad_count == 1:
         unrouted, reason = False, None
-    elif graph.all_pads_connected():
+    elif _terminals_joined(terminals, combined):
         unrouted, reason = False, None
     elif graph.copper_items == 0:
         unrouted, reason = True, "no_copper"
     else:
         unrouted, reason = True, "incomplete_connection"
 
+    # A pour is connectivity, never length: when the written track copper
+    # cannot join the pads on its own, the pour is the only bridge and no
+    # measured path exists.  Never substitute a distance across the plane.
+    length_unavailable_reason: str | None = None
+    length_available = not unrouted
+    if length_available and not graph.track_connected():
+        length_available = False
+        length_unavailable_reason = "pour_only_connection"
+
     tree_edges: set[int] | None = None
-    if not unrouted and pad_to_pad:
+    if length_available and pad_to_pad:
         tree_edges = _connect_terminals(graph.adj, graph.edges, terminals)
 
     measured_mm: float | None
     delay_ps: float | None
-    if unrouted:
+    if not length_available:
         measured_mm = None
         delay_ps = None
     elif pad_to_pad:
@@ -1105,9 +1329,9 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
 
     unconnected: list[dict[str, Any]] = []
     if unrouted and pad_count > 1:
-        main_root = graph.dsu.find(terminals[0]) if terminals else None
+        main_root = combined.find(terminals[0]) if terminals else None
         for pad, nodes in graph.pads:
-            if nodes and graph.dsu.find(nodes[0]) != main_root:
+            if nodes and combined.find(nodes[0]) != main_root:
                 unconnected.append(
                     {
                         "ref": pad.ref,
@@ -1122,6 +1346,7 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
         "pad_count": pad_count,
         "unrouted": unrouted,
         "unrouted_reason": reason,
+        "length_unavailable_reason": length_unavailable_reason,
         "length_mm": None if measured_mm is None else _dvalue(measured_mm),
         "copper_length_mm": _dvalue(copper_total),
         "track_length_mm": _dvalue(track_total),
@@ -1146,7 +1371,7 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
                     )
                 elif edge.kind == "via":
                     routed_via_mm += edge.length_mm
-        elif not unrouted:
+        elif length_available:
             routed_by_layer = dict(graph.track_by_layer)
             for layer, length in graph.arc_by_layer.items():
                 routed_by_layer[layer] = routed_by_layer.get(layer, 0.0) + length
@@ -1156,7 +1381,9 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
             track = graph.track_by_layer.get(layer, 0.0)
             arc = graph.arc_by_layer.get(layer, 0.0)
             eps = stackup.eps_for(layer)
-            measured: float | None = None if unrouted else routed_by_layer.get(layer, 0.0)
+            measured: float | None = (
+                None if not length_available else routed_by_layer.get(layer, 0.0)
+            )
             # The per-layer rows describe the *measured* length (so their
             # delays sum to the net's delay); track_mm/arc_mm and
             # copper_delay_ps describe all written copper on the layer.
@@ -1175,7 +1402,7 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
                     "eps_source": stackup.eps_source_for(layer),
                 }
             )
-        if routed_via_mm > 0 and not unrouted:
+        if routed_via_mm > 0 and length_available:
             layers.append(
                 {
                     "layer": "vias",
@@ -1213,6 +1440,7 @@ def _measure_all(
             pads=geom.pads.get(net, []),
         )
         graph.add_pads(geom.pads.get(net, []))
+        graph.add_pours(geom.pours.get(net, []))
         out.append(_measure(graph, net, pad_to_pad, per_layer))
     return out
 
@@ -1282,7 +1510,9 @@ def copper_components(
     Node coordinates are identical across two parses of unchanged copper,
     so a caller can compare the pre-write and post-write partitions and
     detect a split even when the number of islands is unchanged (a cut
-    offset by a merge).  Pads are nodes at their centres.
+    offset by a merge).  Pads are nodes at their centres.  Filled zones are
+    connectivity for :func:`measure_net` but are not part of this partition
+    of written copper: replacing a record must not cut the copper it writes.
     """
     geom = _build_geometry(pcb_path, data)
     graph = _NetGraph(geom.stackup, geom.copper_layers)
@@ -1407,7 +1637,9 @@ def measure_net(
 
     Returns:
         A measurement dict; see the module docstring for the routing-state
-        fields.  ``length_mm`` is ``None`` whenever the net is unrouted.
+        fields.  ``length_mm`` is ``None`` when the net is unrouted, or when
+        its pads are joined only through a filled zone
+        (``length_unavailable_reason: "pour_only_connection"``).
     """
     return measure_nets(pcb_path, [net], pad_to_pad=pad_to_pad, per_layer=per_layer, data=data)[0]
 
@@ -1423,8 +1655,9 @@ def measure_board(
 
     Returns:
         ``{"nets": [...], "count": n, "totals": {...}}``.  Totals sum only
-        routed nets for ``length_mm``/``delay_ps``; ``copper_length_mm``
-        sums all written copper, routed or not.
+        routed nets for ``length_mm``/``delay_ps`` — a net joined only
+        through a pour has no measured length and contributes nothing there;
+        ``copper_length_mm`` sums all written copper, routed or not.
     """
     geom = _build_geometry(pcb_path, data)
     nets = _measure_all(geom, geom.nets(), pad_to_pad, per_layer)

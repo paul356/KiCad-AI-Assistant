@@ -113,9 +113,19 @@ await pcb_get_length_report(
   `unrouted: true` with `length_mm: null`; `unrouted_reason`
   distinguishes `no_copper` from `incomplete_connection`.  The raw
   written copper length remains available as `copper_length_mm`.
-  Connectivity is computed from tracks, arcs, vias and pad copper only:
-  **zone pours are not modelled**, so a net connected only through a pour
-  can be reported as unrouted.
+* **Filled zone pours count for connectivity, never for length.**  A
+  zone's `filled_polygon` records are copper: a pad whose copper the fill
+  overlaps, or a track endpoint inside it, is joined to that pour on the
+  fill's own layer.  A net whose pads are joined only by a ground or power
+  plane is therefore `unrouted: false` with `unconnected_pads: []`, but its
+  `length_mm` stays `null` and `length_unavailable_reason` is
+  `"pour_only_connection"` — no distance is ever invented across a plane.
+  A net with a real track path measures exactly what it measures without
+  pours: pours extend connectivity and never enter the measured tree.
+* An **unfilled** zone contributes nothing.  Copper is read from real
+  `filled_polygon` vertices, not from a `(fill yes)` flag or the zone
+  outline, and a `keepout` zone is not copper, so the same board with the
+  zone unfilled measures `unrouted: true` as before.
 * `scope="group"` reports the named nets as one group: each member's
   length, the `longest` net and the `spread_mm` (max - min); `names` is
   required.
