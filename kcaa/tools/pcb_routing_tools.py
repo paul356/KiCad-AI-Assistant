@@ -17,19 +17,27 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
 import math
 import os
 import threading
+import time
 from typing import Any
+import uuid
 
 from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
 import sexpdata
 
+from kcaa.router.congestion import _positive_float, build_congestion_map
+from kcaa.router.global_route import (
+    _non_negative_float,
+    _positive_int,
+    assign_subnets,
+)
 from kcaa.router.length import (
     CopperSegment,
     board_nets,
@@ -71,7 +79,7 @@ from kcaa.tools.render_board_tools import _validate_region, estimate_image_token
 from kcaa.tools.render_route_state import render_route_attempt
 from kcaa.utils.atomic_io import atomic_write_with
 from kcaa.utils.board_locks import route_lock_for
-from kcaa.utils.cancellation import CancelToken, check_cancel
+from kcaa.utils.cancellation import CancelToken, RouteCancelled, check_cancel
 from kcaa.utils.config import (
     model_supports_vision,
     render_route_png_enabled,
@@ -93,6 +101,227 @@ _BOARD_IO_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="board
 # Module-level indirection so tests can intercept routing offloads without
 # replacing the global ``asyncio.to_thread``.
 _to_thread = asyncio.to_thread
+
+
+# ---------------------------------------------------------------------------
+# Global-route background jobs
+# ---------------------------------------------------------------------------
+
+
+_GLOBAL_ROUTE_OPTION_KEYS = frozenset(
+    {
+        "pitch_mm",
+        "track_width_mm",
+        "clearance_mm",
+        "via_diameter_mm",
+        "via_penalty_mm",
+        "history_growth",
+        "max_iterations",
+        "pres_fac_init",
+        "pres_fac_mult",
+        "pres_fac_cap",
+    }
+)
+
+
+@dataclass
+class _GlobalRouteJob:
+    job_id: str
+    pcb_path: str
+    nets: list[str] | None
+    dry_run: bool
+    options: dict[str, Any]
+    net_selection: str
+    cancel: CancelToken = field(default_factory=CancelToken)
+    state: str = "queued"
+    phase: str = "map"
+    iteration: int = 0
+    total_overflow: float = 0.0
+    subnets_done: int = 0
+    subnets_total: int = 0
+    per_subnet: list[dict[str, Any]] = field(default_factory=list)
+    cancel_requested: bool = False
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+
+_GLOBAL_ROUTE_JOBS: dict[str, _GlobalRouteJob] = {}
+_GLOBAL_ROUTE_JOBS_LOCK = threading.Lock()
+_GLOBAL_ROUTE_TASKS: set[Any] = set()
+
+
+def _validate_global_route_options(options: dict | None) -> dict[str, Any]:
+    """Validate the board-stable global-route options, returning normalised values."""
+    if options is None:
+        options = {}
+    if not isinstance(options, dict):
+        raise ValueError("options must be a dict")
+    unknown = sorted(set(options) - _GLOBAL_ROUTE_OPTION_KEYS)
+    if unknown:
+        names = ", ".join(repr(key) for key in unknown)
+        raise ValueError(f"unknown global-route option key(s): {names}")
+    for required in ("track_width_mm", "clearance_mm"):
+        if required not in options:
+            raise ValueError(f"options.{required} is required")
+
+    validated: dict[str, Any] = {}
+    if "pitch_mm" in options:
+        validated["pitch_mm"] = _positive_float(options["pitch_mm"], "pitch_mm")
+    validated["track_width_mm"] = _positive_float(options["track_width_mm"], "track_width_mm")
+    validated["clearance_mm"] = _positive_float(options["clearance_mm"], "clearance_mm")
+    if "via_diameter_mm" in options:
+        validated["via_diameter_mm"] = _positive_float(
+            options["via_diameter_mm"], "via_diameter_mm"
+        )
+    if "via_penalty_mm" in options:
+        validated["via_penalty_mm"] = _positive_float(options["via_penalty_mm"], "via_penalty_mm")
+    if "history_growth" in options:
+        validated["history_growth"] = _non_negative_float(
+            options["history_growth"], "history_growth"
+        )
+    if "max_iterations" in options:
+        validated["max_iterations"] = _positive_int(options["max_iterations"], "max_iterations")
+    if "pres_fac_init" in options:
+        validated["pres_fac_init"] = _non_negative_float(options["pres_fac_init"], "pres_fac_init")
+    if "pres_fac_mult" in options:
+        value = _non_negative_float(options["pres_fac_mult"], "pres_fac_mult")
+        if value < 1.0:
+            raise ValueError(f"pres_fac_mult must be >= 1.0, got {value!r}")
+        validated["pres_fac_mult"] = value
+    if "pres_fac_cap" in options:
+        validated["pres_fac_cap"] = _non_negative_float(options["pres_fac_cap"], "pres_fac_cap")
+    return validated
+
+
+def _global_route_status_payload(job: _GlobalRouteJob) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "job_id": job.job_id,
+        "state": job.state,
+        "phase": job.phase,
+        "iteration": job.iteration,
+        "total_overflow": job.total_overflow,
+        "subnets_done": job.subnets_done,
+        "subnets_total": job.subnets_total,
+        "cancel_requested": job.cancel_requested,
+        "dry_run": job.dry_run,
+        "pcb_path": job.pcb_path,
+        "net_selection": job.net_selection,
+        "per_subnet": list(job.per_subnet),
+    }
+    if job.state == "done" and job.result is not None:
+        payload["result"] = job.result
+    if job.state == "failed":
+        payload["error"] = job.error or "global route job failed"
+    return payload
+
+
+def _set_global_route_state(job_id: str, **fields: Any) -> None:
+    with _GLOBAL_ROUTE_JOBS_LOCK:
+        job = _GLOBAL_ROUTE_JOBS.get(job_id)
+        if job is None:
+            return
+        for key, value in fields.items():
+            setattr(job, key, value)
+
+
+def _run_global_route_job(job_id: str) -> None:
+    """Worker-thread target: map then assign while holding the board lock."""
+    with _GLOBAL_ROUTE_JOBS_LOCK:
+        job = _GLOBAL_ROUTE_JOBS.get(job_id)
+        if job is None:
+            return
+        board_lock = route_lock_for(job.pcb_path)
+        cancel = job.cancel
+
+    # Acquire the per-board lock without blocking cancellation.  While the
+    # lock is held by an earlier job this one stays ``queued``.
+    while not board_lock.acquire(blocking=False):
+        if cancel.is_set():
+            _set_global_route_state(job_id, state="cancelled", cancel_requested=True)
+            return
+        time.sleep(0.005)
+
+    try:
+        with _GLOBAL_ROUTE_JOBS_LOCK:
+            job = _GLOBAL_ROUTE_JOBS.get(job_id)
+            if job is None:
+                return
+            if cancel.is_set():
+                job.state = "cancelled"
+                job.cancel_requested = True
+                return
+            job.state = "running"
+            job.phase = "map"
+
+        tree = load_pcb(job.pcb_path)
+
+        # Stage A phase, using the same options and cancellation token as the
+        # assignment.  ``assign_subnets`` builds its own map internally; this
+        # call makes the ``map`` phase observable in the job status.
+        map_options = {
+            key: job.options[key]
+            for key in ("pitch_mm", "track_width_mm", "clearance_mm")
+            if key in job.options
+        }
+        build_congestion_map(job.pcb_path, data=tree, cancel=cancel, **map_options)
+
+        _set_global_route_state(job_id, phase="assign")
+        check_cancel(cancel, "global-route-job")
+        result = assign_subnets(
+            job.pcb_path,
+            nets=job.nets,
+            data=tree,
+            cancel=cancel,
+            **job.options,
+        )
+
+        per_subnet = [{**entry, "status": "routed"} for entry in result.get("subnets", [])] + [
+            {**entry, "status": "unrouted"} for entry in result.get("unrouted", [])
+        ]
+        with _GLOBAL_ROUTE_JOBS_LOCK:
+            job = _GLOBAL_ROUTE_JOBS.get(job_id)
+            if job is None:
+                return
+            if cancel.is_set():
+                job.state = "cancelled"
+                job.cancel_requested = True
+                return
+            job.result = result
+            job.state = "done"
+            job.phase = "assign"
+            job.iteration = int(result.get("iterations", 0))
+            job.total_overflow = float(result.get("total_overflow", 0.0))
+            job.subnets_done = len(per_subnet)
+            job.subnets_total = len(per_subnet)
+            job.per_subnet = per_subnet
+    except RouteCancelled:
+        with _GLOBAL_ROUTE_JOBS_LOCK:
+            job = _GLOBAL_ROUTE_JOBS.get(job_id)
+            if job is not None:
+                job.state = "cancelled"
+                job.cancel_requested = True
+    except Exception as exc:  # noqa: BLE001 - job failures are reported, not raised
+        log.exception("global route job %s failed", job_id)
+        with _GLOBAL_ROUTE_JOBS_LOCK:
+            job = _GLOBAL_ROUTE_JOBS.get(job_id)
+            if job is not None:
+                job.state = "failed"
+                job.error = str(exc)
+    finally:
+        board_lock.release()
+
+
+async def _run_global_route_job_async(job_id: str) -> None:
+    """Run the blocking job on a worker thread via ``_to_thread``."""
+    try:
+        await _to_thread(_run_global_route_job, job_id)
+    except asyncio.CancelledError:
+        with _GLOBAL_ROUTE_JOBS_LOCK:
+            job = _GLOBAL_ROUTE_JOBS.get(job_id)
+            if job is not None:
+                job.cancel_requested = True
+                job.cancel.cancel()
+        raise
 
 
 def register_pcb_routing_tools(mcp: FastMCP) -> None:
@@ -1701,6 +1930,119 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             "not_found": not_found,
             "backup_path": backup_path,
             "pcb_path": pcb_path,
+        }
+
+    @mcp.tool()
+    async def pcb_route_global(
+        pcb_path: str,
+        nets: list[str] | None = None,
+        dry_run: bool = True,
+        options: dict | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Start a background global-routing assignment job.
+
+        This round is plan-only: stages A and B run, the per-subnet guides are
+        returned for inspection, and no board file is written.  Use
+        ``get_global_route_status`` to poll and ``cancel_global_route`` to
+        stop a long negotiation.
+
+        ``nets=None`` selects every net with two or more pads; the result's
+        ``net_selection`` field states the rule that was applied.
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            nets: Net names to assign, or ``None`` for all multi-pad nets.
+            dry_run: Must be True this round; board writing is not implemented.
+            options: Board-stable knobs: ``pitch_mm``, ``track_width_mm``,
+                ``clearance_mm``, ``via_diameter_mm``, ``via_penalty_mm``,
+                ``history_growth``, ``max_iterations``, ``pres_fac_init``,
+                ``pres_fac_mult``, ``pres_fac_cap``.  ``track_width_mm`` and
+                ``clearance_mm`` are required; unknown keys are rejected.
+            ctx: MCP context (unused).
+        """
+        if not dry_run:
+            return {
+                "error": (
+                    "dry_run=False requires board writing, which is not "
+                    "implemented in this round; use dry_run=True"
+                )
+            }
+        if nets is not None and (
+            not isinstance(nets, list) or not all(isinstance(net, str) for net in nets)
+        ):
+            return {"error": "nets must be a list of net names"}
+        try:
+            validated = _validate_global_route_options(options)
+        except ValueError as exc:
+            return {"error": str(exc)}
+
+        job = _GlobalRouteJob(
+            job_id=uuid.uuid4().hex,
+            pcb_path=pcb_path,
+            nets=nets,
+            dry_run=dry_run,
+            options=validated,
+            net_selection="all_multi_pad_nets" if nets is None else "explicit",
+        )
+        with _GLOBAL_ROUTE_JOBS_LOCK:
+            _GLOBAL_ROUTE_JOBS[job.job_id] = job
+
+        task = asyncio.create_task(_run_global_route_job_async(job.job_id))
+        _GLOBAL_ROUTE_TASKS.add(task)
+        task.add_done_callback(_GLOBAL_ROUTE_TASKS.discard)
+        return {
+            "job_id": job.job_id,
+            "state": job.state,
+            "phase": job.phase,
+            "dry_run": job.dry_run,
+            "pcb_path": job.pcb_path,
+            "net_selection": job.net_selection,
+        }
+
+    @mcp.tool()
+    async def get_global_route_status(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
+        """Return the current snapshot of a global-routing job.
+
+        The snapshot carries ``state``, ``phase`` (this round: ``map`` or
+        ``assign``), ``iteration``, ``total_overflow``, ``subnets_done`` /
+        ``subnets_total``, ``cancel_requested``, ``dry_run``, ``pcb_path``
+        and ``per_subnet``.  A done job includes the full assignment payload
+        under ``result``; a failed job includes ``error``.
+        """
+        with _GLOBAL_ROUTE_JOBS_LOCK:
+            job = _GLOBAL_ROUTE_JOBS.get(job_id)
+            if job is None:
+                return {
+                    "error": f"unknown job_id {job_id!r}",
+                    "job_id": job_id,
+                }
+            return _global_route_status_payload(job)
+
+    @mcp.tool()
+    async def cancel_global_route(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
+        """Request cancellation of a global-routing job.
+
+        Sets the job's existing :class:`CancelToken` and returns immediately.
+        The worker observes the token at its next assignment checkpoint and
+        transitions to ``cancelled``; the board is never written.
+        """
+        with _GLOBAL_ROUTE_JOBS_LOCK:
+            job = _GLOBAL_ROUTE_JOBS.get(job_id)
+            if job is None:
+                return {
+                    "error": f"unknown job_id {job_id!r}",
+                    "job_id": job_id,
+                }
+            job.cancel_requested = True
+            job.cancel.cancel()
+            state = job.state
+            phase = job.phase
+        return {
+            "job_id": job_id,
+            "cancel_requested": True,
+            "state": state,
+            "phase": phase,
         }
 
 

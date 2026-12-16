@@ -534,7 +534,8 @@ def assign_subnets(
     The result is a plain ``dict`` that ``json.dumps(payload,
     sort_keys=True)`` can encode.  It contains the unchanged Stage-A
     ``congestion_map`` plus ``iterations``, ``converged``,
-    ``total_overflow``, ``overflow_edges``, ``subnets`` and ``unrouted``.
+    ``total_overflow``, ``overflow_edges``, ``subnets``, ``unrouted``,
+    ``pres_fac_final`` and ``net_selection``.
 
     Args:
         pcb_path: Path to the ``.kicad_pcb`` file.
@@ -717,4 +718,5 @@ def assign_subnets(
         "subnets": routed_subnets,
         "unrouted": unrouted,
         "pres_fac_final": pres_fac_final,
+        "net_selection": "all_multi_pad_nets" if nets is None else "explicit",
     }

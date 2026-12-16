@@ -544,6 +544,7 @@ class TestSubnetCount:
         unrouted = {subnet["net"] for subnet in payload["unrouted"]}
         assert routed | unrouted == {"GND", "VCC"}
         assert len(payload["subnets"]) + len(payload["unrouted"]) == 2
+        assert payload["net_selection"] == "all_multi_pad_nets"
 
     def test_one_pad_net_yields_no_subnet(self):
         payload = _assign(_INTEGRATION_FIXTURE, nets=["NET_A"], max_iterations=1)
@@ -553,6 +554,7 @@ class TestSubnetCount:
         assert payload["total_overflow"] == 0.0
         assert payload["iterations"] == 0
         assert payload["pres_fac_final"] == pytest.approx(1.0, rel=1e-12)
+        assert payload["net_selection"] == "explicit"
 
     def test_three_pad_net_yields_two_subnets(self, oversubscribed_board: Path):
         payload = _assign(oversubscribed_board, nets=["CH4"], max_iterations=1)
