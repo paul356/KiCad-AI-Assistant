@@ -72,6 +72,10 @@ _REASON_SKEW = (
     "reports the measured skew and pcb_tune_diff_pair_skew tunes it"
 )
 
+#: Why a ``length`` check has no number for a net the board does connect:
+#: a poured plane is copper but has no measured path.
+_REASON_POUR_ONLY = "net is routed only through a pour; no measured length"
+
 
 def _quoted_tokens(condition: str) -> list[str]:
     return [a or b for a, b in _QUOTED_RE.findall(condition)]
@@ -119,6 +123,7 @@ def _bound_check(
     bound: str,
     actual: float | None,
     unrouted: bool,
+    length_unavailable_reason: str | None = None,
 ) -> dict[str, Any]:
     check: dict[str, Any] = {
         "rule": rule.get("name"),
@@ -133,7 +138,13 @@ def _bound_check(
     if constraint.get("type") == "skew":
         check["reason"] = _REASON_SKEW
     elif unrouted or actual is None:
-        check["reason"] = "net is unrouted; nothing measured"
+        # A net routed only through a pour has no measured length but is
+        # not unrouted: say which one it is.
+        check["reason"] = (
+            _REASON_POUR_ONLY
+            if length_unavailable_reason == "pour_only_connection"
+            else "net is unrouted; nothing measured"
+        )
     elif bound == "opt":
         check["reason"] = "opt is a target, not a pass/fail bound"
     elif bound == "min":
@@ -189,6 +200,7 @@ def _evaluate_rules(
                         bound,
                         net["length_mm"],
                         net["unrouted"],
+                        net.get("length_unavailable_reason"),
                     )
                     checks.append(check)
                     if check[_VERDICT_KEY] is True:
@@ -347,9 +359,10 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
         from the board's own track segments, track arcs (measured as
         ``r * dtheta``, never the chord) and through-vias (one board
         thickness each); nothing is derived from a routing search grid.
-        Connectivity uses tracks, arcs, vias and pad copper only: zone
-        copper/pours are not modelled, so a net connected only through a
-        pour can be reported as unrouted.
+        Connectivity counts filled zone pours: a net whose pads are joined
+        only by a ground or power plane is ``unrouted: false``, and its
+        ``length_mm`` stays ``null`` — a pour carries copper but no tracked
+        path, so no length is invented across it.
 
         Scopes:
 
@@ -405,8 +418,15 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
         Returns:
             dict with ``success``, ``scope``, ``options``, ``stackup``,
             ``nets``, ``count``, ``totals``, optional ``pairs`` and the
-            ``rules`` summary.  ``length_mm`` is ``None`` for an unrouted
-            net — never a short length that looks routed.  With
+            ``rules`` summary.  Each net carries ``unrouted``,
+            ``unrouted_reason`` and ``length_unavailable_reason``:
+            ``length_mm`` is ``None`` when the net is unrouted
+            (``unrouted_reason`` says why), or when its pads are joined only
+            through a pour (``length_unavailable_reason:
+            "pour_only_connection"``); a net with a written track path
+            measures exactly what it would measure without pours.  A
+            ``length`` rule check on a pour-only net is reported as not
+            evaluated with that reason, never as an unrouted net.  With
             ``render=True`` the result is ``(json_text, Image)``; if the
             render fails the dict is returned with ``render.rendered:
             false`` and the reason.
@@ -547,11 +567,14 @@ def register_pcb_length_tools(mcp: FastMCP) -> None:
             measured = {net["name"]: net["length_mm"] for net in nets if not net["unrouted"]}
             unrouted = [net["name"] for net in nets if net["unrouted"]]
             lengths = [length for length in measured.values() if length is not None]
+            # A member can be routed with no measured length (joined only by a
+            # pour): it is no one's "longest" member.
+            measured_names = [name for name, length in measured.items() if length is not None]
             result["group"] = {
                 "names": [net["name"] for net in nets],
                 "lengths": measured,
                 "longest": (
-                    max(measured, key=lambda name: measured[name] or 0.0) if measured else None
+                    max(measured_names, key=lambda name: measured[name]) if measured_names else None
                 ),
                 "spread_mm": (round(max(lengths) - min(lengths), 6) if lengths else None),
                 "unrouted": unrouted,

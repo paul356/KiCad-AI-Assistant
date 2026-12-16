@@ -38,14 +38,57 @@ layer), else :data:`DEFAULT_EPS_R`.  A via barrel uses the mean dielectric
 This is a transmission-line approximation, not a field solver:
 impedance, eye diagrams and loss are out of scope.
 
+Zones and pours
+---------------
+
+A ``zone`` whose ``filled_polygon`` children carry real vertices is copper
+for **connectivity**: every copper point a fill covers on that fill's own
+``layer`` (track endpoints, pad centres, via sites) is one electrical
+island, so pads joined only by a ground or power plane measure as routed.
+A pour contributes **no length** — there is no tracked path through it, and
+a straight-line distance across a plane is not a copper length.  A net whose
+pads are joined only through pours is therefore ``unrouted: False`` with
+``unconnected_pads: []``, ``length_mm: None`` and
+``length_unavailable_reason: "pour_only_connection"``.
+
+Only real fill geometry counts.  A zone that declares ``(fill yes)`` but has
+no ``filled_polygon`` vertices (an unfilled zone) contributes nothing, and a
+``(keepout ...)`` zone is not copper.  Each ``filled_polygon`` is attached on
+its own ``layer``, which differs from the zone's ``layer`` for a multi-layer
+zone, and every ``filled_polygon`` child is used.  Attachment is
+boundary-inclusive — copper touching copper is connected.  A track attaches
+when one of its endpoints lies on or inside the fill; a pad attaches when the
+fill overlaps the pad's real copper outline, so a pad whose centre lies
+outside the fill is still connected when its copper reaches in.  A fill that
+is not a valid simple ring is repaired (``make_valid``) before any predicate
+runs, because an invalid ring reports false negatives.
+
+The pad outline is the pad's real shape: ``rect`` exactly, ``trapezoid``
+from the declared size with its corners moved by half ``rect_delta``,
+``circle`` as its radius, ``oval`` as a capsule, ``roundrect`` with the
+corner radius ``roundrect_rratio * min(width, height)`` (0.25 when the token
+is absent, as KiCad loads it), and a chamfered pad's corners cut
+``chamfer_ratio * min(width, height)`` mm along each edge.  Arcs are sampled
+with inscribed chords, so the polygon never claims copper the pad does not
+have.
+
 Limitations
 -----------
 
-Connectivity is computed from written track segments, arcs, vias and pad
-copper only.  Copper poured into a **zone** is not parsed, so a net that
-is connected only through a pour can be reported as ``unrouted`` with
-``unrouted_reason: "no_copper"``.  Pours are a deferred capability, not a
-measurement of this module.
+Connectivity is computed from written track segments, arcs, vias, pad copper
+and filled zone polygons.  A track that crosses a pour without an endpoint
+inside it is not attached; thermal spokes are not modelled, and a fill's own
+thickness and clearance are not measured.  Zone fills are only read: this
+module never writes or regenerates them.
+
+A ``custom`` pad contributes its anchor shape (``circle`` or ``rect``) only,
+sized exactly as KiCad sizes it (a circle anchor's diameter is ``size.x``);
+stroked ``primitives`` are not modelled, so a pour that touches only a
+primitive is not seen — an under-connection, never an invented one.  Any pad
+shape this module does not model falls back to its rotated bounding
+rectangle; no such shape appears in the fixture set.  A pad *centre* inside
+another pad's copper (``Pad.contains``) is still decided on that bounding
+rectangle: that path attaches written track endpoints, not pours.
 
 Routing state
 -------------
@@ -56,6 +99,13 @@ with ``length_mm: None`` — never a short number that looks routed.
 from ``"incomplete_connection"`` (copper exists but does not join every
 pad) and ``"no_pads"``.  The raw written copper length is still reported
 as ``copper_length_mm``.
+
+``length_mm`` is ``None`` in exactly two states: the net is ``unrouted``, or
+it is routed but its pads are joined only through a pour
+(``length_unavailable_reason: "pour_only_connection"``).  A net with a
+written track path between its pads measures exactly what it measures
+without pours: pours extend connectivity, they never enter the measured
+tree.
 """
 
 from __future__ import annotations
@@ -64,6 +114,13 @@ from dataclasses import dataclass, field
 import heapq
 import math
 from typing import Any
+
+from shapely import make_valid as _shapely_make_valid
+from shapely import prepare as _shapely_prepare
+from shapely.geometry import GeometryCollection as _ShapelyGeometryCollection
+from shapely.geometry import MultiPolygon as _ShapelyMultiPolygon
+from shapely.geometry import Point as _ShapelyPoint
+from shapely.geometry import Polygon as _ShapelyPolygon
 
 from kcaa.router.pns.direction45 import ArcSeg
 from kcaa.utils.pcb_sexp_utils import load_pcb
@@ -81,6 +138,7 @@ __all__ = [
     "net_polylines",
     "net_segments",
     "pad_to_pad_segments",
+    "pour_connected_pads",
     "read_stackup",
 ]
 
@@ -296,6 +354,23 @@ def _net_name(node: list[Any]) -> str | None:
     return None
 
 
+def _zone_net(node: list[Any]) -> str | None:
+    """Return the net a ``zone`` record pours, or ``None`` for no net.
+
+    A zone writes either the name-only ``(net "GND")`` form or the numbered
+    ``(net 2) (net_name "GND")`` form; both must resolve to the name the rest
+    of this module keys nets by.  ``(net 0)`` with no ``net_name`` is board
+    copper that belongs to no net and is skipped.
+    """
+    name = _net_name(node)
+    if name:
+        return name
+    sub = _find_sub(node, "net_name")
+    if sub is not None and len(sub) >= 2 and isinstance(sub[1], str):
+        return _sym(sub[1]) or None
+    return None
+
+
 def _node_xy(node: list[Any], tag: str) -> tuple[float, float] | None:
     sub = _find_sub(node, tag)
     if sub is None:
@@ -358,6 +433,14 @@ class CopperVia:
 
 
 @dataclass(frozen=True)
+class CopperPour:
+    """One ``filled_polygon``: zone copper for connectivity, never length."""
+
+    layer: str
+    points: tuple[tuple[float, float], ...]
+
+
+@dataclass(frozen=True)
 class Pad:
     """A copper pad on one net, in world coordinates."""
 
@@ -370,6 +453,24 @@ class Pad:
     height: float
     rotation: float
     shape: str
+    #: ``(roundrect_rratio ...)``: corner radius as a fraction of the pad's
+    #: smaller dimension, so ``r = rratio * min(width, height)``.  KiCad 10
+    #: loads an absent token as 0.25 for a ``roundrect`` pad, so the parser
+    #: applies that default; an explicitly written ``0`` stays ``0``.
+    roundrect_rratio: float = 0.0
+    #: ``(rect_delta dx dy)``: trapezoid corner skew in mm.  Each corner moves
+    #: by half the delta, so the left edge spans ``height + dx`` and the top
+    #: edge spans ``width - dy``.
+    rect_delta: tuple[float, float] = (0.0, 0.0)
+    #: ``(options (anchor circle|rect))`` of a custom pad; unused otherwise.
+    #: A circle anchor's diameter is the pad's ``width`` (``size.x``).
+    anchor: str = ""
+    #: ``(chamfer_ratio ...)``: corner cut as a fraction of the pad's smaller
+    #: dimension, so a chamfered corner is cut ``ratio * min(width, height)``
+    #: mm along each edge.  ``0.0`` means no corner is cut.
+    chamfer_ratio: float = 0.0
+    #: ``(chamfer top_left ...)``: which corners carry that straight cut.
+    chamfer_corners: frozenset[str] = frozenset()
 
     def contains(self, px: float, py: float) -> bool:
         """True when *(px, py)* lies inside this pad's copper footprint.
@@ -377,14 +478,162 @@ class Pad:
         The pad's own ``at`` rotation is an absolute board-space angle
         (KiCad 10), rotated back into the pad frame here.  A circular pad
         is tested against its radius; every other shape is tested against
-        its bounding rectangle — a documented approximation for
-        oval/roundrect/custom pads.
+        its bounding rectangle — a deliberate approximation for attaching a
+        track endpoint to a pad.  :func:`_pad_copper` builds the real
+        outline for pour attachment and is what decides connectivity.
         """
         dx, dy = _rotate(px - self.x, py - self.y, -self.rotation)
         if self.shape == "circle":
             radius = self.width / 2.0
             return dx * dx + dy * dy <= radius * radius + 1e-9
         return abs(dx) <= self.width / 2.0 + 1e-9 and abs(dy) <= self.height / 2.0 + 1e-9
+
+
+# A quarter circle of a rounded pad is cut into this many chords.  Chords lie
+# inside a convex arc, so the polygon never claims more copper than the pad.
+_PAD_ARC_SEGMENTS = 8
+
+
+def _pad_local_outline(pad: Pad) -> list[tuple[float, float]] | None:
+    """The pad's copper outline in its own frame (centred on the pad origin).
+
+    Exact for ``rect`` and ``trapezoid``; ``roundrect`` and ``oval`` are
+    built from arc chords, which lie inside the true copper.  ``custom``
+    pads contribute their anchor shape only (see the module limitations).
+    """
+    width, height = pad.width, pad.height
+    if width <= 0 or height <= 0:
+        return None
+    half_w, half_h = width / 2.0, height / 2.0
+    smaller = min(width, height)
+    if pad.chamfer_corners:
+        # KiCad upgrades any pad that carries (chamfer <corners>) to a
+        # chamfered rectangle and drops its declared shape's geometry:
+        # rect_delta, the oval capsule, the circle radius and a custom pad's
+        # anchor are all ignored (measured against pcbnew 10.0.6).  A selected
+        # corner is cut, never rounded, so a zero ratio leaves it sharp.
+        radius = max(0.0, min(pad.roundrect_rratio * smaller, smaller / 2.0))
+        return _roundrect_outline(
+            half_w, half_h, radius, pad.chamfer_ratio * smaller, pad.chamfer_corners
+        )
+    shape = pad.shape
+    if shape == "custom":
+        shape = pad.anchor if pad.anchor in ("circle", "rect") else "rect"
+        if shape == "circle":
+            # KiCad's custom circle anchor is sized by size.x, not by the
+            # smaller dimension (measured against pcbnew 10.0.6).
+            return _circle_outline(width / 2.0)
+    if shape == "trapezoid":
+        dx, dy = pad.rect_delta
+        return [
+            (-half_w + dy / 2.0, -half_h - dx / 2.0),
+            (half_w - dy / 2.0, -half_h + dx / 2.0),
+            (half_w + dy / 2.0, half_h - dx / 2.0),
+            (-half_w - dy / 2.0, half_h + dx / 2.0),
+        ]
+    if shape in ("roundrect", "chamfered_rect"):
+        radius = max(0.0, min(pad.roundrect_rratio * smaller, smaller / 2.0))
+        if radius <= 0:
+            return [(-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h)]
+        return _roundrect_outline(half_w, half_h, radius)
+    if shape == "oval":
+        return _oval_outline(half_w, half_h)
+    return [(-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h)]
+
+
+def _arc_points(
+    cx: float,
+    cy: float,
+    radius: float,
+    start_deg: float,
+    end_deg: float,
+    segments: int,
+) -> list[tuple[float, float]]:
+    points: list[tuple[float, float]] = []
+    for step in range(segments + 1):
+        angle = math.radians(start_deg + (end_deg - start_deg) * step / segments)
+        points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+    return points
+
+
+def _roundrect_outline(
+    half_w: float,
+    half_h: float,
+    radius: float,
+    chamfer: float = 0.0,
+    chamfered: frozenset[str] = frozenset(),
+) -> list[tuple[float, float]]:
+    """A rounded rectangle, with the named corners cut straight instead.
+
+    KiCad writes a chamfered pad as ``roundrect`` plus ``(chamfer_ratio …)``
+    and ``(chamfer <corners>)``; a cut corner keeps the two points where the
+    cut meets the edges, ``chamfer`` mm from the corner along each edge
+    (measured against pcbnew 10.0.6).
+    """
+    inner_x, inner_y = half_w - radius, half_h - radius
+    points: list[tuple[float, float]] = []
+    for sign_x, sign_y, cx, cy, start, end, vertical_first, name in (
+        (-1.0, -1.0, -inner_x, -inner_y, 180.0, 270.0, True, "top_left"),
+        (1.0, -1.0, inner_x, -inner_y, 270.0, 360.0, False, "top_right"),
+        (1.0, 1.0, inner_x, inner_y, 0.0, 90.0, True, "bottom_right"),
+        (-1.0, 1.0, -inner_x, inner_y, 90.0, 180.0, False, "bottom_left"),
+    ):
+        if name in chamfered:
+            if chamfer <= 0:
+                points.append((sign_x * half_w, sign_y * half_h))
+                continue
+            on_vertical = (sign_x * half_w, sign_y * (half_h - chamfer))
+            on_horizontal = (sign_x * (half_w - chamfer), sign_y * half_h)
+            points.extend(
+                (on_vertical, on_horizontal) if vertical_first else (on_horizontal, on_vertical)
+            )
+        elif radius <= 0:
+            points.append((sign_x * half_w, sign_y * half_h))
+        else:
+            points.extend(_arc_points(cx, cy, radius, start, end, _PAD_ARC_SEGMENTS))
+    return points
+
+
+def _circle_outline(radius: float) -> list[tuple[float, float]]:
+    return _arc_points(0.0, 0.0, radius, 0.0, 360.0, 4 * _PAD_ARC_SEGMENTS)[:-1]
+
+
+def _oval_outline(half_w: float, half_h: float) -> list[tuple[float, float]]:
+    if abs(half_w - half_h) < 1e-12:
+        return _circle_outline(half_w)
+    if half_w > half_h:  # capsule along X
+        inner, radius = half_w - half_h, half_h
+        points = _arc_points(inner, 0.0, radius, -90.0, 90.0, _PAD_ARC_SEGMENTS)
+        points.extend(_arc_points(-inner, 0.0, radius, 90.0, 270.0, _PAD_ARC_SEGMENTS))
+        return points
+    inner, radius = half_h - half_w, half_w
+    points = _arc_points(0.0, inner, radius, 0.0, 180.0, _PAD_ARC_SEGMENTS)
+    points.extend(_arc_points(0.0, -inner, radius, 180.0, 360.0, _PAD_ARC_SEGMENTS))
+    return points
+
+
+def _pad_copper(pad: Pad) -> Any:
+    """The pad's copper footprint as a shapely polygon, or ``None``.
+
+    The outline is the pad's real shape (see :func:`_pad_local_outline`),
+    rotated by the pad's ``at`` angle and moved to its board position.  A
+    polygon that misses the real copper would cut a genuine pour
+    connection; one that overshoots it would invent one, so rounded shapes
+    use inscribed arc chords and an unmodelled shape falls back to its
+    bounding rectangle (documented in the module limitations).
+    """
+    if pad.width <= 0 or pad.height <= 0:
+        return None
+    if pad.shape == "circle" and not pad.chamfer_corners:
+        return _ShapelyPoint(pad.x, pad.y).buffer(pad.width / 2.0, quad_segs=16)
+    outline = _pad_local_outline(pad)
+    if outline is None:
+        return None
+    points: list[tuple[float, float]] = []
+    for dx, dy in outline:
+        rx, ry = _rotate(dx, dy, pad.rotation)
+        points.append((pad.x + rx, pad.y + ry))
+    return _ShapelyPolygon(points)
 
 
 def _rotate(x: float, y: float, deg: float) -> tuple[float, float]:
@@ -484,6 +733,7 @@ class _Geometry:
     arcs: dict[str, list[CopperArc]] = field(default_factory=dict)
     vias: dict[str, list[CopperVia]] = field(default_factory=dict)
     pads: dict[str, list[Pad]] = field(default_factory=dict)
+    pours: dict[str, list[CopperPour]] = field(default_factory=dict)
 
     def nets(self) -> list[str]:
         names = set(self.segments) | set(self.arcs) | set(self.vias) | set(self.pads)
@@ -518,6 +768,38 @@ def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad
                 continue
             pad_rot = _float_at(at, 3) or 0.0
             ox, oy = _rotate(lx, ly, fp_rot)
+            shape = _sym(sub[3]) if len(sub) > 3 else "rect"
+            chamfer = _find_sub(sub, "chamfer")
+            chamfer_corners = (
+                frozenset(_sym(value) for value in chamfer[1:])
+                if chamfer is not None and len(chamfer) >= 2
+                else frozenset()
+            )
+            chamfer_ratio_node = _find_sub(sub, "chamfer_ratio")
+            declared_chamfer_ratio = (
+                _float_at(chamfer_ratio_node, 1) if chamfer_ratio_node is not None else None
+            )
+            # KiCad 10 cuts with ratio 0.2 when (chamfer ...) is present and
+            # the ratio is not written; no selected corner means no cut.
+            chamfer_ratio = (
+                (0.2 if declared_chamfer_ratio is None else declared_chamfer_ratio)
+                if chamfer_corners
+                else 0.0
+            )
+            rratio = _find_sub(sub, "roundrect_rratio")
+            declared_rratio = _float_at(rratio, 1) if rratio is not None else None
+            # KiCad 10 loads an absent roundrect_rratio as 0.25 for a roundrect
+            # pad *and* for any pad carrying chamfer tokens (it upgrades those
+            # to a chamfered rectangle); an explicit 0 stays 0, which `or`
+            # could not tell apart from absence.
+            roundrect_rratio = (
+                (0.25 if shape in ("roundrect", "chamfered_rect") or chamfer_corners else 0.0)
+                if declared_rratio is None
+                else declared_rratio
+            )
+            delta = _find_sub(sub, "rect_delta")
+            options = _find_sub(sub, "options")
+            anchor_node = _find_sub(options, "anchor") if options is not None else None
             out.setdefault(net, []).append(
                 Pad(
                     ref=ref,
@@ -528,9 +810,160 @@ def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad
                     width=pw,
                     height=ph,
                     rotation=pad_rot,
-                    shape=_sym(sub[3]) if len(sub) > 3 else "rect",
+                    shape=shape,
+                    roundrect_rratio=roundrect_rratio,
+                    rect_delta=(
+                        (_float_at(delta, 1) or 0.0, _float_at(delta, 2) or 0.0)
+                        if delta is not None
+                        else (0.0, 0.0)
+                    ),
+                    anchor=_sym(anchor_node[1])
+                    if anchor_node is not None and len(anchor_node) >= 2
+                    else "",
+                    chamfer_ratio=chamfer_ratio,
+                    chamfer_corners=chamfer_corners,
                 )
             )
+    return out
+
+
+def _parse_pours(data: list[Any]) -> dict[str, list[CopperPour]]:
+    """Parse every filled zone polygon, keyed by net.
+
+    Only real fill geometry is copper: a ``zone`` contributes through its
+    ``filled_polygon`` children, each on that child's own ``layer`` (a
+    multi-layer zone writes one fill per copper layer).  A zone that declares
+    ``(fill yes)`` but carries no fill vertices — an outline that was never
+    filled — contributes nothing, and a ``(keepout ...)`` zone is not copper
+    at all.
+    """
+    out: dict[str, list[CopperPour]] = {}
+    for item in data:
+        if not (isinstance(item, list) and item and _sym(item[0]) == "zone"):
+            continue
+        if _find_sub(item, "keepout") is not None:
+            continue
+        net = _zone_net(item)
+        if not net:
+            continue
+        zone_layer = _layer_of(item)
+        for child in item:
+            if not (isinstance(child, list) and child and _sym(child[0]) == "filled_polygon"):
+                continue
+            layer = _layer_of(child) or zone_layer
+            if layer is None:
+                continue
+            pts = _find_sub(child, "pts")
+            if pts is None:
+                continue
+            points: list[tuple[float, float]] = []
+            for entry in pts[1:]:
+                if not (isinstance(entry, list) and len(entry) >= 3 and _sym(entry[0]) == "xy"):
+                    continue
+                x, y = _float_at(entry, 1), _float_at(entry, 2)
+                if x is None or y is None:
+                    continue
+                points.append((x, y))
+            if len(points) < 3:
+                continue  # no polygon, no copper
+            out.setdefault(net, []).append(CopperPour(layer=layer, points=tuple(points)))
+    return out
+
+
+def _pour_polygon(pour: CopperPour) -> Any:
+    """The fill as a prepared, valid polygonal geometry, or ``None``.
+
+    An invalid ring is repaired rather than trusted: predicates on an
+    invalid polygon report false negatives (a double-wound square excludes
+    the point it encloses), and a fill is real copper either way.
+    ``make_valid`` may return a ``MultiPolygon`` or a collection whose
+    linear parts are not copper, so only the polygonal parts are kept.
+    """
+    try:
+        shape = _ShapelyPolygon(pour.points)
+    except (TypeError, ValueError):  # degenerate vertex list
+        return None
+    if shape.is_empty:
+        return None
+    if not shape.is_valid:
+        shape = _polygonal(_shapely_make_valid(shape))
+        if shape is None:
+            return None
+    _shapely_prepare(shape)
+    return shape
+
+
+def _polygonal(shape: Any) -> Any:
+    """The polygonal part of a shapely geometry, or ``None``."""
+    if shape.is_empty:
+        return None
+    if isinstance(shape, _ShapelyPolygon):
+        return shape
+    if isinstance(shape, _ShapelyMultiPolygon):
+        return shape
+    if isinstance(shape, _ShapelyGeometryCollection):
+        parts: list[Any] = []
+        for part in shape.geoms:
+            polygonal = _polygonal(part)
+            if polygonal is None:
+                continue
+            if isinstance(polygonal, _ShapelyMultiPolygon):
+                parts.extend(polygonal.geoms)
+            else:
+                parts.append(polygonal)
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else _ShapelyMultiPolygon(parts)
+    return None  # points and lines carry no copper area
+
+
+def _pour_shapes(pours: list[CopperPour]) -> list[tuple[str, Any]]:
+    """``(layer, prepared fill)`` for every fill that has usable geometry."""
+    shapes: list[tuple[str, Any]] = []
+    for pour in pours:
+        shape = _pour_polygon(pour)
+        if shape is not None:
+            shapes.append((pour.layer, shape))
+    return shapes
+
+
+def _pour_attaches_pad(shape: Any, layer: str, pad: Pad, copper: Any = None) -> bool:
+    """True when the fill's copper overlaps *pad*'s copper on *layer*."""
+    if layer not in pad.layers:
+        return False
+    min_x, min_y, max_x, max_y = shape.bounds
+    if copper is None:
+        copper = _pad_copper(pad)
+    if copper is None:
+        return False
+    # Reject on the real copper's bounds, not on the pad's size: a trapezoid's
+    # ``rect_delta`` can push copper outside the size box.
+    pad_min_x, pad_min_y, pad_max_x, pad_max_y = copper.bounds
+    if pad_max_x < min_x or pad_min_x > max_x or pad_max_y < min_y or pad_min_y > max_y:
+        return False
+    return shape.intersects(copper)
+
+
+def pour_connected_pads(pcb_path: str, *, data: list[Any] | None = None) -> dict[str, list[Pad]]:
+    """Pads joined to a same-net filled zone, keyed by net name.
+
+    This is the pour rule :func:`measure_net` applies, exposed so a caller
+    (``get_ratsnest``) does not need a second zone parser: a fill covers
+    points on its own layer (boundary included) and attaches every pad whose
+    copper it overlaps.
+    """
+    geom = _build_geometry(pcb_path, data)
+    out: dict[str, list[Pad]] = {}
+    for net, pours in geom.pours.items():
+        shapes = _pour_shapes(pours)
+        if not shapes:
+            continue
+        for pad in geom.pads.get(net, ()):
+            copper = _pad_copper(pad)
+            if copper is None:
+                continue
+            if any(_pour_attaches_pad(shape, layer, pad, copper) for layer, shape in shapes):
+                out.setdefault(net, []).append(pad)
     return out
 
 
@@ -541,6 +974,7 @@ def _build_geometry(pcb_path: str, data: list[Any] | None) -> _Geometry:
         stackup=_parse_stackup(tree),
         copper_layers=copper_layers,
         pads=_parse_pads(tree, copper_layers),
+        pours=_parse_pours(tree),
     )
     for item in tree:
         if not (isinstance(item, list) and item):
@@ -686,6 +1120,9 @@ class _NetGraph:
         self.adj: list[list[tuple[int, int]]] = []  # (neighbour, edge id)
         self.edges: list[_Edge] = []
         self.dsu = _DisjointSet()
+        # Node groups a filled zone covers.  Pours are connectivity only:
+        # they never become graph edges, so no measured path runs through one.
+        self.pour_groups: list[list[int]] = []
         self.pads: list[tuple[Pad, list[int]]] = []
         self.track_by_layer: dict[str, float] = {}
         self.arc_by_layer: dict[str, float] = {}
@@ -959,12 +1396,99 @@ class _NetGraph:
                         self.connect(node, other, 0.0, None, "pad")
             self.pads.append((pad, nodes))
 
+    def add_pours(self, pours: list[CopperPour]) -> None:
+        """Record which copper each filled zone covers.
+
+        A fill joins every copper point it covers on its own layer, and every
+        pad whose copper it overlaps.  The pad rule is overlap, not centre
+        containment: a pad's centre can lie outside the fill while its copper
+        still touches it.  :func:`_pour_attaches_pad` is the one predicate
+        both this graph and :func:`pour_connected_pads` use.
+
+        Nothing here becomes a graph edge, so the measured copper tree and
+        every length stay track-based.
+        """
+        if not pours:
+            return
+        fills: list[tuple[str, list[int], Any]] = []
+        for layer, shape in _pour_shapes(pours):
+            fills.append((layer, self._nodes_covered(layer, shape), shape))
+
+        for pad, pad_nodes in self.pads:
+            if not pad_nodes:
+                continue
+            copper = None
+            for layer, nodes, shape in fills:
+                if copper is None:
+                    copper = _pad_copper(pad)
+                if _pour_attaches_pad(shape, layer, pad, copper):
+                    nodes.append(pad_nodes[0])
+
+        for _, nodes, _ in fills:
+            if len(nodes) > 1:
+                self.pour_groups.append(nodes)
+
+    def _nodes_covered(self, layer: str, shape: Any) -> list[int]:
+        """Node ids on *layer* that the fill covers, boundary included.
+
+        The copper-point grid (:attr:`_grid`, 1 mm cells, already used for
+        pad queries) narrows the search to the fill's own cells, so a fill
+        costs its area rather than a scan of every point on the layer.  The
+        exact predicate still decides: copper touching copper is connected,
+        so a point exactly on the fill's edge attaches.
+        """
+        min_x, min_y, max_x, max_y = shape.bounds
+        nodes: list[int] = []
+        for cx in range(math.floor(min_x / _QUERY_GRID_MM), math.floor(max_x / _QUERY_GRID_MM) + 1):
+            for cy in range(
+                math.floor(min_y / _QUERY_GRID_MM), math.floor(max_y / _QUERY_GRID_MM) + 1
+            ):
+                for px, py, node in self._grid.get((layer, cx, cy), ()):
+                    if min_x <= px <= max_x and min_y <= py <= max_y:
+                        if shape.covers(_ShapelyPoint(px, py)):
+                            nodes.append(node)
+        return nodes
+
+    def connectivity(self) -> _DisjointSet:
+        """Union-find over track copper *and* filled pours.
+
+        ``self.dsu`` holds only written track/arc/via/pad joints; a pour
+        bridges islands without contributing an edge, so the two are
+        combined here rather than in the graph the length runs on.  With no
+        pour on the net the track partition is already the answer.
+        """
+        if not self.pour_groups:
+            return self.dsu
+        dsu = _DisjointSet()
+        for _ in self.adj:
+            dsu.add()
+        for node in range(len(self.adj)):
+            dsu.union(node, self.dsu.find(node))
+        for group in self.pour_groups:
+            for other in group[1:]:
+                dsu.union(group[0], other)
+        return dsu
+
     def terminal_nodes(self) -> list[int]:
         return [nodes[0] for _, nodes in self.pads if nodes]
 
     def all_pads_connected(self) -> bool:
-        roots = {self.dsu.find(node) for node in self.terminal_nodes()}
-        return len(roots) <= 1
+        """True when every pad is in one island of this graph.
+
+        Pours join islands only when :meth:`add_pours` was given them.  The
+        length-tree caller (:func:`pad_to_pad_segments`) never parses them,
+        so there this is the written-track partition.
+        """
+        return _terminals_joined(self.terminal_nodes(), self.connectivity())
+
+    def track_connected(self) -> bool:
+        """True when written track copper alone joins every pad."""
+        return _terminals_joined(self.terminal_nodes(), self.dsu)
+
+
+def _terminals_joined(terminals: list[int], dsu: _DisjointSet) -> bool:
+    roots = {dsu.find(node) for node in terminals}
+    return len(roots) <= 1
 
 
 def _unit(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
@@ -1068,24 +1592,34 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
     copper_total = track_total + arc_total + graph.via_length_mm
 
     pad_count = len(pads)
+    combined = graph.connectivity()
     if pad_count == 0:
         unrouted, reason = True, "no_pads"
     elif pad_count == 1:
         unrouted, reason = False, None
-    elif graph.all_pads_connected():
+    elif _terminals_joined(terminals, combined):
         unrouted, reason = False, None
     elif graph.copper_items == 0:
         unrouted, reason = True, "no_copper"
     else:
         unrouted, reason = True, "incomplete_connection"
 
+    # A pour is connectivity, never length: when the written track copper
+    # cannot join the pads on its own, the pour is the only bridge and no
+    # measured path exists.  Never substitute a distance across the plane.
+    length_unavailable_reason: str | None = None
+    length_available = not unrouted
+    if length_available and not graph.track_connected():
+        length_available = False
+        length_unavailable_reason = "pour_only_connection"
+
     tree_edges: set[int] | None = None
-    if not unrouted and pad_to_pad:
+    if length_available and pad_to_pad:
         tree_edges = _connect_terminals(graph.adj, graph.edges, terminals)
 
     measured_mm: float | None
     delay_ps: float | None
-    if unrouted:
+    if not length_available:
         measured_mm = None
         delay_ps = None
     elif pad_to_pad:
@@ -1105,9 +1639,9 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
 
     unconnected: list[dict[str, Any]] = []
     if unrouted and pad_count > 1:
-        main_root = graph.dsu.find(terminals[0]) if terminals else None
+        main_root = combined.find(terminals[0]) if terminals else None
         for pad, nodes in graph.pads:
-            if nodes and graph.dsu.find(nodes[0]) != main_root:
+            if nodes and combined.find(nodes[0]) != main_root:
                 unconnected.append(
                     {
                         "ref": pad.ref,
@@ -1122,6 +1656,7 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
         "pad_count": pad_count,
         "unrouted": unrouted,
         "unrouted_reason": reason,
+        "length_unavailable_reason": length_unavailable_reason,
         "length_mm": None if measured_mm is None else _dvalue(measured_mm),
         "copper_length_mm": _dvalue(copper_total),
         "track_length_mm": _dvalue(track_total),
@@ -1146,7 +1681,7 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
                     )
                 elif edge.kind == "via":
                     routed_via_mm += edge.length_mm
-        elif not unrouted:
+        elif length_available:
             routed_by_layer = dict(graph.track_by_layer)
             for layer, length in graph.arc_by_layer.items():
                 routed_by_layer[layer] = routed_by_layer.get(layer, 0.0) + length
@@ -1156,7 +1691,9 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
             track = graph.track_by_layer.get(layer, 0.0)
             arc = graph.arc_by_layer.get(layer, 0.0)
             eps = stackup.eps_for(layer)
-            measured: float | None = None if unrouted else routed_by_layer.get(layer, 0.0)
+            measured: float | None = (
+                None if not length_available else routed_by_layer.get(layer, 0.0)
+            )
             # The per-layer rows describe the *measured* length (so their
             # delays sum to the net's delay); track_mm/arc_mm and
             # copper_delay_ps describe all written copper on the layer.
@@ -1175,7 +1712,7 @@ def _measure(graph: _NetGraph, net: str, pad_to_pad: bool, per_layer: bool) -> d
                     "eps_source": stackup.eps_source_for(layer),
                 }
             )
-        if routed_via_mm > 0 and not unrouted:
+        if routed_via_mm > 0 and length_available:
             layers.append(
                 {
                     "layer": "vias",
@@ -1213,6 +1750,7 @@ def _measure_all(
             pads=geom.pads.get(net, []),
         )
         graph.add_pads(geom.pads.get(net, []))
+        graph.add_pours(geom.pours.get(net, []))
         out.append(_measure(graph, net, pad_to_pad, per_layer))
     return out
 
@@ -1282,7 +1820,9 @@ def copper_components(
     Node coordinates are identical across two parses of unchanged copper,
     so a caller can compare the pre-write and post-write partitions and
     detect a split even when the number of islands is unchanged (a cut
-    offset by a merge).  Pads are nodes at their centres.
+    offset by a merge).  Pads are nodes at their centres.  Filled zones are
+    connectivity for :func:`measure_net` but are not part of this partition
+    of written copper: replacing a record must not cut the copper it writes.
     """
     geom = _build_geometry(pcb_path, data)
     graph = _NetGraph(geom.stackup, geom.copper_layers)
@@ -1317,8 +1857,9 @@ def pad_to_pad_segments(
     ``measure_net(pad_to_pad=True)`` builds a minimum copper tree joining
     the pad centres; adding copper on a segment outside that tree cannot
     change the measured length.  The length tuner uses this to stay on the
-    path it is tuning.  Returns ``[]`` when the net is unrouted or has
-    fewer than two pads.
+    path it is tuning.  Returns ``[]`` when the net is unrouted, has fewer
+    than two pads, or is joined only through a pour — a pour carries no
+    segment, so such a net has no measured tree to return.
     """
     geom = _build_geometry(pcb_path, data)
     graph = _NetGraph(geom.stackup, geom.copper_layers)
@@ -1407,7 +1948,9 @@ def measure_net(
 
     Returns:
         A measurement dict; see the module docstring for the routing-state
-        fields.  ``length_mm`` is ``None`` whenever the net is unrouted.
+        fields.  ``length_mm`` is ``None`` when the net is unrouted, or when
+        its pads are joined only through a filled zone
+        (``length_unavailable_reason: "pour_only_connection"``).
     """
     return measure_nets(pcb_path, [net], pad_to_pad=pad_to_pad, per_layer=per_layer, data=data)[0]
 
@@ -1423,8 +1966,9 @@ def measure_board(
 
     Returns:
         ``{"nets": [...], "count": n, "totals": {...}}``.  Totals sum only
-        routed nets for ``length_mm``/``delay_ps``; ``copper_length_mm``
-        sums all written copper, routed or not.
+        routed nets for ``length_mm``/``delay_ps`` — a net joined only
+        through a pour has no measured length and contributes nothing there;
+        ``copper_length_mm`` sums all written copper, routed or not.
     """
     geom = _build_geometry(pcb_path, data)
     nets = _measure_all(geom, geom.nets(), pad_to_pad, per_layer)

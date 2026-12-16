@@ -16,6 +16,7 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
+from kcaa.router.length import pour_connected_pads
 from kcaa.tools.pcb_placement_helpers import (
     _TIER_NAMES,
     _classify_footprint,
@@ -763,8 +764,8 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             ctx: MCP context for progress reporting.
             get_connected_pads: When ``True``, also return ``connected_pads``
                 — pads that already have a track or via endpoint at their
-                centre (or are covered by a same-net zone).  Default
-                ``False`` for efficiency.
+                centre (or whose copper a same-net filled zone overlaps).
+                Default ``False`` for efficiency.
             exclude_nets: Optional list of net names (or ``fnmatch`` globs,
                 e.g. ``"GND*"``) to skip entirely.  An excluded net yields
                 no ``unconnected`` or ``connected_pads`` record, and
@@ -888,55 +889,13 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                                 (seg_net_key, _rounded(float(sub[1])), _rounded(float(sub[2])))
                             )
 
-        # ── Zone coverage: pads inside a filled copper pour on the same
-        #     net+layer are considered connected (zone acts as a plane). ──
-        try:
-            from shapely.geometry import Point as ShapelyPoint
-            from shapely.geometry import Polygon as ShapelyPolygon
-        except ImportError:
-            ShapelyPoint = ShapelyPolygon = None  # type: ignore[assignment]
-
-        if ShapelyPoint is not None:
-            for item in data:
-                if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "zone"):
-                    continue
-                zone_net = ""
-                polygon_pts: list[tuple[float, float]] = []
-                is_keepout = False
-                for sub in item:
-                    if not isinstance(sub, list) or len(sub) < 2:
-                        continue
-                    zk = _sym(sub[0])
-                    if zk == "net":
-                        zone_net = _sym(sub[1]) if isinstance(sub[1], str) else ""
-                    elif zk == "keepout":
-                        is_keepout = True
-                    elif zk == "polygon":
-                        # First polygon only — the outline
-                        for psub in sub[1:]:
-                            if isinstance(psub, list) and _sym(psub[0]) == "pts":
-                                pts = []
-                                for pt in psub[1:]:
-                                    if (
-                                        isinstance(pt, list)
-                                        and len(pt) >= 3
-                                        and _sym(pt[0]) == "xy"
-                                    ):
-                                        pts.append((float(pt[1]), float(pt[2])))
-                                polygon_pts = pts
-                                break
-                if is_keepout or not zone_net or len(polygon_pts) < 3:
-                    continue
-                try:
-                    zone_poly = ShapelyPolygon(polygon_pts)
-                except (ValueError, TypeError):
-                    continue
-                # Mark any pad on the same net that falls inside the zone
-                # polygon as connected (copper pour acts as a plane).
-                for pad_idx, (ref, pad_num, px, py) in enumerate(pads_by_net.get(zone_net, [])):
-                    pt = ShapelyPoint(px, py)
-                    if zone_poly.covers(pt):
-                        track_endpoints.add((zone_net, _rounded(px), _rounded(py)))
+        # ── Zone coverage: a pad whose copper a same-net filled zone
+        #     overlaps on one of the pad's layers is connected.  The rule is
+        #     kcaa.router.length's (fill geometry only, the fill's own layer,
+        #     real pad outline), not a second parser kept in step by hand. ──
+        for pour_net, pour_pads in pour_connected_pads(pcb_path, data=data).items():
+            for pad in pour_pads:
+                track_endpoints.add((pour_net, _rounded(pad.x), _rounded(pad.y)))
 
         # For each net with ≥2 pads, report every pad that has no same-net
         # copper at its centre (simple heuristic).  Each disconnected pad

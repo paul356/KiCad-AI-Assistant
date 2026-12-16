@@ -5,11 +5,14 @@ Unit tests for kcaa/tools/pcb_query_tools.py
 import asyncio
 import math
 import os
+from pathlib import Path
 import re
 import shutil
 
 import pytest
 import sexpdata
+
+from kcaa.router.length import measure_net
 
 FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
 BOARD_FIXTURE = os.path.join(FIXTURE_DIR, "test_board.kicad_pcb")
@@ -866,122 +869,162 @@ class TestListNetsClassify:
 
 
 class TestGetRatsnestZoneCoverage:
+    """Zone connectivity is `kcaa.router.length`'s fill rule, not a copy.
+
+    ``get_ratsnest`` delegates pour parsing and pad attachment to
+    :func:`kcaa.router.length.pour_connected_pads`, so the two tools cannot
+    disagree about what a zone connects: fill geometry only (an outline is
+    not copper), the fill's own layer, and the pad's real copper outline.
+    """
+
     @pytest.fixture
-    def board_with_zone_and_tracks(self, tmp_path):
-        """board_with_tracks plus a GND zone covering R1 pad2."""
-        import shutil
+    def router_fixture(self):
+        def load(name: str) -> str:
+            return str(Path(__file__).parent.parent / "router" / "fixtures" / name)
 
-        dest = tmp_path / "board_with_zone.kicad_pcb"
-        shutil.copy(BOARD_FIXTURE, dest)
-        text = dest.read_text(encoding="utf-8")
-        # Insert tracks + zone before final paren
-        idx = text.rstrip().rfind(")")
-        snippet = """
-\t(segment
-\t\t(start 10.0 20.0)
-\t\t(end 20.0 20.0)
-\t\t(width 0.25)
-\t\t(layer "F.Cu")
-\t\t(net "VCC")
-\t)
-\t(segment
-\t\t(start 30.0 10.0)
-\t\t(end 40.0 10.0)
-\t\t(width 0.50)
-\t\t(layer "F.Cu")
-\t\t(net "GND")
-\t)
-\t(zone
-\t\t(net "GND")
-\t\t(net_name "GND")
-\t\t(layer "F.Cu")
-\t\t(hatch edge 0.508)
-\t\t(connect_pads (clearance 0.5))
-\t\t(min_thickness 0.25)
-\t\t(fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))
-\t\t(polygon
-\t\t\t(pts
-\t\t\t\t(xy 5.0 5.0)
-\t\t\t\t(xy 60.0 5.0)
-\t\t\t\t(xy 60.0 60.0)
-\t\t\t\t(xy 5.0 60.0)
-\t\t\t)
-\t\t)
-\t)
-"""
-        text = text[:idx] + snippet + text[idx:]
-        dest.write_text(text, encoding="utf-8")
-        return str(dest)
+        return load
 
-    def test_zone_covered_pad_marked_connected(self, tools, board_with_zone_and_tracks):
-        """GND pad inside GND zone should be treated as connected."""
-        result = _run(
-            tools["get_ratsnest"](
-                pcb_path=board_with_zone_and_tracks,
-                ctx=None,
-                get_connected_pads=True,
-            )
-        )
-        gnd_connected = [p for p in result["connected_pads"] if p["net"] == "GND"]
-        assert len(gnd_connected) > 0, "GND pad should be zone-connected"
-        # R1/2 is GND and inside the zone polygon (5,5)→(60,5)→(60,60)→(5,60)
-        assert any(p["ref"] == "R1" and p["pad"] == "2" for p in gnd_connected)
-        # The whole GND net is covered by the pour, so nothing is unconnected.
-        assert [r for r in result["unconnected"] if r["net"] == "GND"] == []
+    def test_pads_over_a_filled_zone_are_marked_connected(self, tools, router_fixture):
+        """Real c4puter extract: one fill joins Q101.3 and F101.1."""
+        path = router_fixture("zone_pour_only.kicad_pcb")
 
-    def test_numeric_zone_net_is_not_attributed(self, tools, tmp_path):
-        """A legacy ``(net 1 "GND")`` zone net is not resolved; the pads keep
-        their own name-only net attribution and stay unconnected."""
-        board = tmp_path / "numeric_zone.kicad_pcb"
-        board.write_text(
-            "(kicad_pcb\n"
-            "\t(version 20260206)\n"
-            '\t(generator "pcbnew")\n'
-            "\t(layers\n"
-            '\t\t(0 "F.Cu" signal)\n'
-            '\t\t(31 "B.Cu" signal)\n'
-            "\t)\n"
-            '\t(footprint "Test:R1"\n'
-            '\t\t(layer "F.Cu")\n'
-            "\t\t(at 10 10)\n"
-            '\t\t(property "Reference" "R1")\n'
-            '\t\t(pad "1" smd rect\n'
-            "\t\t\t(at 0 0)\n"
-            "\t\t\t(size 1 1)\n"
-            '\t\t\t(layers "F.Cu" "F.Mask")\n'
-            '\t\t\t(net "GND")\n'
-            "\t\t)\n"
-            "\t)\n"
-            '\t(footprint "Test:R2"\n'
-            '\t\t(layer "F.Cu")\n'
-            "\t\t(at 20 10)\n"
-            '\t\t(property "Reference" "R2")\n'
-            '\t\t(pad "1" smd rect\n'
-            "\t\t\t(at 0 0)\n"
-            "\t\t\t(size 1 1)\n"
-            '\t\t\t(layers "F.Cu" "F.Mask")\n'
-            '\t\t\t(net "GND")\n'
-            "\t\t)\n"
-            "\t)\n"
-            "\t(zone\n"
-            '\t\t(net 1 "GND")\n'
-            '\t\t(layer "F.Cu")\n'
-            "\t\t(fill yes)\n"
-            "\t\t(polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n"
-            "\t)\n"
-            ")\n",
-            encoding="utf-8",
-        )
-        result = _run(
-            tools["get_ratsnest"](
-                pcb_path=str(board),
-                ctx=None,
-                get_connected_pads=True,
-            )
-        )
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        connected = [(p["ref"], p["pad"]) for p in result["connected_pads"]]
+        assert connected == [("Q101", "3"), ("F101", "1")]
+        assert result["unconnected"] == []
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+        measured = measure_net(path, "/12VIN_LIM")
+        assert measured["unrouted"] is False
+        assert measured["unconnected_pads"] == []
+        assert measured["length_unavailable_reason"] == "pour_only_connection"
+
+    def test_unfilled_zone_keeps_the_pads_unconnected(self, tools, router_fixture):
+        """Same extract with the fill removed: an outline is not copper, and
+        the ratsnest now agrees with measure_net instead of claiming
+        ``fully_routed``."""
+        path = router_fixture("zone_unfilled.kicad_pcb")
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
         assert result["connected_pads"] == []
-        assert {r["net"] for r in result["unconnected"]} == {"GND"}
-        assert len(result["unconnected"]) == 2
+        assert result["unconnected_count"] == 2
+        assert result["fully_routed"] is False
+        assert [r["net"] for r in result["unconnected"]] == ["/12VIN_LIM", "/12VIN_LIM"]
+        measured = measure_net(path, "/12VIN_LIM")
+        assert measured["unrouted"] is True
+        assert measured["unrouted_reason"] == "no_copper"
+
+    def test_numbered_zone_net_with_fill_is_attributed(self, tools, router_fixture):
+        """A ``(net 2) (net_name "GND")`` zone resolves to the pads' net name,
+        exactly as ``kcaa.router.length`` resolves it."""
+        path = router_fixture("zone_numbered_net.kicad_pcb")
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        assert [(p["ref"], p["pad"]) for p in result["connected_pads"]] == [
+            ("NA", "1"),
+            ("NB", "1"),
+        ]
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+        assert measure_net(path, "GND")["unrouted"] is False
+
+    def test_numbered_zone_net_without_fill_stays_unconnected(
+        self, tools, tmp_path, router_fixture
+    ):
+        """The same numbered-net zone stripped of its fill geometry: same net
+        resolution, no copper, so the pads stay unconnected."""
+        source = Path(router_fixture("zone_numbered_net.kicad_pcb"))
+        text = source.read_text(encoding="utf-8")
+        start = text.index("\t\t(filled_polygon")
+        end = text.index("\t\t)\n", start) + len("\t\t)\n")
+        stripped = text[:start] + text[end:]
+        board = tmp_path / "numbered_zone_unfilled.kicad_pcb"
+        board.write_text(stripped, encoding="utf-8")
+        assert "(filled_polygon" not in stripped
+
+        result = _run(tools["get_ratsnest"](pcb_path=str(board), ctx=None, get_connected_pads=True))
+
+        assert result["connected_pads"] == []
+        assert result["unconnected_count"] == 2
+        assert result["fully_routed"] is False
+        assert measure_net(str(board), "GND")["unrouted"] is True
+
+    def test_pads_whose_centres_are_outside_the_fill_are_connected(self, tools, router_fixture):
+        """Attachment is pad-copper overlap, not centre coverage.
+
+        ``zone_thermal_relief`` is the glasgow fill between two 0402 pads:
+        both pad centres sit *on* the fill's boundary (so neither is inside
+        it) and both pads' copper overlaps it.  A centre rule reports the net
+        unconnected; the shared rule must not.
+        """
+        from shapely.geometry import Point, Polygon
+
+        from kcaa.router.length import _build_geometry
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        path = router_fixture("zone_thermal_relief.kicad_pcb")
+        geom = _build_geometry(path, load_pcb(path))
+        fill = Polygon(geom.pours["GND"][0].points)
+        pads = [(pad.ref, pad.number, pad.x, pad.y) for pad in geom.pads["GND"]]
+        assert [(ref, number) for ref, number, _x, _y in pads] == [("C72", "2"), ("C73", "2")]
+        for _ref, _number, x, y in pads:
+            assert not fill.contains(Point(x, y)), "fixture must keep the centres outside the fill"
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        assert [(p["ref"], p["pad"]) for p in result["connected_pads"]] == [
+            ("C72", "2"),
+            ("C73", "2"),
+        ]
+        assert result["unconnected"] == []
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+
+    def test_pad_copper_overlap_connects_a_centre_outside_the_fill(self, tools, router_fixture):
+        """A centre 0.9 mm clear of the fill, copper overlapping it.
+
+        ``zone_thermal_relief`` cannot pin this: its pad centres sit exactly
+        *on* the fill boundary, so a boundary-inclusive centre test still
+        passes there.  This fixture's centre is strictly outside, so any
+        centre rule loses the connection.
+        """
+        from shapely.geometry import Point, Polygon
+
+        from kcaa.router.length import _build_geometry
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        path = router_fixture("pad_edge_overlap.kicad_pcb")
+        geom = _build_geometry(path, load_pcb(path))
+        fill = Polygon(geom.pours["EDGEOVERLAP"][0].points)
+        pad = next(candidate for candidate in geom.pads["EDGEOVERLAP"] if candidate.ref == "EA")
+        centre = Point(pad.x, pad.y)
+        assert fill.distance(centre) == 0.9
+        assert fill.covers(centre) is False
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        assert [(p["ref"], p["pad"]) for p in result["connected_pads"]] == [
+            ("ES", "1"),
+            ("EA", "1"),
+        ]
+        assert result["unconnected"] == []
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+
+    def test_fill_on_another_layer_does_not_attach(self, tools, router_fixture):
+        """An F.Cu fill must not mark B.Cu-only pads connected."""
+        path = router_fixture("zone_layer_mismatch.kicad_pcb")
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        assert result["connected_pads"] == []
+        assert result["unconnected_count"] == 2
+        assert result["fully_routed"] is False
+        assert [r["net"] for r in result["unconnected"]] == ["LAYER", "LAYER"]
+        assert measure_net(path, "LAYER")["unrouted"] is True
 
 
 class TestBareSymbolAtoms:
