@@ -82,6 +82,26 @@ def test_every_placed_footprint_is_inside_the_outline(plan) -> None:
         assert bbox["max_y"] <= bounds["max_y"] + 1e-6, reference
 
 
+def test_legalizer_pulls_out_of_board_targets_inside(board: list) -> None:
+    """Out-of-board targets are clamped inside the outline, not honoured as-is."""
+    cells = [cell for cell in _build_cells(board) if cell.movable]
+    movable = {cell.reference for cell in cells}
+    targets = {cell.reference: (-50.0, 200.0) for cell in cells}
+
+    result = legalize_placement(board, targets, movable)
+
+    data = load_pcb(str(FIXTURE))
+    apply_positions(data, result.positions)
+    bounds = _get_board_bounds_or_fallback(data)
+    for bbox in _get_all_footprint_bboxes(data):
+        if bbox["ref"] not in movable:
+            continue
+        assert bbox["min_x"] >= bounds["min_x"] - 1e-6, bbox["ref"]
+        assert bbox["min_y"] >= bounds["min_y"] - 1e-6, bbox["ref"]
+        assert bbox["max_x"] <= bounds["max_x"] + 1e-6, bbox["ref"]
+        assert bbox["max_y"] <= bounds["max_y"] + 1e-6, bbox["ref"]
+
+
 def test_fixed_footprints_keep_their_positions(plan, board: list) -> None:
     """Fixed footprints (anchors, semi-fixed, locked) never move."""
     for node in board:
