@@ -16,7 +16,11 @@ corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
    chain (a soft anchor at every interior region node, plus a via anchor at
    each layer change; `tol_mm = pitch / 4`) and routed with the existing PNS
    engine.  The routed centreline is also checked against the guide's region
-   cells (pitch/4 tolerance, matching the soft-anchor tolerance, for normal 45-degree corner rounding).  Any
+   cells with a `pitch/4` band on each side, matching the soft-anchor
+   tolerance and allowing normal 45-degree corner rounding.  At the default
+   1 mm pitch the accepted corridor is therefore roughly 1.5 cells wide; a
+   whole-cell offset is four times the band and is rejected.  This is a
+   geometric centreline audit, not a DRC-verified clearance result.  Any
    waypoint, final-leg, via-site or region-check violation invalidates that
    subnet's assignment and re-assigns it with a raised present cost on the
    offending regions and carried-over history, up to `guide_retry_limit`

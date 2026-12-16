@@ -11,7 +11,8 @@ import time
 
 import pytest
 
-from kcaa.router.path_postprocess import OutputSegment
+from kcaa.router.global_route import guide_to_waypoints
+from kcaa.router.path_postprocess import OutputArc, OutputSegment
 from kcaa.router.router import RouteFailure, RouteResult
 from kcaa.router.via_check import Violation
 import kcaa.tools.pcb_routing_tools as routing_tools
@@ -128,6 +129,36 @@ def _fake_route(req, *, violate: bool = False) -> RouteResult:
         layers_used=[req.layer_hint or "F.Cu"],
         algorithm="pns",
     )
+
+
+def _fake_route_at_y(req, y: float) -> RouteResult:
+    return RouteResult(
+        segments=[
+            OutputSegment(
+                x1=30.0,
+                y1=y,
+                x2=40.0,
+                y2=y,
+                width=0.25,
+                layer=req.layer_hint or "F.Cu",
+                net=req.net,
+            )
+        ],
+        start=(30.0, y),
+        end=(40.0, y),
+        layers_used=[req.layer_hint or "F.Cu"],
+        algorithm="pns",
+    )
+
+
+def _assert_dense_anchors(entry: dict, map_payload: dict) -> None:
+    """Dense anchors are the first corridor layer; the region check is the second."""
+    path = entry["path"]
+    layer_changes = sum(
+        1 for before, after in zip(path, path[1:]) if before["layer"] != after["layer"]
+    )
+    waypoints = guide_to_waypoints(entry, map_payload)
+    assert len(waypoints) >= len(path) - 2 - layer_changes
 
 
 def _segments_for_net(data: list, net: str) -> list[dict]:
@@ -1022,6 +1053,9 @@ def test_real_mid_span_block_reassigns_and_never_commits(tmp_path):
     blocked.write_text(text[:-1] + "\n" + _zone("In1.Cu", 44, 47, 45, 53) + ")\n")
     before = blocked.read_bytes()
 
+    for entry in assignment["subnets"]:
+        _assert_dense_anchors(entry, assignment["congestion_map"])
+
     tree = load_pcb(str(blocked))
     identity = routing_tools._board_identity(str(blocked))
     assert identity is not None
@@ -1249,23 +1283,7 @@ def test_job_region_check_rejects_outside_route_without_waypoint(monkeypatch, to
     before = len(_segments_for_net(load_pcb(board_copy), "VCC"))
 
     def fake_route(req, data=None, *, cancel=None):
-        return RouteResult(
-            segments=[
-                OutputSegment(
-                    x1=30.0,
-                    y1=28.5,
-                    x2=40.0,
-                    y2=28.5,
-                    width=0.25,
-                    layer="F.Cu",
-                    net=req.net,
-                )
-            ],
-            start=(30.0, 28.5),
-            end=(40.0, 28.5),
-            layers_used=["F.Cu"],
-            algorithm="pns",
-        )
+        return _fake_route_at_y(req, 28.3)
 
     monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
 
@@ -1323,6 +1341,50 @@ def test_assign_phase_total_transitions_from_zero(monkeypatch, tools, board_copy
     assert done["subnets_done"] == 2
 
 
+def test_job_band_sensitivity_rejects_route_inside_old_half_pitch_band(
+    monkeypatch, tools, board_copy
+):
+    before = len(_segments_for_net(load_pcb(board_copy), "VCC"))
+
+    def fake_route(req, data=None, *, cancel=None):
+        # Offset 0.4 mm: outside the current pitch/4 band, inside the old
+        # pitch/2 band.  This test must catch a widened band.
+        return _fake_route_at_y(req, 28.6)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board_copy,
+            nets=["VCC"],
+            dry_run=False,
+            options=_options(max_iterations=1, guide_retry_limit=0),
+        )
+        return await _wait_terminal(tools, start["job_id"], timeout=30.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "done", done
+    vcc = [entry for entry in done["per_subnet"] if entry["net"] == "VCC"]
+    assert vcc and vcc[0]["status"] == "unrouted-in-guide", vcc
+    assert vcc[0]["retries"] == 0
+    assert not _segments_for_net(load_pcb(board_copy), "VCC")[before:]
+
+
+def test_route_region_check_detects_arc_excursion():
+    guide = {"path": [{"layer": "F.Cu", "col": 0, "row": 0}]}
+    map_payload = {"origin": [0.0, 0.0], "pitch_mm": 1.0}
+    arc = OutputArc(
+        start=(0.5, -0.1),
+        mid=(0.5, -0.6),
+        end=(0.5, 0.5),
+        width=0.25,
+        layer="F.Cu",
+        net="N",
+    )
+    route = RouteResult(arcs=[arc])
+    assert routing_tools._route_outside_guide(route, guide, map_payload) is not None
+
+
 def test_adjacent_pads_two_node_guide_routes(tmp_path, tools):
     board = _adjacent_board(tmp_path)
 
@@ -1339,6 +1401,8 @@ def test_adjacent_pads_two_node_guide_routes(tmp_path, tools):
     assert done["state"] == "done", done
     statuses = {entry["net"]: entry for entry in done["per_subnet"]}
     assert statuses["ADJ"]["status"] == "refined"
+    for entry in done["result"]["subnets"]:
+        _assert_dense_anchors(entry, done["result"]["congestion_map"])
     assert _segments_for_net(load_pcb(board), "ADJ")
 
 
@@ -1358,9 +1422,13 @@ def test_full_integration_batch_routes_both_nets(tools, board_copy):
     entries = {entry["net"]: entry for entry in done["per_subnet"]}
     assert entries["GND"]["status"] == "refined"
     assert entries["VCC"]["status"] == "refined"
-    # Measured on this fixture: VCC needs two re-assignments; the default is 2.
+    # The exact VCC retry count is not contractual; it must re-assign at
+    # least once.  The default budget is 2 and the measured count is 2.
     assert entries["GND"]["retries"] == 0
-    assert entries["VCC"]["retries"] == 2
+    assert entries["VCC"]["retries"] >= 1
+    for entry in list(done["result"]["subnets"]) + list(done["result"]["unrouted"]):
+        if "path" in entry:
+            _assert_dense_anchors(entry, done["result"]["congestion_map"])
 
 
 def test_full_batch_budget_one_is_honestly_unrouted(tools, board_copy):
@@ -1379,6 +1447,7 @@ def test_full_batch_budget_one_is_honestly_unrouted(tools, board_copy):
     entries = {entry["net"]: entry for entry in done["per_subnet"]}
     assert entries["GND"]["status"] == "refined"
     assert entries["VCC"]["status"] == "unrouted-in-guide"
+    # At budget 1, exhaustion is contractual: the retry count equals the budget.
     assert entries["VCC"]["retries"] == 1
 
 
@@ -1404,6 +1473,10 @@ def test_job_level_collision_reassigns_and_never_commits(tmp_path, tools):
     assert statuses["ZZZ"]["violated_waypoints"]
     assert {entry["net"] for entry in done["result"]["subnets"]} == {"AAA"}
     assert {entry["net"] for entry in done["result"]["unrouted"]} == {"ZZZ"}
+
+    for entry in list(done["result"]["subnets"]) + list(done["result"]["unrouted"]):
+        if "path" in entry:
+            _assert_dense_anchors(entry, done["result"]["congestion_map"])
 
     data = load_pcb(board)
     assert _segments_for_net(data, "AAA")

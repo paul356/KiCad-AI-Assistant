@@ -535,9 +535,12 @@ def _route_outside_guide(
 
     Dense waypoint anchors pin the interior regions.  This safety net also
     checks the pad-to-first-anchor and last-anchor-to-pad legs (and a
-    two-node guide with no anchors).  Cells are buffered by ``pitch / 4`` --
-    the same tolerance the soft waypoint anchors use -- to allow normal
-    45-degree corner rounding without accepting a whole-cell offset.
+    two-node guide with no anchors).  Cells are buffered by ``pitch / 4`` on
+    each side -- the same tolerance the soft waypoint anchors use -- to allow
+    normal 45-degree corner rounding.  At the default pitch the accepted
+    corridor is therefore about 1.5 cells wide; a whole-cell offset is four
+    times the band and is rejected.  This is a geometric centreline audit,
+    not a DRC-verified clearance result.
     """
     path = guide.get("path") or []
     if not path:
