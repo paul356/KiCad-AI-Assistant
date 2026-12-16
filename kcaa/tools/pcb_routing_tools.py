@@ -255,23 +255,39 @@ def _run_global_route_job(job_id: str) -> None:
 
         tree = load_pcb(job.pcb_path)
 
-        # Stage A phase, using the same options and cancellation token as the
-        # assignment.  ``assign_subnets`` builds its own map internally; this
-        # call makes the ``map`` phase observable in the job status.
+        # Stage A phase.  Its payload is passed into the assignment so the
+        # map is built exactly once.
         map_options = {
             key: job.options[key]
             for key in ("pitch_mm", "track_width_mm", "clearance_mm")
             if key in job.options
         }
-        build_congestion_map(job.pcb_path, data=tree, cancel=cancel, **map_options)
+        map_payload = build_congestion_map(job.pcb_path, data=tree, cancel=cancel, **map_options)
 
-        _set_global_route_state(job_id, phase="assign")
         check_cancel(cancel, "global-route-job")
+
+        def _progress(update: dict[str, Any]) -> None:
+            with _GLOBAL_ROUTE_JOBS_LOCK:
+                current = _GLOBAL_ROUTE_JOBS.get(job_id)
+                if current is None:
+                    return
+                if int(update["iteration"]) == -1:
+                    # The subnet list exists now; assignment is beginning.
+                    current.phase = "assign"
+                # Contract uses a 0-based iteration index with -1 before
+                # iteration 0; status reports completed iterations.
+                current.iteration = max(0, int(update["iteration"]) + 1)
+                current.total_overflow = float(update["total_overflow"])
+                current.subnets_done = int(update["subnets_done"])
+                current.subnets_total = int(update["subnets_total"])
+
         result = assign_subnets(
             job.pcb_path,
             nets=job.nets,
             data=tree,
             cancel=cancel,
+            congestion_map=map_payload,
+            progress=_progress,
             **job.options,
         )
 
@@ -291,7 +307,7 @@ def _run_global_route_job(job_id: str) -> None:
             job.phase = "assign"
             job.iteration = int(result.get("iterations", 0))
             job.total_overflow = float(result.get("total_overflow", 0.0))
-            job.subnets_done = len(per_subnet)
+            job.subnets_done = len(result.get("subnets", []))
             job.subnets_total = len(per_subnet)
             job.per_subnet = per_subnet
     except RouteCancelled:

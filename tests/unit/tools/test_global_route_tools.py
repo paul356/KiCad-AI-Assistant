@@ -13,6 +13,7 @@ import pytest
 
 import kcaa.tools.pcb_routing_tools as routing_tools
 from kcaa.utils.cancellation import RouteCancelled
+from tests.unit.router.test_global_route import _RESIDUAL_NETS, _write_oversubscribed
 
 _TESTS_DIR = Path(__file__).resolve().parents[2]
 _INTEGRATION_FIXTURE = _TESTS_DIR / "integration" / "fixtures" / "test_routing_board.kicad_pcb"
@@ -44,6 +45,11 @@ def board_copy(tmp_path) -> str:
     dst = tmp_path / "board.kicad_pcb"
     shutil.copy(_INTEGRATION_FIXTURE, dst)
     return str(dst)
+
+
+@pytest.fixture
+def residual_board(tmp_path) -> str:
+    return str(_write_oversubscribed(tmp_path, wide_gap=False))
 
 
 def _options(**overrides) -> dict:
@@ -351,6 +357,172 @@ def test_different_board_jobs_overlap(monkeypatch, tools, tmp_path):
     assert second_call[1] < (first_call[2] or time.monotonic())
 
 
+def test_live_progress_is_observable_mid_job(tools, residual_board):
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=residual_board,
+            nets=_RESIDUAL_NETS,
+            dry_run=True,
+            options=_options(max_iterations=6),
+        )
+        snapshots: list[dict] = []
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            status = await tools["get_global_route_status"](start["job_id"])
+            snapshots.append(
+                {
+                    "state": status["state"],
+                    "phase": status["phase"],
+                    "iteration": status["iteration"],
+                    "total_overflow": status["total_overflow"],
+                    "subnets_done": status["subnets_done"],
+                    "subnets_total": status["subnets_total"],
+                }
+            )
+            if status["state"] in {"done", "cancelled", "failed"}:
+                break
+            await asyncio.sleep(0.01)
+        return snapshots
+
+    snapshots = asyncio.run(scenario())
+    assert snapshots[-1]["state"] == "done", snapshots[-1]
+    assign_running = [
+        snapshot
+        for snapshot in snapshots
+        if snapshot["state"] == "running" and snapshot["phase"] == "assign"
+    ]
+    assert assign_running, f"no assign snapshots: {snapshots[:10]}"
+    # Six residual nets: CH1, CH2, CH3, CH5, CH6 are two-pin; CH4 is a
+    # three-pad net and contributes two subnets -> seven subnets total.
+    assert all(snapshot["subnets_total"] == 7 for snapshot in assign_running), (
+        f"subnets_total sequence: {assign_running}"
+    )
+    assert any(snapshot["iteration"] > 0 for snapshot in assign_running), (
+        f"iteration never advanced: {assign_running}"
+    )
+    distinct = {(snapshot["iteration"], snapshot["total_overflow"]) for snapshot in assign_running}
+    assert len(distinct) > 1, f"poll sequence did not change: {assign_running}"
+    transitions: list[tuple[int, float, int, int]] = []
+    for snapshot in assign_running:
+        key = (
+            snapshot["iteration"],
+            snapshot["total_overflow"],
+            snapshot["subnets_done"],
+            snapshot["subnets_total"],
+        )
+        if not transitions or key != transitions[-1]:
+            transitions.append(key)
+    print(f"mid-job poll transitions: {transitions}")
+    assert snapshots[-1]["iteration"] == 6
+    assert snapshots[-1]["subnets_total"] == 7
+    assert snapshots[-1]["subnets_done"] == 7
+
+
+def test_real_pipeline_non_blocking(tools, residual_board):
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=residual_board,
+            nets=_RESIDUAL_NETS,
+            dry_run=True,
+            options=_options(max_iterations=10),
+        )
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            status = await tools["get_global_route_status"](start["job_id"])
+            if status["state"] == "running" and status["phase"] == "assign":
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("job never reached a running assignment phase")
+
+        t0 = time.monotonic()
+        try:
+            status = await asyncio.wait_for(
+                tools["get_global_route_status"](start["job_id"]), timeout=1.0
+            )
+        except asyncio.TimeoutError:
+            elapsed = time.monotonic() - t0
+            pytest.fail(f"real status call blocked for {elapsed:.3f} s")
+        elapsed = time.monotonic() - t0
+        assert status["state"] == "running"
+        assert status["phase"] == "assign"
+        assert elapsed < 1.0, f"real status call took {elapsed:.6f} s"
+
+        await tools["cancel_global_route"](start["job_id"])
+        done = await _wait_terminal(tools, start["job_id"], timeout=5.0)
+        assert done["state"] == "cancelled"
+        return elapsed
+
+    elapsed = asyncio.run(scenario())
+    print(f"real-pipeline non-blocking status call: {elapsed:.6f} s")
+    assert elapsed < 1.0
+
+
+def test_real_pipeline_cancel_leaves_board_untouched(tools, residual_board):
+    before_hash = _sha256(residual_board)
+    before_mtime = _mtime_ns(residual_board)
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=residual_board,
+            nets=_RESIDUAL_NETS,
+            dry_run=True,
+            options=_options(max_iterations=30),
+        )
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            status = await tools["get_global_route_status"](start["job_id"])
+            if status["state"] == "running" and status["phase"] == "assign":
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("job never reached a running assignment phase")
+
+        t0 = time.monotonic()
+        await tools["cancel_global_route"](start["job_id"])
+        done = await _wait_terminal(tools, start["job_id"], timeout=5.0)
+        elapsed = time.monotonic() - t0
+        assert done["state"] == "cancelled", f"terminal state {done['state']}"
+        assert elapsed < 5.0, f"real cancellation took {elapsed:.3f} s"
+        return elapsed
+
+    elapsed = asyncio.run(scenario())
+    assert _sha256(residual_board) == before_hash
+    assert _mtime_ns(residual_board) == before_mtime
+    print(f"real-pipeline cancellation time: {elapsed:.3f} s")
+    assert elapsed < 5.0
+
+
+def test_congestion_map_is_built_once(monkeypatch, tools, board_copy):
+    import kcaa.router.global_route as global_route
+
+    real_build = routing_tools.build_congestion_map
+    calls: list[int] = []
+
+    def counting_build(*args, **kwargs):
+        calls.append(1)
+        return real_build(*args, **kwargs)
+
+    def forbidden_build(*args, **kwargs):
+        raise AssertionError("assign_subnets rebuilt the congestion map")
+
+    monkeypatch.setattr(routing_tools, "build_congestion_map", counting_build)
+    monkeypatch.setattr(global_route, "build_congestion_map", forbidden_build)
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board_copy,
+            nets=["VCC"],
+            dry_run=True,
+            options=_options(max_iterations=1),
+        )
+        return await _wait_terminal(tools, start["job_id"], timeout=30.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "done", done
+    assert len(calls) == 1
+
+
 def test_options_validation(tools):
     async def scenario():
         unknown = await tools["pcb_route_global"](
@@ -426,7 +598,7 @@ def test_failed_job_reports_error(monkeypatch, tools, board_copy):
     done = asyncio.run(scenario())
     assert done["state"] == "failed"
     assert "unknown net" in done["error"]
-    assert done["phase"] == "assign"
+    assert done["phase"] in {"map", "assign"}
     assert "result" not in done
 
 

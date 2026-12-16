@@ -11,6 +11,7 @@ import pytest
 from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
+from kcaa.router.congestion import build_congestion_map
 from kcaa.router.global_route import _find_path, _SearchGraph, assign_subnets
 from kcaa.router.router import _find_pad_center
 from kcaa.router.world_model import build_world_model
@@ -530,6 +531,108 @@ class TestCostModel:
             region_moves * _PITCH + vias * _VIA_PENALTY, rel=1e-12
         )
         assert subnet["cost"] == pytest.approx(51.0, rel=1e-12)
+
+
+class TestProgressCallback:
+    def test_progress_none_matches_noop_callback(self):
+        without = _assign(_INTEGRATION_FIXTURE, nets=["VCC"], max_iterations=1)
+        with_noop = _assign(
+            _INTEGRATION_FIXTURE,
+            nets=["VCC"],
+            max_iterations=1,
+            progress=lambda _update: None,
+        )
+        assert json.dumps(without, sort_keys=True) == json.dumps(with_noop, sort_keys=True)
+
+    def test_progress_sequence_and_unrouted_definition(self, oversubscribed_board: Path):
+        updates: list[dict] = []
+        payload = _assign(
+            oversubscribed_board,
+            nets=["SEALED"],
+            max_iterations=1,
+            progress=updates.append,
+        )
+        assert updates[0] == {
+            "iteration": -1,
+            "total_overflow": 0.0,
+            "subnets_done": 0,
+            "subnets_total": 1,
+        }
+        assert [update["iteration"] for update in updates] == [-1, 0]
+        assert updates[-1]["subnets_done"] == 0
+        assert updates[-1]["subnets_total"] == 1
+        assert payload["subnets"] == []
+        assert len(payload["unrouted"]) == 1
+
+    def test_progress_once_pre_iteration_and_once_per_iteration(self):
+        updates: list[dict] = []
+        payload = _assign(
+            _INTEGRATION_FIXTURE,
+            nets=["VCC"],
+            max_iterations=3,
+            progress=updates.append,
+        )
+        assert len(updates) == payload["iterations"] + 1
+        assert [update["iteration"] for update in updates] == [-1] + list(
+            range(payload["iterations"])
+        )
+        assert all(update["subnets_total"] == 1 for update in updates)
+        assert updates[-1]["subnets_done"] == 1
+
+
+class TestSuppliedCongestionMap:
+    @pytest.mark.parametrize(
+        ("key", "mismatch"),
+        [
+            ("pitch_mm", 2.0),
+            ("track_width_mm", 0.3),
+            ("clearance_mm", 0.3),
+        ],
+    )
+    def test_mismatch_is_rejected_naming_key_and_values(self, key, mismatch):
+        congestion_map = {
+            "pitch_mm": 1.0,
+            "track_width_mm": 0.25,
+            "clearance_mm": 0.2,
+        }
+        kwargs = {
+            "pitch_mm": 1.0,
+            "track_width_mm": 0.25,
+            "clearance_mm": 0.2,
+            "congestion_map": congestion_map,
+        }
+        kwargs[key] = mismatch
+        with pytest.raises(ValueError) as excinfo:
+            assign_subnets("unused", **kwargs)
+        message = str(excinfo.value)
+        assert key in message
+        assert str(congestion_map[key]) in message
+        assert str(mismatch) in message
+
+    def test_supplied_map_is_used_without_rebuild(self, monkeypatch):
+        from kcaa.router import global_route
+
+        congestion_map = build_congestion_map(
+            str(_INTEGRATION_FIXTURE),
+            track_width_mm=0.25,
+            clearance_mm=0.2,
+        )
+        monkeypatch.setattr(
+            global_route,
+            "build_congestion_map",
+            lambda *args, **kwargs: pytest.fail(
+                "assign_subnets rebuilt the supplied congestion map"
+            ),
+        )
+        payload = assign_subnets(
+            str(_INTEGRATION_FIXTURE),
+            nets=["VCC"],
+            track_width_mm=0.25,
+            clearance_mm=0.2,
+            congestion_map=congestion_map,
+            max_iterations=1,
+        )
+        assert payload["congestion_map"] is congestion_map
 
 
 # ---------------------------------------------------------------------------

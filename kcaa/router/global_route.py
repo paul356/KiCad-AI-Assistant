@@ -70,6 +70,7 @@ for the guide.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import heapq
 import math
@@ -512,6 +513,28 @@ def _path_payload(
     return region_path, vias
 
 
+def _validate_supplied_congestion_map(
+    congestion_map: dict[str, Any],
+    *,
+    pitch_mm: float,
+    track_width_mm: float,
+    clearance_mm: float,
+) -> None:
+    """Reject a supplied map built with different board-stable parameters."""
+    if not isinstance(congestion_map, dict):
+        raise ValueError("congestion_map must be a dict")
+    for key, expected in (
+        ("pitch_mm", pitch_mm),
+        ("track_width_mm", track_width_mm),
+        ("clearance_mm", clearance_mm),
+    ):
+        if key not in congestion_map:
+            raise ValueError(f"congestion_map is missing {key!r}")
+        actual = congestion_map[key]
+        if actual != expected:
+            raise ValueError(f"congestion_map {key}={actual!r} does not match {key}={expected!r}")
+
+
 def assign_subnets(
     pcb_path: str,
     *,
@@ -528,6 +551,8 @@ def assign_subnets(
     pres_fac_cap: float = DEFAULT_PRES_FAC_CAP,
     data: list[Any] | None = None,
     cancel: CancelToken | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+    congestion_map: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assign a coarse guide to every two-pin subnet of the selected nets.
 
@@ -557,6 +582,22 @@ def assign_subnets(
         pres_fac_cap: Upper bound on the present-sharing factor.
         data: Optional pre-parsed S-expression tree.
         cancel: Optional cooperative cancellation token.
+        progress: Optional callback invoked once with ``iteration=-1``
+            after the subnet list is built and once per negotiation
+            iteration after that iteration's usage/overflow are computed.
+            The callback receives a JSON-encodable dict with
+            ``iteration`` (0-based index of the iteration just finished;
+            ``-1`` for the pre-iteration call), ``total_overflow``,
+            ``subnets_done`` and ``subnets_total``.  ``subnets_total`` is
+            the full decomposition size.  ``subnets_done`` is the number
+            of subnets that currently have a committed guide after that
+            iteration (unrouted subnets count in ``subnets_total`` but not
+            in ``subnets_done``).  If the callback raises, the exception
+            propagates; the caller owns that risk.
+        congestion_map: Optional prebuilt Stage-A payload.  When supplied
+            it is used instead of building a new map; its ``pitch_mm``,
+            ``track_width_mm`` and ``clearance_mm`` must match the
+            corresponding arguments or ``ValueError`` is raised.
 
     Returns:
         The Stage-B assignment payload.  ``pres_fac_final`` is the present
@@ -581,20 +622,39 @@ def assign_subnets(
         raise ValueError(f"pres_fac_mult must be >= 1.0, got {pres_fac_mult!r}")
     pres_fac_cap = _non_negative_float(pres_fac_cap, "pres_fac_cap")
 
+    if congestion_map is not None:
+        _validate_supplied_congestion_map(
+            congestion_map,
+            pitch_mm=pitch_mm,
+            track_width_mm=track_width_mm,
+            clearance_mm=clearance_mm,
+        )
+
     tree = data if data is not None else load_pcb(pcb_path)
     model = build_world_model(pcb_path, data=tree, cancel=cancel)
-    congestion_map = build_congestion_map(
-        pcb_path,
-        pitch_mm=pitch_mm,
-        track_width_mm=track_width_mm,
-        clearance_mm=clearance_mm,
-        data=tree,
-        cancel=cancel,
-    )
+    if congestion_map is None:
+        congestion_map = build_congestion_map(
+            pcb_path,
+            pitch_mm=pitch_mm,
+            track_width_mm=track_width_mm,
+            clearance_mm=clearance_mm,
+            data=tree,
+            cancel=cancel,
+        )
     layer_names = list(congestion_map["layers"])
     pads = _collect_pads(tree, {name: i for i, name in enumerate(layer_names)})
     selected_nets = _select_nets(pads, nets)
     subnets = build_subnets(pads, selected_nets)
+
+    if progress is not None:
+        progress(
+            {
+                "iteration": -1,
+                "total_overflow": 0.0,
+                "subnets_done": 0,
+                "subnets_total": len(subnets),
+            }
+        )
 
     graph = _SearchGraph(
         congestion_map,
@@ -659,7 +719,17 @@ def assign_subnets(
                     graph.usage[edge_id] += 1
             iterations += 1
             graph.bump_history()
-            if graph.total_overflow() == 0.0:
+            iteration_overflow = graph.total_overflow()
+            if progress is not None:
+                progress(
+                    {
+                        "iteration": iteration,
+                        "total_overflow": iteration_overflow,
+                        "subnets_done": len(paths),
+                        "subnets_total": len(subnets),
+                    }
+                )
+            if iteration_overflow == 0.0:
                 converged = True
                 break
 
