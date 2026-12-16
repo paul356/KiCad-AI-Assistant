@@ -132,20 +132,22 @@ def _fake_route(req, *, violate: bool = False) -> RouteResult:
 
 
 def _fake_route_at_y(req, y: float) -> RouteResult:
+    # x lies inside the VCC guide's row-9 x range, so this probes only the
+    # band's y offset.
     return RouteResult(
         segments=[
             OutputSegment(
-                x1=30.0,
+                x1=32.0,
                 y1=y,
-                x2=40.0,
+                x2=39.0,
                 y2=y,
                 width=0.25,
                 layer=req.layer_hint or "F.Cu",
                 net=req.net,
             )
         ],
-        start=(30.0, y),
-        end=(40.0, y),
+        start=(32.0, y),
+        end=(39.0, y),
         layers_used=[req.layer_hint or "F.Cu"],
         algorithm="pns",
     )
