@@ -298,6 +298,21 @@ def _positive_int(value: Any, name: str) -> int:
     return value
 
 
+def _non_negative_int(value: Any, name: str) -> int:
+    """Validate a non-negative, non-boolean integer."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return value
+
+
+def _pitch_mm(value: Any, name: str = "pitch_mm") -> float:
+    """Validate the issue's 0.5--1.0 mm region pitch."""
+    result = _positive_float(value, name)
+    if not 0.5 <= result <= 1.0:
+        raise ValueError(f"{name} must be between 0.5 and 1.0 mm, got {result!r}")
+    return result
+
+
 def _collect_pads(data: list[Any], layer_index: dict[str, int]) -> list[_Pad]:
     """Collect net-connected pads from the board's footprints."""
     pads: list[_Pad] = []
@@ -338,15 +353,97 @@ def _collect_pads(data: list[Any], layer_index: dict[str, int]) -> list[_Pad]:
     return pads
 
 
-def _mst_edges(pads: list[_Pad]) -> list[tuple[int, int]]:
-    """Kruskal MST over rectilinear pad-centre distances."""
+def _corridor_cost(congestion_map: dict[str, Any]) -> Callable[[_Pad, _Pad], float]:
+    """Build the capacity-aware rectilinear corridor cost for MST edges.
+
+    The Stage-A payload has no usage yet, so the static congestion signal is
+    capacity: a step costs ``pitch * (1 + 1/capacity)``; a missing or
+    zero-capacity boundary is prohibitively expensive.  The cheapest of the
+    two L-shaped rectilinear corridors is used.
+    """
+    pitch_mm = float(congestion_map["pitch_mm"])
+    origin_x, origin_y = congestion_map["origin"]
+    edges_by_layer: dict[str, dict[tuple[tuple[int, int], tuple[int, int]], float]] = {}
+    for layer, payload in congestion_map["layers"].items():
+        edges: dict[tuple[tuple[int, int], tuple[int, int]], float] = {}
+        for edge in payload["edges"]:
+            capacity = float(edge["capacity"])
+            if capacity <= 0.0:
+                continue
+            a = tuple(edge["a"])
+            b = tuple(edge["b"])
+            if b < a:
+                a, b = b, a
+            edges[(a, b)] = capacity
+        edges_by_layer[layer] = edges
+
+    def step_cost(layer: str, a: tuple[int, int], b: tuple[int, int]) -> float:
+        key = (a, b) if a < b else (b, a)
+        capacity = edges_by_layer[layer].get(key)
+        if capacity is None:
+            return pitch_mm * 1_000_000.0
+        return pitch_mm * (1.0 + 1.0 / capacity)
+
+    def corridor_cost(pad_a: _Pad, pad_b: _Pad) -> float:
+        shared = [
+            layer for layer in pad_a.layers if layer in pad_b.layers and layer in edges_by_layer
+        ]
+        candidates = (
+            shared
+            or [layer for layer in pad_a.layers if layer in edges_by_layer]
+            or [layer for layer in pad_b.layers if layer in edges_by_layer]
+        )
+        if not candidates:
+            return abs(pad_a.center[0] - pad_b.center[0]) + abs(pad_a.center[1] - pad_b.center[1])
+        layer = candidates[0]
+        col_a = math.floor((pad_a.center[0] - origin_x) / pitch_mm)
+        row_a = math.floor((pad_a.center[1] - origin_y) / pitch_mm)
+        col_b = math.floor((pad_b.center[0] - origin_x) / pitch_mm)
+        row_b = math.floor((pad_b.center[1] - origin_y) / pitch_mm)
+
+        def l_path(horizontal_first: bool) -> float:
+            total = 0.0
+            col, row = col_a, row_a
+            if horizontal_first:
+                while col != col_b:
+                    next_col = col + (1 if col_b > col else -1)
+                    total += step_cost(layer, (col, row), (next_col, row))
+                    col = next_col
+                while row != row_b:
+                    next_row = row + (1 if row_b > row else -1)
+                    total += step_cost(layer, (col, row), (col, next_row))
+                    row = next_row
+            else:
+                while row != row_b:
+                    next_row = row + (1 if row_b > row else -1)
+                    total += step_cost(layer, (col, row), (col, next_row))
+                    row = next_row
+                while col != col_b:
+                    next_col = col + (1 if col_b > col else -1)
+                    total += step_cost(layer, (col, row), (next_col, row))
+                    col = next_col
+            return total
+
+        return min(l_path(True), l_path(False))
+
+    return corridor_cost
+
+
+def _mst_edges(
+    pads: list[_Pad],
+    cost: Callable[[_Pad, _Pad], float] | None = None,
+) -> list[tuple[int, int]]:
+    """Kruskal MST over rectilinear pad-centre distances or corridor cost."""
     count = len(pads)
     candidates: list[tuple[float, tuple[Any, ...], tuple[Any, ...], int, int]] = []
     for left in range(count):
         for right in range(left + 1, count):
-            dx = pads[left].center[0] - pads[right].center[0]
-            dy = pads[left].center[1] - pads[right].center[1]
-            weight = abs(dx) + abs(dy)
+            if cost is not None:
+                weight = cost(pads[left], pads[right])
+            else:
+                dx = pads[left].center[0] - pads[right].center[0]
+                dy = pads[left].center[1] - pads[right].center[1]
+                weight = abs(dx) + abs(dy)
             key_left = pads[left].order_key
             key_right = pads[right].order_key
             if key_right < key_left:
@@ -397,18 +494,28 @@ def _select_nets(pads: list[_Pad], nets: list[str] | tuple[str, ...] | None) -> 
     return sorted(requested)
 
 
-def build_subnets(pads: list[_Pad], selected_nets: list[str]) -> list[_Subnet]:
-    """Build canonical two-pin subnets for the selected nets."""
+def build_subnets(
+    pads: list[_Pad],
+    selected_nets: list[str],
+    congestion_map: dict[str, Any] | None = None,
+) -> list[_Subnet]:
+    """Build canonical two-pin subnets for the selected nets.
+
+    When ``congestion_map`` is supplied, MST candidates are weighted by the
+    capacity-aware rectilinear corridor cost instead of bare Manhattan
+    distance.  The structure remains a Kruskal MST (no Steiner points).
+    """
     by_net: dict[str, list[_Pad]] = {}
     for pad in pads:
         by_net.setdefault(pad.net, []).append(pad)
+    cost = _corridor_cost(congestion_map) if congestion_map is not None else None
 
     subnets: list[_Subnet] = []
     for net in selected_nets:
         net_pads = sorted(by_net[net], key=lambda pad: pad.order_key)
         if len(net_pads) < 2:
             continue
-        for left, right in _mst_edges(net_pads):
+        for left, right in _mst_edges(net_pads, cost):
             first, second = net_pads[left], net_pads[right]
             if second.order_key < first.order_key:
                 first, second = second, first
@@ -590,21 +697,12 @@ def guide_to_waypoints(
         node = path[index]
         previous = path[index - 1]
         layer_change = node["layer"] != previous["layer"]
-        turn = False
-        if index + 1 < len(path):
-            following = path[index + 1]
-            turn = (
-                int(node["col"]) - int(previous["col"]),
-                int(node["row"]) - int(previous["row"]),
-            ) != (
-                int(following["col"]) - int(node["col"]),
-                int(following["row"]) - int(node["row"]),
-            )
-        if not (layer_change or turn):
+        # Dense chain: every non-target region is anchored, including
+        # interior straight-run nodes.  The node immediately before a
+        # same-cell layer change is the via site; the via anchor covers it,
+        # so a duplicate soft anchor there is skipped.
+        if not layer_change and index == len(path) - 1:
             continue
-        # The node immediately before a same-cell layer change is the via
-        # site; the via anchor covers it, so a duplicate soft anchor there
-        # would make the PNS pad-span check reject the leg.
         if (
             not layer_change
             and index + 1 < len(path)
@@ -663,7 +761,7 @@ def assign_subnets(
     sort_keys=True)`` can encode.  It contains the unchanged Stage-A
     ``congestion_map`` plus ``iterations``, ``converged``,
     ``total_overflow``, ``overflow_edges``, ``subnets``, ``unrouted``,
-    ``pres_fac_final`` and ``net_selection``.
+    ``pres_fac_final``, ``net_selection``, ``all_routed`` and ``history``.
 
     Args:
         pcb_path: Path to the ``.kicad_pcb`` file.
@@ -724,7 +822,7 @@ def assign_subnets(
             net name.
         RouteCancelled: If ``cancel`` is set.
     """
-    pitch_mm = _positive_float(pitch_mm, "pitch_mm")
+    pitch_mm = _pitch_mm(pitch_mm, "pitch_mm")
     track_width_mm = _positive_float(track_width_mm, "track_width_mm")
     clearance_mm = _positive_float(clearance_mm, "clearance_mm")
     via_diameter_mm = _positive_float(via_diameter_mm, "via_diameter_mm")
@@ -759,7 +857,7 @@ def assign_subnets(
     layer_names = list(congestion_map["layers"])
     pads = _collect_pads(tree, {name: i for i, name in enumerate(layer_names)})
     selected_nets = _select_nets(pads, nets)
-    subnets = build_subnets(pads, selected_nets)
+    subnets = build_subnets(pads, selected_nets, congestion_map)
     if subnet_filter is not None:
         wanted = {
             (
@@ -954,5 +1052,6 @@ def assign_subnets(
         "unrouted": unrouted,
         "pres_fac_final": pres_fac_final,
         "net_selection": "all_multi_pad_nets" if nets is None else "explicit",
+        "all_routed": not unrouted,
         "history": history_payload,
     }

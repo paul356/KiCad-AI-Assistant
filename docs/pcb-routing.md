@@ -48,13 +48,26 @@ copper subnet by subnet, re-reading the board between subnets.
 `get_global_route_status` returns `state` (`queued`, `running`, `done`,
 `cancelled`, `failed`), `phase` (`map`, `assign`, `refine`), `iteration`,
 `total_overflow`, `subnets_done` / `subnets_total`, `cancel_requested`,
-`per_subnet` and (on done) the full result.  Per-subnet statuses are
+`per_subnet` and (on done) the full result.  Per-subnet statuses are `routed` (dry-run assignment),
 `pending-refine`, `refined`, `unrouted`, `unrouted-in-guide`,
-`via-violation` or `route-failure`.
+`via-violation` or `route-failure`.  During assignment `subnets_done`
+counts subnets with a currently committed guide (it saturates after the
+first iteration; use `iteration` and `total_overflow` to watch
+negotiation); during refinement it counts finalized subnets.
+
+The result keeps two distinct flags: `converged` means total edge overflow
+reached zero; `all_routed` means no subnet ended in `unrouted`.  A job can be
+`converged` while a subnet is still unrouted (for example, a sealed target).
+
+The plugin snapshots the board before `pcb_route_global` returns.  The
+background worker may write the board after that snapshot; the snapshot is
+the pre-job state, and later job writes are not reflected in it.
 
 `cancel_global_route` sets the existing cancellation token.  Cancellation
 during assignment or refinement restores the exact pre-job board bytes and
-removes the `.bak` this job created; the terminal state is `cancelled`.
+removes the `.bak` this job created; the terminal state is `cancelled`.  If
+an external writer changed the board first, the job leaves that save and its
+backup untouched and reports the conflict instead of rolling over it.
 
 ## Measuring copper length
 

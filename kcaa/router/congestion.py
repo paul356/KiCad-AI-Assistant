@@ -14,10 +14,14 @@ Capacity
 
 For an edge, ``usable_mm`` is the length of the shared boundary that is
 inside the board and not covered by that layer's copper obstacles, after
-those obstacles are buffered by ``clearance_mm``.  ``Obstacle.shape`` is
-already buffered by half the track width by
-:mod:`kcaa.router.world_model`, so only the clearance is added here.
-The capacity is::
+those obstacles are buffered by ``clearance_mm``.  Track obstacles are
+already buffered by half their track width by
+:mod:`kcaa.router.world_model`; pads, vias, keepouts and board cutouts are
+raw polygons.  The capacity model buffers every obstacle by the clearance
+only.  It does **not** add half the planned track width a second time:
+the denominator already contains ``track_width_mm``, so a pad-adjacent
+boundary is reduced by the raw pad copper plus clearance, not by half the
+planned track.  The capacity is::
 
     capacity = usable_mm / (track_width_mm + clearance_mm)
 

@@ -188,6 +188,15 @@ class TestCapacity:
         assert edge["capacity"] == pytest.approx(1.0 / (0.25 + 0.2), rel=1e-9)
 
 
+def test_pad_adjacent_edge_uses_raw_pad_plus_clearance():
+    payload = _build(_INTEGRATION_FIXTURE)
+    edge = _edge(payload["layers"]["F.Cu"], (39, 9), (40, 9))
+    # C1 pad 1 is 0.5 x 0.5 at (60, 29.5); the raw pad plus 0.2 mm
+    # clearance leaves 0.1 mm of the y in [29,30] boundary usable.
+    assert edge["usable_mm"] == pytest.approx(0.1, rel=1e-9)
+    assert edge["capacity"] == pytest.approx(0.1 / (0.25 + 0.2), rel=1e-9)
+
+
 # ---------------------------------------------------------------------------
 # Criterion 3 — obstacles subtract; fully blocked is exactly zero
 # ---------------------------------------------------------------------------

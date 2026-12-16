@@ -6,6 +6,7 @@ import hashlib
 import itertools
 import json
 from pathlib import Path
+import shutil
 
 import pytest
 from shapely.geometry import Point, Polygon
@@ -13,9 +14,11 @@ from shapely.ops import unary_union
 
 from kcaa.router.congestion import build_congestion_map
 from kcaa.router.global_route import (
+    _collect_pads,
     _find_path,
     _SearchGraph,
     assign_subnets,
+    build_subnets,
     guide_to_waypoints,
 )
 from kcaa.router.router import _find_pad_center
@@ -151,6 +154,9 @@ def _write_oversubscribed(
         name = "residual.kicad_pcb"
     path = tmp_path / name
     path.write_text(text[:-1] + "\n" + "".join(nodes) + ")\n", encoding="utf-8")
+    project = _INTEGRATION_FIXTURE.with_suffix(".kicad_pro")
+    if project.exists():
+        shutil.copy(project, path.with_suffix(".kicad_pro"))
     return path
 
 
@@ -215,14 +221,14 @@ class TestShuffleInvariance:
             list(order) for order in itertools.islice(itertools.permutations(_CONVERGENCE_NETS), 5)
         ]
         assert len(orders) == 5
-        baseline = _assign(oversubscribed_board, nets=orders[0], max_iterations=1)
+        baseline = _assign(oversubscribed_board, nets=orders[0], max_iterations=30)
         baseline_blob = json.dumps(baseline, sort_keys=True)
         for order in orders[1:]:
-            candidate = _assign(oversubscribed_board, nets=order, max_iterations=1)
+            candidate = _assign(oversubscribed_board, nets=order, max_iterations=30)
             assert json.dumps(candidate, sort_keys=True) == baseline_blob
 
         reversed_board = _write_oversubscribed(tmp_path, reverse_pads=True)
-        reversed_payload = _assign(reversed_board, nets=orders[0], max_iterations=1)
+        reversed_payload = _assign(reversed_board, nets=orders[0], max_iterations=30)
         assert json.dumps(reversed_payload, sort_keys=True) == baseline_blob
 
 
@@ -239,6 +245,7 @@ class TestConvergence:
         assert payload["converged"] is True
         assert payload["total_overflow"] == 0.0
         assert payload["overflow_edges"] == []
+        assert payload["all_routed"] is True
         # Read from a real run: iteration 0 uses p=1.0, iteration 1 p=1.3
         # and clears the contention.
         assert payload["iterations"] == 2
@@ -666,6 +673,21 @@ class TestGuideTranslation:
             },
         ]
 
+    def test_straight_run_is_anchored_at_every_interior_region(self):
+        congestion_map = {"origin": [20.0, 20.0], "pitch_mm": 1.0}
+        subnet = {
+            "path": [
+                {"layer": "F.Cu", "col": 0, "row": 0},
+                {"layer": "F.Cu", "col": 1, "row": 0},
+                {"layer": "F.Cu", "col": 2, "row": 0},
+                {"layer": "F.Cu", "col": 3, "row": 0},
+            ]
+        }
+        assert guide_to_waypoints(subnet, congestion_map) == [
+            {"kind": "waypoint", "pos": [21.5, 20.5], "tol_mm": 0.25},
+            {"kind": "waypoint", "pos": [22.5, 20.5], "tol_mm": 0.25},
+        ]
+
     def test_zero_tolerance_pins_the_same_anchors(self):
         congestion_map = {"origin": [20.0, 20.0], "pitch_mm": 1.0}
         subnet = {
@@ -723,6 +745,39 @@ class TestHistoryCarryOver:
         ]
         assert matching
         assert matching[0]["value"] >= 123.0
+
+
+class TestCongestionAwareDecomposition:
+    def test_congested_corridor_changes_the_mst_edges(self, tmp_path: Path):
+        text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+        pads = [
+            _pad(index, x, y, "GRID")
+            for index, (x, y) in enumerate(((30, 30), (40, 30), (30, 40), (40, 40)), 1)
+        ]
+        board = tmp_path / "decomposition.kicad_pcb"
+        board.write_text(
+            text[:-1] + "\n" + _footprint("X10", pads) + _zone("F.Cu", 34, 29.5, 36, 30.5) + ")\n",
+            encoding="utf-8",
+        )
+        shutil.copy(
+            _INTEGRATION_FIXTURE.with_suffix(".kicad_pro"),
+            board.with_suffix(".kicad_pro"),
+        )
+        congestion_map = build_congestion_map(str(board), track_width_mm=0.25, clearance_mm=0.2)
+        data = load_pcb(str(board))
+        layers = list(congestion_map["layers"])
+        all_pads = _collect_pads(data, {name: index for index, name in enumerate(layers)})
+        grid_pads = [pad for pad in all_pads if pad.net == "GRID"]
+        assert len(grid_pads) == 4
+
+        plain = build_subnets(grid_pads, ["GRID"])
+        aware = build_subnets(grid_pads, ["GRID"], congestion_map)
+        plain_keys = {(subnet.a.name, subnet.b.name) for subnet in plain}
+        aware_keys = {(subnet.a.name, subnet.b.name) for subnet in aware}
+        assert plain_keys != aware_keys
+
+        reversed_aware = build_subnets(list(reversed(grid_pads)), ["GRID"], congestion_map)
+        assert {(subnet.a.name, subnet.b.name) for subnet in reversed_aware} == aware_keys
 
 
 # ---------------------------------------------------------------------------
@@ -935,6 +990,16 @@ class TestValidation:
                 pres_fac_mult=value,
             )
 
+    @pytest.mark.parametrize("value", [0.4, 1.1])
+    def test_pitch_outside_issue_range_is_rejected(self, value):
+        with pytest.raises(ValueError, match="pitch_mm"):
+            assign_subnets(
+                str(_INTEGRATION_FIXTURE),
+                pitch_mm=value,
+                track_width_mm=0.25,
+                clearance_mm=0.2,
+            )
+
     @pytest.mark.parametrize("value", [0, -1, True, 1.5, "3"])
     def test_max_iterations_rejects_invalid_values(self, value):
         with pytest.raises(ValueError, match="max_iterations"):
@@ -987,3 +1052,4 @@ class TestUnroutable:
         assert payload["total_overflow"] == 0.0
         assert payload["overflow_edges"] == []
         assert payload["converged"] is True
+        assert payload["all_routed"] is False

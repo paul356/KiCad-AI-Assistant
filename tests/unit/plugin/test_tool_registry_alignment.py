@@ -344,3 +344,18 @@ def test_tools_have_valid_docstring_summary_line() -> None:
         "Every tool's first non-empty docstring line must be <= 100 chars "
         "(it is rendered as the tool summary in the prompt catalog):\n  " + "\n  ".join(problems)
     )
+
+
+def test_global_route_tools_have_intended_policies() -> None:
+    """The new async global-routing tools must have explicit plugin policies."""
+    from kicad_plugin.tool_registry import TOOL_POLICIES
+
+    route = TOOL_POLICIES["pcb_route_global"]
+    assert route.kind == "file_mutation"
+    assert route.path_arg == "pcb_path"
+    assert route.auto_snapshot is True
+    assert route.mark_dirty is True
+    assert route.dry_run_arg == "dry_run"
+
+    assert TOOL_POLICIES["get_global_route_status"].kind == "query"
+    assert TOOL_POLICIES["cancel_global_route"].kind == "query"

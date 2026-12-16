@@ -15,9 +15,13 @@ from kcaa.router.path_postprocess import OutputSegment
 from kcaa.router.router import RouteResult
 from kcaa.router.via_check import Violation
 import kcaa.tools.pcb_routing_tools as routing_tools
-from kcaa.utils.cancellation import RouteCancelled
+from kcaa.utils.cancellation import CancelToken, RouteCancelled
 from kcaa.utils.pcb_sexp_utils import load_pcb
-from tests.unit.router.test_global_route import _RESIDUAL_NETS, _write_oversubscribed
+from tests.unit.router.test_global_route import (
+    _RESIDUAL_NETS,
+    _write_oversubscribed,
+    _zone,
+)
 
 _TESTS_DIR = Path(__file__).resolve().parents[2]
 _INTEGRATION_FIXTURE = _TESTS_DIR / "integration" / "fixtures" / "test_routing_board.kicad_pcb"
@@ -48,6 +52,7 @@ def tools():
 def board_copy(tmp_path) -> str:
     dst = tmp_path / "board.kicad_pcb"
     shutil.copy(_INTEGRATION_FIXTURE, dst)
+    shutil.copy(_INTEGRATION_FIXTURE.with_suffix(".kicad_pro"), dst.with_suffix(".kicad_pro"))
     return str(dst)
 
 
@@ -388,6 +393,11 @@ def test_different_board_jobs_overlap(monkeypatch, tools, tmp_path):
     second_board = tmp_path / "second.kicad_pcb"
     shutil.copy(_INTEGRATION_FIXTURE, first_board)
     shutil.copy(_INTEGRATION_FIXTURE, second_board)
+    for board in (first_board, second_board):
+        shutil.copy(
+            _INTEGRATION_FIXTURE.with_suffix(".kicad_pro"),
+            board.with_suffix(".kicad_pro"),
+        )
     first_path, second_path = str(first_board), str(second_board)
 
     calls: list[list] = []
@@ -460,9 +470,11 @@ def test_live_progress_is_observable_mid_job(tools, residual_board):
     assign_running = [
         snapshot
         for snapshot in snapshots
-        if snapshot["state"] == "running" and snapshot["phase"] == "assign"
+        if snapshot["state"] == "running"
+        and snapshot["phase"] == "assign"
+        and snapshot["subnets_total"] == 7
     ]
-    assert assign_running, f"no assign snapshots: {snapshots[:10]}"
+    assert assign_running, f"no assign snapshots with known total: {snapshots[:10]}"
     # Six residual nets: CH1, CH2, CH3, CH5, CH6 are two-pin; CH4 is a
     # three-pad net and contributes two subnets -> seven subnets total.
     assert all(snapshot["subnets_total"] == 7 for snapshot in assign_running), (
@@ -770,6 +782,8 @@ def test_real_refine_via_sites_pass_check_vias(monkeypatch, tools, board_copy):
     assert gnd and gnd[0]["status"] == "refined", gnd
     assert checked
     assert all(via.net == "GND" for via in checked)
+    # The fixture's own project puts GND in netclass Power: via 0.8/0.4.
+    assert any(abs(via.diameter - 0.8) < 1e-9 and abs(via.drill - 0.4) < 1e-9 for via in checked)
     file_vias = _vias_for_net(load_pcb(board_copy), "GND")
     assert file_vias
     assert any(
@@ -811,7 +825,7 @@ def test_real_refine_non_blocking(tools, residual_board):
     async def scenario():
         start = await tools["pcb_route_global"](
             pcb_path=residual_board,
-            nets=_RESIDUAL_NETS,
+            nets=None,
             dry_run=False,
             options=_options(max_iterations=10, guide_retry_limit=2),
         )
@@ -845,6 +859,221 @@ def test_real_refine_non_blocking(tools, residual_board):
     elapsed = asyncio.run(scenario())
     print(f"real-refinement non-blocking status call: {elapsed:.6f} s")
     assert elapsed < 1.0
+
+
+def test_each_subnet_routes_against_the_previous_commits(monkeypatch, tools, board_copy):
+    calls: list[str] = []
+
+    def fake_route(req, data=None, *, cancel=None):
+        if not calls:
+            calls.append(req.net)
+            return _fake_route(req)
+        gnd_segments = _segments_for_net(data or [], "GND")
+        assert any(
+            abs(segment["start"][0] - 30.0) < 1e-9 and abs(segment["start"][1] - 30.0) < 1e-9
+            for segment in gnd_segments
+        ), "second subnet did not see the first subnet's committed copper"
+        calls.append(req.net)
+        return _fake_route(req)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board_copy,
+            nets=None,
+            dry_run=False,
+            options=_options(max_iterations=1),
+        )
+        return await _wait_terminal(tools, start["job_id"], timeout=60.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "done", done
+    assert len(calls) == 2
+
+
+def test_cancel_after_final_commit_rolls_back(monkeypatch, tools, board_copy):
+    go = threading.Event()
+    job_id_holder: dict[str, str] = {}
+    before = Path(board_copy).read_bytes()
+    bak_path = Path(board_copy + ".bak")
+    if bak_path.exists():
+        bak_path.unlink()
+
+    def fake_route(req, data=None, *, cancel=None):
+        go.wait(5.0)
+        return _fake_route(req)
+
+    real_save = routing_tools.save_pcb
+
+    def save_then_cancel(path, data):
+        result = real_save(path, data)
+        token = routing_tools._GLOBAL_ROUTE_JOBS[job_id_holder["job_id"]].cancel
+        token.cancel()
+        return result
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+    monkeypatch.setattr(routing_tools, "save_pcb", save_then_cancel)
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board_copy,
+            nets=["VCC"],
+            dry_run=False,
+            options=_options(max_iterations=1),
+        )
+        job_id_holder["job_id"] = start["job_id"]
+        go.set()
+        return await _wait_terminal(tools, start["job_id"], timeout=10.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "cancelled", done
+    assert Path(board_copy).read_bytes() == before
+    assert not bak_path.exists()
+
+
+def test_external_save_during_refinement_is_not_overwritten(monkeypatch, tools, board_copy):
+    real_load = routing_tools._load_with_identity_sync
+    calls = {"count": 0}
+    external: list[bytes] = []
+
+    def load_with_external_save(path):
+        calls["count"] += 1
+        if calls["count"] == 4:
+            current = Path(path).read_bytes()
+            external.append(current + b" ")
+            Path(path).write_bytes(external[0])
+        return real_load(path)
+
+    monkeypatch.setattr(routing_tools, "_load_with_identity_sync", load_with_external_save)
+    monkeypatch.setattr(
+        routing_tools,
+        "auto_route_pair",
+        lambda req, data=None, *, cancel=None: _fake_route(req),
+    )
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board_copy,
+            nets=None,
+            dry_run=False,
+            options=_options(max_iterations=1),
+        )
+        return await _wait_terminal(tools, start["job_id"], timeout=30.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "failed", done
+    assert "board changed externally" in done["error"]
+    assert external
+    assert Path(board_copy).read_bytes() == external[0]
+    assert Path(board_copy + ".bak").exists()
+
+
+def test_real_mid_span_block_reassigns_and_never_commits(tmp_path):
+    clean = tmp_path / "clean.kicad_pcb"
+    shutil.copy(_INTEGRATION_FIXTURE, clean)
+    shutil.copy(_INTEGRATION_FIXTURE.with_suffix(".kicad_pro"), clean.with_suffix(".kicad_pro"))
+    assignment = routing_tools.assign_subnets(
+        str(clean),
+        nets=["GND"],
+        track_width_mm=0.25,
+        clearance_mm=0.2,
+        max_iterations=1,
+    )
+
+    blocked = tmp_path / "blocked.kicad_pcb"
+    shutil.copy(clean, blocked)
+    shutil.copy(clean.with_suffix(".kicad_pro"), blocked.with_suffix(".kicad_pro"))
+    text = blocked.read_text(encoding="utf-8").rstrip()
+    blocked.write_text(text[:-1] + "\n" + _zone("In1.Cu", 44, 47, 45, 53) + ")\n")
+    before = blocked.read_bytes()
+
+    tree = load_pcb(str(blocked))
+    identity = routing_tools._board_identity(str(blocked))
+    assert identity is not None
+    job = routing_tools._GlobalRouteJob(
+        job_id="real-mid-span",
+        pcb_path=str(blocked),
+        nets=["GND"],
+        dry_run=False,
+        options=_options(max_iterations=1, guide_retry_limit=1),
+        net_selection="explicit",
+    )
+    result, records = routing_tools._refine_global_route(
+        "real-mid-span",
+        job,
+        pre_job_tree=tree,
+        pre_job_identity=identity,
+        map_payload=assignment["congestion_map"],
+        assignment=assignment,
+        guide_retry_limit=1,
+        assign_options={"track_width_mm": 0.25, "clearance_mm": 0.2, "max_iterations": 1},
+        cancel=CancelToken(),
+    )
+    assert records[0]["status"] == "unrouted-in-guide", records
+    assert records[0]["retries"] > 0
+    assert records[0]["violated_waypoints"]
+    assert result["subnets"] == []
+    assert blocked.read_bytes() == before
+
+
+def test_external_save_between_assignment_and_refinement_is_preserved(
+    monkeypatch, tools, board_copy
+):
+    before = Path(board_copy).read_bytes()
+    external = before + b" "
+
+    def fake_assign(pcb_path, *, cancel=None, **kwargs):
+        Path(board_copy).write_bytes(external)
+        return _fake_result()
+
+    monkeypatch.setattr(routing_tools, "assign_subnets", fake_assign)
+    monkeypatch.setattr(routing_tools, "build_congestion_map", lambda *a, **k: {})
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board_copy,
+            nets=["VCC"],
+            dry_run=False,
+            options=_options(),
+        )
+        return await _wait_terminal(tools, start["job_id"], timeout=10.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "failed", done
+    assert "between assignment and refinement" in done["error"]
+    assert Path(board_copy).read_bytes() == external
+
+
+def test_job_registry_is_bounded(monkeypatch, tools, board_copy):
+    monkeypatch.setattr(routing_tools, "_GLOBAL_ROUTE_JOB_LIMIT", 2)
+    monkeypatch.setattr(routing_tools, "_GLOBAL_ROUTE_JOB_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(routing_tools, "build_congestion_map", lambda *a, **k: {})
+
+    def fake_assign(pcb_path, *, cancel=None, **kwargs):
+        _emit_pre_assignment_progress(kwargs)
+        return _fake_result()
+
+    monkeypatch.setattr(routing_tools, "assign_subnets", fake_assign)
+
+    async def scenario():
+        job_ids = []
+        for _ in range(3):
+            start = await tools["pcb_route_global"](
+                pcb_path=board_copy,
+                nets=["VCC"],
+                dry_run=True,
+                options=_options(),
+            )
+            job_ids.append(start["job_id"])
+        for job_id in job_ids:
+            done = await _wait_terminal(tools, job_id, timeout=10.0)
+            assert done["state"] == "done"
+        routing_tools._prune_global_route_jobs()
+        return job_ids
+
+    asyncio.run(scenario())
+    assert len(routing_tools._GLOBAL_ROUTE_JOBS) <= 2
 
 
 def test_options_validation(tools):
@@ -882,21 +1111,23 @@ def test_options_validation(tools):
         )
         assert "pres_fac_mult" in bad_mult["error"]
 
-        bad_retry = await tools["pcb_route_global"](
-            pcb_path="unused",
-            nets=["VCC"],
-            dry_run=True,
-            options=_options(guide_retry_limit=0),
-        )
-        assert "guide_retry_limit" in bad_retry["error"]
+        for bad_pitch in (0.4, 1.1):
+            pitch_reply = await tools["pcb_route_global"](
+                pcb_path="unused",
+                nets=["VCC"],
+                dry_run=True,
+                options=_options(pitch_mm=bad_pitch),
+            )
+            assert "pitch_mm" in pitch_reply["error"]
 
     asyncio.run(scenario())
 
     validated = routing_tools._validate_global_route_options(
-        _options(pres_fac_mult=1.0, guide_retry_limit=2)
+        _options(pres_fac_mult=1.0, guide_retry_limit=0, pitch_mm=0.5)
     )
     assert validated["pres_fac_mult"] == 1.0
-    assert validated["guide_retry_limit"] == 2
+    assert validated["guide_retry_limit"] == 0
+    assert validated["pitch_mm"] == 0.5
 
 
 def test_dry_run_false_runs_stage_c(monkeypatch, tools, board_copy):
@@ -941,7 +1172,7 @@ def test_failed_job_reports_error(monkeypatch, tools, board_copy):
     done = asyncio.run(scenario())
     assert done["state"] == "failed"
     assert "unknown net" in done["error"]
-    assert done["phase"] in {"map", "assign"}
+    assert done["phase"] == "assign"
     assert "result" not in done
 
 
