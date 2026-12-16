@@ -55,6 +55,16 @@ fixed node key rather than by insertion order.  Neighbour expansion is
 fixed: ``+col``, ``-col``, ``+row``, ``-row``, then layer transitions in
 board layer-table order.
 
+Stage C support
+---------------
+
+:func:`guide_to_waypoints` translates a Stage-B guide into the router's
+soft-waypoint / via anchor chain.  :func:`assign_subnets` accepts a
+supplied congestion map, carried edge history, per-region present-cost
+penalties and a subnet filter; the batch layer uses those to re-assign one
+subnet after a corridor violation without resetting the accumulated
+history.
+
 Via legality (coarse, not DRC)
 ------------------------------
 
@@ -153,12 +163,19 @@ class _SearchGraph:
         via_diameter_mm: float,
         pitch_mm: float,
         history_growth: float,
+        region_penalty: dict[tuple[str, int, int], float] | None = None,
     ) -> None:
         self.layer_names: tuple[str, ...] = tuple(map_payload["layers"])
         self.layer_index = {name: index for index, name in enumerate(self.layer_names)}
         self.pitch_mm = pitch_mm
         self.history_growth = history_growth
         self.pres_fac = 1.0
+        self.region_penalty: dict[tuple[int, int, int], float] = {}
+        for (layer, col, row), value in (region_penalty or {}).items():
+            layer_index = self.layer_index.get(str(layer))
+            if layer_index is None:
+                continue
+            self.region_penalty[(layer_index, int(col), int(row))] = max(0.0, float(value))
 
         self.nodes: set[tuple[int, int, int]] = set()
         self.capacity: dict[tuple[int, tuple[int, int], tuple[int, int]], float] = {}
@@ -221,10 +238,17 @@ class _SearchGraph:
             a, b = b, a
         return (layer_index, a, b)
 
+    def _edge_penalty(self, edge_id: tuple[int, tuple[int, int], tuple[int, int]]) -> float:
+        layer_index, a, b = edge_id
+        return max(
+            self.region_penalty.get((layer_index, a[0], a[1]), 0.0),
+            self.region_penalty.get((layer_index, b[0], b[1]), 0.0),
+        )
+
     def move_cost(self, edge_id: tuple[int, tuple[int, int], tuple[int, int]]) -> float:
         capacity = self.capacity[edge_id]
         overflow_self = max(0.0, self.usage[edge_id] + 1 - capacity)
-        present = 1.0 + self.pres_fac * overflow_self
+        present = (1.0 + self.pres_fac * overflow_self) * (1.0 + self._edge_penalty(edge_id))
         return (self.pitch_mm + self.history[edge_id]) * present
 
     def node_present(self, node: tuple[int, int, int]) -> float:
@@ -239,7 +263,7 @@ class _SearchGraph:
         usage = sum(self.usage[edge_id] for edge_id in edges)
         capacity = sum(self.capacity[edge_id] for edge_id in edges)
         overflow = max(0.0, usage - capacity)
-        return 1.0 + self.pres_fac * overflow
+        return (1.0 + self.pres_fac * overflow) * (1.0 + self.region_penalty.get(node, 0.0))
 
     def total_overflow(self) -> float:
         return sum(
@@ -535,6 +559,82 @@ def _validate_supplied_congestion_map(
             raise ValueError(f"congestion_map {key}={actual!r} does not match {key}={expected!r}")
 
 
+def guide_to_waypoints(
+    subnet: dict[str, Any],
+    congestion_map: dict[str, Any],
+    *,
+    tol_mm: float | None = None,
+) -> list[dict[str, Any]]:
+    """Translate a Stage-B subnet guide into the router's waypoint chain.
+
+    The anchor position is the centre of each guide region:
+    ``x = origin_x + (col + 0.5) * pitch_mm`` and likewise for ``y``.
+    A layer change between consecutive path nodes becomes a ``via`` anchor
+    at the new node; every other intermediate node becomes a soft
+    ``waypoint`` anchor.  The first and last path nodes are the pad
+    regions and are not anchored.  ``tol_mm`` defaults to
+    ``pitch_mm / 4.0``; pass ``0.0`` to pin soft anchors exactly.
+    """
+    path = subnet.get("path") or []
+    if len(path) < 2:
+        return []
+    pitch_mm = float(congestion_map["pitch_mm"])
+    origin_x, origin_y = congestion_map["origin"]
+    if tol_mm is None:
+        tolerance = pitch_mm / 4.0
+    else:
+        tolerance = _non_negative_float(tol_mm, "tol_mm")
+
+    waypoints: list[dict[str, Any]] = []
+    for index in range(1, len(path)):
+        node = path[index]
+        previous = path[index - 1]
+        layer_change = node["layer"] != previous["layer"]
+        turn = False
+        if index + 1 < len(path):
+            following = path[index + 1]
+            turn = (
+                int(node["col"]) - int(previous["col"]),
+                int(node["row"]) - int(previous["row"]),
+            ) != (
+                int(following["col"]) - int(node["col"]),
+                int(following["row"]) - int(node["row"]),
+            )
+        if not (layer_change or turn):
+            continue
+        # The node immediately before a same-cell layer change is the via
+        # site; the via anchor covers it, so a duplicate soft anchor there
+        # would make the PNS pad-span check reject the leg.
+        if (
+            not layer_change
+            and index + 1 < len(path)
+            and path[index + 1]["layer"] != node["layer"]
+            and path[index + 1]["col"] == node["col"]
+            and path[index + 1]["row"] == node["row"]
+        ):
+            continue
+        x = origin_x + (int(node["col"]) + 0.5) * pitch_mm
+        y = origin_y + (int(node["row"]) + 0.5) * pitch_mm
+        if layer_change:
+            waypoints.append(
+                {
+                    "kind": "via",
+                    "pos": [x, y],
+                    "to_layer": node["layer"],
+                    "tol_mm": tolerance,
+                }
+            )
+        else:
+            waypoints.append(
+                {
+                    "kind": "waypoint",
+                    "pos": [x, y],
+                    "tol_mm": tolerance,
+                }
+            )
+    return waypoints
+
+
 def assign_subnets(
     pcb_path: str,
     *,
@@ -553,6 +653,9 @@ def assign_subnets(
     cancel: CancelToken | None = None,
     progress: Callable[[dict[str, Any]], None] | None = None,
     congestion_map: dict[str, Any] | None = None,
+    history: list[dict[str, Any]] | None = None,
+    region_penalty: dict[tuple[str, int, int], float] | None = None,
+    subnet_filter: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assign a coarse guide to every two-pin subnet of the selected nets.
 
@@ -598,6 +701,18 @@ def assign_subnets(
             it is used instead of building a new map; its ``pitch_mm``,
             ``track_width_mm`` and ``clearance_mm`` must match the
             corresponding arguments or ``ValueError`` is raised.
+        history: Optional accumulated edge history from an earlier run,
+            as the ``history`` list from that run's payload.  Matching
+            edges start at the carried value (never lower); this keeps
+            ``h_n`` monotone across Stage-C re-assignment retries.
+        region_penalty: Optional extra present-cost multiplier keyed by
+            ``(layer, col, row)``.  Edges incident to a penalised region
+            and vias at that node are multiplied by ``1 + penalty``;
+            Stage C uses this to push a re-assigned subnet out of an
+            offending corridor.
+        subnet_filter: Optional list of ``{net, from, to}`` records.  When
+            supplied only the matching canonical subnets are assigned;
+            Stage C uses this to re-assign one subnet.
 
     Returns:
         The Stage-B assignment payload.  ``pres_fac_final`` is the present
@@ -645,6 +760,29 @@ def assign_subnets(
     pads = _collect_pads(tree, {name: i for i, name in enumerate(layer_names)})
     selected_nets = _select_nets(pads, nets)
     subnets = build_subnets(pads, selected_nets)
+    if subnet_filter is not None:
+        wanted = {
+            (
+                str(entry["net"]),
+                str(entry["from"]["ref"]),
+                str(entry["from"]["pad"]),
+                str(entry["to"]["ref"]),
+                str(entry["to"]["pad"]),
+            )
+            for entry in subnet_filter
+        }
+        subnets = [
+            subnet
+            for subnet in subnets
+            if (
+                subnet.net,
+                subnet.a.ref,
+                subnet.a.name,
+                subnet.b.ref,
+                subnet.b.name,
+            )
+            in wanted
+        ]
 
     if progress is not None:
         progress(
@@ -663,7 +801,20 @@ def assign_subnets(
         via_diameter_mm=via_diameter_mm,
         pitch_mm=pitch_mm,
         history_growth=history_growth,
+        region_penalty=region_penalty,
     )
+    if history:
+        for entry in history:
+            try:
+                layer_index = graph.layer_index[str(entry["layer"])]
+                a = (int(entry["a"][0]), int(entry["a"][1]))
+                b = (int(entry["b"][0]), int(entry["b"][1]))
+                value = float(entry["value"])
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            edge_id = graph.edge_id(layer_index, a, b)
+            if edge_id in graph.history:
+                graph.history[edge_id] = max(graph.history[edge_id], value)
     origin_x, origin_y = congestion_map["origin"]
 
     start_targets: list[
@@ -779,6 +930,20 @@ def assign_subnets(
             }
         )
 
+    history_payload: list[dict[str, Any]] = []
+    for (layer_index, a, b), value in graph.history.items():
+        if value == 0.0:
+            continue
+        history_payload.append(
+            {
+                "layer": graph.layer_names[layer_index],
+                "a": [a[0], a[1]],
+                "b": [b[0], b[1]],
+                "value": value,
+            }
+        )
+    history_payload.sort(key=lambda entry: (entry["layer"], tuple(entry["a"]), tuple(entry["b"])))
+
     return {
         "congestion_map": congestion_map,
         "iterations": iterations,
@@ -789,4 +954,5 @@ def assign_subnets(
         "unrouted": unrouted,
         "pres_fac_final": pres_fac_final,
         "net_selection": "all_multi_pad_nets" if nets is None else "explicit",
+        "history": history_payload,
     }

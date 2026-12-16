@@ -12,7 +12,12 @@ from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
 from kcaa.router.congestion import build_congestion_map
-from kcaa.router.global_route import _find_path, _SearchGraph, assign_subnets
+from kcaa.router.global_route import (
+    _find_path,
+    _SearchGraph,
+    assign_subnets,
+    guide_to_waypoints,
+)
 from kcaa.router.router import _find_pad_center
 from kcaa.router.world_model import build_world_model
 from kcaa.utils.cancellation import CancelToken, RouteCancelled
@@ -633,6 +638,91 @@ class TestSuppliedCongestionMap:
             max_iterations=1,
         )
         assert payload["congestion_map"] is congestion_map
+
+
+class TestGuideTranslation:
+    def test_mm_anchors_are_hand_derived_from_origin_and_pitch(self):
+        congestion_map = {"origin": [20.0, 20.0], "pitch_mm": 1.0}
+        subnet = {
+            "path": [
+                {"layer": "F.Cu", "col": 0, "row": 0},
+                {"layer": "F.Cu", "col": 1, "row": 0},
+                {"layer": "B.Cu", "col": 1, "row": 0},
+                {"layer": "B.Cu", "col": 1, "row": 1},
+                {"layer": "B.Cu", "col": 2, "row": 1},
+            ]
+        }
+        assert guide_to_waypoints(subnet, congestion_map) == [
+            {
+                "kind": "via",
+                "pos": [21.5, 20.5],
+                "to_layer": "B.Cu",
+                "tol_mm": 0.25,
+            },
+            {
+                "kind": "waypoint",
+                "pos": [21.5, 21.5],
+                "tol_mm": 0.25,
+            },
+        ]
+
+    def test_zero_tolerance_pins_the_same_anchors(self):
+        congestion_map = {"origin": [20.0, 20.0], "pitch_mm": 1.0}
+        subnet = {
+            "path": [
+                {"layer": "F.Cu", "col": 0, "row": 0},
+                {"layer": "F.Cu", "col": 1, "row": 0},
+                {"layer": "F.Cu", "col": 1, "row": 1},
+                {"layer": "F.Cu", "col": 2, "row": 1},
+            ]
+        }
+        assert guide_to_waypoints(subnet, congestion_map, tol_mm=0.0) == [
+            {
+                "kind": "waypoint",
+                "pos": [21.5, 20.5],
+                "tol_mm": 0.0,
+            },
+            {
+                "kind": "waypoint",
+                "pos": [21.5, 21.5],
+                "tol_mm": 0.0,
+            },
+        ]
+
+
+class TestHistoryCarryOver:
+    def test_supplied_history_is_preserved_in_the_result(self):
+        congestion_map = build_congestion_map(
+            str(_INTEGRATION_FIXTURE),
+            track_width_mm=0.25,
+            clearance_mm=0.2,
+        )
+        layer = next(iter(congestion_map["layers"]))
+        edge = next(
+            edge for edge in congestion_map["layers"][layer]["edges"] if edge["capacity"] > 0.0
+        )
+        carried = {
+            "layer": layer,
+            "a": edge["a"],
+            "b": edge["b"],
+            "value": 123.0,
+        }
+        payload = assign_subnets(
+            str(_INTEGRATION_FIXTURE),
+            nets=["VCC"],
+            track_width_mm=0.25,
+            clearance_mm=0.2,
+            congestion_map=congestion_map,
+            history=[carried],
+            max_iterations=1,
+        )
+        matching = [
+            entry
+            for entry in payload["history"]
+            if entry["layer"] == layer and entry["a"] == edge["a"] and entry["b"] == edge["b"]
+        ]
+        assert matching
+        assert matching[0]["value"] >= 123.0
 
 
 # ---------------------------------------------------------------------------

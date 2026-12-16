@@ -6,6 +6,56 @@ with an obstacle-avoiding track; the default ``"shove"`` strategy
 anchored endpoints pinned) when a detour alone cannot clear the
 corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
 
+## Global routing (batch)
+
+`pcb_route_global` plans and optionally writes a whole batch:
+
+1. **map** — the coarse per-layer congestion map from the region graph.
+2. **assign** — each two-pin subnet gets a negotiated region guide.
+3. **refine** — each guide is translated into the router's `waypoints`
+   chain (turn and layer-change anchors; `tol_mm = pitch / 4`) and routed
+   with the existing PNS engine.  The corridor is enforced: a waypoint
+   violation re-assigns that subnet with a raised present cost on the
+   offending regions and carried-over history, up to `guide_retry_limit`
+   re-assignments (default `2`).  If the budget is exhausted, the subnet is
+   reported as `unrouted-in-guide` and the other subnets' committed copper
+   is kept.  An out-of-corridor path is never reported as a successful
+   in-guide route.
+4. Every emitted via is checked with `kcaa/router/via_check.py` before it is
+   written; a rejected subnet does not commit and its violations are
+   surfaced in the per-subnet record.
+
+```python
+start = await pcb_route_global(
+    pcb_path="/path/to/board.kicad_pcb",
+    nets=None,              # every net with >= 2 pads
+    dry_run=True,           # stages A+B only; writes nothing
+    options={
+        "track_width_mm": 0.25,   # required
+        "clearance_mm": 0.2,      # required
+        "pitch_mm": 1.0,
+        "max_iterations": 30,
+        "guide_retry_limit": 2,
+    },
+)
+status = await get_global_route_status(start["job_id"])
+```
+
+`dry_run=True` is the default and writes nothing (no reload/save, no `.bak`,
+board mtime unchanged).  `dry_run=False` runs Stage C and writes the refined
+copper subnet by subnet, re-reading the board between subnets.
+
+`get_global_route_status` returns `state` (`queued`, `running`, `done`,
+`cancelled`, `failed`), `phase` (`map`, `assign`, `refine`), `iteration`,
+`total_overflow`, `subnets_done` / `subnets_total`, `cancel_requested`,
+`per_subnet` and (on done) the full result.  Per-subnet statuses are
+`pending-refine`, `refined`, `unrouted`, `unrouted-in-guide`,
+`via-violation` or `route-failure`.
+
+`cancel_global_route` sets the existing cancellation token.  Cancellation
+during assignment or refinement restores the exact pre-job board bytes and
+removes the `.bak` this job created; the terminal state is `cancelled`.
+
 ## Measuring copper length
 
 `pcb_get_length_report` measures what the board file actually contains —

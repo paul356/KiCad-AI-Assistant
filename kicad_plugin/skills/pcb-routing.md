@@ -2,7 +2,7 @@
 name: pcb-routing
 priority: 95
 description: "PCB pad-to-pad routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, failure retry"
-tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_add_vias, pcb_delete_vias]
+tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias]
 ---
 # PCB routing workflow
 Connect pads belonging to the same net with DRC-clean tracks.
@@ -46,6 +46,31 @@ Connect pads belonging to the same net with DRC-clean tracks.
    same call.
 5. Optionally add or delete vias with ``pcb_add_vias`` / ``pcb_delete_vias``
    after routing (e.g. ground stitching).
+
+## Batch global routing
+
+For a whole batch rather than one pad pair, use **pcb_route_global**.  It
+returns a ``job_id`` immediately; poll **get_global_route_status** and stop
+it with **cancel_global_route**.
+
+- ``dry_run=True`` (default) runs only the congestion map and negotiated
+  assignment; it returns the per-subnet guides and writes nothing.
+- ``dry_run=False`` also runs Stage C: each guide is translated into the
+  router's ``waypoints`` chain, refined with the PNS engine, and the copper
+  is written subnet by subnet.
+- The corridor is enforced.  A waypoint violation triggers a bounded
+  re-assignment (``options["guide_retry_limit"]``, default 2); if it still
+  will not stay in its corridor, the subnet is reported as
+  ``unrouted-in-guide`` and the other subnets' committed copper is kept.
+- Every via is checked with ``via_check`` before writing.  A rejection
+  leaves that subnet uncommitted and reports the violations.
+- Cancellation during assignment or refinement restores the exact pre-job
+  board bytes and removes the job's ``.bak``; the job ends ``cancelled``.
+- Required ``options``: ``track_width_mm`` and ``clearance_mm``.  Other
+  board-stable knobs: ``pitch_mm``, ``via_diameter_mm``,
+  ``via_penalty_mm``, ``history_growth``, ``max_iterations``,
+  ``pres_fac_init``, ``pres_fac_mult``, ``pres_fac_cap``,
+  ``guide_retry_limit``.
 
 ## How routing works (algorithm switch)
 ``pcb_route_pad_to_pad`` takes an ``algorithm`` argument; a single route

@@ -10,6 +10,14 @@ The ``pns`` engine walks around fixed solids and shoves movable tracks
 out of the way; if a route is blocked, the tool fails rather than
 guessing.  Use the placement / edit tools to clear the path first, or
 call with a different layer.
+
+The module also exposes the batch global-routing job
+(``pcb_route_global``): a background worker builds the congestion map,
+negotiates per-subnet guides, and — when ``dry_run`` is false — refines each
+guide through the same PNS router, enforces the corridor, checks every via
+with :mod:`kcaa.router.via_check`, and writes the copper subnet by subnet.
+The job streams progress through ``get_global_route_status`` and rolls the
+board back to its exact pre-job bytes on cancellation.
 """
 
 from __future__ import annotations
@@ -37,6 +45,7 @@ from kcaa.router.global_route import (
     _non_negative_float,
     _positive_int,
     assign_subnets,
+    guide_to_waypoints,
 )
 from kcaa.router.length import (
     CopperSegment,
@@ -120,8 +129,11 @@ _GLOBAL_ROUTE_OPTION_KEYS = frozenset(
         "pres_fac_init",
         "pres_fac_mult",
         "pres_fac_cap",
+        "guide_retry_limit",
     }
 )
+
+DEFAULT_GUIDE_RETRY_LIMIT = 2
 
 
 @dataclass
@@ -190,6 +202,10 @@ def _validate_global_route_options(options: dict | None) -> dict[str, Any]:
         validated["pres_fac_mult"] = value
     if "pres_fac_cap" in options:
         validated["pres_fac_cap"] = _non_negative_float(options["pres_fac_cap"], "pres_fac_cap")
+    if "guide_retry_limit" in options:
+        validated["guide_retry_limit"] = _positive_int(
+            options["guide_retry_limit"], "guide_retry_limit"
+        )
     return validated
 
 
@@ -222,6 +238,337 @@ def _set_global_route_state(job_id: str, **fields: Any) -> None:
             return
         for key, value in fields.items():
             setattr(job, key, value)
+
+
+def _stage_c_via_pairs(map_payload: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    layers = list(map_payload["layers"])
+    return tuple(
+        (top, bottom) for index, top in enumerate(layers) for bottom in layers[index + 1 :]
+    )
+
+
+def _subnet_key(entry: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    return (
+        str(entry["net"]),
+        str(entry["from"]["ref"]),
+        str(entry["from"]["pad"]),
+        str(entry["to"]["ref"]),
+        str(entry["to"]["pad"]),
+    )
+
+
+def _guide_anchor_regions(
+    subnet: dict[str, Any], map_payload: dict[str, Any]
+) -> dict[tuple[float, float], tuple[str, int, int]]:
+    """Anchor position -> guide region, using the same convention as translation."""
+    path = subnet.get("path") or []
+    if len(path) < 2:
+        return {}
+    pitch_mm = float(map_payload["pitch_mm"])
+    origin_x, origin_y = map_payload["origin"]
+    regions: dict[tuple[float, float], tuple[str, int, int]] = {}
+    for index in range(1, len(path)):
+        node = path[index]
+        if node["layer"] == path[index - 1]["layer"] and index == len(path) - 1:
+            continue
+        x = origin_x + (int(node["col"]) + 0.5) * pitch_mm
+        y = origin_y + (int(node["row"]) + 0.5) * pitch_mm
+        regions[(x, y)] = (
+            str(node["layer"]),
+            int(node["col"]),
+            int(node["row"]),
+        )
+    return regions
+
+
+def _violated_regions(
+    subnet: dict[str, Any],
+    map_payload: dict[str, Any],
+    violated: list[tuple[float, float]],
+) -> set[tuple[str, int, int]]:
+    mapping = _guide_anchor_regions(subnet, map_payload)
+    offending: set[tuple[str, int, int]] = set()
+    for point in violated:
+        key = (float(point[0]), float(point[1]))
+        region = mapping.get(key)
+        if region is None and mapping:
+            nearest = min(
+                mapping,
+                key=lambda candidate: (candidate[0] - key[0]) ** 2 + (candidate[1] - key[1]) ** 2,
+            )
+            region = mapping[nearest]
+        if region is not None:
+            offending.add(region)
+    return offending
+
+
+def _stage_c_route_request(
+    job: _GlobalRouteJob,
+    subnet: dict[str, Any],
+    map_payload: dict[str, Any],
+) -> RouteRequest:
+    path = subnet.get("path") or []
+    return RouteRequest(
+        pcb_path=job.pcb_path,
+        ref_a=str(subnet["from"]["ref"]),
+        pad_a=str(subnet["from"]["pad"]),
+        ref_b=str(subnet["to"]["ref"]),
+        pad_b=str(subnet["to"]["pad"]),
+        net=str(subnet["net"]),
+        layer_hint=str(path[0]["layer"]) if path else None,
+        via_pairs=_stage_c_via_pairs(map_payload),
+        width=float(job.options["track_width_mm"]),
+        algorithm="pns",
+        waypoints=guide_to_waypoints(subnet, map_payload),
+        dry_run=True,
+    )
+
+
+def _commit_stage_c_route(
+    pcb_path: str, result: Any, expected_identity: tuple[int, str] | None
+) -> tuple[int, str] | None:
+    data, digest = _load_with_identity_sync(pcb_path)
+    if digest != expected_identity:
+        raise RuntimeError("board changed during global route; refusing to write")
+    for segment in result.segments:
+        data.append(_segment_to_sexp(segment))
+    for arc in result.arcs:
+        data.append(_arc_to_sexp(arc))
+    for via in result.vias:
+        data.append(_via_to_sexp(via))
+    _apply_shoved_tracks(data, result.moved_pairs)
+    if _board_identity(pcb_path) != expected_identity:
+        raise RuntimeError("board changed during global route; refusing to write")
+    save_pcb(pcb_path, data)
+    new_identity = _board_identity(pcb_path)
+    if new_identity is None:
+        raise RuntimeError("failed to fingerprint the board after writing")
+    return new_identity
+
+
+def _rollback_stage_c(pcb_path: str, pre_bytes: bytes, pre_bak_bytes: bytes | None) -> None:
+    with open(pcb_path, "wb") as handle:
+        handle.write(pre_bytes)
+    bak_path = pcb_path + ".bak"
+    if pre_bak_bytes is None:
+        try:
+            os.remove(bak_path)
+        except FileNotFoundError:
+            pass
+    else:
+        with open(bak_path, "wb") as handle:
+            handle.write(pre_bak_bytes)
+
+
+def _refine_global_route(
+    job_id: str,
+    job: _GlobalRouteJob,
+    *,
+    pre_job_tree: list[Any],
+    map_payload: dict[str, Any],
+    assignment: dict[str, Any],
+    guide_retry_limit: int,
+    assign_options: dict[str, Any],
+    cancel: CancelToken,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Route each assignment guide, enforce the corridor, and write copper."""
+    pcb_path = job.pcb_path
+    with open(pcb_path, "rb") as handle:
+        pre_bytes = handle.read()
+    bak_path = pcb_path + ".bak"
+    pre_bak_bytes = None
+    if os.path.exists(bak_path):
+        with open(bak_path, "rb") as handle:
+            pre_bak_bytes = handle.read()
+    expected_identity = _board_identity(pcb_path)
+    if expected_identity is None:
+        raise RuntimeError("could not fingerprint the board before refinement")
+
+    routed = [dict(entry) for entry in assignment.get("subnets", [])]
+    stage_b_unrouted = [
+        {**entry, "status": entry.get("status", "unrouted")}
+        for entry in assignment.get("unrouted", [])
+    ]
+    records: list[dict[str, Any]] = [
+        {**entry, "status": "pending-refine", "retries": 0} for entry in routed
+    ] + [dict(entry) for entry in stage_b_unrouted]
+    record_index = {_subnet_key(entry): index for index, entry in enumerate(records)}
+    history = list(assignment.get("history", []))
+    successful: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = list(stage_b_unrouted)
+    committed_any = False
+    finalized = len(stage_b_unrouted)
+    total = len(records)
+
+    with _GLOBAL_ROUTE_JOBS_LOCK:
+        current = _GLOBAL_ROUTE_JOBS.get(job_id)
+        if current is not None:
+            current.phase = "refine"
+            current.subnets_total = total
+            current.subnets_done = finalized
+            current.per_subnet = [dict(record) for record in records]
+
+    try:
+        for subnet in routed:
+            check_cancel(cancel, "global-route-refine")
+            key = _subnet_key(subnet)
+            current_data, digest = _load_with_identity_sync(pcb_path)
+            if digest != expected_identity:
+                raise RuntimeError("board changed during global route; refusing to write")
+
+            guide = {**subnet}
+            penalties: dict[tuple[str, int, int], float] = {}
+            retries = 0
+            failure: dict[str, Any] | None = None
+            route_result: Any = None
+            while True:
+                check_cancel(cancel, "global-route-refine")
+                request = _stage_c_route_request(job, guide, map_payload)
+                try:
+                    route_result = auto_route_pair(request, data=current_data, cancel=cancel)
+                except RouteFailure as exc:
+                    failure = {
+                        "status": "route-failure",
+                        "reason": str(exc),
+                    }
+                    break
+
+                if route_result.waypoint_violated:
+                    violated = list(route_result.violated_waypoints)
+                    offending = _violated_regions(guide, map_payload, violated)
+                    if retries >= guide_retry_limit:
+                        failure = {
+                            "status": "unrouted-in-guide",
+                            "reason": (
+                                f"waypoint violation after {retries} re-assignment(s): {violated}"
+                            ),
+                            "violated_waypoints": [list(point) for point in violated],
+                        }
+                        break
+                    for region in offending:
+                        penalties[region] = max(penalties.get(region, 0.0), float(retries + 1))
+                    reassigned = assign_subnets(
+                        pcb_path,
+                        nets=[str(guide["net"])],
+                        data=pre_job_tree,
+                        cancel=cancel,
+                        congestion_map=map_payload,
+                        history=history,
+                        region_penalty=penalties,
+                        subnet_filter=[
+                            {
+                                "net": guide["net"],
+                                "from": guide["from"],
+                                "to": guide["to"],
+                            }
+                        ],
+                        progress=None,
+                        **assign_options,
+                    )
+                    history = list(reassigned.get("history", history))
+                    new_guide = next(
+                        (
+                            entry
+                            for entry in reassigned.get("subnets", [])
+                            if _subnet_key(entry) == key
+                        ),
+                        None,
+                    )
+                    if new_guide is None:
+                        failure = {
+                            "status": "unrouted-in-guide",
+                            "reason": "re-assignment produced no guide",
+                            "violated_waypoints": [list(point) for point in violated],
+                        }
+                        break
+                    guide = {**new_guide}
+                    retries += 1
+                    continue
+
+                proposed = [
+                    ProposedVia(
+                        x=via.x,
+                        y=via.y,
+                        diameter=via.diameter,
+                        drill=via.drill,
+                        layers=(via.layers[0], via.layers[1]),
+                        net=via.net,
+                    )
+                    for via in route_result.vias
+                ]
+                violations = check_vias(pcb_path, proposed, cancel=cancel) if proposed else []
+                if violations:
+                    failure = {
+                        "status": "via-violation",
+                        "reason": "via_check rejected the route",
+                        "via_violations": [
+                            {
+                                "kind": violation.kind,
+                                "message": violation.message,
+                                "detail": violation.detail,
+                            }
+                            for violation in violations
+                        ],
+                    }
+                    break
+
+                expected_identity = _commit_stage_c_route(pcb_path, route_result, expected_identity)
+                committed_any = True
+                break
+
+            if failure is not None:
+                record = {
+                    **subnet,
+                    "status": failure["status"],
+                    "retries": retries,
+                }
+                record.update({name: value for name, value in failure.items() if name != "status"})
+                failed.append(record)
+            else:
+                refined = {
+                    **guide,
+                    "status": "refined",
+                    "retries": retries,
+                    "refine": {
+                        "status": "refined",
+                        "retries": retries,
+                        "via_sites": list(route_result.via_sites)
+                        if route_result is not None
+                        else [],
+                    },
+                }
+                successful.append(refined)
+                record = dict(refined)
+
+            index = record_index[key]
+            records[index] = record
+            finalized += 1
+            with _GLOBAL_ROUTE_JOBS_LOCK:
+                current = _GLOBAL_ROUTE_JOBS.get(job_id)
+                if current is not None:
+                    current.per_subnet = [dict(item) for item in records]
+                    current.subnets_done = finalized
+                    current.subnets_total = total
+
+        result = dict(assignment)
+        result["subnets"] = successful
+        result["unrouted"] = failed
+        result["history"] = history
+        with _GLOBAL_ROUTE_JOBS_LOCK:
+            current = _GLOBAL_ROUTE_JOBS.get(job_id)
+            if current is not None:
+                current.per_subnet = [dict(item) for item in records]
+                current.subnets_done = finalized
+                current.subnets_total = total
+        return result, records
+    except RouteCancelled:
+        if committed_any:
+            _rollback_stage_c(pcb_path, pre_bytes, pre_bak_bytes)
+        raise
+    except Exception:
+        if committed_any:
+            _rollback_stage_c(pcb_path, pre_bytes, pre_bak_bytes)
+        raise
 
 
 def _run_global_route_job(job_id: str) -> None:
@@ -281,6 +628,10 @@ def _run_global_route_job(job_id: str) -> None:
                 current.subnets_done = int(update["subnets_done"])
                 current.subnets_total = int(update["subnets_total"])
 
+        guide_retry_limit = int(job.options.get("guide_retry_limit", DEFAULT_GUIDE_RETRY_LIMIT))
+        assign_options = {
+            key: value for key, value in job.options.items() if key != "guide_retry_limit"
+        }
         result = assign_subnets(
             job.pcb_path,
             nets=job.nets,
@@ -288,12 +639,29 @@ def _run_global_route_job(job_id: str) -> None:
             cancel=cancel,
             congestion_map=map_payload,
             progress=_progress,
-            **job.options,
+            **assign_options,
         )
 
-        per_subnet = [{**entry, "status": "routed"} for entry in result.get("subnets", [])] + [
-            {**entry, "status": "unrouted"} for entry in result.get("unrouted", [])
-        ]
+        if job.dry_run:
+            per_subnet = [{**entry, "status": "routed"} for entry in result.get("subnets", [])] + [
+                {**entry, "status": "unrouted"} for entry in result.get("unrouted", [])
+            ]
+            subnets_done = len(result.get("subnets", []))
+            subnets_total = len(per_subnet)
+        else:
+            result, per_subnet = _refine_global_route(
+                job_id,
+                job,
+                pre_job_tree=tree,
+                map_payload=map_payload,
+                assignment=result,
+                guide_retry_limit=guide_retry_limit,
+                assign_options=assign_options,
+                cancel=cancel,
+            )
+            subnets_done = len(per_subnet)
+            subnets_total = len(per_subnet)
+
         with _GLOBAL_ROUTE_JOBS_LOCK:
             job = _GLOBAL_ROUTE_JOBS.get(job_id)
             if job is None:
@@ -304,11 +672,10 @@ def _run_global_route_job(job_id: str) -> None:
                 return
             job.result = result
             job.state = "done"
-            job.phase = "assign"
             job.iteration = int(result.get("iterations", 0))
             job.total_overflow = float(result.get("total_overflow", 0.0))
-            job.subnets_done = len(result.get("subnets", []))
-            job.subnets_total = len(per_subnet)
+            job.subnets_done = subnets_done
+            job.subnets_total = subnets_total
             job.per_subnet = per_subnet
     except RouteCancelled:
         with _GLOBAL_ROUTE_JOBS_LOCK:
@@ -1956,12 +2323,24 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         options: dict | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Start a background global-routing assignment job.
+        """Start a background global-routing job.
 
-        This round is plan-only: stages A and B run, the per-subnet guides are
-        returned for inspection, and no board file is written.  Use
-        ``get_global_route_status`` to poll and ``cancel_global_route`` to
-        stop a long negotiation.
+        ``dry_run=True`` runs stages A and B only and returns the per-subnet
+        guides for inspection; it writes nothing.  ``dry_run=False`` also runs
+        Stage C: each guide is translated into the router's ``waypoints``
+        chain, refined with the existing PNS router, and the resulting copper
+        is written subnet by subnet.
+
+        Stage C enforces the corridor.  A waypoint violation triggers a
+        bounded re-assignment of that subnet through the same Stage-B
+        negotiation (with a raised present cost on the offending regions and
+        carried-over history); the subnet is never reported as a successful
+        in-guide route.  If the retry budget is exhausted, the subnet is
+        reported as ``unrouted-in-guide`` and the other subnets' committed
+        copper is kept (report-and-continue).
+
+        Cancellation during assignment or refinement rolls the whole job back
+        to the exact pre-job board bytes and removes the job's ``.bak``.
 
         ``nets=None`` selects every net with two or more pads; the result's
         ``net_selection`` field states the rule that was applied.
@@ -1969,21 +2348,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
             nets: Net names to assign, or ``None`` for all multi-pad nets.
-            dry_run: Must be True this round; board writing is not implemented.
+            dry_run: True (default) returns guides only; False refines and
+                writes the board.
             options: Board-stable knobs: ``pitch_mm``, ``track_width_mm``,
                 ``clearance_mm``, ``via_diameter_mm``, ``via_penalty_mm``,
                 ``history_growth``, ``max_iterations``, ``pres_fac_init``,
-                ``pres_fac_mult``, ``pres_fac_cap``.  ``track_width_mm`` and
+                ``pres_fac_mult``, ``pres_fac_cap`` and
+                ``guide_retry_limit``.  ``track_width_mm`` and
                 ``clearance_mm`` are required; unknown keys are rejected.
             ctx: MCP context (unused).
         """
-        if not dry_run:
-            return {
-                "error": (
-                    "dry_run=False requires board writing, which is not "
-                    "implemented in this round; use dry_run=True"
-                )
-            }
         if nets is not None and (
             not isinstance(nets, list) or not all(isinstance(net, str) for net in nets)
         ):
@@ -2020,11 +2394,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
     async def get_global_route_status(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
         """Return the current snapshot of a global-routing job.
 
-        The snapshot carries ``state``, ``phase`` (this round: ``map`` or
-        ``assign``), ``iteration``, ``total_overflow``, ``subnets_done`` /
+        The snapshot carries ``state``, ``phase`` (``map``, ``assign`` or
+        ``refine``), ``iteration``, ``total_overflow``, ``subnets_done`` /
         ``subnets_total``, ``cancel_requested``, ``dry_run``, ``pcb_path``
-        and ``per_subnet``.  A done job includes the full assignment payload
-        under ``result``; a failed job includes ``error``.
+        and ``per_subnet``.  Per-subnet entries use ``pending-refine``,
+        ``refined``, ``unrouted``, ``unrouted-in-guide``, ``via-violation``
+        or ``route-failure`` as their status.  A done job includes the full
+        assignment/refinement payload under ``result``; a failed job includes
+        ``error``.
         """
         with _GLOBAL_ROUTE_JOBS_LOCK:
             job = _GLOBAL_ROUTE_JOBS.get(job_id)
@@ -2040,8 +2417,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         """Request cancellation of a global-routing job.
 
         Sets the job's existing :class:`CancelToken` and returns immediately.
-        The worker observes the token at its next assignment checkpoint and
-        transitions to ``cancelled``; the board is never written.
+        The worker observes it at the next assignment or refinement
+        checkpoint.  If any copper was already committed, the worker restores
+        the exact pre-job board bytes and removes the ``.bak`` this job
+        created; the terminal state is ``cancelled``, not ``failed``.
         """
         with _GLOBAL_ROUTE_JOBS_LOCK:
             job = _GLOBAL_ROUTE_JOBS.get(job_id)
