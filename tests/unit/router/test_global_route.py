@@ -698,6 +698,23 @@ class TestGuideTranslation:
         }
         assert guide_to_waypoints(subnet, congestion_map) == []
 
+    def test_two_node_cross_layer_guide_has_one_via(self):
+        congestion_map = {"origin": [20.0, 20.0], "pitch_mm": 1.0}
+        subnet = {
+            "path": [
+                {"layer": "F.Cu", "col": 0, "row": 0},
+                {"layer": "In1.Cu", "col": 1, "row": 0},
+            ]
+        }
+        assert guide_to_waypoints(subnet, congestion_map) == [
+            {
+                "kind": "via",
+                "pos": [21.5, 20.5],
+                "to_layer": "In1.Cu",
+                "tol_mm": 0.25,
+            }
+        ]
+
     def test_zero_tolerance_pins_the_same_anchors(self):
         congestion_map = {"origin": [20.0, 20.0], "pitch_mm": 1.0}
         subnet = {

@@ -1382,13 +1382,10 @@ def test_route_region_check_detects_arc_excursion(monkeypatch):
     guide = {"path": [{"layer": "F.Cu", "col": 0, "row": 0}]}
     map_payload = {"origin": [0.0, 0.0], "pitch_mm": 1.0}
 
-    # Density guard, independent of the excursion geometry: spy on every
-    # centreline point the guard evaluates.  Production samples an arc on the
-    # inclusive grid t = k/32 (33 points); the contract asserted here is the
-    # geometry-independent one that consecutive samples must not skip more than
-    # 1/16 of the arc parameter, i.e. at least 17 samples across [0, 1].  A
-    # coarse grid (for instance 9 points, a 1/8 step) would fail this even if
-    # the sampled minimum happened to land outside the band.
+    # Sampling contract: this deliberately pins the production grid, an
+    # inclusive 33-point sweep t = k/32 with step 1/32, rather than a weaker
+    # density bound.  A coarser grid can step over a narrow off-grid excursion
+    # that never lands inside the pitch/4 band.
     sampled_x: list[float] = []
     real_point = routing_tools.Point
 
@@ -1409,16 +1406,13 @@ def test_route_region_check_detects_arc_excursion(monkeypatch):
         net="N",
     )
     assert (
-        routing_tools._route_outside_guide(
-            RouteResult(arcs=[inside]), guide, map_payload
-        )
-        is None
+        routing_tools._route_outside_guide(RouteResult(arcs=[inside]), guide, map_payload) is None
     )
     ts = [(x - 0.1) / 0.8 for x in sampled_x]
     assert ts[0] == pytest.approx(0.0), ts
     assert ts[-1] == pytest.approx(1.0), ts
-    assert len(ts) >= 17, f"arc sampled only {len(ts)} points"
-    assert max(b - a for a, b in zip(ts, ts[1:])) <= 1.0 / 16.0, ts
+    assert len(ts) == 33, f"arc sampled {len(ts)} points, expected 33"
+    assert max(b - a for a, b in zip(ts, ts[1:])) <= 1.0 / 32.0 + 1e-9, ts
 
     # Geometric guard with a comfortable margin: the true minimum y is
     # -0.4375 at t = 3/8, i.e. 0.1875 mm beyond the pitch/4 band edge (-0.25)
