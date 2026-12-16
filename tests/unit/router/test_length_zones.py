@@ -8,7 +8,8 @@ source board (provenance: ``fixtures/README.md``).
 
 Expected values are the real numbers those records produce, not round
 numbers: the pour-only nets have no length by contract, so their numeric
-fields are pinned as ``None``/``0.0``.
+fields are pinned as ``None``/``0.0``.  The parser-guard classes at the end
+use the constructed fixtures, which exist only to make one rule observable.
 """
 
 from pathlib import Path
@@ -25,6 +26,14 @@ TRACK_INTO_POUR = FIXTURES / "zone_track_into_pour.kicad_pcb"
 THERMAL_RELIEF = FIXTURES / "zone_thermal_relief.kicad_pcb"
 MULTI_LAYER = FIXTURES / "zone_multi_layer.kicad_pcb"
 TRACK_AND_POUR = FIXTURES / "zone_track_and_pour.kicad_pcb"
+
+# Constructed parser guards (see fixtures/README.md); not board output.
+PAD_SHAPE_GAP = FIXTURES / "pad_shape_gap.kicad_pcb"
+BOUNDARY_ENDPOINT = FIXTURES / "zone_boundary_endpoint.kicad_pcb"
+INVALID_RING = FIXTURES / "zone_invalid_ring.kicad_pcb"
+KEEPOUT_WITH_FILL = FIXTURES / "zone_keepout_with_fill.kicad_pcb"
+NUMBERED_NET = FIXTURES / "zone_numbered_net.kicad_pcb"
+LAYER_MISMATCH = FIXTURES / "zone_layer_mismatch.kicad_pcb"
 
 
 class TestPourOnlyConnection:
@@ -202,3 +211,84 @@ class TestTrackPathWithPour:
                 "eps_source": "default",
             }
         ]
+
+
+class TestPadShapeApproximation:
+    """A fill that clears the real pad copper must not attach (constructed).
+
+    ``pad_shape_gap`` places each fill inside the pad's *bounding box* but
+    outside its real outline: 0.129987 mm from the trapezoid copper and
+    0.178823 mm from the roundrect copper.  A bounding-box attachment rule
+    would report both nets routed.
+    """
+
+    @pytest.mark.parametrize("net,ref,y", [("TRAP", "PA", 10.0), ("RND", "PC", 30.0)])
+    def test_fill_clear_of_the_real_pad_copper_does_not_attach(self, net, ref, y):
+        result = measure_net(str(PAD_SHAPE_GAP), net)
+
+        assert result["unrouted"] is True
+        assert result["unrouted_reason"] == "no_copper"
+        assert result["length_mm"] is None
+        assert result["length_unavailable_reason"] is None
+        assert result["copper_items"] == 0
+        assert result["unconnected_pads"] == [{"ref": ref, "pad": "1", "x": 10.0, "y": y}]
+
+
+class TestBoundaryAttachment:
+    """A track ending exactly on the fill edge is connected (constructed)."""
+
+    def test_endpoint_on_the_fill_boundary_attaches(self):
+        result = measure_net(str(BOUNDARY_ENDPOINT), "EDGE", per_layer=True)
+
+        assert result["unrouted"] is False
+        assert result["unrouted_reason"] is None
+        assert result["unconnected_pads"] == []
+        assert result["length_unavailable_reason"] == "pour_only_connection"
+        assert result["copper_length_mm"] == 1.0
+        assert result["track_length_mm"] == 1.0
+        assert result["length_mm"] is None
+
+
+class TestInvalidFillRing:
+    """A double-wound fill ring still covers the pads it encloses (constructed)."""
+
+    def test_invalid_ring_enclosing_point_attaches(self):
+        result = measure_net(str(INVALID_RING), "BADRING")
+
+        assert result["unrouted"] is False
+        assert result["unconnected_pads"] == []
+        assert result["length_mm"] is None
+        assert result["length_unavailable_reason"] == "pour_only_connection"
+
+
+class TestKeepoutZone:
+    """A keepout is not copper even when the record carries fill geometry."""
+
+    def test_keepout_with_fill_contributes_nothing(self):
+        result = measure_net(str(KEEPOUT_WITH_FILL), "KEEP")
+
+        assert result["unrouted"] is True
+        assert result["unrouted_reason"] == "no_copper"
+        assert result["length_mm"] is None
+        assert result["length_unavailable_reason"] is None
+        assert result["unconnected_pads"] == [{"ref": "KB", "pad": "1", "x": 8.0, "y": 5.0}]
+
+
+class TestZoneNetForms:
+    """The legacy numbered zone net resolves to the pads' net name."""
+
+    def test_numbered_zone_net_matches_name_only_pads(self):
+        result = measure_net(str(NUMBERED_NET), "GND")
+
+        assert result["pad_count"] == 2
+        assert result["unrouted"] is False
+        assert result["unconnected_pads"] == []
+        assert result["length_mm"] is None
+        assert result["length_unavailable_reason"] == "pour_only_connection"
+
+    def test_fill_on_another_layer_does_not_attach(self):
+        result = measure_net(str(LAYER_MISMATCH), "LAYER")
+
+        assert result["unrouted"] is True
+        assert result["unrouted_reason"] == "no_copper"
+        assert result["unconnected_pads"] == [{"ref": "LB", "pad": "1", "x": 8.0, "y": 5.0}]

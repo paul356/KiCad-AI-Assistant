@@ -1,23 +1,44 @@
 # Zone fixtures (provenance)
 
-Small extracts of real KiCad 10 boards, used by
-`tests/unit/router/test_length_zones.py` for zone-aware connectivity
-(issue #412).  Every record that describes copper — footprint placement,
-pad geometry, track segments, zone outline, `filled_polygon` vertices — is
-copied verbatim from the source board; only unrelated footprints, tracks
-outside the extracted region and unrelated pads of the kept footprints are
-omitted.  Each file loads and plots in KiCad 10.0.6
+Fixtures used by `tests/unit/router/test_length_zones.py` for zone-aware
+connectivity (issue #412).  Every file loads and plots in KiCad 10.0.6
 (`kicad-cli pcb export svg`).
+
+## Verbatim extracts of real boards
+
+Each record that describes copper — footprint placement, pad geometry, track
+segments, vias, the zone record with its outline and its complete
+`filled_polygon` children — is copied verbatim from the source board.  Only
+unrelated footprints, tracks outside the extracted region, unrelated pads of
+the kept footprints, and fills outside the extracted region are omitted; the
+board header (layer stack, thickness) is rewritten for the extract, so a
+declared zone layer may name a copper layer the source board has but this
+extract's stack now declares explicitly (see `zone_thermal_relief`).
 
 | Fixture | Source board | Region |
 | --- | --- | --- |
 | `zone_pour_only.kicad_pcb` | `c4puter/motherboard/motherboard.kicad_pcb` | zone `/12VIN_LIM` (F.Cu) with pads `Q101.3` and `F101.1`, x 14.5–22 mm, y 100.5–114 mm |
 | `zone_unfilled.kicad_pcb` | same as `zone_pour_only` | same records, `filled_polygon` children removed, `(fill yes ...)` kept |
 | `zone_track_into_pour.kicad_pcb` | `nzevh/barebones/…/motherboard/barebones.kicad_pcb` | zone `VCC_2V0_PLDO_S3` (F.Cu), pads `U12.41` (outside the fill), `C187.1`, `C188.1`, plus the real track chain from `U12.41` ending at (180.2, 317.3) inside the fill |
-| `zone_thermal_relief.kicad_pcb` | `glasgowEmbedded/glasgow/hardware/boards/glasgow/revD1/glasgow.kicad_pcb` | zone `GND` (B.Cu), the 0.41 × 0.8 mm fill between pads `C72.2` and `C73.2`; both pad centres sit on the fill boundary, their copper overlaps it |
+| `zone_thermal_relief.kicad_pcb` | `glasgowEmbedded/glasgow/hardware/boards/glasgow/revD1/glasgow.kicad_pcb` | zone `GND` (B.Cu), the 0.41 × 0.8 mm fill between pads `C72.2` and `C73.2`; both pad centres sit on the fill boundary and their copper overlaps it.  The kept fill is one complete `filled_polygon` of the source zone (not a crop), and the zone record keeps its verbatim `(layers "B.Cu" "In1.Cu" "In4.Cu")`, so this extract declares a 6-copper-layer stack |
 | `zone_multi_layer.kicad_pcb` | `nzevh/barebones/…/motherboard/barebones.kicad_pcb` | zone `VCC_3V3_S3`, declared `(layers "F.Cu" "B.Cu")`; pads `C503.2`, `C504.2` (F.Cu fill), `J12.4` (B.Cu fill) and the real through-via at (422.4875, 137.654323) that joins the two fills |
 | `zone_track_and_pour.kicad_pcb` | same glasgow board | zone `/Power/BOOST_OUT15V` (B.Cu), pads `C113.1`, `C115.1` and the real 1.5 mm segment joining them |
 
 `zone_unfilled.kicad_pcb` is generated from the same extract as
 `zone_pour_only.kicad_pcb`, so the pair differs only in the presence of the
 zone's fill geometry.
+
+## Constructed parser-guard fixtures
+
+**These are not board output.**  They are minimal boards written by hand to
+drive one parser rule each, and must never be read as evidence of how a real
+board is laid out.  Coordinates are chosen for a readable margin.
+
+| Fixture | Rule it guards |
+| --- | --- |
+| `pad_shape_gap.kicad_pcb` | pour attachment uses the pad's real outline, not its bounding box: net `TRAP` has a `trapezoid` pad (2 × 1, `rect_delta 0.8 0`) whose fill overlaps the box but stays 0.129987 mm clear of the copper; net `RND` has a `roundrect` pad (4 × 2, `roundrect_rratio 0.25`) whose fill overlaps the box at the cut corner and stays 0.178823 mm clear |
+| `zone_boundary_endpoint.kicad_pcb` | attachment is boundary-inclusive: the net `EDGE` track ends exactly on the fill's x = 7 edge |
+| `zone_invalid_ring.kicad_pcb` | an invalid (double-wound) fill ring is repaired before predicates run, so the pads it encloses attach |
+| `zone_keepout_with_fill.kicad_pcb` | a `keepout` zone is not copper even when the record carries `filled_polygon` geometry (no real board does this, so the skip is only observable here) |
+| `zone_numbered_net.kicad_pcb` | the legacy `(net 2) (net_name "GND")` zone form resolves to the net name the pads use |
+| `zone_layer_mismatch.kicad_pcb` | a fill on F.Cu does not attach B.Cu-only pads |

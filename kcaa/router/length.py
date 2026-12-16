@@ -55,19 +55,39 @@ Only real fill geometry counts.  A zone that declares ``(fill yes)`` but has
 no ``filled_polygon`` vertices (an unfilled zone) contributes nothing, and a
 ``(keepout ...)`` zone is not copper.  Each ``filled_polygon`` is attached on
 its own ``layer``, which differs from the zone's ``layer`` for a multi-layer
-zone, and every ``filled_polygon`` child is used.  A track attaches to a pour
-when one of its endpoints lies inside the fill; a pad attaches when the fill
-overlaps the pad's copper (a thermal-relief pad's centre can sit in the
-fill's gap while its spokes are solidly connected).
+zone, and every ``filled_polygon`` child is used.  Attachment is
+boundary-inclusive — copper touching copper is connected.  A track attaches
+when one of its endpoints lies on or inside the fill; a pad attaches when the
+fill overlaps the pad's real copper outline, so a pad whose centre lies
+outside the fill is still connected when its copper reaches in.  A fill that
+is not a valid simple ring is repaired (``make_valid``) before any predicate
+runs, because an invalid ring reports false negatives.
+
+The pad outline is the pad's real shape: ``rect`` exactly, ``trapezoid``
+from the declared size with its corners moved by half ``rect_delta``,
+``circle`` as its radius, ``oval`` as a capsule, and ``roundrect`` with the
+corner radius ``roundrect_rratio * min(width, height)``.  Arcs are sampled
+with inscribed chords, so the polygon never claims copper the pad does not
+have.
 
 Limitations
 -----------
 
 Connectivity is computed from written track segments, arcs, vias, pad copper
 and filled zone polygons.  A track that crosses a pour without an endpoint
-inside it is not attached, thermal spokes are not modelled, and a fill's own
+inside it is not attached; thermal spokes are not modelled, and a fill's own
 thickness and clearance are not measured.  Zone fills are only read: this
 module never writes or regenerates them.
+
+A ``custom`` pad contributes its anchor shape (``circle`` or ``rect``) only:
+stroked ``primitives`` are not modelled, so a pour that touches only a
+primitive is not seen — an under-connection, never an invented one.  Any pad
+shape this module does not model (``chamfered_rect`` and later additions)
+falls back to its rotated bounding rectangle, which can claim the cut corner
+of a chamfered pad; none of those shapes appears in the fixture set.  A pad
+*centre* inside another pad's copper (``Pad.contains``) is still decided on
+that bounding rectangle: that path attaches written track endpoints, not
+pours.
 
 Routing state
 -------------
@@ -94,7 +114,10 @@ import heapq
 import math
 from typing import Any
 
+from shapely import make_valid as _shapely_make_valid
 from shapely import prepare as _shapely_prepare
+from shapely.geometry import GeometryCollection as _ShapelyGeometryCollection
+from shapely.geometry import MultiPolygon as _ShapelyMultiPolygon
 from shapely.geometry import Point as _ShapelyPoint
 from shapely.geometry import Polygon as _ShapelyPolygon
 
@@ -114,6 +137,7 @@ __all__ = [
     "net_polylines",
     "net_segments",
     "pad_to_pad_segments",
+    "pour_connected_pads",
     "read_stackup",
 ]
 
@@ -428,6 +452,15 @@ class Pad:
     height: float
     rotation: float
     shape: str
+    #: ``(roundrect_rratio ...)``: corner radius as a fraction of the pad's
+    #: smaller dimension, so ``r = rratio * min(width, height)``.
+    roundrect_rratio: float = 0.0
+    #: ``(rect_delta dx dy)``: trapezoid corner skew in mm.  Each corner moves
+    #: by half the delta, so the left edge spans ``height + dx`` and the top
+    #: edge spans ``width - dy``.
+    rect_delta: tuple[float, float] = (0.0, 0.0)
+    #: ``(options (anchor circle|rect))`` of a custom pad; unused otherwise.
+    anchor: str = ""
 
     def contains(self, px: float, py: float) -> bool:
         """True when *(px, py)* lies inside this pad's copper footprint.
@@ -435,8 +468,9 @@ class Pad:
         The pad's own ``at`` rotation is an absolute board-space angle
         (KiCad 10), rotated back into the pad frame here.  A circular pad
         is tested against its radius; every other shape is tested against
-        its bounding rectangle — a documented approximation for
-        oval/roundrect/custom pads.
+        its bounding rectangle — a deliberate approximation for attaching a
+        track endpoint to a pad.  :func:`_pad_copper` builds the real
+        outline for pour attachment and is what decides connectivity.
         """
         dx, dy = _rotate(px - self.x, py - self.y, -self.rotation)
         if self.shape == "circle":
@@ -445,20 +479,110 @@ class Pad:
         return abs(dx) <= self.width / 2.0 + 1e-9 and abs(dy) <= self.height / 2.0 + 1e-9
 
 
+# A quarter circle of a rounded pad is cut into this many chords.  Chords lie
+# inside a convex arc, so the polygon never claims more copper than the pad.
+_PAD_ARC_SEGMENTS = 8
+
+
+def _pad_local_outline(pad: Pad) -> list[tuple[float, float]] | None:
+    """The pad's copper outline in its own frame (centred on the pad origin).
+
+    Exact for ``rect`` and ``trapezoid``; ``roundrect`` and ``oval`` are
+    built from arc chords, which lie inside the true copper.  ``custom``
+    pads contribute their anchor shape only (see the module limitations).
+    """
+    width, height = pad.width, pad.height
+    if width <= 0 or height <= 0:
+        return None
+    half_w, half_h = width / 2.0, height / 2.0
+    shape = pad.shape
+    if shape == "custom":
+        shape = pad.anchor if pad.anchor in ("circle", "rect") else "rect"
+        if shape == "circle":
+            return _circle_outline(min(width, height) / 2.0)
+    if shape == "trapezoid":
+        dx, dy = pad.rect_delta
+        return [
+            (-half_w + dy / 2.0, -half_h - dx / 2.0),
+            (half_w - dy / 2.0, -half_h + dx / 2.0),
+            (half_w + dy / 2.0, half_h - dx / 2.0),
+            (-half_w - dy / 2.0, half_h + dx / 2.0),
+        ]
+    if shape == "roundrect":
+        radius = max(0.0, min(pad.roundrect_rratio * min(width, height), min(width, height) / 2.0))
+        if radius <= 0:
+            return [(-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h)]
+        return _roundrect_outline(half_w, half_h, radius)
+    if shape == "oval":
+        return _oval_outline(half_w, half_h)
+    return [(-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h)]
+
+
+def _arc_points(
+    cx: float,
+    cy: float,
+    radius: float,
+    start_deg: float,
+    end_deg: float,
+    segments: int,
+) -> list[tuple[float, float]]:
+    points: list[tuple[float, float]] = []
+    for step in range(segments + 1):
+        angle = math.radians(start_deg + (end_deg - start_deg) * step / segments)
+        points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+    return points
+
+
+def _roundrect_outline(half_w: float, half_h: float, radius: float) -> list[tuple[float, float]]:
+    inner_x, inner_y = half_w - radius, half_h - radius
+    points: list[tuple[float, float]] = []
+    for cx, cy, start, end in (
+        (-inner_x, -inner_y, 180.0, 270.0),
+        (inner_x, -inner_y, 270.0, 360.0),
+        (inner_x, inner_y, 0.0, 90.0),
+        (-inner_x, inner_y, 90.0, 180.0),
+    ):
+        points.extend(_arc_points(cx, cy, radius, start, end, _PAD_ARC_SEGMENTS))
+    return points
+
+
+def _circle_outline(radius: float) -> list[tuple[float, float]]:
+    return _arc_points(0.0, 0.0, radius, 0.0, 360.0, 4 * _PAD_ARC_SEGMENTS)[:-1]
+
+
+def _oval_outline(half_w: float, half_h: float) -> list[tuple[float, float]]:
+    if abs(half_w - half_h) < 1e-12:
+        return _circle_outline(half_w)
+    if half_w > half_h:  # capsule along X
+        inner, radius = half_w - half_h, half_h
+        points = _arc_points(inner, 0.0, radius, -90.0, 90.0, _PAD_ARC_SEGMENTS)
+        points.extend(_arc_points(-inner, 0.0, radius, 90.0, 270.0, _PAD_ARC_SEGMENTS))
+        return points
+    inner, radius = half_h - half_w, half_w
+    points = _arc_points(0.0, inner, radius, 0.0, 180.0, _PAD_ARC_SEGMENTS)
+    points.extend(_arc_points(0.0, -inner, radius, 180.0, 360.0, _PAD_ARC_SEGMENTS))
+    return points
+
+
 def _pad_copper(pad: Pad) -> Any:
     """The pad's copper footprint as a shapely polygon, or ``None``.
 
-    Same approximation :meth:`Pad.contains` documents: a circle is its
-    radius, every other shape its rotated bounding rectangle.
+    The outline is the pad's real shape (see :func:`_pad_local_outline`),
+    rotated by the pad's ``at`` angle and moved to its board position.  A
+    polygon that misses the real copper would cut a genuine pour
+    connection; one that overshoots it would invent one, so rounded shapes
+    use inscribed arc chords and an unmodelled shape falls back to its
+    bounding rectangle (documented in the module limitations).
     """
     if pad.width <= 0 or pad.height <= 0:
         return None
     if pad.shape == "circle":
         return _ShapelyPoint(pad.x, pad.y).buffer(pad.width / 2.0, quad_segs=16)
-    half_w, half_h = pad.width / 2.0, pad.height / 2.0
-    corners = ((-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h))
+    outline = _pad_local_outline(pad)
+    if outline is None:
+        return None
     points: list[tuple[float, float]] = []
-    for dx, dy in corners:
+    for dx, dy in outline:
         rx, ry = _rotate(dx, dy, pad.rotation)
         points.append((pad.x + rx, pad.y + ry))
     return _ShapelyPolygon(points)
@@ -596,6 +720,10 @@ def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad
                 continue
             pad_rot = _float_at(at, 3) or 0.0
             ox, oy = _rotate(lx, ly, fp_rot)
+            rratio = _find_sub(sub, "roundrect_rratio")
+            delta = _find_sub(sub, "rect_delta")
+            options = _find_sub(sub, "options")
+            anchor_node = _find_sub(options, "anchor") if options is not None else None
             out.setdefault(net, []).append(
                 Pad(
                     ref=ref,
@@ -607,6 +735,15 @@ def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad
                     height=ph,
                     rotation=pad_rot,
                     shape=_sym(sub[3]) if len(sub) > 3 else "rect",
+                    roundrect_rratio=(_float_at(rratio, 1) or 0.0) if rratio is not None else 0.0,
+                    rect_delta=(
+                        (_float_at(delta, 1) or 0.0, _float_at(delta, 2) or 0.0)
+                        if delta is not None
+                        else (0.0, 0.0)
+                    ),
+                    anchor=_sym(anchor_node[1])
+                    if anchor_node is not None and len(anchor_node) >= 2
+                    else "",
                 )
             )
     return out
@@ -652,6 +789,116 @@ def _parse_pours(data: list[Any]) -> dict[str, list[CopperPour]]:
             if len(points) < 3:
                 continue  # no polygon, no copper
             out.setdefault(net, []).append(CopperPour(layer=layer, points=tuple(points)))
+    return out
+
+
+def _pour_polygon(pour: CopperPour) -> Any:
+    """The fill as a prepared, valid polygonal geometry, or ``None``.
+
+    An invalid ring is repaired rather than trusted: predicates on an
+    invalid polygon report false negatives (a double-wound square excludes
+    the point it encloses), and a fill is real copper either way.
+    ``make_valid`` may return a ``MultiPolygon`` or a collection whose
+    linear parts are not copper, so only the polygonal parts are kept.
+    """
+    try:
+        shape = _ShapelyPolygon(pour.points)
+    except (TypeError, ValueError):  # degenerate vertex list
+        return None
+    if shape.is_empty:
+        return None
+    if not shape.is_valid:
+        shape = _polygonal(_shapely_make_valid(shape))
+        if shape is None:
+            return None
+    _shapely_prepare(shape)
+    return shape
+
+
+def _polygonal(shape: Any) -> Any:
+    """The polygonal part of a shapely geometry, or ``None``."""
+    if shape.is_empty:
+        return None
+    if isinstance(shape, _ShapelyPolygon):
+        return shape
+    if isinstance(shape, _ShapelyMultiPolygon):
+        return shape
+    if isinstance(shape, _ShapelyGeometryCollection):
+        parts: list[Any] = []
+        for part in shape.geoms:
+            polygonal = _polygonal(part)
+            if polygonal is None:
+                continue
+            if isinstance(polygonal, _ShapelyMultiPolygon):
+                parts.extend(polygonal.geoms)
+            else:
+                parts.append(polygonal)
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else _ShapelyMultiPolygon(parts)
+    return None  # points and lines carry no copper area
+
+
+def _pour_shapes(pours: list[CopperPour]) -> list[tuple[str, Any]]:
+    """``(layer, prepared fill)`` for every fill that has usable geometry."""
+    shapes: list[tuple[str, Any]] = []
+    for pour in pours:
+        shape = _pour_polygon(pour)
+        if shape is not None:
+            shapes.append((pour.layer, shape))
+    return shapes
+
+
+def _pour_covers(shape: Any, x: float, y: float) -> bool:
+    """True when *(x, y)* lies on or inside the fill.
+
+    Boundary-inclusive, like :func:`_pour_attaches_pad`: copper touching
+    copper is connected, so a track ending exactly on a fill's edge attaches.
+    """
+    min_x, min_y, max_x, max_y = shape.bounds
+    if not (min_x <= x <= max_x and min_y <= y <= max_y):
+        return False
+    return shape.covers(_ShapelyPoint(x, y))
+
+
+def _pour_attaches_pad(shape: Any, layer: str, pad: Pad, copper: Any = None) -> bool:
+    """True when the fill's copper overlaps *pad*'s copper on *layer*."""
+    if layer not in pad.layers:
+        return False
+    reach = math.hypot(pad.width, pad.height) / 2.0
+    min_x, min_y, max_x, max_y = shape.bounds
+    if (
+        pad.x + reach < min_x
+        or pad.x - reach > max_x
+        or pad.y + reach < min_y
+        or pad.y - reach > max_y
+    ):
+        return False
+    if copper is None:
+        copper = _pad_copper(pad)
+    return copper is not None and shape.intersects(copper)
+
+
+def pour_connected_pads(pcb_path: str, *, data: list[Any] | None = None) -> dict[str, list[Pad]]:
+    """Pads joined to a same-net filled zone, keyed by net name.
+
+    This is the pour rule :func:`measure_net` applies, exposed so a caller
+    (``get_ratsnest``) does not need a second zone parser: a fill covers
+    points on its own layer (boundary included) and attaches every pad whose
+    copper it overlaps.
+    """
+    geom = _build_geometry(pcb_path, data)
+    out: dict[str, list[Pad]] = {}
+    for net, pours in geom.pours.items():
+        shapes = _pour_shapes(pours)
+        if not shapes:
+            continue
+        for pad in geom.pads.get(net, ()):
+            copper = _pad_copper(pad)
+            if copper is None:
+                continue
+            if any(_pour_attaches_pad(shape, layer, pad, copper) for layer, shape in shapes):
+                out.setdefault(net, []).append(pad)
     return out
 
 
@@ -1090,54 +1337,33 @@ class _NetGraph:
         """Record which copper each filled zone covers.
 
         A fill joins every copper point it covers on its own layer, and every
-        pad whose copper footprint it overlaps — a track endpoint or pad
-        inside a same-net pour is connected to that pour.  Overlap, not
-        centre containment, is the pad rule: a thermal-relief pad's centre can
-        sit in the fill's gap while its spokes are solidly connected.
+        pad whose copper it overlaps.  The pad rule is overlap, not centre
+        containment: a pad's centre can lie outside the fill while its copper
+        still touches it.  :func:`_pour_attaches_pad` is the one predicate
+        both this graph and :func:`pour_connected_pads` use.
 
         Nothing here becomes a graph edge, so the measured copper tree and
         every length stay track-based.
         """
         if not pours:
             return
-        fills: list[tuple[str, list[int], _ShapelyPolygon]] = []
-        for pour in pours:
-            try:
-                polygon = _ShapelyPolygon(pour.points)
-            except (TypeError, ValueError):  # degenerate vertex list
-                continue
-            if polygon.is_empty:
-                continue
-            _shapely_prepare(polygon)
-            min_x, min_y, max_x, max_y = polygon.bounds
-            nodes: list[int] = []
-            for x, y, node in self._points_by_layer.get(pour.layer, ()):
-                if min_x <= x <= max_x and min_y <= y <= max_y:
-                    if polygon.contains(_ShapelyPoint(x, y)):
-                        nodes.append(node)
-            fills.append((pour.layer, nodes, polygon))
+        fills: list[tuple[str, list[int], Any]] = []
+        for layer, shape in _pour_shapes(pours):
+            nodes = [
+                node
+                for x, y, node in self._points_by_layer.get(layer, ())
+                if _pour_covers(shape, x, y)
+            ]
+            fills.append((layer, nodes, shape))
 
         for pad, pad_nodes in self.pads:
             if not pad_nodes:
                 continue
-            reach = math.hypot(pad.width, pad.height) / 2.0
-            shape = None
-            for layer, nodes, polygon in fills:
-                if layer not in pad.layers:
-                    continue
-                min_x, min_y, max_x, max_y = polygon.bounds
-                if (
-                    pad.x + reach < min_x
-                    or pad.x - reach > max_x
-                    or pad.y + reach < min_y
-                    or pad.y - reach > max_y
-                ):
-                    continue
-                if shape is None:
-                    shape = _pad_copper(pad)
-                    if shape is None:
-                        break
-                if polygon.intersects(shape):
+            copper = None
+            for layer, nodes, shape in fills:
+                if copper is None:
+                    copper = _pad_copper(pad)
+                if _pour_attaches_pad(shape, layer, pad, copper):
                     nodes.append(pad_nodes[0])
 
         for _, nodes, _ in fills:
@@ -1168,7 +1394,12 @@ class _NetGraph:
         return [nodes[0] for _, nodes in self.pads if nodes]
 
     def all_pads_connected(self) -> bool:
-        """True when every pad is in one island, pours included."""
+        """True when every pad is in one island of this graph.
+
+        Pours join islands only when :meth:`add_pours` was given them.  The
+        length-tree caller (:func:`pad_to_pad_segments`) never parses them,
+        so there this is the written-track partition.
+        """
         return _terminals_joined(self.terminal_nodes(), self.connectivity())
 
     def track_connected(self) -> bool:
@@ -1547,8 +1778,9 @@ def pad_to_pad_segments(
     ``measure_net(pad_to_pad=True)`` builds a minimum copper tree joining
     the pad centres; adding copper on a segment outside that tree cannot
     change the measured length.  The length tuner uses this to stay on the
-    path it is tuning.  Returns ``[]`` when the net is unrouted or has
-    fewer than two pads.
+    path it is tuning.  Returns ``[]`` when the net is unrouted, has fewer
+    than two pads, or is joined only through a pour — a pour carries no
+    segment, so such a net has no measured tree to return.
     """
     geom = _build_geometry(pcb_path, data)
     graph = _NetGraph(geom.stackup, geom.copper_layers)

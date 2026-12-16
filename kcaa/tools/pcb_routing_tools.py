@@ -3819,7 +3819,14 @@ def _tune_sync(
         length = None if entry is None else entry.get("length_mm")
         if length is None:
             item["status"] = "error"
-            item["error"] = f"net {net!r} has no routed copper to tune"
+            # A pour-connected net is routed but has no measured path: the
+            # refusal is right, the "unrouted" explanation would be wrong.
+            item["error"] = (
+                f"net {net!r} is routed only through a pour; no measured track length to tune"
+                if entry is not None
+                and entry.get("length_unavailable_reason") == "pour_only_connection"
+                else f"net {net!r} has no routed copper to tune"
+            )
             continue
         item["current_mm"] = round(float(length), 6)
         item["copper_length_mm"] = (
@@ -4212,7 +4219,17 @@ def _skew_sync(
         width, gap = base.get("width_mm"), base.get("gap_mm")
         if length_p is None or length_n is None:
             item["status"] = "error"
-            item["error"] = f"pair {label!r} is not fully routed"
+            # Same decision, accurate reason: a pour-only member is routed
+            # through copper but has no measured length to compare.
+            pour_only = any(
+                measured.get("length_unavailable_reason") == "pour_only_connection"
+                for measured in measure_nets(pcb_path, [net_p, net_n], data=data)
+            )
+            item["error"] = (
+                f"pair {label!r} is routed only through a pour; no measured length to compare"
+                if pour_only
+                else f"pair {label!r} is not fully routed"
+            )
             continue
         if width is None or gap is None:
             item["status"] = "error"

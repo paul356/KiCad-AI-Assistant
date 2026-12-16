@@ -14,6 +14,8 @@ import os
 from fastmcp.utilities.types import Image
 import pytest
 
+from kcaa.router.length import measure_net
+
 _BOARD = """(kicad_pcb
 \t(version 20260206)
 \t(generator "pcbnew")
@@ -78,6 +80,94 @@ def tools():
     mock = _MockMCP()
     register_pcb_routing_tools(mock)
     return mock.tools
+
+
+_POUR_BOARD = """(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general (thickness 1.6))
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+	)
+	(footprint "Test:PA"
+		(layer "F.Cu")
+		(at 10 10)
+		(property "Reference" "PA")
+		(pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask") (net "POUR"))
+	)
+	(footprint "Test:PB"
+		(layer "F.Cu")
+		(at 12 10)
+		(property "Reference" "PB")
+		(pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask") (net "POUR"))
+	)
+	(footprint "Test:OA"
+		(layer "F.Cu")
+		(at 10 20)
+		(property "Reference" "OA")
+		(pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask") (net "OPEN"))
+	)
+	(footprint "Test:OB"
+		(layer "F.Cu")
+		(at 12 20)
+		(property "Reference" "OB")
+		(pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask") (net "OPEN"))
+	)
+	(zone
+		(net "POUR")
+		(layer "F.Cu")
+		(hatch edge 0.5)
+		(connect_pads yes (clearance 0.2))
+		(min_thickness 0.25)
+		(fill yes)
+		(polygon (pts (xy 9 9) (xy 13 9) (xy 13 11) (xy 9 11)))
+		(filled_polygon
+			(layer "F.Cu")
+			(pts (xy 9 9) (xy 13 9) (xy 13 11) (xy 9 11))
+		)
+	)
+	(gr_rect (start 0 0) (end 20 30) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+)
+"""
+
+
+class TestRefusalReasons:
+    """A pour-only net is routed, and its refusal must not say otherwise."""
+
+    @pytest.fixture
+    def board(self, tmp_path):
+        return make_board_from_text(tmp_path, name="pour_reasons", text=_POUR_BOARD)
+
+    def test_pour_only_net_is_refused_without_claiming_it_is_unrouted(self, tools, board):
+        measured = measure_net(board, "POUR")
+        assert measured["unrouted"] is False
+        assert measured["length_mm"] is None
+        assert measured["length_unavailable_reason"] == "pour_only_connection"
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "POUR", "target_mm": 20.0, "tolerance_mm": 0.01}])
+        )
+
+        (item,) = payload["items"]
+        assert item["status"] == "error"
+        assert item["error"] == (
+            "net 'POUR' is routed only through a pour; no measured track length to tune"
+        )
+        assert payload["written"] is False
+
+    def test_unrouted_net_keeps_the_existing_wording(self, tools, board):
+        measured = measure_net(board, "OPEN")
+        assert measured["unrouted"] is True
+
+        payload, _image = _run(
+            _call(tools, board, [{"net": "OPEN", "target_mm": 20.0, "tolerance_mm": 0.01}])
+        )
+
+        (item,) = payload["items"]
+        assert item["status"] == "error"
+        assert item["error"] == "net 'OPEN' has no routed copper to tune"
 
 
 def make_board(tmp_path, *, name="tune", stub=None):

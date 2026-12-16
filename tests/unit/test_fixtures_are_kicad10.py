@@ -110,6 +110,7 @@ def test_fixture_is_a_kicad10_board(path):
 
     layers = _top_level(tree, "layers")
     assert layers is not None, f"{path.name}: no (layers ...) block"
+    declared_layers: set[str] = set()
     copper_layers = 0
     for entry in layers[1:]:
         layer_id, name, layer_type = entry[0], sym_str(entry[1]), sym_str(entry[2])
@@ -121,6 +122,7 @@ def test_fixture_is_a_kicad10_board(path):
             f"{path.name}: layer {name!r} is declared as {layer_id!r}, "
             f"KiCad 10 writes {LAYER_IDS[name]}"
         )
+        declared_layers.add(name)
         if layer_type in COPPER_TYPES:
             copper_layers += 1
 
@@ -129,6 +131,36 @@ def test_fixture_is_a_kicad10_board(path):
     assert copper_layers >= 2 and copper_layers % 2 == 0, (
         f"{path.name}: {copper_layers} copper layers is not a legal KiCad stack (2, 4, 6, ...)"
     )
+
+    # A zone names layers on itself (``layer``/``layers``) and on every
+    # ``filled_polygon``.  A layer outside the declared stack is a file KiCad
+    # never writes, and the zone parser would silently resolve it.
+    for node in tree:
+        if not (isinstance(node, list) and node and sym_str(node[0]) == "zone"):
+            continue
+        for child in node:
+            if not (isinstance(child, list) and child):
+                continue
+            key = sym_str(child[0])
+            if key in ("layer", "layers"):
+                names = [sym_str(value) for value in child[1:]]
+            elif key == "filled_polygon":
+                layer = next(
+                    (
+                        sub
+                        for sub in child
+                        if isinstance(sub, list) and sub and sym_str(sub[0]) == "layer"
+                    ),
+                    None,
+                )
+                names = [sym_str(layer[1])] if layer is not None and len(layer) >= 2 else []
+            else:
+                continue
+            for name in names:
+                assert name in declared_layers, (
+                    f"{path.name}: zone declares layer {name!r}, which the file's "
+                    f"(layers ...) block does not define; declared: {sorted(declared_layers)}"
+                )
 
     comment_lines = [
         number

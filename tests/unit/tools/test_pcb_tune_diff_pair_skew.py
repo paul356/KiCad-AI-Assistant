@@ -16,6 +16,7 @@ from fastmcp.utilities.types import Image
 import pytest
 from shapely.geometry import LineString, MultiLineString
 
+from kcaa.router.length import measure_net
 from kcaa.router.pair import PairRouteRequest, pair_skew_from_file, route_diff_pair
 from kcaa.router.path_postprocess import OutputSegment, emit_arc_nodes, emit_segment_nodes
 from kcaa.utils.net_settings import set_net_class_in_pro
@@ -451,6 +452,140 @@ class TestSkewTuning:
         assert payload["items"][0]["added_mm"] > 0
         assert isinstance(image, Image)
         assert _hash(board) == before_hash
+
+
+_REASON_PADS = """\t(footprint "Test:J1"
+\t\t(layer "F.Cu")
+\t\t(at 10 10)
+\t\t(property "Reference" "J1")
+\t\t(pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask") (net "TST_P"))
+\t)
+\t(footprint "Test:J2"
+\t\t(layer "F.Cu")
+\t\t(at 12 10)
+\t\t(property "Reference" "J2")
+\t\t(pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask") (net "TST_P"))
+\t)
+\t(footprint "Test:J3"
+\t\t(layer "F.Cu")
+\t\t(at 10 20)
+\t\t(property "Reference" "J3")
+\t\t(pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask") (net "TST_N"))
+\t)
+\t(footprint "Test:J4"
+\t\t(layer "F.Cu")
+\t\t(at 12 20)
+\t\t(property "Reference" "J4")
+\t\t(pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask") (net "TST_N"))
+\t)
+"""
+
+_REASON_TRACK = '\t(segment (start 10 20) (end 12 20) (width 0.2) (layer "F.Cu") (net "TST_N"))\n'
+
+_REASON_ZONE = """\t(zone
+\t\t(net "TST_P")
+\t\t(layer "F.Cu")
+\t\t(hatch edge 0.5)
+\t\t(connect_pads yes (clearance 0.2))
+\t\t(min_thickness 0.25)
+\t\t(fill yes)
+\t\t(polygon (pts (xy 9 9) (xy 13 9) (xy 13 11) (xy 9 11)))
+\t\t(filled_polygon
+\t\t\t(layer "F.Cu")
+\t\t\t(pts (xy 9 9) (xy 13 9) (xy 13 11) (xy 9 11))
+\t\t)
+\t)
+"""
+
+
+def _write_reason_board(tmp_path, name, *, pour, track):
+    """A TST_P/TST_N pair: TST_P joined by a pour or not, TST_N tracked or not."""
+    text = (
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "pcbnew")\n'
+        '\t(generator_version "10.0")\n'
+        "\t(general (thickness 1.6))\n"
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(2 "B.Cu" signal)\n'
+        "\t)\n"
+        + _REASON_PADS
+        + (_REASON_TRACK if track else "")
+        + (_REASON_ZONE if pour else "")
+        + "\t(gr_rect (start 0 0) (end 20 30) (stroke (width 0.1) (type solid)) "
+        '(fill none) (layer "Edge.Cuts"))\n'
+        ")\n"
+    )
+    pcb = tmp_path / f"{name}.kicad_pcb"
+    pcb.write_text(text, encoding="utf-8")
+    pro = tmp_path / f"{name}.kicad_pro"
+    pro.write_text(
+        json.dumps(
+            {
+                "board": {
+                    "design_settings": {
+                        "rules": {
+                            "min_clearance": 0.2,
+                            "min_track_width": 0.15,
+                            "min_via_size": 0.5,
+                            "min_through_drill": 0.25,
+                        }
+                    }
+                },
+                "net_settings": {
+                    "classes": [
+                        {
+                            "name": "Default",
+                            "clearance": 0.2,
+                            "track_width": 0.2,
+                            "via_diameter": 0.6,
+                            "via_drill": 0.3,
+                        }
+                    ],
+                    "netclass_patterns": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    set_net_class_in_pro(
+        str(pro),
+        "Default",
+        {"diff_pair_width": _WIDTH, "diff_pair_gap": _GAP, "diff_pair_via_gap": 0.2},
+    )
+    return str(pcb)
+
+
+class TestRefusalReasons:
+    """Pour-only pairs are refused with an accurate reason."""
+
+    def test_pour_only_pair_is_refused_without_claiming_it_is_unrouted(self, tools, tmp_path):
+        board = _write_reason_board(tmp_path, "skew_pour", pour=True, track=True)
+        measured = measure_net(board, "TST_P")
+        assert measured["unrouted"] is False
+        assert measured["length_mm"] is None
+        assert measured["length_unavailable_reason"] == "pour_only_connection"
+
+        payload, _image = _run(_call(tools, board, [{"pair": "TST_P", "max_skew_mm": 0.05}]))
+
+        (item,) = payload["items"]
+        assert item["status"] == "error"
+        assert item["error"] == (
+            "pair 'TST_P/TST_N' is routed only through a pour; no measured length to compare"
+        )
+        assert payload["written"] is False
+
+    def test_unrouted_pair_keeps_the_existing_wording(self, tools, tmp_path):
+        board = _write_reason_board(tmp_path, "skew_open", pour=False, track=False)
+        assert measure_net(board, "TST_P")["unrouted"] is True
+        assert measure_net(board, "TST_N")["unrouted"] is True
+
+        payload, _image = _run(_call(tools, board, [{"pair": "TST_P", "max_skew_mm": 0.05}]))
+
+        (item,) = payload["items"]
+        assert item["status"] == "error"
+        assert item["error"] == "pair 'TST_P/TST_N' is not fully routed"
 
 
 class TestErrorsAndAtomicity:

@@ -787,6 +787,125 @@ def _group_board(tmp_path, name="group"):
     return str(pcb)
 
 
+_POUR_BOARD = """(kicad_pcb
+\t(version 20260206)
+\t(generator "pcbnew")
+\t(generator_version "10.0")
+\t(general
+\t\t(thickness 1.6)
+\t)
+\t(layers
+\t\t(0 "F.Cu" signal)
+\t\t(2 "B.Cu" signal)
+\t)
+\t(footprint "Test:A"
+\t\t(layer "F.Cu")
+\t\t(at 0 0)
+\t\t(property "Reference" "A")
+\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "POUR1"))
+\t\t(pad "2" smd rect (at 5 0) (size 0.5 0.5) (layers "F.Cu") (net "POUR1"))
+\t\t(pad "3" smd rect (at 0 5) (size 0.5 0.5) (layers "F.Cu") (net "POUR2"))
+\t\t(pad "4" smd rect (at 5 5) (size 0.5 0.5) (layers "F.Cu") (net "POUR2"))
+\t)
+\t(zone
+\t\t(net "POUR1")
+\t\t(layer "F.Cu")
+\t\t(hatch edge 0.5)
+\t\t(connect_pads yes (clearance 0.2))
+\t\t(min_thickness 0.25)
+\t\t(fill yes)
+\t\t(polygon (pts (xy -1 -1) (xy 6 -1) (xy 6 1) (xy -1 1)))
+\t\t(filled_polygon
+\t\t\t(layer "F.Cu")
+\t\t\t(pts (xy -1 -1) (xy 6 -1) (xy 6 1) (xy -1 1))
+\t\t)
+\t)
+\t(zone
+\t\t(net "POUR2")
+\t\t(layer "F.Cu")
+\t\t(hatch edge 0.5)
+\t\t(connect_pads yes (clearance 0.2))
+\t\t(min_thickness 0.25)
+\t\t(fill yes)
+\t\t(polygon (pts (xy -1 4) (xy 6 4) (xy 6 6) (xy -1 6)))
+\t\t(filled_polygon
+\t\t\t(layer "F.Cu")
+\t\t\t(pts (xy -1 4) (xy 6 4) (xy 6 6) (xy -1 6))
+\t\t)
+\t)
+)
+"""
+
+
+def _pour_board(tmp_path, name="pour"):
+    """Two nets, each joined only by its own filled zone."""
+    pcb = tmp_path / f"{name}.kicad_pcb"
+    pcb.write_text(_POUR_BOARD, encoding="utf-8")
+    (tmp_path / f"{name}.kicad_pro").write_text(json.dumps(_PRO), encoding="utf-8")
+    return str(pcb)
+
+
+class TestPourOnlyNets:
+    """A pour-only net is routed, has no measured length, and says why."""
+
+    def test_group_longest_is_none_when_every_member_is_pour_only(self, tools, tmp_path):
+        pcb = _pour_board(tmp_path, name="pour_group")
+
+        result = tools["pcb_get_length_report"](
+            pcb_path=pcb, ctx=None, scope="group", names=["POUR1", "POUR2"]
+        )
+
+        group = result["group"]
+        assert group["lengths"] == {"POUR1": None, "POUR2": None}
+        assert group["longest"] is None
+        assert group["spread_mm"] is None
+        assert group["unrouted"] == []
+        assert {net["length_unavailable_reason"] for net in result["nets"]} == {
+            "pour_only_connection"
+        }
+
+    def test_length_rule_does_not_call_a_pour_only_net_unrouted(self, tools, tmp_path):
+        pcb = _pour_board(tmp_path, name="pour_rules")
+        _write_dru(
+            pcb,
+            _length_rule(min_mm=1.0, max_mm=20.0, condition="A.Net == 'POUR1'", name="PourLen"),
+        )
+
+        result = tools["pcb_get_length_report"](
+            pcb_path=pcb, ctx=None, scope="net", names=["POUR1"]
+        )
+
+        (net,) = result["nets"]
+        assert net["unrouted"] is False
+        assert net["length_mm"] is None
+        assert net["length_unavailable_reason"] == "pour_only_connection"
+        checks = net["rules"]
+        assert [check["bound"] for check in checks] == ["min", "max"]
+        assert all(check["actual_mm"] is None for check in checks)
+        assert all(check["pass"] is None for check in checks)
+        assert {check["reason"] for check in checks} == {
+            "net is routed only through a pour; no measured length"
+        }
+
+    def test_unrouted_net_rule_keeps_its_reason(self, tools, routed_board):
+        _write_dru(
+            routed_board,
+            _length_rule(min_mm=1.0, max_mm=20.0, condition="A.Net == 'N2'", name="OpenLen"),
+        )
+
+        result = tools["pcb_get_length_report"](
+            pcb_path=routed_board, ctx=None, scope="net", names=["N2"]
+        )
+
+        (net,) = result["nets"]
+        assert net["unrouted"] is True
+        assert net["length_unavailable_reason"] is None
+        checks = net["rules"]
+        assert [check["bound"] for check in checks] == ["min", "max"]
+        assert all(check["pass"] is None for check in checks)
+        assert {check["reason"] for check in checks} == {"net is unrouted; nothing measured"}
+
+
 class TestGroupScope:
     def test_reports_spread_and_longest(self, tools, tmp_path):
         pcb = _group_board(tmp_path)
