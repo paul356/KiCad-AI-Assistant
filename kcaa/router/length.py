@@ -505,6 +505,17 @@ def _pad_local_outline(pad: Pad) -> list[tuple[float, float]] | None:
     if width <= 0 or height <= 0:
         return None
     half_w, half_h = width / 2.0, height / 2.0
+    smaller = min(width, height)
+    if pad.chamfer_corners:
+        # KiCad upgrades any pad that carries (chamfer <corners>) to a
+        # chamfered rectangle and drops its declared shape's geometry:
+        # rect_delta, the oval capsule, the circle radius and a custom pad's
+        # anchor are all ignored (measured against pcbnew 10.0.6).  A selected
+        # corner is cut, never rounded, so a zero ratio leaves it sharp.
+        radius = max(0.0, min(pad.roundrect_rratio * smaller, smaller / 2.0))
+        return _roundrect_outline(
+            half_w, half_h, radius, pad.chamfer_ratio * smaller, pad.chamfer_corners
+        )
     shape = pad.shape
     if shape == "custom":
         shape = pad.anchor if pad.anchor in ("circle", "rect") else "rect"
@@ -521,12 +532,10 @@ def _pad_local_outline(pad: Pad) -> list[tuple[float, float]] | None:
             (-half_w - dy / 2.0, half_h + dx / 2.0),
         ]
     if shape in ("roundrect", "chamfered_rect"):
-        smaller = min(width, height)
         radius = max(0.0, min(pad.roundrect_rratio * smaller, smaller / 2.0))
-        chamfer = max(0.0, pad.chamfer_ratio * smaller) if pad.chamfer_corners else 0.0
-        if radius <= 0 and chamfer <= 0:
+        if radius <= 0:
             return [(-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h)]
-        return _roundrect_outline(half_w, half_h, radius, chamfer, pad.chamfer_corners)
+        return _roundrect_outline(half_w, half_h, radius)
     if shape == "oval":
         return _oval_outline(half_w, half_h)
     return [(-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h)]
@@ -569,7 +578,10 @@ def _roundrect_outline(
         (1.0, 1.0, inner_x, inner_y, 0.0, 90.0, True, "bottom_right"),
         (-1.0, 1.0, -inner_x, inner_y, 90.0, 180.0, False, "bottom_left"),
     ):
-        if chamfer > 0 and name in chamfered:
+        if name in chamfered:
+            if chamfer <= 0:
+                points.append((sign_x * half_w, sign_y * half_h))
+                continue
             on_vertical = (sign_x * half_w, sign_y * (half_h - chamfer))
             on_horizontal = (sign_x * (half_w - chamfer), sign_y * half_h)
             points.extend(
@@ -612,7 +624,7 @@ def _pad_copper(pad: Pad) -> Any:
     """
     if pad.width <= 0 or pad.height <= 0:
         return None
-    if pad.shape == "circle":
+    if pad.shape == "circle" and not pad.chamfer_corners:
         return _ShapelyPoint(pad.x, pad.y).buffer(pad.width / 2.0, quad_segs=16)
     outline = _pad_local_outline(pad)
     if outline is None:
@@ -757,18 +769,6 @@ def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad
             pad_rot = _float_at(at, 3) or 0.0
             ox, oy = _rotate(lx, ly, fp_rot)
             shape = _sym(sub[3]) if len(sub) > 3 else "rect"
-            rratio = _find_sub(sub, "roundrect_rratio")
-            declared_rratio = _float_at(rratio, 1) if rratio is not None else None
-            # KiCad 10 loads an absent roundrect_rratio as 0.25; an explicit 0
-            # stays 0, which `or` could not tell apart from absence.
-            roundrect_rratio = (
-                (0.25 if shape in ("roundrect", "chamfered_rect") else 0.0)
-                if declared_rratio is None
-                else declared_rratio
-            )
-            delta = _find_sub(sub, "rect_delta")
-            options = _find_sub(sub, "options")
-            anchor_node = _find_sub(options, "anchor") if options is not None else None
             chamfer = _find_sub(sub, "chamfer")
             chamfer_corners = (
                 frozenset(_sym(value) for value in chamfer[1:])
@@ -786,6 +786,20 @@ def _parse_pads(data: list[Any], copper_layers: list[str]) -> dict[str, list[Pad
                 if chamfer_corners
                 else 0.0
             )
+            rratio = _find_sub(sub, "roundrect_rratio")
+            declared_rratio = _float_at(rratio, 1) if rratio is not None else None
+            # KiCad 10 loads an absent roundrect_rratio as 0.25 for a roundrect
+            # pad *and* for any pad carrying chamfer tokens (it upgrades those
+            # to a chamfered rectangle); an explicit 0 stays 0, which `or`
+            # could not tell apart from absence.
+            roundrect_rratio = (
+                (0.25 if shape in ("roundrect", "chamfered_rect") or chamfer_corners else 0.0)
+                if declared_rratio is None
+                else declared_rratio
+            )
+            delta = _find_sub(sub, "rect_delta")
+            options = _find_sub(sub, "options")
+            anchor_node = _find_sub(options, "anchor") if options is not None else None
             out.setdefault(net, []).append(
                 Pad(
                     ref=ref,

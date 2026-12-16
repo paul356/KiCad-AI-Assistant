@@ -39,18 +39,29 @@ CUSTOM_ANCHOR = FIXTURES / "pad_custom_anchor.kicad_pcb"
 ROUNDRECT_DEFAULT = FIXTURES / "pad_roundrect_default.kicad_pcb"
 CHAMFER_GAP = FIXTURES / "pad_chamfer_gap.kicad_pcb"
 EDGE_OVERLAP = FIXTURES / "pad_edge_overlap.kicad_pcb"
+CHAMFER_SHAPES = FIXTURES / "pad_chamfer_shapes.kicad_pcb"
+
+
+def _pad_and_copper(fixture, net, ref):
+    """The named pad and its copper polygon, straight from *fixture*."""
+    from kcaa.router.length import _build_geometry, _pad_copper
+    from kcaa.utils.pcb_sexp_utils import load_pcb
+
+    geom = _build_geometry(str(fixture), load_pcb(str(fixture)))
+    pad = next(candidate for candidate in geom.pads[net] if candidate.ref == ref)
+    return pad, _pad_copper(pad)
 
 
 def _pad_copper_and_fill(fixture, net, ref):
     """The named pad, its copper polygon and the net's fill, from *fixture*."""
     from shapely.geometry import Polygon
 
-    from kcaa.router.length import _build_geometry, _pad_copper
+    from kcaa.router.length import _build_geometry
     from kcaa.utils.pcb_sexp_utils import load_pcb
 
+    pad, copper = _pad_and_copper(fixture, net, ref)
     geom = _build_geometry(str(fixture), load_pcb(str(fixture)))
-    pad = next(candidate for candidate in geom.pads[net] if candidate.ref == ref)
-    return pad, _pad_copper(pad), Polygon(geom.pours[net][0].points)
+    return pad, copper, Polygon(geom.pours[net][0].points)
 
 
 class TestPourOnlyConnection:
@@ -431,3 +442,76 @@ class TestPadCentreOutsideTheFill:
         assert result["unconnected_pads"] == []
         assert result["length_mm"] is None
         assert result["length_unavailable_reason"] == "pour_only_connection"
+
+
+class TestChamferDefaultRatio:
+    """``(chamfer <corners>)`` with no ``(chamfer_ratio ...)`` cuts
+    ``0.2 * min(width, height)``: measured `GetChamferRectRatio() == 0.2` and
+    a 0.8 mm cut on this 4 mm pad, with the other corners rounded at 0.25."""
+
+    def test_absent_chamfer_ratio_uses_the_measured_default(self):
+        from shapely.geometry import Point
+
+        result = measure_net(str(CHAMFER_GAP), "CHAMFERDEFAULT")
+
+        assert result["unrouted"] is True
+        assert result["unrouted_reason"] == "no_copper"
+        assert result["unconnected_pads"] == [{"ref": "CDA", "pad": "1", "x": 0.0, "y": 0.0}]
+
+        pad, copper, fill = _pad_copper_and_fill(CHAMFER_GAP, "CHAMFERDEFAULT", "CDA")
+        assert pad.chamfer_ratio == 0.2
+        assert pad.chamfer_corners == frozenset({"top_left"})
+        assert pad.roundrect_rratio == 0.25  # KiCad's default for the upgrade
+        assert not fill.intersects(copper)
+        assert not copper.covers(Point(-1.8, -1.8))
+        # KiCad 10.0.6: 29-point polygon, area 15.020947 mm^2.
+        assert len(copper.exterior.coords) - 1 == 29
+        assert copper.area == pytest.approx(15.020947, abs=1e-3)
+
+
+class TestChamferOnOtherPadShapes:
+    """KiCad upgrades *any* pad carrying ``(chamfer ...)`` to a chamfered
+    rectangle: `rect`, `trapezoid`, `custom`, `oval` and `circle` all load as
+    CHAMFERED_RECT with the default radius 0.25, and the declared
+    ``rect_delta`` / capsule / anchor geometry is dropped (pcbnew 10.0.6)."""
+
+    #: pcbnew 10.0.6 for each 2x2 pad below: a 23-point polygon of this area.
+    #: Ours is a hair larger (0.003528 mm^2) because our arcs use 8 chords per
+    #: quarter where KiCad's approximation uses ~6.
+    KICAD_AREA = 3.707022
+
+    @pytest.mark.parametrize(
+        "net,ref,shape,x",
+        [
+            ("CHAMRECT", "SR", "rect", 0.0),
+            ("CHAMTRAP", "ST", "trapezoid", 10.0),
+            ("CHAMCUSTOM", "SU", "custom", 20.0),
+        ],
+    )
+    def test_cut_corner_is_absent_and_the_fill_does_not_attach(self, net, ref, shape, x):
+        result = measure_net(str(CHAMFER_SHAPES), net)
+
+        assert result["unrouted"] is True
+        assert result["unrouted_reason"] == "no_copper"
+        assert result["unconnected_pads"] == [{"ref": ref, "pad": "1", "x": x, "y": 0.0}]
+
+        pad, copper, fill = _pad_copper_and_fill(CHAMFER_SHAPES, net, ref)
+        assert pad.shape == shape
+        assert pad.chamfer_ratio == 0.25
+        assert len(copper.exterior.coords) - 1 == 29  # 3 rounded corners + cut
+        assert copper.area == pytest.approx(self.KICAD_AREA, abs=5e-3)
+        assert not fill.intersects(copper)
+
+    @pytest.mark.parametrize("net,ref,x", [("CHAMOVAL", "SO", 30.0), ("CHAMCIRCLE", "SC", 40.0)])
+    def test_rounded_shapes_lose_their_capsule_geometry(self, net, ref, x):
+        from shapely.geometry import Point
+
+        pad, copper = _pad_and_copper(CHAMFER_SHAPES, net, ref)
+
+        assert pad.chamfer_ratio == 0.25
+        assert len(copper.exterior.coords) - 1 == 29
+        assert copper.area == pytest.approx(self.KICAD_AREA, abs=5e-3)
+        # The capsule/disc did not reach this rounded-corner point; the
+        # upgraded pad does, and the cut corner stays empty.
+        assert copper.covers(Point(x + 0.85, 0.85))
+        assert not copper.covers(Point(x - 0.9, -0.9))
