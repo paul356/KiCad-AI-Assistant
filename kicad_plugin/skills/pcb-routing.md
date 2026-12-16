@@ -59,8 +59,8 @@ it with **cancel_global_route**.
   router's ``waypoints`` chain, refined with the PNS engine, and the copper
   is written subnet by subnet.
 - The corridor is enforced with a soft anchor at every interior guide
-  region plus a region-set check on the routed centreline (half-pitch
-  corner tolerance).  A waypoint, final-leg, via-site or region-check
+  region plus a region-set check on the routed centreline (pitch/4
+  corner tolerance, matching the soft-anchor tolerance).  A waypoint, final-leg, via-site or region-check
   violation triggers a bounded re-assignment (``options["guide_retry_limit"]``,
   default 2); if it still will not stay in its corridor, the subnet is
   reported as ``unrouted-in-guide`` and the other subnets' committed copper

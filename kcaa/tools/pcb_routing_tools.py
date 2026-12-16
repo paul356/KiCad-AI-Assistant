@@ -418,7 +418,12 @@ def _failure_violation(
     guide: dict[str, Any],
     map_payload: dict[str, Any],
 ) -> tuple[list[tuple[float, float]], str]:
-    """Map a router failure to the anchor/region whose corridor failed."""
+    """Map a router failure to the anchor/region whose corridor failed.
+
+    Only leg-index and via-site messages are reclassified as corridor
+    failures; every other ``RouteFailure`` remains ``route-failure`` in the
+    caller.  The original router message is preserved in the reason.
+    """
     message = str(exc)
     via = re.search(r"requested\s*\(([-0-9.]+)\s*,\s*([-0-9.]+)\)", message)
     if via is not None:
@@ -530,8 +535,9 @@ def _route_outside_guide(
 
     Dense waypoint anchors pin the interior regions.  This safety net also
     checks the pad-to-first-anchor and last-anchor-to-pad legs (and a
-    two-node guide with no anchors).  Cells are buffered by half a pitch to
-    allow normal 45-degree corner rounding.
+    two-node guide with no anchors).  Cells are buffered by ``pitch / 4`` --
+    the same tolerance the soft waypoint anchors use -- to allow normal
+    45-degree corner rounding without accepting a whole-cell offset.
     """
     path = guide.get("path") or []
     if not path:
@@ -546,7 +552,7 @@ def _route_outside_guide(
         x0 = origin_x + col * pitch
         y0 = origin_y + row * pitch
         cells.setdefault(layer, []).append(box(x0, y0, x0 + pitch, y0 + pitch))
-    polygons = {layer: unary_union(boxes).buffer(pitch * 0.5) for layer, boxes in cells.items()}
+    polygons = {layer: unary_union(boxes).buffer(pitch * 0.25) for layer, boxes in cells.items()}
 
     def outside(x: float, y: float, layer: str) -> tuple[float, float] | None:
         polygon = polygons.get(layer)
@@ -568,8 +574,8 @@ def _route_outside_guide(
                 return point
 
     for arc in route_result.arcs:
-        for index in range(9):
-            t = index / 8.0
+        for index in range(33):
+            t = index / 32.0
             x = (
                 (1.0 - t) ** 2 * arc.start[0]
                 + 2.0 * (1.0 - t) * t * arc.mid[0]
@@ -2601,7 +2607,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
         Stage C enforces the corridor.  Every interior guide region is a
         soft waypoint anchor, and the routed centreline is also checked
-        against the guide's region cells with a half-pitch tolerance for
+        against the guide's region cells with a pitch/4 tolerance for
         normal 45-degree corner rounding.  A waypoint, final-leg, via-site or
         region-check violation triggers a bounded re-assignment of that subnet
         through the same Stage-B negotiation (with a raised present cost on

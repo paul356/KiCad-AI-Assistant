@@ -16,7 +16,7 @@ corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
    chain (a soft anchor at every interior region node, plus a via anchor at
    each layer change; `tol_mm = pitch / 4`) and routed with the existing PNS
    engine.  The routed centreline is also checked against the guide's region
-   cells (half-pitch tolerance for normal 45-degree corner rounding).  Any
+   cells (pitch/4 tolerance, matching the soft-anchor tolerance, for normal 45-degree corner rounding).  Any
    waypoint, final-leg, via-site or region-check violation invalidates that
    subnet's assignment and re-assigns it with a raised present cost on the
    offending regions and carried-over history, up to `guide_retry_limit`
