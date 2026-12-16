@@ -849,18 +849,6 @@ def _pour_shapes(pours: list[CopperPour]) -> list[tuple[str, Any]]:
     return shapes
 
 
-def _pour_covers(shape: Any, x: float, y: float) -> bool:
-    """True when *(x, y)* lies on or inside the fill.
-
-    Boundary-inclusive, like :func:`_pour_attaches_pad`: copper touching
-    copper is connected, so a track ending exactly on a fill's edge attaches.
-    """
-    min_x, min_y, max_x, max_y = shape.bounds
-    if not (min_x <= x <= max_x and min_y <= y <= max_y):
-        return False
-    return shape.covers(_ShapelyPoint(x, y))
-
-
 def _pour_attaches_pad(shape: Any, layer: str, pad: Pad, copper: Any = None) -> bool:
     """True when the fill's copper overlaps *pad*'s copper on *layer*."""
     if layer not in pad.layers:
@@ -1052,7 +1040,6 @@ class _NetGraph:
         self._index = _PointIndex()
         self._node_of: dict[tuple[str, int], int] = {}
         self._grid: dict[tuple[str, int, int], list[tuple[float, float, int]]] = {}
-        self._points_by_layer: dict[str, list[tuple[float, float, int]]] = {}
         self.adj: list[list[tuple[int, int]]] = []  # (neighbour, edge id)
         self.edges: list[_Edge] = []
         self.dsu = _DisjointSet()
@@ -1083,7 +1070,6 @@ class _NetGraph:
                 math.floor(py / _QUERY_GRID_MM),
             )
             self._grid.setdefault(cell, []).append((px, py, node))
-            self._points_by_layer.setdefault(layer, []).append((px, py, node))
         return node
 
     def _nodes_inside(self, pad: Pad, layer: str) -> list[int]:
@@ -1349,12 +1335,7 @@ class _NetGraph:
             return
         fills: list[tuple[str, list[int], Any]] = []
         for layer, shape in _pour_shapes(pours):
-            nodes = [
-                node
-                for x, y, node in self._points_by_layer.get(layer, ())
-                if _pour_covers(shape, x, y)
-            ]
-            fills.append((layer, nodes, shape))
+            fills.append((layer, self._nodes_covered(layer, shape), shape))
 
         for pad, pad_nodes in self.pads:
             if not pad_nodes:
@@ -1369,6 +1350,27 @@ class _NetGraph:
         for _, nodes, _ in fills:
             if len(nodes) > 1:
                 self.pour_groups.append(nodes)
+
+    def _nodes_covered(self, layer: str, shape: Any) -> list[int]:
+        """Node ids on *layer* that the fill covers, boundary included.
+
+        The copper-point grid (:attr:`_grid`, 1 mm cells, already used for
+        pad queries) narrows the search to the fill's own cells, so a fill
+        costs its area rather than a scan of every point on the layer.  The
+        exact predicate still decides: copper touching copper is connected,
+        so a point exactly on the fill's edge attaches.
+        """
+        min_x, min_y, max_x, max_y = shape.bounds
+        nodes: list[int] = []
+        for cx in range(math.floor(min_x / _QUERY_GRID_MM), math.floor(max_x / _QUERY_GRID_MM) + 1):
+            for cy in range(
+                math.floor(min_y / _QUERY_GRID_MM), math.floor(max_y / _QUERY_GRID_MM) + 1
+            ):
+                for px, py, node in self._grid.get((layer, cx, cy), ()):
+                    if min_x <= px <= max_x and min_y <= py <= max_y:
+                        if shape.covers(_ShapelyPoint(px, py)):
+                            nodes.append(node)
+        return nodes
 
     def connectivity(self) -> _DisjointSet:
         """Union-find over track copper *and* filled pours.
