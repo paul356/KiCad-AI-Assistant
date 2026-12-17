@@ -237,10 +237,53 @@ The call is all-or-nothing: if any item cannot reach its target
 (unroutable, asked to shorten, or insufficient amplitude) nothing is
 written and every item's status is reported. An impossible target refuses
 with `{"success": false, "reason": "insufficient amplitude",
-"max_amplitude_mm": ..., "shortfall_mm": ...}` plus the render.
+"max_amplitude_mm": ..., "shortfall_mm": ...}` plus the render (a ps item
+reports `shortfall_ps`).
 Styles: `trombone` (default), `accordion` (alternating sides) and `round`
 (largest rounded loops). Shortening a net by deleting vias is out of
 scope for the whole issue.
+
+### Delay (ps) tuning
+
+A ps item replaces the length family with a delay family:
+
+```python
+await pcb_tune_length(
+    pcb_path="/path/to/board.kicad_pcb",
+    nets=[
+        {"net": "CLK", "target_ps": 390.0, "tolerance_ps": 0.5},
+        {"net": "DATA", "target_ps": "longest", "tolerance_ps": 0.5},
+    ],
+)
+```
+
+The two families are **mutually exclusive**: supply exactly one of
+`target_mm`+`tolerance_mm` or `target_ps`+`tolerance_ps`.  Supplying both,
+crossing them (`target_mm` with `tolerance_ps`), or supplying neither is a
+structured per-item error that names the conflicting keys and writes
+nothing — there is no silent precedence.  `target_ps` is absolute or
+`"longest"`; a ps `"longest"` resolves against the submitted ps items'
+measured delays, so mm and ps items may be mixed in one call and are
+resolved within their own family.
+
+Delay uses the length report's model, `3.3356 ps/mm × length_mm ×
+sqrt(eps_r_eff)`: each copper layer takes the stackup dielectric `er`
+below it (above it for the bottom copper layer), and a via barrel uses the
+mean dielectric `er`.  A meander's **added** delay uses the er of the
+layer the meander actually lands on, not the trunk's, and a ps item's
+`current_ps` is the measured pad-to-pad delay (via barrels included).
+**Equal mm is not equal ps** on a board whose layers differ in er, or
+between nets with different via counts — use `target_ps` when the
+electrical length is what must match.  On a single-layer, equal-via board
+mm and ps targets coincide.
+
+A ps item reports `current_ps`, the resolved `target_ps`,
+`tolerance_ps`, `achieved_ps` and `added_ps` alongside the geometric
+`achieved_mm`/`added_mm`; mm items keep exactly their previous keys.  An
+insufficient-amplitude refusal for a ps item carries `shortfall_ps`
+(the mm family keeps `shortfall_mm`; a mixed call may carry both).  When
+the call contains at least one ps item the envelope adds
+`total_added_ps`.
 
 ## Differential-pair routing
 
@@ -316,6 +359,34 @@ refuses with the same insufficient-amplitude shape as
 means nothing is written).  A pair already inside `max_skew_mm` is a
 no-op, so repeated calls leave the board byte-identical.
 
+#### Delay (ps) skew bands
+
+`max_skew_ps` replaces `max_skew_mm` for the delay-aware variant:
+
+```python
+await pcb_tune_diff_pair_skew(
+    pcb_path="/path/to/board.kicad_pcb",
+    pairs=[{"pair": "USB_P", "max_skew_ps": 0.5}],
+)
+```
+
+The two bands are mutually exclusive: supply exactly one, otherwise the
+item is a structured error naming both keys and the board stays
+unchanged.  In ps mode the **short side is chosen by measured delay**, not
+by mm, and the target is the long side's delay; the meander's added delay
+is converted with the er of the layer it lands on, so a side whose copper
+is geometrically shorter but electrically longer is never lengthened.
+Delays use the same model as `pcb_tune_length` (`3.3356 ps/mm ×
+sqrt(eps_r_eff)`, per-layer er, via barrel at the mean dielectric er);
+the fixture case where the mm-short side is already the ps-long side
+therefore *is* the reason this variant exists.
+`max_uncoupled_mm` remains a hard geometric cap, the coupled span and the
+long side stay byte-identical, and all-or-nothing behaviour is unchanged.
+A ps item reports `max_skew_ps`, `skew_before_ps`/`skew_after_ps`,
+`delay_p_ps`/`delay_n_ps` and `added_ps` alongside the mm fields;
+insufficient-amplitude refusals carry `shortfall_ps`, and a ps-containing
+call adds `total_added_ps` to the envelope.
+
 Both tuning tools re-measure the board after writing.  A
 `pcb_tune_length` item whose pad-to-pad length did not grow by `added_mm`
 within its tolerance or whose net's copper islands split, and a skew item
@@ -344,6 +415,15 @@ the discarded plan's copper is kept in `planned_added_mm`, and
 `written_length_mm` is `null` when no write happened.  The payload
 `error` carries the reason the write was undone, including the per-item
 measurement failure.
+
+For a ps item the re-measure also covers delay: the ps check is
+`current_ps + added_ps` within `tolerance_ps` (tune) or
+`skew_after_ps <= max_skew_ps` (skew), and a miss takes the same rollback
+path.  `written_delay_ps` mirrors `written_length_mm` and
+`written_skew_ps` mirrors `written_skew_mm` (both keep the discarded
+write's measurement); `achieved_ps`/`skew_after_ps` describe the board
+that remains, and a call that wrote nothing zeroes `added_ps` too while
+keeping the discarded plan's `planned_added_ps`.
 
 A rollback can itself fail.  When the board cannot be restored, the
 written board stays on disk (`written: true`) and the items keep the
