@@ -26,6 +26,7 @@ the same side.  If no such position exists the legalizer raises
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 import math
 from typing import Any
@@ -91,6 +92,7 @@ def legalize_placement(
     targets: dict[str, tuple[float, float]],
     movable: set[str],
     *,
+    locked_refs: Collection[str] = (),
     grid_mm: float = _GRID_MM,
 ) -> LegalizationResult:
     """Legalize *targets* on *data* without mutating the board tree.
@@ -102,14 +104,17 @@ def legalize_placement(
             target for a reference outside *movable* is rejected.
         movable: References the analytic solver was allowed to move.  All
             other footprints are fixed.
+        locked_refs: References that must stay at their exact position even
+            if listed in *movable* (the explicit lock set on top of the KiCad
+            ``locked`` flag).
         grid_mm: Legalization grid pitch in mm.
 
     Returns:
         Legal positions for every footprint.
 
     Raises:
-        ValueError: A target names a fixed or locked footprint, or *grid_mm*
-            is not positive.
+        ValueError: A target names a fixed or locked footprint, *locked_refs*
+            names an unknown footprint, or *grid_mm* is not positive.
         PlacementLegalizationError: A movable footprint cannot be placed
             without overlapping or leaving the board.
     """
@@ -121,6 +126,10 @@ def legalize_placement(
     unknown = sorted(set(targets) - known)
     if unknown:
         raise ValueError(f"Targets name unknown footprint(s): {', '.join(unknown)}")
+    locks = set(locked_refs)
+    unknown_locks = sorted(locks - known)
+    if unknown_locks:
+        raise ValueError(f"locked_refs names unknown footprint(s): {', '.join(unknown_locks)}")
 
     bounds = _get_board_bounds_or_fallback(data)
     placed: list[_Item] = []
@@ -130,7 +139,7 @@ def legalize_placement(
     outside_fixed: list[str] = []
 
     for item in items:
-        item.movable = item.movable and item.reference in movable
+        item.movable = item.movable and item.reference in movable and item.reference not in locks
         if item.reference in targets and not item.movable:
             # Locked/anchor/geometry-less footprints are pinned; a target for
             # one of them is a caller bug, not something to silently ignore.

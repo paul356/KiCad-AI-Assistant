@@ -10,7 +10,7 @@ Covers:
                            add_board_outline_segment, add_board_outline_arc,
                            set_board_outline_rect
   - PCB Group:             assign_footprints_to_group, list_footprint_groups, get_footprint_group,
-                           score_footprint_group, place_footprint_group,
+                           score_footprint_group,
                            move_footprint_group, rotate_footprint_group
   - PCB Zone:              list_zones, add_zone, delete_zone
   - PCB Placement Helper:  find_free_pcb_area

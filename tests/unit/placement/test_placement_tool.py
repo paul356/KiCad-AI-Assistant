@@ -1,15 +1,17 @@
-"""Tests for the ``place_components_analytic`` MCP tool.
+"""Tests for the ``place_components_analytic`` job and its status/cancel tools.
 
-The tool must report the shared objective from
-:mod:`kcaa.placement.objective` — the same numbers ``score_placement``
-produces — before and after placement.
+The job must report the shared objective from :mod:`kcaa.placement.objective`
+— the same numbers ``score_placement`` produces — and it must be cancellable
+without touching the board file.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from pathlib import Path
 import shutil
+import time
 
 import pytest
 import sexpdata
@@ -26,6 +28,7 @@ from kcaa.utils.sexp_utils import sym_str as _sym
 FIXTURE = Path(__file__).parent / "fixtures" / "board_mozc_dial.kicad_pcb"
 ITERATIONS = 30
 DEFAULT_WEIGHTS = {"hpwl": 1.0, "density": 0.3, "decap": 0.2}
+TERMINAL = frozenset({"done", "cancelled", "failed"})
 
 
 class _MockMCP:
@@ -43,12 +46,12 @@ class _MockMCP:
 
 
 @pytest.fixture(scope="module")
-def placement_tool():
+def placement_tools():
     from kcaa.tools.pcb_placement_tools import register_pcb_placement_tools
 
     mock = _MockMCP()
     register_pcb_placement_tools(mock)
-    return mock.tools["place_components_analytic"]
+    return mock.tools
 
 
 @pytest.fixture(scope="module")
@@ -67,6 +70,41 @@ def board_path(tmp_path: Path) -> Path:
     return target
 
 
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+async def _wait_terminal(tools: dict, job_id: str, timeout: float = 60.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last: dict = {}
+    while time.monotonic() < deadline:
+        last = await tools["get_placement_job_status"](job_id)
+        if last.get("state") in TERMINAL:
+            return last
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"placement job {job_id} did not finish; last status {last}")
+
+
+async def _wait_iteration(tools: dict, job_id: str, minimum: int, timeout: float = 30.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last: dict = {}
+    while time.monotonic() < deadline:
+        last = await tools["get_placement_job_status"](job_id)
+        if last.get("state") in TERMINAL or last.get("iteration", 0) >= minimum:
+            return last
+        await asyncio.sleep(0.005)
+    raise AssertionError(f"placement job {job_id} never reached iteration {minimum}: {last}")
+
+
+def _run_placement(tools: dict, path: Path, **kwargs) -> tuple[dict, dict]:
+    async def scenario() -> tuple[dict, dict]:
+        start = await tools["place_components_analytic"](str(path), **kwargs)
+        status = await _wait_terminal(tools, start["job_id"])
+        return start, status
+
+    return asyncio.run(scenario())
+
+
 def _footprint_node(data: list, reference: str) -> list:
     for node in data:
         if isinstance(node, list) and node and _sym(node[0]) == "footprint":
@@ -75,18 +113,27 @@ def _footprint_node(data: list, reference: str) -> list:
     raise AssertionError(f"fixture has no footprint {reference!r}")
 
 
+def _movable_reference(data: list) -> str:
+    from kcaa.placement.analytic import _build_cells
+
+    return next(cell.reference for cell in _build_cells(data) if cell.movable)
+
+
 def _round_metric(value: float | None) -> float | None:
     return None if value is None else round(value, 3)
 
 
-def test_tool_reports_shared_objective(placement_tool, board_path: Path) -> None:
+def test_tool_reports_shared_objective(placement_tools, board_path: Path) -> None:
     """Reported before/after values are exactly ``PlacementObjective.evaluate``."""
     before_data = load_pcb(str(board_path))
     baseline = ObjectiveBaseline.from_board(before_data)
     objective = PlacementObjective(ObjectiveWeights(), baseline)
 
-    result = asyncio.run(placement_tool(str(board_path), iterations=ITERATIONS))
+    start, status = _run_placement(placement_tools, board_path, iterations=ITERATIONS)
 
+    assert start["state"] == "queued"
+    assert status["state"] == "done", status
+    result = status["result"]
     assert result["success"] is True
     assert result["improved"] is True
     assert result["objective_before"] == round(objective.evaluate(before_data).j, 6)
@@ -109,58 +156,142 @@ def test_tool_reports_shared_objective(placement_tool, board_path: Path) -> None
     assert result["effective_weight_sum"] == after.effective_weight_sum
 
 
-def test_placement_tool_and_score_tool_agree(placement_tool, score_tool, board_path: Path) -> None:
+def test_placement_tool_and_score_tool_agree(placement_tools, score_tool, board_path: Path) -> None:
     """The placer's after-report and the score tool report the same J and terms."""
     before_data = load_pcb(str(board_path))
     baseline = ObjectiveBaseline.from_board(before_data).as_dict()
 
-    placement = asyncio.run(placement_tool(str(board_path), iterations=ITERATIONS))
+    _, status = _run_placement(placement_tools, board_path, iterations=ITERATIONS)
+    result = status["result"]
     score = asyncio.run(score_tool(str(board_path), baseline=baseline, weights=DEFAULT_WEIGHTS))
 
-    assert placement["objective_after"] == score["objective"]
-    assert placement["terms_after"] == score["objective_terms"]
-    assert placement["effective_weight_sum"] == score["objective_basis"]["effective_weight_sum"]
+    assert result["objective_after"] == score["objective"]
+    assert result["terms_after"] == score["objective_terms"]
+    assert result["effective_weight_sum"] == score["objective_basis"]["effective_weight_sum"]
 
 
-def test_dry_run_does_not_modify_the_board(placement_tool, board_path: Path) -> None:
-    """``dry_run=True`` computes and reports without writing or backing up."""
+def test_dispatch_returns_in_under_one_second(placement_tools, board_path: Path) -> None:
+    """Starting the benchmark job must not block on the solve."""
+
+    async def scenario() -> float:
+        started = time.monotonic()
+        start = await asyncio.wait_for(
+            placement_tools["place_components_analytic"](str(board_path), iterations=100),
+            timeout=1.0,
+        )
+        elapsed = time.monotonic() - started
+        await placement_tools["cancel_placement_job"](start["job_id"])
+        await _wait_terminal(placement_tools, start["job_id"], timeout=30.0)
+        return elapsed
+
+    elapsed = asyncio.run(scenario())
+
+    assert elapsed < 1.0, f"dispatch blocked for {elapsed:.3f} s"
+
+
+def test_dry_run_leaves_board_mtime_and_bytes_unchanged(placement_tools, board_path: Path) -> None:
+    """``dry_run`` computes and reports without touching the board at all."""
     original = board_path.read_bytes()
+    mtime_ns = board_path.stat().st_mtime_ns
 
-    result = asyncio.run(placement_tool(str(board_path), iterations=10, dry_run=True))
+    _, status = _run_placement(placement_tools, board_path, iterations=10, dry_run=True)
 
-    assert result["success"] is True
-    assert result["dry_run"] is True
-    assert result["backup_path"] is None
+    assert status["state"] == "done"
+    assert status["result"]["dry_run"] is True
+    assert status["result"]["backup_path"] is None
     assert board_path.read_bytes() == original
+    assert board_path.stat().st_mtime_ns == mtime_ns
     assert not board_path.with_suffix(".kicad_pcb.bak").exists()
 
 
-def test_tool_never_moves_a_locked_footprint(placement_tool, board_path: Path) -> None:
-    """A locked footprint is bit-identical after a full placement run."""
-    data = load_pcb(str(board_path))
-    from kcaa.placement.analytic import _build_cells
+def test_cancel_mid_run_leaves_board_byte_identical(placement_tools, board_path: Path) -> None:
+    """A cancellation observed at an iteration boundary never writes the board."""
+    before_hash = _sha256(board_path)
+    before_mtime = board_path.stat().st_mtime_ns
 
-    reference = next(cell.reference for cell in _build_cells(data) if cell.movable)
+    async def scenario() -> dict:
+        start = await placement_tools["place_components_analytic"](str(board_path), iterations=500)
+        running = await _wait_iteration(placement_tools, start["job_id"], 1)
+        assert running["state"] == "running", running
+        reply = await placement_tools["cancel_placement_job"](start["job_id"])
+        assert reply["cancel_requested"] is True
+        return await _wait_terminal(placement_tools, start["job_id"], timeout=30.0)
+
+    status = asyncio.run(scenario())
+
+    assert status["state"] == "cancelled", status
+    assert status["cancel_requested"] is True
+    assert _sha256(board_path) == before_hash
+    assert board_path.stat().st_mtime_ns == before_mtime
+    assert not board_path.with_suffix(".kicad_pcb.bak").exists()
+
+
+def test_tool_never_moves_a_locked_footprint(placement_tools, board_path: Path) -> None:
+    """A KiCad-flagged locked footprint is bit-identical after a full job run."""
+    data = load_pcb(str(board_path))
+    reference = _movable_reference(data)
     node = _footprint_node(data, reference)
     before = get_fp_at(node)
     node.append([sexpdata.Symbol("locked"), sexpdata.Symbol("yes")])
     save_pcb(str(board_path), data)
 
-    result = asyncio.run(placement_tool(str(board_path), iterations=10))
+    _, status = _run_placement(placement_tools, board_path, iterations=10)
 
-    assert result["success"] is True
+    assert status["state"] == "done"
     saved = load_pcb(str(board_path))
     assert get_fp_at(_footprint_node(saved, reference)) == before
 
 
-def test_tool_rejects_invalid_arguments(placement_tool, board_path: Path) -> None:
-    """Invalid weights and iteration counts are errors, not silent defaults."""
-    negative = asyncio.run(placement_tool(str(board_path), weights={"hpwl": -1.0}))
-    zero = asyncio.run(
-        placement_tool(str(board_path), weights={"hpwl": 0.0, "density": 0.0, "decap": 0.0})
+def test_locked_refs_pin_position_and_rotation(placement_tools, board_path: Path) -> None:
+    """A reference named only in ``locked_refs`` keeps position AND rotation."""
+    data = load_pcb(str(board_path))
+    reference = _movable_reference(data)
+    before = get_fp_at(_footprint_node(data, reference))
+
+    _, status = _run_placement(
+        placement_tools,
+        board_path,
+        iterations=ITERATIONS,
+        locked_refs=[reference],
     )
-    iterations = asyncio.run(placement_tool(str(board_path), iterations=0))
+
+    assert status["state"] == "done", status
+    result = status["result"]
+    assert result["locked_refs"] == [reference]
+    saved = load_pcb(str(board_path))
+    assert get_fp_at(_footprint_node(saved, reference)) == before
+
+
+def test_unknown_locked_ref_fails_the_job(placement_tools, board_path: Path) -> None:
+    """An unknown ``locked_refs`` entry fails with a clear error, like other tools."""
+    _, status = _run_placement(
+        placement_tools, board_path, iterations=5, locked_refs=["NO_SUCH_REF"]
+    )
+
+    assert status["state"] == "failed", status
+    assert "locked_refs names unknown footprint" in status["error"]
+
+
+def test_tool_rejects_invalid_arguments(placement_tools, board_path: Path) -> None:
+    """Invalid weights, iteration counts and argument types are errors."""
+    negative = asyncio.run(
+        placement_tools["place_components_analytic"](str(board_path), weights={"hpwl": -1.0})
+    )
+    zero = asyncio.run(
+        placement_tools["place_components_analytic"](
+            str(board_path), weights={"hpwl": 0.0, "density": 0.0, "decap": 0.0}
+        )
+    )
+    iterations = asyncio.run(
+        placement_tools["place_components_analytic"](str(board_path), iterations=0)
+    )
+    locks = asyncio.run(
+        placement_tools["place_components_analytic"](str(board_path), locked_refs=[1])
+    )
+    unknown_job = asyncio.run(placement_tools["get_placement_job_status"]("missing"))
 
     assert "error" in negative
     assert "error" in zero
     assert "error" in iterations
+    assert "error" in locks
+    assert "error" in unknown_job

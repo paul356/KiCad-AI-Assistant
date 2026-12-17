@@ -38,13 +38,19 @@ Anchors and semi-fixed footprints
 Tiers 1 (anchor: connectors, mounting holes, test points) and 2 (semi-fixed:
 ICs, transistors, regulators) from
 :func:`kcaa.tools.pcb_placement_helpers._classify_footprint` are held fixed.
-Tiers 3 and 4 are movable.  A footprint carrying ``(locked yes)`` is always
-fixed regardless of tier, and footprints without usable courtyard geometry
-are fixed because neither density nor legalization can reason about them.
+Tiers 3 and 4 are movable.  A footprint carrying ``(locked yes)``, or named in
+the caller's ``locked_refs``, is always fixed regardless of tier, and
+footprints without usable courtyard geometry are fixed because neither density
+nor legalization can reason about them.
+
+The solver calls :func:`kcaa.utils.cancellation.check_cancel` at every
+iteration boundary when a token is supplied, so a cancelled job unwinds before
+any board write.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 import math
 from typing import Any
@@ -58,6 +64,7 @@ from kcaa.tools.pcb_placement_helpers import (
     _get_board_bounds_or_fallback,
     _get_fp_pads_world,
 )
+from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.pcb_board_utils import get_fp_courtyard_bbox
 from kcaa.utils.pcb_footprint_utils import (
     get_fp_at,
@@ -166,6 +173,9 @@ def solve_analytic_placement(
     *,
     iterations: int = DEFAULT_ITERATIONS,
     weights: ObjectiveWeights | None = None,
+    locked_refs: Collection[str] = (),
+    cancel: CancelToken | None = None,
+    progress: Callable[[int], None] | None = None,
 ) -> AnalyticResult:
     """Solve continuous placement for *data* without mutating it.
 
@@ -175,18 +185,26 @@ def solve_analytic_placement(
         weights: Objective weights.  ``density`` and ``decap`` enter the
             smooth surrogate alongside the normalized wirelength term;
             ``hpwl`` scales both sides of that term and cancels.
+        locked_refs: References treated as fixed in addition to the KiCad
+            ``locked`` flag.  Unknown references are ignored here; the
+            planner validates them.
+        cancel: Optional cooperative cancellation token checked at every
+            iteration boundary.
+        progress: Optional callback receiving the number of completed
+            iterations after each accepted step.
 
     Returns:
         The continuous placement and diagnostics.
 
     Raises:
         ValueError: *iterations* is not positive.
+        kcaa.utils.cancellation.RouteCancelled: *cancel* was set.
     """
     if iterations <= 0:
         raise ValueError(f"iterations must be positive, got {iterations!r}")
 
     weights = weights or ObjectiveWeights()
-    cells = _build_cells(data)
+    cells = _build_cells(data, locked_refs)
     if not cells:
         return _empty_result()
 
@@ -242,6 +260,7 @@ def solve_analytic_placement(
     executed = 0
 
     for _ in range(iterations):
+        check_cancel(cancel, "analytic-placement")
         executed += 1
         grad = gradient(y)
         grad_max = float(np.max(np.abs(grad)))
@@ -285,6 +304,8 @@ def solve_analytic_placement(
         x = x_new
         t = t_new
         value, wl_value, energy_value = candidate_value, candidate_wl, candidate_energy
+        if progress is not None:
+            progress(executed)
 
         if displacement < 1e-3:
             break
@@ -358,8 +379,13 @@ def _iter_footprints(data: list[Any]):
             yield item
 
 
-def _build_cells(data: list[Any]) -> list[FootprintCell]:
-    """Read footprint anchors, tiers, courtyards and pad offsets from *data*."""
+def _build_cells(data: list[Any], locked_refs: Collection[str] = ()) -> list[FootprintCell]:
+    """Read footprint anchors, tiers, courtyards and pad offsets from *data*.
+
+    *locked_refs* is an extra lock set on top of the KiCad ``(locked yes)``
+    flag; it is applied per footprint while the cells are built.
+    """
+    extra_locks = set(locked_refs)
     cells: list[FootprintCell] = []
     for node in _iter_footprints(data):
         ref = get_fp_property(node, "Reference") or ""
@@ -369,7 +395,7 @@ def _build_cells(data: list[Any]) -> list[FootprintCell]:
             sub for sub in node if isinstance(sub, list) and len(sub) >= 4 and _sym(sub[0]) == "pad"
         ]
         tier = _classify_footprint(ref, len(pad_nodes), value)
-        locked = get_fp_locked(node)
+        locked = get_fp_locked(node) or ref in extra_locks
         bbox = get_fp_courtyard_bbox(node, 0.0, 0.0, rotation)
         bbox_off = (
             (bbox["min_x"], bbox["min_y"], bbox["max_x"], bbox["max_y"])

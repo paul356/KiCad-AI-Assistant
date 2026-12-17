@@ -83,6 +83,22 @@ def test_locked_footprint_is_never_moved(board: list) -> None:
     assert locked_plan.positions[candidate.reference] == (candidate.x, candidate.y)
 
 
+def test_locked_refs_parameter_pins_an_unflagged_footprint(board: list) -> None:
+    """``locked_refs`` pins a reference that carries no KiCad ``locked`` flag."""
+    cell = next(cell for cell in _build_cells(board) if cell.movable)
+
+    locked_plan = plan_placement(board, iterations=10, locked_refs=[cell.reference])
+
+    assert cell.reference not in locked_plan.movable
+    assert locked_plan.positions[cell.reference] == (cell.x, cell.y)
+
+
+def test_unknown_locked_ref_is_rejected(board: list) -> None:
+    """An unknown ``locked_refs`` entry is an error, not silently ignored."""
+    with pytest.raises(ValueError, match="locked_refs names unknown footprint"):
+        plan_placement(board, iterations=1, locked_refs=["NO_SUCH_REF"])
+
+
 def test_anchor_and_semi_fixed_tiers_do_not_move(plan, board: list) -> None:
     """Tier 1/2 footprints keep their exact original positions."""
     for node in board:

@@ -471,7 +471,6 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "distribute_footprints": {"pcb_inventory", "pcb_placement"},
     "move_footprints_by_delta": {"pcb_inventory", "pcb_placement"},
     "assign_footprints_to_group": {"pcb_groups", "pcb_inventory"},
-    "place_footprint_group": {"pcb_inventory", "pcb_groups", "pcb_placement"},
     "move_footprint_group": {"pcb_inventory", "pcb_groups", "pcb_placement"},
     "rotate_footprint_group": {"pcb_inventory", "pcb_groups", "pcb_placement"},
     "assign_symbols_to_group": {"symbol_groups", "symbol_inventory"},

@@ -6,21 +6,27 @@ on a .kicad_pcb board.  All mutation tools create a .kicad_pcb.bak backup
 before writing.
 """
 
+import asyncio
+from dataclasses import dataclass, field
 import logging
+import threading
+import time
 from typing import Any
+import uuid
 
 from fastmcp import Context, FastMCP
 
 from kcaa.placement.analytic import apply_positions
-from kcaa.placement.legalizer import PlacementLegalizationError
 from kcaa.placement.objective import (
     ObjectiveBaseline,
     ObjectiveResult,
     ObjectiveWeights,
     PlacementObjective,
 )
-from kcaa.placement.planner import plan_placement
+from kcaa.placement.planner import PlacementPlan, plan_placement
 from kcaa.tools.pcb_placement_helpers import find_collisions, find_nearest_free_position
+from kcaa.utils.board_locks import route_lock_for
+from kcaa.utils.cancellation import CancelToken, RouteCancelled, check_cancel
 from kcaa.utils.pcb_footprint_utils import (
     find_footprint,
     flip_fp_geometry,
@@ -53,6 +59,224 @@ def _objective_metrics(result: ObjectiveResult) -> dict[str, float | int | None]
             None if result.decap_proximity_mm is None else round(result.decap_proximity_mm, 3)
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Background placement jobs
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _PlacementJob:
+    """One background analytic-placement run."""
+
+    job_id: str
+    pcb_path: str
+    weights: ObjectiveWeights
+    iterations: int
+    dry_run: bool
+    locked_refs: tuple[str, ...]
+    cancel: CancelToken = field(default_factory=CancelToken)
+    state: str = "queued"
+    phase: str = "solve"
+    iteration: int = 0
+    cancel_requested: bool = False
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    created_at: float = field(default_factory=time.time)
+
+
+_PLACEMENT_JOBS: dict[str, _PlacementJob] = {}
+_PLACEMENT_JOBS_LOCK = threading.Lock()
+_PLACEMENT_TASKS: set[Any] = set()
+
+_PLACEMENT_JOB_LIMIT = 64
+_PLACEMENT_JOB_TTL_SECONDS = 3600.0
+_PLACEMENT_TERMINAL_STATES = frozenset({"done", "cancelled", "failed"})
+
+
+def _prune_placement_jobs(now: float | None = None) -> None:
+    """Drop old terminal jobs; never evict queued/running work."""
+    current_time = time.time() if now is None else now
+    with _PLACEMENT_JOBS_LOCK:
+        for job_id, job in list(_PLACEMENT_JOBS.items()):
+            if (
+                job.state in _PLACEMENT_TERMINAL_STATES
+                and current_time - job.created_at > _PLACEMENT_JOB_TTL_SECONDS
+            ):
+                _PLACEMENT_JOBS.pop(job_id, None)
+        while len(_PLACEMENT_JOBS) > _PLACEMENT_JOB_LIMIT:
+            candidates = [
+                (job.created_at, job_id)
+                for job_id, job in _PLACEMENT_JOBS.items()
+                if job.state in _PLACEMENT_TERMINAL_STATES
+            ]
+            if not candidates:
+                break
+            _, oldest = min(candidates)
+            _PLACEMENT_JOBS.pop(oldest, None)
+
+
+def _set_placement_state(job_id: str, **fields: Any) -> None:
+    with _PLACEMENT_JOBS_LOCK:
+        job = _PLACEMENT_JOBS.get(job_id)
+        if job is None:
+            return
+        for key, value in fields.items():
+            setattr(job, key, value)
+
+
+def _placement_status_payload(job: _PlacementJob) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "job_id": job.job_id,
+        "state": job.state,
+        "phase": job.phase,
+        "iteration": job.iteration,
+        "iterations_total": job.iterations,
+        "cancel_requested": job.cancel_requested,
+        "dry_run": job.dry_run,
+        "pcb_path": job.pcb_path,
+        "locked_refs": list(job.locked_refs),
+        "weights": job.weights.as_dict(),
+    }
+    if job.state == "done" and job.result is not None:
+        payload["result"] = job.result
+    if job.state == "failed":
+        payload["error"] = job.error or "placement job failed"
+    return payload
+
+
+def _placement_payload(
+    job: _PlacementJob,
+    plan: PlacementPlan,
+    before: ObjectiveResult,
+    after: ObjectiveResult,
+    backup_path: str | None,
+) -> dict[str, Any]:
+    """Build the done-job result: the exact shared objective before and after."""
+    return {
+        "success": True,
+        "improved": after.j < before.j,
+        "dry_run": job.dry_run,
+        "objective_before": round(before.j, 6),
+        "objective_after": round(after.j, 6),
+        "terms_before": _objective_terms(before),
+        "terms_after": _objective_terms(after),
+        "metrics_before": _objective_metrics(before),
+        "metrics_after": _objective_metrics(after),
+        "effective_weight_sum": after.effective_weight_sum,
+        "locked_refs": list(job.locked_refs),
+        "placement": {
+            "movable_count": len(plan.movable),
+            "moved_count": plan.legalization.moved,
+            "max_displacement_mm": round(plan.legalization.max_displacement_mm, 3),
+            "iterations": plan.analytic.iterations,
+            "smooth_objective_before": round(plan.analytic.smooth_objective_initial, 6),
+            "smooth_objective_after": round(plan.analytic.smooth_objective, 6),
+            "outside_fixed": list(plan.legalization.outside_fixed),
+        },
+        "backup_path": backup_path,
+        "pcb_path": job.pcb_path,
+    }
+
+
+def _run_placement_job(job_id: str) -> None:
+    """Worker-thread target: solve, legalize, and optionally write the board.
+
+    The board is written once at the end, atomically, and only after a final
+    cancellation check.  A cancelled job therefore leaves the board file
+    byte-identical (and creates no backup).
+    """
+    with _PLACEMENT_JOBS_LOCK:
+        job = _PLACEMENT_JOBS.get(job_id)
+        if job is None:
+            return
+        board_lock = route_lock_for(job.pcb_path)
+        cancel = job.cancel
+
+    while not board_lock.acquire(blocking=False):
+        if cancel.is_set():
+            _set_placement_state(job_id, state="cancelled", cancel_requested=True)
+            return
+        time.sleep(0.005)
+
+    try:
+        with _PLACEMENT_JOBS_LOCK:
+            job = _PLACEMENT_JOBS.get(job_id)
+            if job is None:
+                return
+            if cancel.is_set():
+                job.state = "cancelled"
+                job.cancel_requested = True
+                return
+            job.state = "running"
+            job.phase = "solve"
+
+        check_cancel(cancel, "placement-start")
+        data = load_pcb(job.pcb_path)
+        baseline = ObjectiveBaseline.from_board(data)
+        objective = PlacementObjective(job.weights, baseline)
+        before = objective.evaluate(data)
+
+        def _progress(completed: int) -> None:
+            _set_placement_state(job_id, iteration=completed)
+
+        plan = plan_placement(
+            data,
+            iterations=job.iterations,
+            weights=job.weights,
+            locked_refs=job.locked_refs,
+            cancel=cancel,
+            progress=_progress,
+        )
+
+        check_cancel(cancel, "placement-legalize")
+        apply_positions(data, plan.positions)
+        after = objective.evaluate(data)
+
+        _set_placement_state(job_id, phase="write")
+        check_cancel(cancel, "placement-write")
+        backup_path: str | None = None
+        if not job.dry_run:
+            backup_path = save_pcb(job.pcb_path, data)
+
+        result = _placement_payload(job, plan, before, after, backup_path)
+        with _PLACEMENT_JOBS_LOCK:
+            current = _PLACEMENT_JOBS.get(job_id)
+            if current is None:
+                return
+            current.result = result
+            current.state = "done"
+            current.phase = "done"
+            current.iteration = plan.analytic.iterations
+    except RouteCancelled:
+        with _PLACEMENT_JOBS_LOCK:
+            job = _PLACEMENT_JOBS.get(job_id)
+            if job is not None:
+                job.state = "cancelled"
+                job.cancel_requested = True
+    except Exception as exc:  # noqa: BLE001 - job failures are reported, not raised
+        log.exception("placement job %s failed", job_id)
+        with _PLACEMENT_JOBS_LOCK:
+            job = _PLACEMENT_JOBS.get(job_id)
+            if job is not None:
+                job.state = "failed"
+                job.error = str(exc)
+    finally:
+        board_lock.release()
+
+
+async def _run_placement_job_async(job_id: str) -> None:
+    """Run the blocking placement job on a worker thread."""
+    try:
+        await asyncio.to_thread(_run_placement_job, job_id)
+    except asyncio.CancelledError:
+        with _PLACEMENT_JOBS_LOCK:
+            job = _PLACEMENT_JOBS.get(job_id)
+            if job is not None:
+                job.cancel_requested = True
+                job.cancel.cancel()
+        raise
 
 
 def register_pcb_placement_tools(mcp: FastMCP) -> None:
@@ -578,16 +802,24 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         pcb_path: str,
         weights: dict[str, float] | None = None,
         iterations: int = 100,
+        locked_refs: list[str] | None = None,
         dry_run: bool = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Optimize footprint placement with the analytic placer.
+        """Start a background analytic-placement job and return immediately.
 
-        Runs a global analytic placement (ePlace-family: smooth wirelength plus
-        an electrostatic density potential solved on a grid) followed by a
-        deterministic legalizer that snaps footprints to the 1.27 mm layout
-        grid, removes courtyard overlaps and keeps every placed courtyard
-        inside the board outline.
+        Dispatch validates the arguments, registers the job and returns its
+        ``job_id`` in well under a second; the solve, legalization and write
+        run on a worker thread.  Poll ``get_placement_job_status`` and stop a
+        run with ``cancel_placement_job``.  Cancelling before the single
+        atomic write leaves the board file byte-identical and creates no
+        backup; ``dry_run`` never writes, so the board's mtime is unchanged.
+
+        The job runs a global analytic placement (ePlace-family: log-sum-exp
+        wirelength plus an electrostatic density potential solved on a grid)
+        followed by a deterministic legalizer that snaps footprints to the
+        1.27 mm layout grid, removes same-side courtyard overlaps and keeps
+        every placed courtyard inside the Edge.Cuts bounding box.
 
         The score reported before and after is the shared placement objective
         from :mod:`kcaa.placement.objective` — the same implementation
@@ -597,8 +829,8 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
               + w_density * peak_density / peak_0
               + w_decap * decap_proximity / decap_0
 
-        The reference values are captured from the board as it is *before* this
-        call, so ``objective_before`` is the baseline (the sum of the
+        The reference values are captured from the board as it is *before* the
+        job, so ``objective_before`` is the baseline (the sum of the
         contributing weights) and ``objective_after`` is measured against it.
         A term whose metric or baseline is unavailable is omitted and is
         reported as ``null``, never as ``0.0``.
@@ -608,12 +840,12 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         - Tier 3/4 footprints (passives, crystals, relays) are optimized.
         - Tier 1/2 (connectors, mounting holes, ICs, transistors, regulators)
           are held fixed, matching ``suggest_placement_order``'s tiers.
-        - ``(locked yes)`` footprints never move.
-        - Footprints without courtyard geometry are held fixed (neither
-          density nor overlap checks can bound them).
+        - Footprints carrying the KiCad ``locked`` flag or named in
+          *locked_refs* never move (position and rotation are untouched).
+        - Footprints without courtyard geometry are held fixed.
 
         The optimizer minimizes a smooth surrogate; the exact objective is what
-        is reported and compared.  J is expected to decrease, but the call does
+        is reported and compared.  J is expected to decrease, but the job does
         not refuse a result that does not improve.
 
         Args:
@@ -622,24 +854,27 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                 ``decap``.  Defaults to 1.0/0.3/0.2.  Negative or all-zero
                 weights are rejected.  ``density`` and ``decap`` also shape the
                 analytic surrogate.
-            iterations: Nesterov iteration budget (1-500).  More iterations
-                take longer; 100 is the default.
+            iterations: Nesterov iteration budget (1-500); 100 by default.
+            locked_refs: References to pin in addition to the KiCad flag.  They
+                still contribute to the objective but are not variables.  An
+                unknown reference fails the job, matching the named-reference
+                errors of the other placement tools.
             dry_run: Compute and report the plan without writing the board.
                 Default False writes the new positions and creates a ``.bak``.
             ctx: MCP context (unused).
 
         Returns:
-            dict with ``success``, ``improved``, ``objective_before``,
-            ``objective_after``, ``terms_before``/``terms_after`` (the three
-            normalized components, ``null`` when omitted),
-            ``metrics_before``/``metrics_after``, ``effective_weight_sum``,
-            ``placement`` (counts, displacement, analytic iterations,
-            fixed footprints that already overhang the outline),
-            ``backup_path`` and ``pcb_path``.
+            dict with ``job_id``, ``state``, ``phase``, ``iterations_total``,
+            ``dry_run``, ``pcb_path``, ``locked_refs`` and ``weights``.  The
+            done job's result (under ``result`` in
+            ``get_placement_job_status``) carries ``objective_before``/
+            ``objective_after``, both normalized term sets, metrics,
+            ``effective_weight_sum``, ``placement`` diagnostics and
+            ``backup_path``.
 
         Raises:
-            Nothing: validation and legalization failures are returned as
-            ``{"error": ...}``.
+            Nothing: invalid arguments are returned as ``{"error": ...}``;
+            runtime failures become the job's ``failed`` state.
         """
         if not 1 <= iterations <= 500:
             return {"error": f"iterations must be between 1 and 500, got {iterations}"}
@@ -649,48 +884,60 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         except ValueError as exc:
             return {"error": str(exc)}
 
-        data = load_pcb(pcb_path)
-        baseline = ObjectiveBaseline.from_board(data)
-        objective = PlacementObjective(weights_used, baseline)
-        before = objective.evaluate(data)
+        if locked_refs is not None and (
+            not isinstance(locked_refs, list)
+            or not all(isinstance(ref, str) and ref for ref in locked_refs)
+        ):
+            return {"error": "locked_refs must be a list of non-empty references"}
 
-        try:
-            plan = plan_placement(data, iterations=iterations, weights=weights_used)
-        except PlacementLegalizationError as exc:
-            return {"error": str(exc), "pcb_path": pcb_path}
-        except ValueError as exc:
-            return {"error": str(exc), "pcb_path": pcb_path}
+        _prune_placement_jobs()
+        job = _PlacementJob(
+            job_id=uuid.uuid4().hex,
+            pcb_path=pcb_path,
+            weights=weights_used,
+            iterations=iterations,
+            dry_run=dry_run,
+            locked_refs=tuple(sorted(set(locked_refs or ()))),
+        )
+        with _PLACEMENT_JOBS_LOCK:
+            _PLACEMENT_JOBS[job.job_id] = job
 
-        apply_positions(data, plan.positions)
-        after = objective.evaluate(data)
+        task = asyncio.create_task(_run_placement_job_async(job.job_id))
+        _PLACEMENT_TASKS.add(task)
+        task.add_done_callback(_PLACEMENT_TASKS.discard)
+        return _placement_status_payload(job)
 
-        backup_path: str | None = None
-        if not dry_run:
-            try:
-                backup_path = save_pcb(pcb_path, data)
-            except OSError as exc:
-                return {"error": f"Failed to write PCB file: {exc}", "pcb_path": pcb_path}
+    @mcp.tool()
+    async def get_placement_job_status(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
+        """Return the current snapshot of an analytic-placement job.
 
-        return {
-            "success": True,
-            "improved": after.j < before.j,
-            "dry_run": dry_run,
-            "objective_before": round(before.j, 6),
-            "objective_after": round(after.j, 6),
-            "terms_before": _objective_terms(before),
-            "terms_after": _objective_terms(after),
-            "metrics_before": _objective_metrics(before),
-            "metrics_after": _objective_metrics(after),
-            "effective_weight_sum": after.effective_weight_sum,
-            "placement": {
-                "movable_count": len(plan.movable),
-                "moved_count": plan.legalization.moved,
-                "max_displacement_mm": round(plan.legalization.max_displacement_mm, 3),
-                "iterations": plan.analytic.iterations,
-                "smooth_objective_before": round(plan.analytic.smooth_objective_initial, 6),
-                "smooth_objective_after": round(plan.analytic.smooth_objective, 6),
-                "outside_fixed": list(plan.legalization.outside_fixed),
-            },
-            "backup_path": backup_path,
-            "pcb_path": pcb_path,
-        }
+        ``state`` is ``queued``, ``running``, ``done``, ``cancelled`` or
+        ``failed``; ``phase`` is ``solve``, ``write`` or ``done``; ``iteration``
+        reports completed solver iterations.  A done job carries the full
+        before/after report under ``result``; a failed job carries ``error``.
+        """
+        with _PLACEMENT_JOBS_LOCK:
+            job = _PLACEMENT_JOBS.get(job_id)
+            if job is None:
+                return {"error": f"unknown job_id {job_id!r}", "job_id": job_id}
+            return _placement_status_payload(job)
+
+    @mcp.tool()
+    async def cancel_placement_job(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
+        """Request cancellation of an analytic-placement job.
+
+        Sets the job's :class:`CancelToken` and returns immediately.  The
+        solver observes the token at the next iteration boundary; if the job
+        had not reached its single atomic write, the board file is left
+        byte-identical and no backup is created.  The terminal state is
+        ``cancelled``, not ``failed``.
+        """
+        with _PLACEMENT_JOBS_LOCK:
+            job = _PLACEMENT_JOBS.get(job_id)
+            if job is None:
+                return {"error": f"unknown job_id {job_id!r}", "job_id": job_id}
+            job.cancel_requested = True
+            job.cancel.cancel()
+            state = job.state
+            phase = job.phase
+        return {"job_id": job_id, "cancel_requested": True, "state": state, "phase": phase}
