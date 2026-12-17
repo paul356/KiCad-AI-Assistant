@@ -3263,7 +3263,12 @@ class LLMClient:
         path = self._get_required_path(args, tool_name, policy.path_arg)
 
         # A call whose dry-run flag is truthy writes nothing: no pre-call
-        # snapshot, no dirty mark, no coverage tracking.
+        # snapshot, no dirty mark, no coverage tracking.  This holds only for
+        # tools whose policy declares ``dry_run_arg``.  ``start_placement_job``
+        # deliberately omits it: its default is a real write, so an omitted
+        # flag must still take the snapshot.  A placement dry run therefore
+        # still snapshots and marks the path dirty, while the job itself
+        # writes nothing.
         dry_run = tool_call_is_dry_run(policy, args)
 
         # Resolve the project once for both the pre-edit snapshot and the

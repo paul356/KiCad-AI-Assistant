@@ -110,7 +110,7 @@ def _run_placement_job(path: str, **kwargs) -> dict:
         deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
             status = await tools["get_placement_job_status"](start["job_id"])
-            if status.get("state") in {"done", "cancelled", "failed"}:
+            if status.get("state") in {"done", "cancelled", "failed", "conflict"}:
                 return status
             await asyncio.sleep(0.01)
         raise AssertionError(f"placement job did not finish: {status}")

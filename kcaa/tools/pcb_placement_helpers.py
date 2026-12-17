@@ -250,8 +250,9 @@ def _classify_footprint(ref: str, pad_count: int, value: str = "") -> int:
 
     Returns:
         1 — Anchor (connectors, mounting holes): placed first, never shoved.
-        2 — Semi-fixed (ICs, transistors, high-pin-count): placed after anchors.
-        3 — Flexible (crystals, relays, large passives): default tier.
+        2 — Semi-fixed (ICs, transistors, regulators, relays, high-pin-count):
+            placed after anchors.
+        3 — Flexible (crystals, large passives): default tier.  Relays are tier 2.
         4 — Free (small 2-pad passives): placed last, easiest to reposition.
     """
     m = re.match(r"[A-Za-z]+", ref)
@@ -269,7 +270,7 @@ def _classify_footprint(ref: str, pad_count: int, value: str = "") -> int:
     if prefix in ("R", "C", "L", "D", "LED", "F", "FB", "Z", "ZD") and pad_count <= 2:
         return 4
 
-    # Tier 3: everything else (crystals, batteries, relays, larger passives)
+    # Tier 3: everything else (crystals, batteries, larger passives); relays are tier 2
     return 3
 
 

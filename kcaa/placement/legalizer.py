@@ -23,17 +23,19 @@ Candidate scanning uses a private :func:`_is_clear` filter built from the same
 112-footprint benchmark it costs about 5.2 ms per candidate, and the search
 evaluates ~400 candidates (about 2 s), versus ~0.14 s for the whole
 legalization.  The differential tests in
-``tests/unit/placement/test_legalizer_differential.py`` pin pair-for-pair
+``tests/unit/placement/test_legalizer_differential.py`` pin case-matrix
 agreement with ``find_collisions``, including opposite-side and unknown-side
 footprints.  Containment is checked against the outline's bounding box; for a
 rectangular Edge.Cuts outline (the common case) that is exactly the outline
 interior.
 
-The legalizer places components in decreasing courtyard size, then by target
-position, on the standard 1.27 mm layout grid.  For each component it scans
-grid positions by increasing distance from its analytic target and keeps the
-first that is inside the board and clear of every already-placed courtyard on
-the same side.  If no such position exists the legalizer raises
+The legalizer places components in decreasing courtyard size, then by current
+anchor position, then by reference.  Positions come from a 1.27 mm lattice
+anchored at each footprint's snapped target; a position clamped to the board
+edge can be off the global 1.27 mm grid.  For each component it scans lattice
+points by increasing distance from its analytic target and keeps the first
+that is inside the board and clear of every already-placed courtyard on the
+same side.  If no such position exists the legalizer raises
 :class:`PlacementLegalizationError` instead of emitting an overlapping board.
 """
 
@@ -128,7 +130,8 @@ def legalize_placement(
 
     Raises:
         ValueError: A target names a fixed or locked footprint, *locked_refs*
-            names an unknown footprint, or *grid_mm* is not positive.
+            names an unknown footprint, a *movable* reference has no target,
+            or *grid_mm* is not positive.
         PlacementLegalizationError: A movable footprint cannot be placed
             without overlapping or leaving the board.
     """
@@ -140,6 +143,9 @@ def legalize_placement(
     unknown = sorted(set(targets) - known)
     if unknown:
         raise ValueError(f"Targets name unknown footprint(s): {', '.join(unknown)}")
+    without_target = sorted(set(movable) - set(targets))
+    if without_target:
+        raise ValueError("Movable footprint(s) without a target: " + ", ".join(without_target))
     locks = set(locked_refs)
     unknown_locks = sorted(locks - known)
     if unknown_locks:
@@ -279,7 +285,11 @@ def _nearest_free(
     placed: list[_Item],
     grid_mm: float,
 ) -> tuple[float, float]:
-    """Return the grid position closest to the target that is clear and inside."""
+    """Return the lattice position closest to the target that is clear and inside.
+
+    The lattice is anchored at the snapped, board-clamped target, so a clamped
+    edge position need not be a multiple of the global 1.27 mm grid.
+    """
     snap_x = _clamp(_snap(target_x, grid_mm), low_x, high_x)
     snap_y = _clamp(_snap(target_y, grid_mm), low_y, high_y)
 

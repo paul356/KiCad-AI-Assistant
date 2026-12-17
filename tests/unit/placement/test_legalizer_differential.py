@@ -3,8 +3,9 @@
 The legalizer's candidate scan uses a fast private predicate so it does not
 re-derive every static courtyard bbox per candidate.  ``find_collisions`` is
 the authoritative implementation of the same-side courtyard rule; these tests
-pin pair-for-pair agreement with it, including opposite-side footprints and a
-footprint whose layer cannot be determined.
+pin agreement with it across same-side, opposite-side, unknown-side and clear
+single-target cases.  This is a targeted case matrix, not an exhaustive
+pairwise sweep.
 """
 
 from __future__ import annotations

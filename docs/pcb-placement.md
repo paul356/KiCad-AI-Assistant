@@ -7,7 +7,7 @@ legalizer:
 | --- | --- | --- |
 | Objective | `kcaa/placement/objective.py` | the single implementation of HPWL, peak density, decap proximity and the scalar `J` |
 | Global solve | `kcaa/placement/analytic.py` | continuous ePlace-family placement (smooth surrogate) |
-| Legalization | `kcaa/placement/legalizer.py` | 1.27 mm grid, courtyard non-overlap, outline containment |
+| Legalization | `kcaa/placement/legalizer.py` | 1.27 mm lattice (edge clamps may be off-grid), courtyard non-overlap, outline containment |
 | Orchestration | `kcaa/placement/planner.py` | solve + legalize in one call |
 
 `score_placement` reports the metrics and `J` from the objective module; the
@@ -49,6 +49,12 @@ Normalization rules:
 * Without a baseline, `score_placement` returns `objective = None` and all
   three `objective_terms` as `None`; inventing a baseline from the current
   board would make `J` a constant equal to the weight sum.
+* If **no term contributes** — every metric/baseline unavailable or zero — the
+  objective is undefined: `ObjectiveResult.j` is `None`, `score_placement`
+  returns `objective: None`, and the placement job reports
+  `objective_before`/`objective_after` as `null` with `improved = false`.
+  `0.0` would read as a perfect placement, so it is never reported for an
+  unavailable objective; `effective_weight_sum == 0.0` identifies this case.
 * `J` and the normalized terms are computed unrounded; reports round to six
   decimals (metrics to two or three).
 
@@ -95,7 +101,7 @@ gradient target:
   centres per 5 mm cell;
 * wirelength is smoothed, so the reported HPWL can rise while `J` falls
   (density/decap gains can outweigh a small wirelength loss);
-* legalization then moves footprints to grid positions, which can change all
+* legalization then moves footprints onto the target-anchored lattice, which can change all
   three metrics again.
 
 The accepted, reported and compared objective is always the exact shared
@@ -133,11 +139,14 @@ placement with these guarantees:
    anchors and geometry-less footprints keep their exact position and
    rotation.  A target for a fixed reference is rejected rather than ignored.
 
-Placement order is deterministic: larger courtyards first, then by target
-position, then by reference.  Each footprint takes the free grid position
-nearest its analytic target (1.27 mm pitch, `_GRID_MM`).  If no legal position
-exists, `PlacementLegalizationError` is raised instead of writing an
-overlapping board.
+Placement order is deterministic: larger courtyards first, then by current
+anchor position, then by reference.  Each footprint takes the free lattice
+position nearest its analytic target: a 1.27 mm lattice anchored at the
+footprint's snapped target.  A position clamped into the board edge can be off
+the global 1.27 mm grid, because the clamp bounds are derived from the outline
+and the courtyard offsets.  If no legal position exists,
+`PlacementLegalizationError` is raised instead of writing an overlapping
+board.
 
 ### What is shared and what is re-implemented
 
@@ -153,7 +162,7 @@ The scan therefore uses a private `_is_clear` filter composed from the same
 two primitives as `find_collisions` — `_bboxes_overlap` and
 `_sides_can_collide` — with the side read from the same
 `_get_footprint_sides` map.  `tests/unit/placement/test_legalizer_differential.py`
-pins pair-for-pair agreement with `find_collisions` on the benchmark and on
+pins case-matrix agreement with `find_collisions` on the benchmark and on
 constructed opposite-side and unknown-side cases, and a monkeypatch test pins
 that the authoritative check is wired in.
 
@@ -196,8 +205,9 @@ only when the exact `J` improves) is **not implemented**.
   other placement tools.
 * **Tiers** from `_classify_footprint`: tier 1 (connectors, mounting holes,
   test points, single-pad parts) and tier 2 (ICs, transistors, regulators,
-  high-pad-count parts) are fixed; tiers 3 and 4 (crystals, relays, large and
-  small passives) move.  Footprints without courtyard geometry are fixed.
+  relays, high-pad-count parts) are fixed; tiers 3 and 4 (crystals, large and
+  small passives) move.  Relays (`RLY`/`K`) are tier 2 and therefore stay
+  pinned.  Footprints without courtyard geometry are fixed.
 
 ## Concurrency contract
 
@@ -222,7 +232,10 @@ runs after it and survives.
 Scope, stated precisely: this contract covers the placement job and the five
 placement mutators; the routing tools use the same lock.  Other write sites in
 the tool surface — zone, text, edit, library and group tools — do **not** take
-this lock in this change and are not serialised by it.
+this lock in this change and are not serialised by it.  The job still detects
+them: it fingerprints the board on read and re-checks the fingerprint before
+its single write, so a change by one of those sites ends the job in
+``conflict`` instead of being overwritten.
 
 ## Background job
 
@@ -236,6 +249,13 @@ routing job pattern (`CancelToken`, `check_cancel`, `RouteCancelled`):
 * the board is written exactly once, atomically, after a final cancellation
   check.  A cancelled job leaves the board file byte-identical and creates no
   backup;
+* the job fingerprints the board (size + SHA-256, the routing job's
+  `_board_identity`) when it reads it, and re-checks the fingerprint
+  immediately before the write.  If any writer changed the file in between,
+  the job ends in the distinct `conflict` state with an error naming the file,
+  leaves the board byte-identical and creates no backup.  This covers the 24
+  write sites that do not take the placement lock; it is a check-then-write
+  rule, not a lock;
 * `dry_run=True` never writes, so content and mtime are unchanged.
 
 ## Reporting an improvement

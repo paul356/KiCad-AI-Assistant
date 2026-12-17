@@ -26,6 +26,7 @@ from kcaa.placement.objective import (
 )
 from kcaa.placement.planner import PlacementPlan, plan_placement
 from kcaa.tools.pcb_placement_helpers import find_collisions, find_nearest_free_position
+from kcaa.tools.pcb_routing_tools import _board_identity
 from kcaa.utils.board_locks import route_lock_for
 from kcaa.utils.cancellation import CancelToken, RouteCancelled, check_cancel
 from kcaa.utils.pcb_footprint_utils import (
@@ -93,7 +94,11 @@ _PLACEMENT_TASKS: set[Any] = set()
 
 _PLACEMENT_JOB_LIMIT = 64
 _PLACEMENT_JOB_TTL_SECONDS = 3600.0
-_PLACEMENT_TERMINAL_STATES = frozenset({"done", "cancelled", "failed"})
+_PLACEMENT_TERMINAL_STATES = frozenset({"done", "cancelled", "failed", "conflict"})
+
+
+class _BoardConflictError(RuntimeError):
+    """The board changed externally while the job held its snapshot."""
 
 
 def _prune_placement_jobs(now: float | None = None) -> None:
@@ -142,8 +147,10 @@ def _placement_status_payload(job: _PlacementJob) -> dict[str, Any]:
     }
     if job.state == "done" and job.result is not None:
         payload["result"] = job.result
-    if job.state == "failed":
-        payload["error"] = job.error or "placement job failed"
+    if job.state in {"failed", "conflict"}:
+        payload["error"] = job.error or (
+            "placement job failed" if job.state == "failed" else "board changed externally"
+        )
     return payload
 
 
@@ -155,12 +162,13 @@ def _placement_payload(
     backup_path: str | None,
 ) -> dict[str, Any]:
     """Build the done-job result: the exact shared objective before and after."""
+    improved = before.j is not None and after.j is not None and after.j < before.j
     return {
         "success": True,
-        "improved": after.j < before.j,
+        "improved": improved,
         "dry_run": job.dry_run,
-        "objective_before": round(before.j, 6),
-        "objective_after": round(after.j, 6),
+        "objective_before": None if before.j is None else round(before.j, 6),
+        "objective_after": None if after.j is None else round(after.j, 6),
         "terms_before": _objective_terms(before),
         "terms_after": _objective_terms(after),
         "metrics_before": _objective_metrics(before),
@@ -214,7 +222,13 @@ def _run_placement_job(job_id: str) -> None:
             job.phase = "solve"
 
         check_cancel(cancel, "placement-start")
+        expected_identity = _board_identity(job.pcb_path)
         data = load_pcb(job.pcb_path)
+        if _board_identity(job.pcb_path) != expected_identity:
+            raise _BoardConflictError(
+                f"Board {job.pcb_path!r} changed while the placement job was reading it; "
+                "nothing written. Re-dispatch the job against the current board."
+            )
         baseline = ObjectiveBaseline.from_board(data)
         objective = PlacementObjective(job.weights, baseline)
         before = objective.evaluate(data)
@@ -237,19 +251,43 @@ def _run_placement_job(job_id: str) -> None:
 
         _set_placement_state(job_id, phase="write")
         check_cancel(cancel, "placement-write")
+        if _board_identity(job.pcb_path) != expected_identity:
+            raise _BoardConflictError(
+                f"Board {job.pcb_path!r} changed externally during placement; refusing "
+                "to write. Re-dispatch the job against the current board."
+            )
         backup_path: str | None = None
         if not job.dry_run:
             backup_path = save_pcb(job.pcb_path, data)
 
-        result = _placement_payload(job, plan, before, after, backup_path)
+        # The write (or the dry-run decision) is final at this point: report
+        # ``done`` first, then attach the report best-effort so a reporter
+        # failure can never mislabel a committed board as failed.
         with _PLACEMENT_JOBS_LOCK:
             current = _PLACEMENT_JOBS.get(job_id)
             if current is None:
                 return
-            current.result = result
             current.state = "done"
             current.phase = "done"
             current.iteration = plan.analytic.iterations
+        try:
+            result = _placement_payload(job, plan, before, after, backup_path)
+        except Exception:
+            log.exception(
+                "placement job %s committed the board but failed to build its report", job_id
+            )
+            result = None
+        if result is not None:
+            with _PLACEMENT_JOBS_LOCK:
+                current = _PLACEMENT_JOBS.get(job_id)
+                if current is not None:
+                    current.result = result
+    except _BoardConflictError as exc:
+        with _PLACEMENT_JOBS_LOCK:
+            job = _PLACEMENT_JOBS.get(job_id)
+            if job is not None:
+                job.state = "conflict"
+                job.error = str(exc)
     except RouteCancelled:
         with _PLACEMENT_JOBS_LOCK:
             job = _PLACEMENT_JOBS.get(job_id)
@@ -922,9 +960,11 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
 
         The job runs a global analytic placement (ePlace-family: log-sum-exp
         wirelength plus an electrostatic density potential solved on a grid)
-        followed by a deterministic legalizer that snaps footprints to the
-        1.27 mm layout grid, removes same-side courtyard overlaps and keeps
-        every placed courtyard inside the Edge.Cuts bounding box.
+        followed by a deterministic legalizer that places footprints on a
+        1.27 mm lattice anchored at each snapped target (a board-edge clamp can
+        leave a position off the global grid), removes same-side courtyard
+        overlaps and keeps every placed courtyard inside the Edge.Cuts
+        bounding box.
 
         The score reported before and after is the shared placement objective
         from :mod:`kcaa.placement.objective` — the same implementation
@@ -938,11 +978,22 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         job, so ``objective_before`` is the baseline (the sum of the
         contributing weights) and ``objective_after`` is measured against it.
         A term whose metric or baseline is unavailable is omitted and is
-        reported as ``null``, never as ``0.0``.
+        reported as ``null``, never as ``0.0``.  If no term contributes at all,
+        ``objective_before`` and ``objective_after`` are ``null`` and
+        ``improved`` is false; the objective is undefined, not zero.
+
+        The job fingerprints the board when it reads it and re-checks that
+        fingerprint immediately before its single write (the routing job's
+        board-identity rule).  If any other writer changed the file in the
+        meantime — including the write sites that do not take the placement
+        lock — the job does not write: it ends ``conflict`` with an error
+        naming the file, leaves the board untouched and creates no backup.
+        Re-dispatch the job against the current board.
 
         What moves:
 
-        - Tier 3/4 footprints (passives, crystals, relays) are optimized.
+        - Tier 3/4 footprints (passives, crystals) are optimized.  Relays
+          (`RLY`/`K`) classify as tier 2 and stay pinned.
         - Tier 1/2 (connectors, mounting holes, ICs, transistors, regulators)
           are held fixed, matching ``suggest_placement_order``'s tiers.
         - Footprints carrying the KiCad ``locked`` flag or named in
@@ -975,7 +1026,8 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             ``get_placement_job_status``) carries ``objective_before``/
             ``objective_after``, both normalized term sets, metrics,
             ``effective_weight_sum``, ``placement`` diagnostics and
-            ``backup_path``.
+            ``backup_path``.  A board changed behind the job's back ends in
+            the ``conflict`` state with an ``error`` and no result.
 
         Raises:
             Nothing: invalid arguments are returned as ``{"error": ...}``;
@@ -1016,10 +1068,13 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
     async def get_placement_job_status(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
         """Return the current snapshot of an analytic-placement job.
 
-        ``state`` is ``queued``, ``running``, ``done``, ``cancelled`` or
-        ``failed``; ``phase`` is ``solve``, ``write`` or ``done``; ``iteration``
-        reports completed solver iterations.  A done job carries the full
-        before/after report under ``result``; a failed job carries ``error``.
+        ``state`` is ``queued``, ``running``, ``done``, ``cancelled``,
+        ``failed`` or ``conflict``; ``phase`` is ``solve``, ``write`` or
+        ``done``; ``iteration`` reports completed solver iterations.  A done
+        job carries the full before/after report under ``result``; a failed
+        job carries ``error``.  ``conflict`` means the board changed
+        externally before the write: nothing was written, and the job must be
+        re-dispatched against the current board.
         """
         with _PLACEMENT_JOBS_LOCK:
             job = _PLACEMENT_JOBS.get(job_id)

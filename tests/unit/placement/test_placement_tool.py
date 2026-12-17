@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 from pathlib import Path
 import shutil
+import threading
 import time
 
 import pytest
@@ -21,14 +22,21 @@ from kcaa.placement.objective import (
     ObjectiveWeights,
     PlacementObjective,
 )
+import kcaa.tools.pcb_placement_tools as placement_module
 from kcaa.utils.pcb_footprint_utils import get_fp_at, get_fp_property
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 FIXTURE = Path(__file__).parent / "fixtures" / "board_mozc_dial.kicad_pcb"
+EMPTY_FIXTURE = (
+    Path(__file__).resolve().parent.parent
+    / "tools"
+    / "fixtures"
+    / "test_board_four_layers.kicad_pcb"
+)
 ITERATIONS = 30
 DEFAULT_WEIGHTS = {"hpwl": 1.0, "density": 0.3, "decap": 0.2}
-TERMINAL = frozenset({"done", "cancelled", "failed"})
+TERMINAL = frozenset({"done", "cancelled", "failed", "conflict"})
 
 
 class _MockMCP:
@@ -297,3 +305,154 @@ def test_tool_rejects_invalid_arguments(placement_tools, board_path: Path) -> No
     assert "error" in iterations
     assert "error" in locks
     assert "error" in unknown_job
+
+
+def _cancel_after(
+    placement_tools: dict,
+    board_path: Path,
+    monkeypatch,
+    *,
+    after: str,
+) -> tuple[dict, bytes, bool, bool]:
+    """Run a job and cancel it right after ``plan_placement`` or ``apply_positions``.
+
+    Returns ``(terminal_status, original_bytes, apply_called, save_called)``.
+    The hooks run in the worker thread and wait for the job id, so the cancel
+    is deterministic rather than a sleep-based race.
+    """
+    holder: dict[str, str] = {}
+    ready = threading.Event()
+    applied = {"called": False}
+    saved = {"called": False}
+
+    real_plan = placement_module.plan_placement
+    real_apply = placement_module.apply_positions
+    real_save = placement_module.save_pcb
+
+    def cancel_job() -> None:
+        assert ready.wait(15.0)
+        with placement_module._PLACEMENT_JOBS_LOCK:
+            job = placement_module._PLACEMENT_JOBS[holder["job_id"]]
+            job.cancel.cancel()
+
+    def plan_hook(*args, **kwargs):
+        result = real_plan(*args, **kwargs)
+        if after == "plan":
+            cancel_job()
+        return result
+
+    def apply_hook(data, positions):
+        applied["called"] = True
+        real_apply(data, positions)
+        if after == "apply":
+            cancel_job()
+
+    def save_hook(path, data):
+        saved["called"] = True
+        return real_save(path, data)
+
+    monkeypatch.setattr(placement_module, "plan_placement", plan_hook)
+    monkeypatch.setattr(placement_module, "apply_positions", apply_hook)
+    monkeypatch.setattr(placement_module, "save_pcb", save_hook)
+
+    before = board_path.read_bytes()
+
+    async def scenario() -> dict:
+        start = await placement_tools["start_placement_job"](str(board_path), iterations=5)
+        holder["job_id"] = start["job_id"]
+        ready.set()
+        return await _wait_terminal(placement_tools, start["job_id"], timeout=30.0)
+
+    status = asyncio.run(scenario())
+    return status, before, applied["called"], saved["called"]
+
+
+def test_cancel_after_planning_skips_legalization_and_write(
+    placement_tools, board_path: Path, monkeypatch
+) -> None:
+    """The legalize checkpoint runs before apply_positions and before any write."""
+    status, before, applied, saved = _cancel_after(
+        placement_tools, board_path, monkeypatch, after="plan"
+    )
+
+    assert status["state"] == "cancelled", status
+    assert applied is False
+    assert saved is False
+    assert board_path.read_bytes() == before
+    assert not board_path.with_suffix(".kicad_pcb.bak").exists()
+
+
+def test_cancel_after_applying_positions_skips_write(
+    placement_tools, board_path: Path, monkeypatch
+) -> None:
+    """The final checkpoint runs after legalization and before save_pcb."""
+    status, before, applied, saved = _cancel_after(
+        placement_tools, board_path, monkeypatch, after="apply"
+    )
+
+    assert status["state"] == "cancelled", status
+    assert applied is True
+    assert saved is False
+    assert board_path.read_bytes() == before
+    assert not board_path.with_suffix(".kicad_pcb.bak").exists()
+
+
+def test_job_with_no_contributing_terms_reports_none(placement_tools, tmp_path: Path) -> None:
+    """A board where no term contributes reports objective None, not 0.0."""
+    target = tmp_path / "empty.kicad_pcb"
+    shutil.copy(EMPTY_FIXTURE, target)
+
+    _, status = _run_placement(placement_tools, target, iterations=1, dry_run=True)
+
+    assert status["state"] == "done", status
+    result = status["result"]
+    assert result["objective_before"] is None
+    assert result["objective_after"] is None
+    assert result["improved"] is False
+    assert result["effective_weight_sum"] == 0.0
+    assert result["terms_before"] == {"hpwl": None, "density": None, "decap": None}
+
+
+def test_reporter_failure_after_write_reports_done(
+    placement_tools, board_path: Path, monkeypatch
+) -> None:
+    """A reporter exception cannot turn a committed board into ``failed``."""
+    original = board_path.read_bytes()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("report failed")
+
+    monkeypatch.setattr(placement_module, "_placement_payload", boom)
+
+    _, status = _run_placement(placement_tools, board_path, iterations=5)
+
+    assert status["state"] == "done", status
+    assert "result" not in status
+    assert board_path.read_bytes() != original
+    assert board_path.with_suffix(".kicad_pcb.bak").exists()
+
+
+def test_end_to_end_job_is_deterministic(placement_tools, tmp_path: Path) -> None:
+    """Two full jobs on copies produce identical reports and identical bytes."""
+    first = tmp_path / "first.kicad_pcb"
+    second = tmp_path / "second.kicad_pcb"
+    shutil.copy(FIXTURE, first)
+    shutil.copy(FIXTURE, second)
+
+    async def scenario() -> tuple[dict, dict]:
+        start_first = await placement_tools["start_placement_job"](str(first), iterations=10)
+        status_first = await _wait_terminal(placement_tools, start_first["job_id"])
+        start_second = await placement_tools["start_placement_job"](str(second), iterations=10)
+        status_second = await _wait_terminal(placement_tools, start_second["job_id"])
+        return status_first, status_second
+
+    status_first, status_second = asyncio.run(scenario())
+
+    assert status_first["state"] == "done", status_first
+    assert status_second["state"] == "done", status_second
+    assert first.read_bytes() == second.read_bytes()
+    first_result = status_first["result"]
+    second_result = status_second["result"]
+    assert first_result["objective_after"] == second_result["objective_after"]
+    assert first_result["terms_after"] == second_result["terms_after"]
+    assert first_result["metrics_after"] == second_result["metrics_after"]

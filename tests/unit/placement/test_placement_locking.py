@@ -256,7 +256,7 @@ async def _await_terminal(tools: dict, job_id: str, timeout: float = 120.0) -> d
     last: dict = {}
     while time.monotonic() < deadline:
         last = await tools["get_placement_job_status"](job_id)
-        if last["state"] in {"done", "cancelled", "failed"}:
+        if last["state"] in {"done", "cancelled", "failed", "conflict"}:
             return last
         await asyncio.sleep(0.02)
     raise AssertionError(f"placement job {job_id} did not finish; last {last}")
@@ -283,7 +283,7 @@ def test_manual_edit_during_job_is_refused_not_lost(tools, bench_path: Path) -> 
         status: dict = {}
         while time.monotonic() < deadline:
             status = await tools["get_placement_job_status"](start["job_id"])
-            if status["state"] in {"done", "cancelled", "failed"}:
+            if status["state"] in {"done", "cancelled", "failed", "conflict"}:
                 break
             if status["iteration"] >= 1:
                 break

@@ -14,6 +14,7 @@ from kcaa.placement.analytic import _build_cells, apply_positions
 from kcaa.placement.legalizer import PlacementLegalizationError, legalize_placement
 from kcaa.placement.planner import plan_placement
 from kcaa.tools.pcb_placement_helpers import (
+    _GRID_MM,
     _bboxes_overlap,
     _fp_side,
     _get_all_footprint_bboxes,
@@ -186,3 +187,41 @@ def test_legalizer_raises_when_no_grid_position_is_legal(board: list) -> None:
             {reference},
             grid_mm=1000.0,
         )
+
+
+def test_legalizer_rejects_movable_without_target(board: list) -> None:
+    """A movable reference with no target is a ValueError, not a KeyError."""
+    reference = next(cell.reference for cell in _build_cells(board) if cell.movable)
+
+    with pytest.raises(ValueError, match="without a target"):
+        legalize_placement(board, {}, {reference})
+
+
+def test_edge_clamp_can_leave_a_position_off_the_global_grid(board: list) -> None:
+    """The documented off-grid caveat: an edge clamp is not a global-grid snap.
+
+    The 1.27 mm lattice is anchored at the footprint's snapped target; the
+    board-edge clamp uses outline-derived bounds, so a clamped position need
+    not be a multiple of the global grid.  This pins the wording in the
+    module docstring and ``docs/pcb-placement.md``.
+    """
+    cell = next(cell for cell in _build_cells(board) if cell.movable)
+
+    result = legalize_placement(board, {cell.reference: (-500.0, -500.0)}, {cell.reference})
+
+    placed = load_pcb(str(FIXTURE))
+    apply_positions(placed, result.positions)
+    bboxes = {bbox["ref"]: bbox for bbox in _get_all_footprint_bboxes(placed)}
+    bounds = _get_board_bounds_or_fallback(placed)
+    bbox = bboxes[cell.reference]
+    assert bbox["min_x"] >= bounds["min_x"] - 1e-6
+    assert bbox["min_y"] >= bounds["min_y"] - 1e-6
+    assert bbox["max_x"] <= bounds["max_x"] + 1e-6
+    assert bbox["max_y"] <= bounds["max_y"] + 1e-6
+
+    x, y = result.positions[cell.reference]
+    off_grid = (
+        abs(x / _GRID_MM - round(x / _GRID_MM)) > 1e-6
+        or abs(y / _GRID_MM - round(y / _GRID_MM)) > 1e-6
+    )
+    assert off_grid, (x, y)

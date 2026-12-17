@@ -398,3 +398,33 @@ def test_worst_contributors_is_diagnostic_order() -> None:
 
     assert [c.reference for c in ranked] == ["C1", "R2", "R1", "D1", "J3"]
     assert ranked[0].avg_displacement_mm == pytest.approx(11.5032, abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    "baseline",
+    [
+        ObjectiveBaseline(hpwl_mm=None, peak_density=None, decap_proximity_mm=None),
+        ObjectiveBaseline(hpwl_mm=0.0, peak_density=0.0, decap_proximity_mm=0.0),
+    ],
+)
+def test_all_terms_omitted_yields_none_j(baseline: ObjectiveBaseline) -> None:
+    """An undefined objective is None, never 0.0 (which would read as perfect)."""
+    data = load_pcb(str(BOARD_FIXTURE))
+
+    result = PlacementObjective(ObjectiveWeights(), baseline).evaluate(data)
+
+    assert result.hpwl_term is None
+    assert result.density_term is None
+    assert result.decap_term is None
+    assert result.effective_weight_sum == 0.0
+    assert result.j is None
+
+
+def test_score_with_no_contributing_terms_reports_none(score_placement) -> None:
+    """``score_placement`` reports objective None when no term contributes."""
+    reported = asyncio.run(score_placement(str(BOARD_FIXTURE), baseline={}))
+
+    assert reported["objective"] is None
+    assert reported["objective_terms"] == {"hpwl": None, "density": None, "decap": None}
+    assert reported["objective_basis"]["effective_weight_sum"] == 0.0
+    assert reported["objective_basis"]["baseline_supplied"] is True

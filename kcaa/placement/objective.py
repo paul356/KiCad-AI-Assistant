@@ -250,9 +250,12 @@ class ObjectiveResult:
         density_term: ``peak_density / baseline.peak_density``, or ``None``.
         decap_term: ``decap_proximity_mm / baseline.decap_proximity_mm``, or
             ``None``.
-        j: Weighted sum of the contributing terms.
+        j: Weighted sum of the contributing terms, or ``None`` when no term
+            contributes (every term omitted or every weight zero).  An
+            undefined objective is never reported as ``0.0``.
         effective_weight_sum: Sum of the weights of the contributing terms, so
-            a caller can reproduce ``j`` from the reported basis.
+            a caller can reproduce ``j`` from the reported basis.  ``0.0``
+            means nothing contributed and ``j`` is ``None``.
     """
 
     hpwl_mm: float
@@ -261,7 +264,7 @@ class ObjectiveResult:
     hpwl_term: float | None
     density_term: float | None
     decap_term: float | None
-    j: float
+    j: float | None
     effective_weight_sum: float
 
 
@@ -287,7 +290,7 @@ class PlacementObjective:
         density_term = _normalize(float(density.peak), self.baseline.peak_density)
         decap_term = _normalize(decap_value, self.baseline.decap_proximity_mm)
 
-        j = 0.0
+        j_value = 0.0
         effective_weight_sum = 0.0
         for weight, term in (
             (self.weights.hpwl, hpwl_term),
@@ -296,8 +299,9 @@ class PlacementObjective:
         ):
             if term is None:
                 continue
-            j += weight * term
+            j_value += weight * term
             effective_weight_sum += weight
+        j = None if effective_weight_sum == 0.0 else j_value
 
         return ObjectiveResult(
             hpwl_mm=hpwl_value,

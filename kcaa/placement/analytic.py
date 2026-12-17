@@ -36,9 +36,9 @@ assumed.  The decap-proximity term is likewise not part of ``F``.
 Anchors and semi-fixed footprints
 ---------------------------------
 Tiers 1 (anchor: connectors, mounting holes, test points) and 2 (semi-fixed:
-ICs, transistors, regulators) from
+ICs, transistors, regulators, relays) from
 :func:`kcaa.tools.pcb_placement_helpers._classify_footprint` are held fixed.
-Tiers 3 and 4 are movable.  A footprint carrying ``(locked yes)``, or named in
+Tiers 3 and 4 are movable; relays are tier 2 (pinned).  A footprint carrying ``(locked yes)``, or named in
 the caller's ``locked_refs``, is always fixed regardless of tier, and
 footprints without usable courtyard geometry are fixed because neither density
 nor legalization can reason about them.

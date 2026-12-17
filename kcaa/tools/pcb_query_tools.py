@@ -1017,7 +1017,11 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         captured *before* optimization and supplied via *baseline* — typically
         ``ObjectiveBaseline.from_board(data)`` on the pre-optimization board.
         Without a baseline ``objective`` is ``None``: deriving one from the
-        current board would make J a constant equal to the weight sum.
+        current board would make J a constant equal to the weight sum.  It is
+        also ``None`` when no term contributes at all (every metric/baseline
+        unavailable or zero): an undefined objective is not reported as
+        ``0.0``, which would read as a perfect placement.  The corresponding
+        ``effective_weight_sum`` is ``0.0`` in that case.
 
         A term is omitted (not treated as zero) when its current value or its
         baseline is ``None`` or non-positive.  ``objective_terms`` exposes the
@@ -1071,7 +1075,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         if baseline is not None:
             baseline_used = ObjectiveBaseline.from_mapping(baseline)
             evaluated = PlacementObjective(weights_used, baseline_used).evaluate(data)
-            objective = round(evaluated.j, 6)
+            objective = None if evaluated.j is None else round(evaluated.j, 6)
             objective_terms = {
                 "hpwl": evaluated.hpwl_term,
                 "density": evaluated.density_term,
@@ -1119,8 +1123,8 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
 
         Tier definitions:
           1 ``anchor``    — connectors, mounting holes, test points.
-          2 ``semi-fixed``— ICs, transistors, voltage regulators.
-          3 ``flexible``  — crystals, relays, larger passives.
+          2 ``semi-fixed``— ICs, transistors, voltage regulators, relays.
+          3 ``flexible``  — crystals, larger passives (relays are tier 2).
           4 ``free``      — resistors, small capacitors, inductors, diodes.
 
         Args:

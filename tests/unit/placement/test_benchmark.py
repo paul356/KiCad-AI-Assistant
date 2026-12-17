@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from kcaa.placement.analytic import apply_positions
 from kcaa.placement.objective import (
     ObjectiveBaseline,
@@ -49,7 +51,13 @@ def test_analytic_placer_lowers_shared_objective(capsys) -> None:
             f"decap {before.decap_proximity_mm:.3f}->{after.decap_proximity_mm:.3f} mm"
         )
 
-    assert before.j == 1.5
+    # Pin the fixture's measured baseline metrics.  (Comparing J with the
+    # effective weight sum would be tautological: evaluating a board against
+    # its own baseline always yields that sum.)
+    assert before.hpwl_mm == pytest.approx(4476.6784, abs=1e-3)
+    assert before.peak_density == 4
+    assert before.decap_proximity_mm == pytest.approx(10.4424375, abs=1e-6)
+    assert after.j is not None and before.j is not None
     assert after.j < before.j
     assert after.density_term is not None and after.density_term < before.density_term
     assert after.decap_term is not None and after.decap_term < before.decap_term
