@@ -61,6 +61,7 @@ from kcaa.router.length import (
     net_polylines,
     net_segments,
     pad_to_pad_segments,
+    parse_stackup,
 )
 from kcaa.router.meander import (
     MeanderError,
@@ -1630,6 +1631,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             {"net": "CLK", "target_mm": 55.0, "tolerance_mm": 0.05,
              "region": [x_min, y_min, x_max, y_max]}
 
+        The delay variant replaces the length family with a ps family::
+
+            {"net": "CLK", "target_ps": 390.0, "tolerance_ps": 0.5,
+             "region": [x_min, y_min, x_max, y_max]}
+
         ``target_mm`` is an absolute copper length or the literal
         ``"longest"``.  ``"longest"`` turns the call into group matching:
         the target is the longest net **in the submitted list** measured
@@ -1641,6 +1647,23 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         y_max]`` in board mm (+Y down) — the same box shape the render
         tools use; meanders are placed inside it.
 
+        **Units are mutually exclusive.**  Supply exactly one family:
+        ``target_mm`` + ``tolerance_mm``, or ``target_ps`` +
+        ``tolerance_ps``.  Mixing families (for example ``target_mm`` with
+        ``tolerance_ps``) or omitting both is a structured per-item error
+        that names the conflicting keys and writes nothing; there is no
+        silent precedence.  ``target_ps`` accepts an absolute delay or
+        ``"longest"``; a ps ``"longest"`` resolves against the submitted
+        items' measured delays, independently of any mm ``"longest"`` in
+        the same call.  The delay model is the length report's:
+        ``3.3356 * length_mm * sqrt(eps_r)`` with each copper layer's
+        stackup er and a via barrel at the mean dielectric er.  A
+        meander's added delay uses the er of the layer it actually lands
+        on, so on a board whose layers differ in er an equal-mm target
+        does not equal equal delay — use ``target_ps`` for that.
+        ``current_ps`` comes from the same measurement as the length
+        report; an unrouted/pour-only net keeps the existing error path.
+
         Geometry: each meander is a G1-rounded half-ring trombone — a
         tangent entry quarter, a half-ring reversal, an exit quarter and
         straight legs, emitted as the router's existing 3-point arcs.
@@ -1651,23 +1674,35 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         add enough it refuses with exactly
         ``{"success": false, "reason": "insufficient amplitude",
         "max_amplitude_mm": ..., "shortfall_mm": ...}`` plus the render and
-        writes nothing.
+        writes nothing.  A ps item reports ``shortfall_ps`` instead;
+        ``shortfall_mm`` and ``shortfall_ps`` may both appear when a
+        mixed-unit call refuses items of both families (each is the worst
+        shortfall among its family, and ``max_amplitude_mm`` is the largest
+        ceiling among all refused items).
 
         Lengths are **pad-to-pad** — the same basis as
         ``pcb_get_length_report``'s default — for ``current_mm``,
         ``target_mm`` and ``achieved_mm``; each item also reports
-        ``copper_length_mm`` (all written copper, stubs included).  After
-        the write the pad-to-pad length is measured again: if it did not
-        grow by the planned ``added_mm`` within the item's tolerance, or if
+        ``copper_length_mm`` (all written copper, stubs included).  A ps
+        item reports the delay family alongside the geometry:
+        ``current_ps``, the resolved ``target_ps``, ``tolerance_ps``,
+        ``achieved_ps`` and ``added_ps``, while ``achieved_mm`` /
+        ``added_mm`` keep describing the copper actually added.  After
+        the write the pad-to-pad length is measured again (and for a ps
+        item the delay, with ``written_delay_ps`` mirroring
+        ``written_length_mm``): if it did not grow by the planned
+        ``added_mm``/``added_ps`` within the item's tolerance, or if
         the net's copper islands split — a cut branch adds an island, or one
         island's nodes end up in more than one — the pre-call bytes are
         restored, the item reports ``error`` and ``written: false``.
-        On that failure ``achieved_mm`` describes the restored board and
+        On that failure ``achieved_mm`` (and ``achieved_ps``) describes the
+        restored board and
         ``written_length_mm`` keeps the discarded write's measurement (the
         same rule as the skew tool's
         ``skew_after_mm`` / ``written_skew_mm``); every item of a call that
-        wrote nothing becomes ``error`` with ``added_mm: 0.0`` and its plan's
-        copper in ``planned_added_mm``.  A rollback that itself
+        wrote nothing becomes ``error`` with ``added_mm: 0.0`` (and
+        ``added_ps: 0.0``) and its plan's copper in ``planned_added_mm``
+        (``planned_added_ps``).  A rollback that itself
         fails reports ``written: true`` plus a ``warning`` naming where the
         pre-call bytes are.  A pad pair may reach one file record along
         several branches; the tuner keeps **one window per record** (the
@@ -1702,7 +1737,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             on success and on a handled failure.  The envelope carries
             per-item status (``tuned``/``noop``/``refused``/``error``),
             ``current_mm``/``target_mm``/``achieved_mm``/``added_mm``, and
-            ``written``.  Cancellation raises ``RouteCancelled`` and writes
+            ``written``; a call containing at least one ps item also sums
+            ``total_added_ps`` (its mm items keep the identical response
+            shape).  Cancellation raises ``RouteCancelled`` and writes
             nothing.
         """
         del ctx  # synchronous planning worker; no progress reporting
@@ -1752,33 +1789,81 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             if not isinstance(raw, dict):
                 item["errors"].append(f"item {index} must be a dict")
                 continue
-            unknown = sorted(set(raw) - {"net", "target_mm", "tolerance_mm", "region"})
+            unknown = sorted(
+                set(raw)
+                - {"net", "target_mm", "tolerance_mm", "target_ps", "tolerance_ps", "region"}
+            )
             if unknown:
                 item["errors"].append(f"unknown key(s): {', '.join(unknown)}")
             net = raw.get("net")
             if not isinstance(net, str) or not net:
                 item["errors"].append("'net' must be a non-empty string")
             item["net"] = net if isinstance(net, str) else None
-            target = raw.get("target_mm")
-            if target == "longest":
-                item["target"] = "longest"
-            elif isinstance(target, bool) or not isinstance(target, int | float):
-                item["errors"].append("'target_mm' must be a number or 'longest'")
-                item["target"] = None
-            elif not (target == target and abs(float(target)) != float("inf")):
-                item["errors"].append("'target_mm' must be finite")
-                item["target"] = None
+            mm_keys = [key for key in ("target_mm", "tolerance_mm") if key in raw]
+            ps_keys = [key for key in ("target_ps", "tolerance_ps") if key in raw]
+            if mm_keys and ps_keys:
+                item["errors"].append(
+                    f"mm key(s) {', '.join(mm_keys)} and ps key(s) "
+                    f"{', '.join(ps_keys)} are mutually exclusive; supply exactly "
+                    "one unit family"
+                )
+                unit = None
+            elif mm_keys:
+                unit = "mm"
+            elif ps_keys:
+                unit = "ps"
             else:
-                item["target"] = float(target)
-            tolerance = raw.get("tolerance_mm")
-            if isinstance(tolerance, bool) or not isinstance(tolerance, int | float):
-                item["errors"].append("'tolerance_mm' is required and must be a number")
-                item["tolerance"] = None
-            elif tolerance <= 0 or tolerance != tolerance or tolerance == float("inf"):
-                item["errors"].append("'tolerance_mm' must be a finite number > 0")
-                item["tolerance"] = None
+                item["errors"].append(
+                    "exactly one unit family is required: "
+                    "'target_mm'/'tolerance_mm' or 'target_ps'/'tolerance_ps'"
+                )
+                unit = None
+            item["unit"] = unit
+            if unit == "mm":
+                target = raw.get("target_mm")
+                if target == "longest":
+                    item["target"] = "longest"
+                elif isinstance(target, bool) or not isinstance(target, int | float):
+                    item["errors"].append("'target_mm' must be a number or 'longest'")
+                    item["target"] = None
+                elif not (target == target and abs(float(target)) != float("inf")):
+                    item["errors"].append("'target_mm' must be finite")
+                    item["target"] = None
+                else:
+                    item["target"] = float(target)
+                tolerance = raw.get("tolerance_mm")
+                if isinstance(tolerance, bool) or not isinstance(tolerance, int | float):
+                    item["errors"].append("'tolerance_mm' is required and must be a number")
+                    item["tolerance"] = None
+                elif tolerance <= 0 or tolerance != tolerance or tolerance == float("inf"):
+                    item["errors"].append("'tolerance_mm' must be a finite number > 0")
+                    item["tolerance"] = None
+                else:
+                    item["tolerance"] = float(tolerance)
+            elif unit == "ps":
+                target = raw.get("target_ps")
+                if target == "longest":
+                    item["target"] = "longest"
+                elif isinstance(target, bool) or not isinstance(target, int | float):
+                    item["errors"].append("'target_ps' must be a number or 'longest'")
+                    item["target"] = None
+                elif not (target == target and abs(float(target)) != float("inf")):
+                    item["errors"].append("'target_ps' must be finite")
+                    item["target"] = None
+                else:
+                    item["target"] = float(target)
+                tolerance = raw.get("tolerance_ps")
+                if isinstance(tolerance, bool) or not isinstance(tolerance, int | float):
+                    item["errors"].append("'tolerance_ps' is required and must be a number")
+                    item["tolerance"] = None
+                elif tolerance <= 0 or tolerance != tolerance or tolerance == float("inf"):
+                    item["errors"].append("'tolerance_ps' must be a finite number > 0")
+                    item["tolerance"] = None
+                else:
+                    item["tolerance"] = float(tolerance)
             else:
-                item["tolerance"] = float(tolerance)
+                item["target"] = None
+                item["tolerance"] = None
             region = raw.get("region")
             if region is None:
                 item["region"] = None
@@ -1857,6 +1942,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 for item in tuned_items:
                     # Stable field: null means the write never happened.
                     item.setdefault("written_length_mm", None)
+                    if item.get("unit") == "ps":
+                        item.setdefault("written_delay_ps", None)
                 # Pad-to-pad length alone cannot see a same-net branch that
                 # is not on the tree: the tuner could cut it and still measure
                 # the target.  Compare the copper partitions so that fails.
@@ -1873,7 +1960,26 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                         item["written_length_mm"] = (
                             None if actual is None else round(float(actual), 6)
                         )
-                        if actual is None or abs(actual - expected) > item["tolerance"] + 1e-9:
+                        if item.get("unit") == "ps":
+                            actual_ps = measured["delay_ps"]
+                            expected_ps = item["current_ps"] + item["added_ps"]
+                            item["written_delay_ps"] = (
+                                None if actual_ps is None else round(float(actual_ps), 6)
+                            )
+                            if (
+                                actual_ps is None
+                                or abs(actual_ps - expected_ps) > item["tolerance_ps"] + 1e-9
+                            ):
+                                item["status"] = "error"
+                                item["error"] = (
+                                    "post-write delay "
+                                    f"{actual_ps} ps does not match the reported achieved "
+                                    f"{expected_ps} ps (tolerance "
+                                    f"{item['tolerance_ps']} ps)"
+                                )
+                                failures.append(f"{item['net']}: {item['error']}")
+                                continue
+                        elif actual is None or abs(actual - expected) > item["tolerance"] + 1e-9:
                             item["status"] = "error"
                             item["error"] = (
                                 "post-write pad-to-pad length "
@@ -1913,6 +2019,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     for item in tuned_items:
                         item["planned_added_mm"] = item.get("added_mm")
                         item["added_mm"] = 0.0
+                        if item.get("unit") == "ps":
+                            item["planned_added_ps"] = item.get("added_ps")
+                            item["added_ps"] = 0.0
                         item["status"] = "error"
                         if not item.get("error"):
                             item["error"] = f"rolled back; nothing written: {commit_message}"
@@ -1922,6 +2031,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 for item in tuned_items:
                     measured_pad = measure_net(pcb_path, item["net"], pad_to_pad=True)
                     item["achieved_mm"] = measured_pad["length_mm"]
+                    if item.get("unit") == "ps":
+                        item["achieved_ps"] = measured_pad["delay_ps"]
 
             payload = {
                 "success": commit_error is None,
@@ -1935,6 +2046,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "backup_path": backup_path,
                 "pcb_path": pcb_path,
             }
+            ps_items = [item for item in outcome.items if item.get("unit") == "ps"]
+            if ps_items:
+                payload["total_added_ps"] = round(
+                    sum(item.get("added_ps") or 0.0 for item in ps_items), 6
+                )
+            _strip_item_unit(outcome.items)
             if commit_error is not None:
                 payload["error"] = commit_error
             if warning is not None:
@@ -1959,6 +2076,23 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             {"pair": "USB_P", "max_skew_mm": 0.05,
              "region": [x_min, y_min, x_max, y_max]}
 
+        The delay variant replaces the band with a ps band::
+
+            {"pair": "USB_P", "max_skew_ps": 0.5,
+             "region": [x_min, y_min, x_max, y_max]}
+
+        ``max_skew_mm`` and ``max_skew_ps`` are mutually exclusive: supply
+        exactly one, otherwise the item is a structured error that names
+        both keys and nothing is written.  In ps mode the **short side is
+        chosen by measured delay** (not by mm), the target is the long
+        side's delay, and the added meander delay is converted with the er
+        of the layer it lands on.  Delays use the length report's model:
+        ``3.3356 * length_mm * sqrt(eps_r)`` per copper layer with the via
+        barrel at the mean dielectric er, so a pair whose sides have equal
+        copper mm but different layer/via content is correctly skewed in ps.
+        ``max_uncoupled_mm`` remains a hard geometric cap and the coupled
+        span stays byte-identical either way.
+
         ``pair`` accepts the same identifier form as
         ``list_nets(pairs=True)`` / ``pcb_get_length_report(scope="pair")``:
         a net name that participates in a pair (its partner is resolved from
@@ -1982,6 +2116,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
           set even with the right total length.
         * ``max_skew_mm`` is the acceptance band: ``|skew| <= max_skew_mm``
           after the write.  A pair already inside it is a no-op.
+          ``max_skew_ps`` is the same band in delay; a ps item's written
+          delay skew must satisfy ``skew_after_ps <= max_skew_ps``.
         * ``max_uncoupled_mm`` (option) is a hard limit on the short side's
           uncoupled length after tuning.  If the needed meander would push
           it over, the item is refused — the limit is never relaxed.
@@ -1996,15 +2132,18 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         nothing and reports every item's status.  A post-write re-measure
         that violates the band, or that splits either net's copper islands
         (compared as partitions, not counts), restores the pre-call bytes
-        and fails the item: ``skew_after_mm`` describes the board that
-        remains (the restored board on failure) while ``written_skew_mm``
-        keeps the discarded write's measurement.  Every item of a call that
-        wrote nothing becomes ``error`` with ``added_mm: 0.0`` and its plan's
-        copper in
-        ``planned_added_mm``; a rollback that itself fails reports
+        and fails the item: ``skew_after_mm``/``skew_after_ps`` describe
+        the board that remains (the restored board on failure) while
+        ``written_skew_mm``/``written_skew_ps`` keep the discarded write's
+        measurement.  Every item of a call that
+        wrote nothing becomes ``error`` with ``added_mm: 0.0`` (and
+        ``added_ps: 0.0``) and its plan's copper in
+        ``planned_added_mm``/``planned_added_ps``; a rollback that itself
+        fails reports
         ``written: true`` plus a ``warning`` naming where the pre-call bytes
         are.  A pair inside the band is a no-op.
-        No legal window refuses with the P2 insufficient-amplitude shape.  ``True``/``False`` is
+        No legal window refuses with the P2 insufficient-amplitude shape
+        (a ps item carries ``shortfall_ps``).  ``True``/``False`` is
         rejected in every numeric slot.  ``dry_run`` plans, measures and
         renders without writing; cancellation raises ``RouteCancelled`` and
         writes nothing.
@@ -2021,7 +2160,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             success and handled failure.  Each item reports its pair, both
             net lengths, ``skew_before_mm``/``skew_after_mm``, ``added_mm``,
             ``uncoupled_mm`` and status (``tuned``/``noop``/``refused``/
-            ``error``); ``written`` says whether the board changed.
+            ``error``); ``written`` says whether the board changed.  A ps
+            item additionally reports ``max_skew_ps``,
+            ``skew_before_ps``/``skew_after_ps``, ``delay_p_ps``/
+            ``delay_n_ps`` and ``added_ps``, and a ps-containing call sums
+            ``total_added_ps``.
         """
         del ctx  # synchronous planning worker; no progress reporting
 
@@ -2076,7 +2219,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 item["status"] = "error"
                 item["error"] = "; ".join(item["errors"])
                 continue
-            unknown = sorted(set(raw) - {"pair", "max_skew_mm", "region"})
+            unknown = sorted(set(raw) - {"pair", "max_skew_mm", "max_skew_ps", "region"})
             if unknown:
                 item["errors"].append(f"unknown key(s): {', '.join(unknown)}")
             identifier = raw.get("pair")
@@ -2085,15 +2228,35 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 item["pair"] = None
             else:
                 item["pair"] = identifier
-            skew = raw.get("max_skew_mm")
-            if isinstance(skew, bool) or not isinstance(skew, int | float):
-                item["errors"].append("'max_skew_mm' is required and must be a number")
-                item["max_skew"] = None
-            elif skew <= 0 or skew != skew or skew == float("inf"):
-                item["errors"].append("'max_skew_mm' must be a finite number > 0")
-                item["max_skew"] = None
+            has_mm = "max_skew_mm" in raw
+            has_ps = "max_skew_ps" in raw
+            if has_mm and has_ps:
+                item["errors"].append(
+                    "'max_skew_mm' and 'max_skew_ps' are mutually exclusive; "
+                    "supply exactly one skew band"
+                )
+                unit = None
+            elif has_mm:
+                unit = "mm"
+            elif has_ps:
+                unit = "ps"
             else:
-                item["max_skew"] = float(skew)
+                item["errors"].append("exactly one of 'max_skew_mm' or 'max_skew_ps' is required")
+                unit = None
+            item["unit"] = unit
+            if unit is not None:
+                key = "max_skew_ps" if unit == "ps" else "max_skew_mm"
+                skew = raw.get(key)
+                if isinstance(skew, bool) or not isinstance(skew, int | float):
+                    item["errors"].append(f"'{key}' is required and must be a number")
+                    item["max_skew"] = None
+                elif skew <= 0 or skew != skew or skew == float("inf"):
+                    item["errors"].append(f"'{key}' must be a finite number > 0")
+                    item["max_skew"] = None
+                else:
+                    item["max_skew"] = float(skew)
+            else:
+                item["max_skew"] = None
             region = raw.get("region")
             if region is None:
                 item["region"] = None
@@ -2223,6 +2386,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     for item in tuned_items:
                         item["planned_added_mm"] = item.get("added_mm")
                         item["added_mm"] = 0.0
+                        if item.get("unit") == "ps":
+                            item["planned_added_ps"] = item.get("added_ps")
+                            item["added_ps"] = 0.0
                         item["status"] = "error"
                         if not item.get("error"):
                             item["error"] = f"rolled back; nothing written: {commit_message}"
@@ -2242,6 +2408,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "backup_path": backup_path,
                 "pcb_path": pcb_path,
             }
+            ps_items = [item for item in outcome.items if item.get("unit") == "ps"]
+            if ps_items:
+                payload["total_added_ps"] = round(
+                    sum(item.get("added_ps") or 0.0 for item in ps_items), 6
+                )
+            _strip_item_unit(outcome.items)
             if commit_error is not None:
                 payload["error"] = commit_error
             if warning is not None:
@@ -3809,6 +3981,12 @@ def _tune_png(pcb_path: str, points: list[tuple[float, float]] | None) -> bytes 
         return None
 
 
+def _strip_item_unit(items: list[dict]) -> None:
+    """Drop the internal unit discriminator before serializing items."""
+    for item in items:
+        item.pop("unit", None)
+
+
 def _tune_sync(
     pcb_path: str,
     items: list[dict],
@@ -3831,6 +4009,9 @@ def _tune_sync(
         }
     except (OSError, ValueError) as exc:
         return None, _route_payload({"error": f"Cannot measure PCB: {exc}"}, None)
+
+    has_ps = any(item.get("unit") == "ps" for item in items if item.get("status") != "error")
+    stackup = parse_stackup(pcb_path, data=data) if has_ps else None
 
     for item in items:
         if item.get("status") == "error":
@@ -3857,16 +4038,30 @@ def _tune_sync(
         item["copper_length_mm"] = (
             None if entry is None else round(float(entry.get("copper_length_mm") or 0.0), 6)
         )
+        if item.get("unit") == "ps":
+            delay = entry.get("delay_ps")
+            if delay is None:
+                item["status"] = "error"
+                item["error"] = f"net {net!r} has no measured delay to tune"
+                continue
+            item["current_ps"] = round(float(delay), 6)
 
-    longest = None
-    current_values = [item["current_mm"] for item in items if item.get("current_mm") is not None]
-    if current_values:
-        longest = max(current_values)
+    def _family_longest(unit: str) -> float | None:
+        key = "current_ps" if unit == "ps" else "current_mm"
+        values = [
+            item[key] for item in items if item.get("unit") == unit and item.get(key) is not None
+        ]
+        return max(values) if values else None
+
+    longest_mm = _family_longest("mm")
+    longest_ps = _family_longest("ps")
     for item in items:
         if item.get("status") == "error":
             continue
+        unit = item.get("unit")
         target = item.get("target")
         if target == "longest":
+            longest = longest_ps if unit == "ps" else longest_mm
             if longest is None:
                 item["status"] = "error"
                 item["error"] = "no measurable net for target 'longest'"
@@ -3876,7 +4071,11 @@ def _tune_sync(
             item["status"] = "error"
             item["error"] = "no numeric target"
             continue
-        item["target_mm"] = round(float(target), 6)
+        if unit == "ps":
+            item["target_ps"] = round(float(target), 6)
+            item["tolerance_ps"] = item["tolerance"]
+        else:
+            item["target_mm"] = round(float(target), 6)
 
     plans: list = []
     points: list[tuple[float, float]] = []
@@ -3884,12 +4083,22 @@ def _tune_sync(
         if item.get("status") == "error":
             continue
         check_cancel(cancel, "tune-item")
-        required = max(item["target_mm"] - item["current_mm"], 0.0)
+        is_ps = item.get("unit") == "ps"
+        required = max(
+            (item["target_ps"] - item["current_ps"])
+            if is_ps
+            else (item["target_mm"] - item["current_mm"]),
+            0.0,
+        )
+        shortfall = (
+            {"shortfall_ps": round(required, 6)} if is_ps else {"shortfall_mm": round(required, 6)}
+        )
+
         tree_segments = pad_to_pad_segments(pcb_path, item["net"], data=data)
         if not tree_segments:
             item["status"] = "refused"
             item["reason"] = "segment_not_on_pad_to_pad_path"
-            item["shortfall_mm"] = round(required, 6)
+            item.update(shortfall)
             continue
         if not any(segment_can_host_meander(seg) for seg in tree_segments):
             tree_keys = {(tuple(seg.start), tuple(seg.end), seg.layer) for seg in tree_segments}
@@ -3902,17 +4111,27 @@ def _tune_sync(
             if off_tree_long:
                 item["status"] = "refused"
                 item["reason"] = "segment_not_on_pad_to_pad_path"
-                item["shortfall_mm"] = round(required, 6)
+                item.update(shortfall)
                 continue
+        tune_item = (
+            TuneItem(
+                net=item["net"],
+                target_ps=item["target_ps"],
+                tolerance_ps=item["tolerance_ps"],
+                region=item.get("region"),
+            )
+            if is_ps
+            else TuneItem(
+                net=item["net"],
+                target_mm=item["target_mm"],
+                tolerance_mm=item["tolerance"],
+                region=item.get("region"),
+            )
+        )
         try:
             plan = plan_tuning(
                 pcb_path,
-                TuneItem(
-                    net=item["net"],
-                    target_mm=item["target_mm"],
-                    tolerance_mm=item["tolerance"],
-                    region=item.get("region"),
-                ),
+                tune_item,
                 item["current_mm"],
                 style=style,
                 amplitude_mm=amplitude,
@@ -3920,12 +4139,17 @@ def _tune_sync(
                 data=data,
                 segments=tree_segments,
                 cancel=cancel,
+                current_ps=item.get("current_ps") if is_ps else None,
+                stackup=stackup if is_ps else None,
             )
         except MeanderRefused as exc:
             item["status"] = "refused"
             item["reason"] = exc.reason
             item["max_amplitude_mm"] = exc.max_amplitude_mm
-            item["shortfall_mm"] = exc.shortfall_mm
+            if is_ps:
+                item["shortfall_ps"] = exc.shortfall_ps
+            else:
+                item["shortfall_mm"] = exc.shortfall_mm
             if exc.hint is not None:
                 item["hint"] = exc.hint
             continue
@@ -3937,10 +4161,16 @@ def _tune_sync(
             item["status"] = "noop"
             item["achieved_mm"] = item["current_mm"]
             item["added_mm"] = 0.0
+            if is_ps:
+                item["achieved_ps"] = item["current_ps"]
+                item["added_ps"] = 0.0
             continue
         item["status"] = "tuned"
         item["achieved_mm"] = plan.achieved_mm
         item["added_mm"] = plan.added_mm
+        if is_ps:
+            item["achieved_ps"] = plan.achieved_ps
+            item["added_ps"] = plan.added_ps
         item["amplitude_mm"] = plan.amplitude_mm
         item["style"] = style
         plans.append(plan)
@@ -3959,10 +4189,23 @@ def _tune_sync(
             item for item in refused if item.get("reason") == "insufficient amplitude"
         ]
         if amplitude_refusals:
-            worst = max(amplitude_refusals, key=lambda it: it.get("shortfall_mm") or 0.0)
+            ps_refusals = [it for it in amplitude_refusals if it.get("unit") == "ps"]
+            mm_refusals = [it for it in amplitude_refusals if it.get("unit") != "ps"]
             payload["reason"] = "insufficient amplitude"
-            payload["max_amplitude_mm"] = worst.get("max_amplitude_mm")
-            payload["shortfall_mm"] = worst.get("shortfall_mm")
+            if ps_refusals and mm_refusals:
+                payload["max_amplitude_mm"] = max(
+                    (it.get("max_amplitude_mm") or 0.0) for it in amplitude_refusals
+                )
+                payload["shortfall_mm"] = max((it.get("shortfall_mm") or 0.0) for it in mm_refusals)
+                payload["shortfall_ps"] = max((it.get("shortfall_ps") or 0.0) for it in ps_refusals)
+            elif ps_refusals:
+                worst = max(ps_refusals, key=lambda it: it.get("shortfall_ps") or 0.0)
+                payload["max_amplitude_mm"] = worst.get("max_amplitude_mm")
+                payload["shortfall_ps"] = worst.get("shortfall_ps")
+            else:
+                worst = max(mm_refusals, key=lambda it: it.get("shortfall_mm") or 0.0)
+                payload["max_amplitude_mm"] = worst.get("max_amplitude_mm")
+                payload["shortfall_mm"] = worst.get("shortfall_mm")
         errors = [item for item in failures if item["status"] == "error"]
         if errors:
             payload["error"] = "; ".join(
@@ -3972,6 +4215,7 @@ def _tune_sync(
             payload["error"] = "; ".join(
                 f"{item.get('net')}: {item.get('reason')}" for item in refused
             )
+        _strip_item_unit(items)
         return None, _route_payload(payload, _tune_png(pcb_path, points or None))
 
     return (
@@ -4150,8 +4394,11 @@ def _measure_written_skew(pcb_path: str, items: list[dict]) -> list[dict]:
         net_p, net_n = item.get("net_p"), item.get("net_n")
         if not isinstance(net_p, str) or not isinstance(net_n, str):
             continue
-        metrics = pair_skew_from_file(pcb_path, net_p, net_n)
+        is_ps = item.get("unit") == "ps"
+        metrics = pair_skew_from_file(pcb_path, net_p, net_n, include_delay=is_ps)
         item["written_skew_mm"] = metrics.get("skew_mm")
+        if is_ps:
+            item["written_skew_ps"] = metrics.get("skew_ps")
         short_net, long_net = item.get("short_net"), item.get("long_net")
         width, gap = item.get("width_mm"), item.get("gap_mm")
         if (
@@ -4166,6 +4413,17 @@ def _measure_written_skew(pcb_path: str, items: list[dict]) -> list[dict]:
                 width,
                 gap,
             )["uncoupled_mm"]
+        if is_ps:
+            limit_ps = item.get("max_skew_ps")
+            after_ps = item.get("written_skew_ps")
+            if limit_ps is not None and after_ps is not None and after_ps > limit_ps + 1e-9:
+                item["status"] = "error"
+                item["error"] = (
+                    f"post-write skew {after_ps:.6f} ps exceeds max_skew_ps "
+                    f"{limit_ps} ps (measured from the written board)"
+                )
+                violations.append(item)
+            continue
         limit = item.get("max_skew_mm")
         after = item.get("written_skew_mm")
         if limit is not None and after is not None and after > limit + 1e-9:
@@ -4186,13 +4444,21 @@ def _finalize_skew_metrics(pcb_path: str, items: list[dict]) -> None:
         net_p, net_n = item.get("net_p"), item.get("net_n")
         if not isinstance(net_p, str) or not isinstance(net_n, str):
             continue
-        metrics = pair_skew_from_file(pcb_path, net_p, net_n)
+        is_ps = item.get("unit") == "ps"
+        metrics = pair_skew_from_file(pcb_path, net_p, net_n, include_delay=is_ps)
         if metrics.get("length_p_mm") is not None:
             item["length_p_mm"] = metrics["length_p_mm"]
         if metrics.get("length_n_mm") is not None:
             item["length_n_mm"] = metrics["length_n_mm"]
         if metrics.get("skew_mm") is not None:
             item["skew_after_mm"] = metrics["skew_mm"]
+        if is_ps:
+            if metrics.get("delay_p_ps") is not None:
+                item["delay_p_ps"] = metrics["delay_p_ps"]
+            if metrics.get("delay_n_ps") is not None:
+                item["delay_n_ps"] = metrics["delay_n_ps"]
+            if metrics.get("skew_ps") is not None:
+                item["skew_after_ps"] = metrics["skew_ps"]
         short_net, long_net = item.get("short_net"), item.get("long_net")
         width, gap = item.get("width_mm"), item.get("gap_mm")
         if (
@@ -4224,12 +4490,16 @@ def _skew_sync(
     except (OSError, ValueError) as exc:
         return None, _route_payload({"error": f"Cannot read PCB: {exc}"}, None)
 
+    has_ps = any(item.get("unit") == "ps" for item in items if item.get("status") != "error")
+    stackup = parse_stackup(pcb_path, data=data) if has_ps else None
+
     plans: list = []
     points: list[tuple[float, float]] = []
     for item in items:
         if item.get("status") == "error":
             continue
         check_cancel(cancel, "skew-item")
+        is_ps = item.get("unit") == "ps"
         resolved, error = _resolve_pairs(pcb_path, [item["pair"]], data=data)
         if error is not None:
             item["status"] = "error"
@@ -4239,9 +4509,10 @@ def _skew_sync(
         item["pair_label"] = label
         item["net_p"] = net_p
         item["net_n"] = net_n
-        base = pair_skew_from_file(pcb_path, net_p, net_n, data=data)
+        base = pair_skew_from_file(pcb_path, net_p, net_n, data=data, include_delay=is_ps)
         length_p, length_n = base.get("length_p_mm"), base.get("length_n_mm")
         width, gap = base.get("width_mm"), base.get("gap_mm")
+        delay_p, delay_n = base.get("delay_p_ps"), base.get("delay_n_ps")
         if length_p is None or length_n is None:
             item["status"] = "error"
             # Same decision, accurate reason: a pour-only member is routed
@@ -4256,6 +4527,10 @@ def _skew_sync(
                 else f"pair {label!r} is not fully routed"
             )
             continue
+        if is_ps and (delay_p is None or delay_n is None):
+            item["status"] = "error"
+            item["error"] = f"pair {label!r} has no measured delay to compare"
+            continue
         if width is None or gap is None:
             item["status"] = "error"
             item["error"] = f"pair {label!r} has no netclass diff_pair_width/diff_pair_gap"
@@ -4264,14 +4539,24 @@ def _skew_sync(
         item["length_n_mm"] = length_n
         item["width_mm"] = width
         item["gap_mm"] = gap
-        item["max_skew_mm"] = item["max_skew"]
         item["max_uncoupled_mm"] = max_uncoupled
         item["skew_before_mm"] = round(abs(length_p - length_n), 6)
+        if is_ps:
+            item["max_skew_ps"] = item["max_skew"]
+            item["delay_p_ps"] = delay_p
+            item["delay_n_ps"] = delay_n
+            item["skew_before_ps"] = round(abs(delay_p - delay_n), 6)
+        else:
+            item["max_skew_mm"] = item["max_skew"]
 
-        if abs(length_p - length_n) <= item["max_skew"] + 1e-9:
+        band_before = abs(delay_p - delay_n) if is_ps else abs(length_p - length_n)
+        if band_before <= item["max_skew"] + 1e-9:
             item["status"] = "noop"
             item["added_mm"] = 0.0
             item["skew_after_mm"] = item["skew_before_mm"]
+            if is_ps:
+                item["added_ps"] = 0.0
+                item["skew_after_ps"] = item["skew_before_ps"]
             item["uncoupled_mm"] = couple_metrics(
                 [list(line) for line in net_polylines(pcb_path, net_p, data=data)],
                 [list(line) for line in net_polylines(pcb_path, net_n, data=data)],
@@ -4280,10 +4565,21 @@ def _skew_sync(
             )["uncoupled_mm"]
             continue
 
-        if length_p < length_n:
+        if is_ps:
+            if delay_p < delay_n:
+                short_net, long_net = net_p, net_n
+                short_value, long_value = delay_p, delay_n
+                short_len, long_len = length_p, length_n
+            else:
+                short_net, long_net = net_n, net_p
+                short_value, long_value = delay_n, delay_p
+                short_len, long_len = length_n, length_p
+        elif length_p < length_n:
             short_net, long_net, short_len, long_len = net_p, net_n, length_p, length_n
+            short_value, long_value = length_p, length_n
         else:
             short_net, long_net, short_len, long_len = net_n, net_p, length_n, length_p
+            short_value, long_value = length_n, length_p
         item["short_net"] = short_net
         item["long_net"] = long_net
         long_lines = [list(line) for line in net_polylines(pcb_path, long_net, data=data)]
@@ -4291,15 +4587,25 @@ def _skew_sync(
         item["uncoupled_mm"] = couple_metrics(short_lines, long_lines, width, gap)["uncoupled_mm"]
 
         eligible = _uncoupled_segments(pcb_path, short_net, long_net, width, gap, data)
+        tune_item = (
+            TuneItem(
+                net=short_net,
+                target_ps=long_value,
+                tolerance_ps=item["max_skew"],
+                region=item.get("region"),
+            )
+            if is_ps
+            else TuneItem(
+                net=short_net,
+                target_mm=long_value,
+                tolerance_mm=item["max_skew"],
+                region=item.get("region"),
+            )
+        )
         try:
             plan = plan_tuning(
                 pcb_path,
-                TuneItem(
-                    net=short_net,
-                    target_mm=long_len,
-                    tolerance_mm=item["max_skew"],
-                    region=item.get("region"),
-                ),
+                tune_item,
                 short_len,
                 style=style,
                 amplitude_mm=amplitude,
@@ -4307,12 +4613,17 @@ def _skew_sync(
                 data=data,
                 segments=eligible,
                 cancel=cancel,
+                current_ps=short_value if is_ps else None,
+                stackup=stackup if is_ps else None,
             )
         except MeanderRefused as exc:
             item["status"] = "refused"
             item["reason"] = exc.reason
             item["max_amplitude_mm"] = exc.max_amplitude_mm
-            item["shortfall_mm"] = exc.shortfall_mm
+            if is_ps:
+                item["shortfall_ps"] = exc.shortfall_ps
+            else:
+                item["shortfall_mm"] = exc.shortfall_mm
             if exc.hint is not None:
                 item["hint"] = exc.hint
             continue
@@ -4324,6 +4635,9 @@ def _skew_sync(
             item["status"] = "noop"
             item["added_mm"] = 0.0
             item["skew_after_mm"] = item["skew_before_mm"]
+            if is_ps:
+                item["added_ps"] = 0.0
+                item["skew_after_ps"] = item["skew_before_ps"]
             continue
 
         # The defining invariant: never meander a coupled span.  The guard
@@ -4353,6 +4667,9 @@ def _skew_sync(
         item["style"] = style
         item["uncoupled_mm"] = predicted["uncoupled_mm"]
         item["skew_after_mm"] = round(abs(long_len - (short_len + plan.added_mm)), 6)
+        if is_ps:
+            item["added_ps"] = plan.added_ps
+            item["skew_after_ps"] = round(abs(long_value - (short_value + plan.added_ps)), 6)
         plans.append(plan)
         points.extend(plan.points)
 
@@ -4369,10 +4686,23 @@ def _skew_sync(
             item for item in refused if item.get("reason") == "insufficient amplitude"
         ]
         if amplitude_refusals:
-            worst = max(amplitude_refusals, key=lambda it: it.get("shortfall_mm") or 0.0)
+            ps_refusals = [it for it in amplitude_refusals if it.get("unit") == "ps"]
+            mm_refusals = [it for it in amplitude_refusals if it.get("unit") != "ps"]
             payload["reason"] = "insufficient amplitude"
-            payload["max_amplitude_mm"] = worst.get("max_amplitude_mm")
-            payload["shortfall_mm"] = worst.get("shortfall_mm")
+            if ps_refusals and mm_refusals:
+                payload["max_amplitude_mm"] = max(
+                    (it.get("max_amplitude_mm") or 0.0) for it in amplitude_refusals
+                )
+                payload["shortfall_mm"] = max((it.get("shortfall_mm") or 0.0) for it in mm_refusals)
+                payload["shortfall_ps"] = max((it.get("shortfall_ps") or 0.0) for it in ps_refusals)
+            elif ps_refusals:
+                worst = max(ps_refusals, key=lambda it: it.get("shortfall_ps") or 0.0)
+                payload["max_amplitude_mm"] = worst.get("max_amplitude_mm")
+                payload["shortfall_ps"] = worst.get("shortfall_ps")
+            else:
+                worst = max(mm_refusals, key=lambda it: it.get("shortfall_mm") or 0.0)
+                payload["max_amplitude_mm"] = worst.get("max_amplitude_mm")
+                payload["shortfall_mm"] = worst.get("shortfall_mm")
         errors = [item for item in failures if item["status"] == "error"]
         if errors:
             payload["error"] = "; ".join(
@@ -4382,6 +4712,7 @@ def _skew_sync(
             payload["error"] = "; ".join(
                 f"{item.get('pair')}: {item.get('reason')}" for item in refused
             )
+        _strip_item_unit(items)
         return None, _route_payload(payload, _tune_png(pcb_path, points or None))
 
     return (
