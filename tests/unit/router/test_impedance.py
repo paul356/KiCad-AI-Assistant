@@ -32,8 +32,6 @@ from kcaa.router.impedance import (
 )
 from kcaa.router.length import PS_PER_MM
 
-_EPS = 1e-9
-
 
 class TestMicrostripHammerstadJensenZeroThickness:
     """planex2d published table, er=4.4, h=1.6 mm, t=0 (tol +-0.05 ohm, +-0.0005 eps)."""
@@ -269,6 +267,14 @@ class TestValidityPolicy:
         assert wide_er.in_range is False
         assert "er_out_of_range" in wide_er.warnings
 
+    def test_reported_er_bound_is_the_enforced_one(self):
+        """validity says er <= 128 and in_range agrees (no off-by-one at 128)."""
+        result = microstrip_hj(0.5, 1.0, 128.0, 0.0)
+
+        assert result.validity["er"] == [1.0, 128.0]
+        assert result.in_range is True
+        assert "er_out_of_range" not in result.warnings
+
     def test_zero_cover_warns_to_prefer_bare_microstrip(self):
         result = embedded_microstrip(0.3, 0.2, 0.0, 4.4, 0.035)
 
@@ -333,12 +339,56 @@ class TestSolveWidthForZ0:
         assert recomputed.z0_ohm == pytest.approx(60.0, abs=1e-3)
         assert recomputed.in_range is True
 
-    def test_bracket_is_clamped_into_the_fit_range(self):
-        """w/h < 0.1 would be an extrapolation; the solver starts at 0.1h."""
-        result = solve_width_for_z0(100.0, geometry=self._geometry(), w_min_mm=0.01, w_max_mm=10.0)
+    def test_upper_fit_bound_stops_the_search(self):
+        """A target below Z(100h) is unreachable, not solved at 1000h.
 
-        assert result.solved is True
-        assert result.solved_width_mm >= 0.1 * 1.6 - _EPS
+        Widening the bracket to 1000h (a mutant) would make this target
+        reachable and return a width far outside the model.
+        """
+        # Z(160 mm) = 1.7431 ohm is the lowest impedance 100h = 160 mm can
+        # produce; Z(320 mm) = 0.8832 ohm lies below it.
+        result = solve_width_for_z0(
+            0.8832, geometry=self._geometry(), w_min_mm=0.01, w_max_mm=1000.0
+        )
+
+        assert result.solved is False
+        assert result.reason == "unreachable"
+        assert result.reachable_ohm[0] == pytest.approx(1.7431, abs=1e-3)
+
+    def test_stripline_upper_fit_bound_stops_the_search(self):
+        """w/(b-t) < 0.35: a lower target must not be solved at 1.0*(b-t)."""
+        geometry = {"model": "symmetric_stripline", "b_mm": 0.3, "er": 4.4, "t_mm": 0.015}
+        # The widest in-range trace (w = 0.35*(b-t) = 0.09975) bottoms out at
+        # 51.3169 ohm; 40 ohm would need w = 0.19 mm, ratio 0.67 (out of range).
+        result = solve_width_for_z0(40.0, geometry=geometry, w_min_mm=0.01, w_max_mm=1.0)
+
+        assert result.solved is False
+        assert result.reason == "unreachable"
+        assert result.reachable_ohm[0] == pytest.approx(51.3169, abs=1e-3)
+
+    def test_solve_at_the_fit_boundary_returns_an_in_range_width(self):
+        """The widest answer stays strictly inside the fit range.
+
+        The old bracket ``nextafter(0.35*(b-t), 0)`` rounded back onto exactly
+        0.35 and returned an out-of-range width from ``_bisect``'s clamp.
+        """
+        geometry = {"model": "symmetric_stripline", "b_mm": 0.3, "er": 4.4, "t_mm": 0.015}
+        # Z(0.09975) = 51.31693 ohm; 5e-5 ohm above it lands in the last
+        # 1e-6 mm cell before the bound, where the old clamp returned 0.35.
+        result = solve_width_for_z0(51.3169828, geometry=geometry, w_min_mm=0.01, w_max_mm=1.0)
+
+        assert result.solved_width_mm is not None
+        assert result.solved_width_mm / (0.3 - 0.015) < 0.35
+        assert symmetric_stripline(result.solved_width_mm, 0.3, 4.4, 0.015).in_range is True
+        assert result.solved == (abs(result.residual_ohm) <= 1e-4)
+
+    def test_microstrip_solve_at_the_fit_boundary_is_in_range(self):
+        geometry = self._geometry()
+        # Z(100h = 160 mm) = 1.7431 ohm: the widest point of the range.
+        result = solve_width_for_z0(1.7432, geometry=geometry, w_min_mm=0.01, w_max_mm=1000.0)
+
+        assert result.solved_width_mm is not None
+        assert result.solved_width_mm / 1.6 < 100.0
         assert microstrip_hj(result.solved_width_mm, 1.6, 4.4, 0.0).in_range is True
 
     def test_target_outside_the_reachable_span_is_unreachable(self):

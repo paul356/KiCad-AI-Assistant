@@ -67,14 +67,17 @@ Validity and failure policy
 
 :class:`ImpedanceError` reports a **physical** domain violation (``w <= 0``,
 ``h <= 0``, ``b <= 0``, ``b <= t``, ``er < 1``, ``t < 0``, ``cover < 0``,
-``gap <= 0``, missing geometry): no number is returned.  A **fit-range**
+``gap <= 0``, missing geometry): no number is returned.  A stripline or
+embedded-microstrip width so wide that the closed form's ``ln`` argument falls
+to 1 or below has no positive impedance in the model, so it is refused the same
+way (``"w_mm is too wide for the ... closed form"``).  A **fit-range**
 violation still returns the computed value but sets ``in_range=False`` and
 appends a structured warning token (``"w_over_h_out_of_range"`` and friends),
 so an out-of-range answer is never silent.  Each result carries its model's
 ranges in ``validity``.  ``t/h > 0.1`` only warns
 (``"thickness_correction_accuracy_degraded"``): thin prepreg under 1 oz copper
 is common and the correction degrades gracefully.  The solvers below bracket
-strictly inside the fit ranges, so a solved geometry is always in range.
+strictly inside the fit ranges, so every width or gap they report is in range.
 """
 
 from __future__ import annotations
@@ -132,6 +135,11 @@ _SINGLE_MODELS = frozenset({"microstrip_hj", "embedded_microstrip", "symmetric_s
 #: Two permittivities closer than this are the same dielectric, so the
 #: stripline er-averaging warning is not raised for float noise.
 _ER_EPS = 1e-9
+
+#: The stripline closed form has no lower width bound.  A width below this
+#: fraction of the plane spacing is electrically zero, so the solver's bracket
+#: starts here rather than crawling through denormal floats.
+_STRIPLINE_MIN_W_RATIO = 1e-6
 
 
 class ImpedanceError(ValueError):
@@ -271,10 +279,10 @@ def _microstrip(w_mm: float, h_mm: float, er: float, t_mm: float) -> _Model:
         eps = zero_thickness_eps
 
     warnings: list[str] = []
-    in_range = 0.1 <= u <= 100.0 and 1.0 <= er < 128.0
+    in_range = 0.1 <= u <= 100.0 and 1.0 <= er <= 128.0
     if not 0.1 <= u <= 100.0:
         warnings.append("w_over_h_out_of_range")
-    if not 1.0 <= er < 128.0:
+    if not 1.0 <= er <= 128.0:
         warnings.append("er_out_of_range")
     if t / h > 0.1:
         warnings.append("thickness_correction_accuracy_degraded")
@@ -783,20 +791,40 @@ def _evaluate(model: str, geometry: dict, width_mm: float) -> _Model:
     raise ImpedanceError(f"unknown model {model!r}")
 
 
+def _ratio_scaled(ratio: float, scale: float, *, upper: bool) -> float:
+    """``ratio * scale`` stepped strictly inside the fit range.
+
+    The ratio is stepped first and the product is then verified: a width whose
+    recomputed ratio still sits on the fit boundary is walked inward.  That is
+    what keeps a solved width from being reported at (or past) a strict bound
+    such as ``w/(b-t) < 0.35``.
+    """
+    value = math.nextafter(ratio, 0.0 if upper else math.inf) * scale
+    if upper:
+        while value > 0 and value / scale >= ratio:
+            value = math.nextafter(value, 0.0)
+    else:
+        while value / scale <= ratio:
+            value = math.nextafter(value, math.inf)
+    return value
+
+
 def _width_bounds(model: str, geometry: dict) -> tuple[float, float]:
     """The model's valid width interval, strictly interior at both ends."""
     er = _required(geometry, "er")
     t = _thickness(geometry)
     if model == "microstrip_hj":
-        if not 1.0 <= er < 128.0:
+        if not 1.0 <= er <= 128.0:
             raise ImpedanceError("er_out_of_range")
         h = _required(geometry, "h_mm")
-        low, high = 0.1 * h, 100.0 * h
+        low = _ratio_scaled(0.1, h, upper=False)
+        high = _ratio_scaled(100.0, h, upper=True)
     elif model == "embedded_microstrip":
         if not 1.0 <= er <= 15.0:
             raise ImpedanceError("er_out_of_range")
         h = _required(geometry, "h_mm")
-        low, high = 0.1 * h, 2.0 * h
+        low = _ratio_scaled(0.1, h, upper=False)
+        high = _ratio_scaled(2.0, h, upper=True)
     elif model == "symmetric_stripline":
         if not 1.0 <= er <= 15.0:
             raise ImpedanceError("er_out_of_range")
@@ -805,15 +833,16 @@ def _width_bounds(model: str, geometry: dict) -> tuple[float, float]:
             raise ImpedanceError("b_mm must exceed t_mm")
         if t / b >= 0.25:
             raise ImpedanceError("t_over_b_out_of_range")
-        low, high = 0.0, 0.35 * (b - t)
+        low = _ratio_scaled(_STRIPLINE_MIN_W_RATIO, b - t, upper=False)
+        high = _ratio_scaled(0.35, b - t, upper=True)
     else:
         raise ImpedanceError(f"unknown model {model!r}")
-    return math.nextafter(low, math.inf), math.nextafter(high, 0.0)
+    return low, high
 
 
 def _gap_bounds(model: str, geometry: dict) -> tuple[float, float]:
     scale = _required(geometry, "b_mm" if model == "symmetric_stripline" else "h_mm")
-    return math.nextafter(0.1 * scale, math.inf), math.nextafter(3.0 * scale, 0.0)
+    return _ratio_scaled(0.1, scale, upper=False), _ratio_scaled(3.0, scale, upper=True)
 
 
 def _zdiff_at(model: str, z0: float, gap: float, geometry: dict) -> float:
@@ -824,6 +853,23 @@ def _zdiff_at(model: str, z0: float, gap: float, geometry: dict) -> float:
 
 def _invalid() -> SolveResult:
     return SolveResult(False, None, None, None, None, None, "invalid_constraints", 0)
+
+
+def _quantize(value: float, low: float, high: float) -> float:
+    """*value* on the 1e-6 mm grid, kept strictly inside ``[low, high]``.
+
+    Rounding up can leave a width at (or past) a strict fit bound, so the
+    result is floored toward the bracket and re-checked.  The bracket ends are
+    themselves strictly interior, so the answer is never an extrapolation.
+    """
+    quantized = round(value, 6)
+    if quantized > high:
+        quantized = math.floor(high * 1e6) / 1e6
+    if quantized < low:
+        quantized = math.ceil(low * 1e6) / 1e6
+    if not low <= quantized <= high:
+        quantized = high
+    return quantized
 
 
 def _bisect(
@@ -839,8 +885,11 @@ def _bisect(
     """Bisect the monotonic map *evaluate* on ``[low, high]`` for *target*.
 
     ``field`` says which solved value the result reports (``"width"`` or
-    ``"gap"``).  The bracket is always inside the model's fit range, so a
-    solved geometry is never an extrapolation.
+    ``"gap"``).  The bracket is always strictly inside the model's fit range,
+    so a bracketed geometry is never an extrapolation.  ``solved`` means the
+    rounded answer met ``tol_ohm``; a bracketed answer that missed the
+    tolerance still reports its width/gap, ``achieved_ohm`` and
+    ``residual_ohm`` with ``solved=False`` and ``reason=None``.
     """
     if not math.isfinite(target) or tol_ohm <= 0 or max_iter < 1:
         return _invalid()
@@ -880,7 +929,7 @@ def _bisect(
                 high = mid
         iterations += 1
 
-    solved_x = min(max(round(x, 6), bracket_low), bracket_high)
+    solved_x = _quantize(x, bracket_low, bracket_high)
     achieved = evaluate(solved_x)
     # The solved value is reported on a 1e-6 mm grid.  Rounding can move the
     # answer just outside the tolerance band the bisection just met, so refine
@@ -900,7 +949,7 @@ def _bisect(
         if not low < mid < high:
             break
         x = mid
-        candidate = min(max(round(x, 6), bracket_low), bracket_high)
+        candidate = _quantize(x, bracket_low, bracket_high)
         if candidate == solved_x:
             break
         solved_x = candidate
@@ -908,7 +957,7 @@ def _bisect(
         iterations += 1
     residual = achieved - target
     return SolveResult(
-        True,
+        abs(residual) <= tol_ohm,
         solved_x if field == "width" else None,
         solved_x if field == "gap" else None,
         achieved,

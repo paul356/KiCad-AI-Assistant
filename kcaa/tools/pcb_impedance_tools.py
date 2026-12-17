@@ -28,7 +28,14 @@ from kcaa.router.impedance import (
     solve_width_for_zdiff,
     symmetric_stripline,
 )
-from kcaa.router.length import DEFAULT_EPS_R, Stackup, _copper_layers, arc_length_mm, parse_stackup
+from kcaa.router.length import (
+    DEFAULT_EPS_R,
+    Stackup,
+    _copper_layers,
+    _net_name,
+    arc_length_mm,
+    parse_stackup,
+)
 from kcaa.utils.net_pairs import load_net_settings, resolve_net_classes
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.project_resolution import find_project_file
@@ -86,7 +93,7 @@ def _written_widths(data: list, net: str, layer: str) -> list[tuple[float, float
         tag = _sym(node[0])
         if tag not in ("segment", "arc"):
             continue
-        if _child_str(node, "net") != net or _child_str(node, "layer") != layer:
+        if _net_name(node) != net or _child_str(node, "layer") != layer:
             continue
         width = _child_float(node, "width")
         if width is None or width <= 0:
@@ -130,21 +137,26 @@ def _numeric_field(fields: dict, key: str) -> float | None:
 
 def _resolve_netclass(
     pcb_path: str, net: str | None, netclass: str | None
-) -> tuple[str | None, dict]:
-    """The class named explicitly, else the class the net is assigned to."""
-    if netclass is not None:
-        pro_path = find_project_file(pcb_path)
-        settings = (load_net_settings(pro_path) if pro_path is not None else None) or {}
-        return netclass, _class_table(settings).get(netclass, {})
-    if net is None:
-        return None, {}
+) -> tuple[str | None, dict, str | None]:
+    """The class named explicitly, else the class the net is assigned to.
+
+    Returns ``(name, fields, error)``.  A named class the project does not
+    declare is an error (``"unknown_netclass"``), never an empty class: echoing
+    the requested name back with no dimensions would hide the typo.
+    """
     pro_path = find_project_file(pcb_path)
     settings = (load_net_settings(pro_path) if pro_path is not None else None) or {}
     classes = _class_table(settings)
+    if netclass is not None:
+        if netclass not in classes:
+            return None, {}, "unknown_netclass"
+        return netclass, classes[netclass], None
+    if net is None:
+        return None, {}, None
     name = resolve_net_classes(settings, [net]).get(net)
     if name is None:
-        return None, {}
-    return name, classes.get(name, {})
+        return None, {}, None
+    return name, classes.get(name, {}), None
 
 
 def _class_table(settings: dict) -> dict[str, dict]:
@@ -187,6 +199,8 @@ def _derive_geometry(
     override is given and ``"stackup"``/``"default"`` otherwise.
     """
     copper_layers = _copper_layers(data)
+    if layer not in copper_layers:
+        raise ImpedanceError(f"{layer!r} is not a copper layer of this board")
     explicit = any(value is not None for value in (h_mm, er, t_mm, cover_mm, b_mm))
     try:
         derived = layer_geometry(stackup, layer, copper_layers=copper_layers)
@@ -221,10 +235,23 @@ def _derive_geometry(
         raise ImpedanceError("missing_h_mm")
 
     if explicit:
-        used_derived = derived is not None and any(
-            value is None for value in (h_mm, er, t_mm, cover_mm, b_mm)
-        )
-        warnings = (["reference_plane_assumed"] if used_derived else []) + defaulted
+        # Start from what the stackup reported and drop only the tokens whose
+        # field the caller supplied: an override of one dimension must not
+        # silence an unrelated defaulting warning.
+        warnings = list(derived.warnings) if derived is not None else []
+        if t_mm is not None:
+            warnings = [token for token in warnings if token != "copper_thickness_defaulted"]
+        if er is not None:
+            warnings = [token for token in warnings if token != "eps_defaulted"]
+        if h_mm is not None or b_mm is not None:
+            warnings = [
+                token
+                for token in warnings
+                if token != "no_stackup_default_geometry"
+                and not token.startswith("thickness_source_")
+                and not token.startswith("eps_source_")
+            ]
+        warnings.extend(token for token in defaulted if token not in warnings)
         source = "explicit"
     else:
         warnings = list(derived.warnings)
@@ -372,7 +399,9 @@ def register_pcb_impedance_tools(mcp: FastMCP) -> None:
         except (OSError, ValueError) as exc:
             return {"success": False, "reason": f"cannot_read_board: {exc}"}
 
-        class_name, fields = _resolve_netclass(pcb_path, net, netclass)
+        class_name, fields, class_error = _resolve_netclass(pcb_path, net, netclass)
+        if class_error is not None:
+            return {"success": False, "reason": f"{class_error}: {netclass}"}
         netclass_context = (
             None if class_name is None else {"name": class_name, "fields": _fields_snapshot(fields)}
         )
@@ -558,7 +587,13 @@ def register_pcb_impedance_tools(mcp: FastMCP) -> None:
                 "note": _NOTE,
             }
 
-        class_name, fields = _resolve_netclass(pcb_path, net, netclass)
+        class_name, fields, class_error = _resolve_netclass(pcb_path, net, netclass)
+        if class_error is not None:
+            return {
+                "success": False,
+                "reason": f"{class_error}: {netclass}",
+                "note": _NOTE,
+            }
         try:
             geometry = _derive_geometry(
                 data,

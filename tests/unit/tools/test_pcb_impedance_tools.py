@@ -65,6 +65,24 @@ _STACKUP_4L = (
     '\t\t\t(layer "B.Cu" (type "copper") (thickness 0.035))\n'
 )
 
+_STACKUP_NO_ER = (
+    '\t\t\t(layer "F.Cu" (type "copper") (thickness 0.035))\n'
+    '\t\t\t(layer "dielectric 1" (type "core") (thickness 1.53))\n'
+    '\t\t\t(layer "B.Cu" (type "copper") (thickness 0.035))\n'
+)
+
+_STACKUP_NO_CU_THICKNESS = (
+    '\t\t\t(layer "F.Cu" (type "copper"))\n'
+    '\t\t\t(layer "dielectric 1" (type "core") (thickness 1.53) (epsilon_r 4.2))\n'
+    '\t\t\t(layer "B.Cu" (type "copper"))\n'
+)
+
+# KiCad <=9 wrote the net as (net <id> "NAME"); the width scan must see it.
+_SEGMENTS_NET_ID = (
+    "\t(segment\n\t\t(start 0 0)\n\t\t(end 10 0)\n\t\t(width 0.25)\n"
+    '\t\t(layer "F.Cu")\n\t\t(net 1 "N1")\n\t)\n'
+)
+
 _SEGMENTS_2L = (
     "\t(segment\n\t\t(start 0 0)\n\t\t(end 10 0)\n\t\t(width 0.25)\n"
     '\t\t(layer "F.Cu")\n\t\t(net "N1")\n\t)\n'
@@ -156,6 +174,30 @@ def four_layer_board(tmp_path):
         tmp_path / "four",
         _board_text(layers=_LAYERS_4L, stackup=_STACKUP_4L, segments=_SEGMENTS_4L),
         project=_PRO,
+    )
+
+
+@pytest.fixture
+def no_er_board(tmp_path):
+    return _write_board(
+        tmp_path / "no_er",
+        _board_text(layers=_LAYERS_2L, stackup=_STACKUP_NO_ER, segments=_SEGMENTS_2L),
+    )
+
+
+@pytest.fixture
+def no_cu_thickness_board(tmp_path):
+    return _write_board(
+        tmp_path / "no_cu_thickness",
+        _board_text(layers=_LAYERS_2L, stackup=_STACKUP_NO_CU_THICKNESS, segments=_SEGMENTS_2L),
+    )
+
+
+@pytest.fixture
+def net_id_board(tmp_path):
+    return _write_board(
+        tmp_path / "net_id",
+        _board_text(layers=_LAYERS_2L, stackup=_STACKUP_2L, segments=_SEGMENTS_NET_ID),
     )
 
 
@@ -356,6 +398,64 @@ class TestGetImpedanceDifferential:
 
         assert result["success"] is False
         assert result["reason"] == "width_required"
+
+
+class TestWarningProvenance:
+    def test_partial_override_keeps_unrelated_defaulting_warnings(self, tools, no_er_board):
+        plain = _get(tools, no_er_board, "F.Cu", width_mm=0.25)
+        overridden = _get(tools, no_er_board, "F.Cu", width_mm=0.25, t_mm=0.05)
+        fixed = _get(tools, no_er_board, "F.Cu", width_mm=0.25, er=4.2)
+
+        assert plain["geometry_source"] == "stackup"
+        assert "eps_defaulted" in plain["warnings"]
+        # Overriding the copper thickness must not silence the er default.
+        assert overridden["geometry_source"] == "explicit"
+        assert "eps_defaulted" in overridden["warnings"]
+        assert overridden["geometry"]["t_mm"] == pytest.approx(0.05)
+        assert fixed["success"] is True
+        assert "eps_defaulted" not in fixed["warnings"]
+
+    def test_partial_override_keeps_the_copper_thickness_default(
+        self, tools, no_cu_thickness_board
+    ):
+        plain = _get(tools, no_cu_thickness_board, "F.Cu", width_mm=0.25)
+        overridden = _get(tools, no_cu_thickness_board, "F.Cu", width_mm=0.25, er=4.0)
+        fixed = _get(tools, no_cu_thickness_board, "F.Cu", width_mm=0.25, t_mm=0.035)
+
+        assert "copper_thickness_defaulted" in plain["warnings"]
+        # Overriding er must not silence the copper default.
+        assert "copper_thickness_defaulted" in overridden["warnings"]
+        assert overridden["geometry"]["er"] == pytest.approx(4.0)
+        assert fixed["success"] is True
+        assert "copper_thickness_defaulted" not in fixed["warnings"]
+
+
+class TestInputValidation:
+    def test_non_copper_layer_is_refused_even_with_explicit_geometry(self, tools, stackup_board):
+        result = _get(tools, stackup_board, "F.SilkS", width_mm=0.25, h_mm=1.6, er=4.4)
+        solved = _solve(tools, stackup_board, "F.SilkS", 50.0, h_mm=1.6, er=4.4)
+
+        assert result["success"] is False
+        assert "not a copper layer" in result["reason"]
+        assert solved["success"] is False
+        assert "not a copper layer" in solved["reason"]
+
+    def test_unknown_netclass_is_an_error(self, tools, stackup_board):
+        result = _get(tools, stackup_board, "F.Cu", netclass="NOPE")
+        solved = _solve(tools, stackup_board, "F.Cu", 50.0, netclass="NOPE")
+
+        assert result["success"] is False
+        assert result["reason"] == "unknown_netclass: NOPE"
+        assert solved["success"] is False
+        assert solved["reason"] == "unknown_netclass: NOPE"
+
+    def test_net_id_dialect_resolves_the_written_width(self, tools, net_id_board):
+        result = _get(tools, net_id_board, "F.Cu", net="N1")
+
+        assert result["success"] is True
+        assert result["width_source"] == "written"
+        assert result["geometry"]["w_mm"] == pytest.approx(0.25)
+        assert result["z0_ohm"] == pytest.approx(132.9922, abs=0.01)
 
 
 class TestSolveImpedance:

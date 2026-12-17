@@ -317,7 +317,7 @@ quasi-static approximation that ignores the odd/even mode difference.
 `3.3356 * sqrt(eps_r_eff)`.
 
 Every result carries the model's fit range in `validity`, an `in_range`
-flag and `warnings`: microstrip `0.1 <= w/h <= 100`, `1 <= er < 128`
+flag and `warnings`: microstrip `0.1 <= w/h <= 100`, `1 <= er <= 128`
 (`t/h > 0.1` only warns `thickness_correction_accuracy_degraded`);
 embedded `0.1 <= w/h <= 2`, `1 <= er <= 15`, `cover >= 0` (`cover == 0`
 warns `no_cover_use_bare_microstrip`); stripline `w/(b-t) < 0.35`,
@@ -325,7 +325,10 @@ warns `no_cover_use_bare_microstrip`); stripline `w/(b-t) < 0.35`,
 fit-range violation still returns the number but sets `in_range: false`
 and names the warning — nothing is extrapolated silently.  A physical
 violation (`w <= 0`, `b <= t`, `er < 1`, negative copper/cover, a missing
-dimension) is a structured failure (`success: false`), never a number.
+dimension) is a structured failure (`success: false`), never a number.  So
+is a stripline or embedded-microstrip trace so wide that the closed form's
+`ln` argument reaches 1 — that geometry has no positive impedance in the
+model.
 
 The embedded-microstrip form shipped with an errata and vendors transcribe
 it differently.  This implementation locks the physically consistent
@@ -349,9 +352,10 @@ above and below is assumed to be a reference plane — a KiCad stackup does
 not mark planes — so every stackup-derived result warns
 `reference_plane_assumed`.
 
-An inner layer whose two dielectrics differ by more than 5 % in thickness
-is refused (`asymmetric_stripline_unsupported`, asymmetric stripline is
-out of scope); differing `er` values are thickness-weighted and warn
+An inner layer whose dielectric thicknesses differ by more than 5 % of
+their sum (2.5 % per side) is refused (`asymmetric_stripline_unsupported`,
+asymmetric stripline is out of scope); differing `er` values are
+thickness-weighted and warn
 `asymmetric_er_averaged`.  Without a stackup, a two-copper board splits
 its thickness into `thickness - 2 * t` with `er = 4.5` and flags
 `no_stackup_default_geometry` plus the thickness/eps sources; a board with
