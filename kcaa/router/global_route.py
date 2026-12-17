@@ -584,11 +584,11 @@ def _branch_layer(net_pads: list[_Pad], congestion_map: dict[str, Any] | None) -
     A branch point is a single-layer object: ``_pad_nodes`` then yields
     exactly one node for it, every incident leg is forced onto that layer,
     and the written copper meets there without a via.  The layer minimises
-    the summed pairwise corridor cost over the net's pads (the cheapest
-    place for the tree), ties broken by sorted layer name so dict insertion
-    order can never leak into ``_Pad.order_key``.  Real pads keep their own
-    layers; a leg between a real pad on another layer and the branch may
-    still use a via en route.
+    the summed corridor cost over a Manhattan Kruskal MST's edges (the
+    cheapest place for the tree), ties broken by sorted layer name so dict
+    insertion order can never leak into ``_Pad.order_key``.  Real pads keep
+    their own layers; a leg between a real pad on another layer and the
+    branch may still use a via en route.
     """
     if congestion_map is None:
         return tuple(sorted({layer for pad in net_pads for layer in pad.layers}))[:1]
@@ -600,6 +600,12 @@ def _branch_layer(net_pads: list[_Pad], congestion_map: dict[str, Any] | None) -
     layers = sorted(pad_layers) or sorted(edges_by_layer)
     if not layers:
         return ()
+    # Price only the p-1 Kruskal MST edges instead of every pad pair on
+    # every layer: the full quadratic sweep doubles the expensive L-path
+    # evaluation for no selection benefit.  The Manhattan MST is one cheap
+    # arithmetic pass and is deterministic (order_key tie-break inside
+    # _mst_edges).
+    mst_edges = _mst_edges(net_pads, None)
     best_layer = layers[0]
     best_total = math.inf
     for layer in layers:
@@ -613,8 +619,7 @@ def _branch_layer(net_pads: list[_Pad], congestion_map: dict[str, Any] | None) -
                 origin_y,
                 edges_by_layer,
             )
-            for left in range(len(net_pads))
-            for right in range(left + 1, len(net_pads))
+            for left, right in mst_edges
         )
         if total < best_total:
             best_total = total
@@ -947,12 +952,21 @@ def _steiner_subnets(
     congestion_map: dict[str, Any] | None,
 ) -> list[_Subnet] | None:
     """Steiner/RSMT decomposition for one net, or ``None`` for the MST."""
+    bounded_cost = _pair_cost(cost)
+    if len(net_pads) <= _STEINER_EXACT_MAX_PINS:
+        layers = _branch_layer(net_pads, congestion_map)
+        if not layers:
+            return None
+        return _exact_steiner_subnets(net_pads, bounded_cost, layers, congestion_map)
+    # Bail before the branch-layer pass when the Hanan grid already exceeds
+    # the heuristic budget: _grid_steiner_subnets would return None anyway.
+    xs = {pad.center[0] for pad in net_pads}
+    ys = {pad.center[1] for pad in net_pads}
+    if len(xs) * len(ys) > _STEINER_GRID_MAX_CELLS:
+        return None
     layers = _branch_layer(net_pads, congestion_map)
     if not layers:
         return None
-    bounded_cost = _pair_cost(cost)
-    if len(net_pads) <= _STEINER_EXACT_MAX_PINS:
-        return _exact_steiner_subnets(net_pads, bounded_cost, layers, congestion_map)
     return _grid_steiner_subnets(net_pads, bounded_cost, layers, congestion_map)
 
 

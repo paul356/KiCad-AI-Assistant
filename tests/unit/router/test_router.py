@@ -369,6 +369,23 @@ def test_virtual_endpoint_rejects_non_finite_coordinates() -> None:
         auto_route_pair(req)
 
 
+@pytest.mark.parametrize("xy", ["45", (40.0, 45.0, 50.0), (40.0,)])
+def test_virtual_endpoint_rejects_malformed_coordinates(xy) -> None:
+    """A coordinate must be a 2-element sequence, not a string or wrong arity."""
+    req = RouteRequest(
+        pcb_path="unused",
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        start_xy=xy,
+        start_layer="F.Cu",
+    )
+    with pytest.raises(RouteFailure, match="2-element"):
+        auto_route_pair(req)
+
+
 def test_auto_route_pair_routes_between_two_virtual_endpoints() -> None:
     """Both ends can be Steiner branch coordinates: no pad lookup at all."""
     req = RouteRequest(
