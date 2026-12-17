@@ -7,6 +7,7 @@ before writing.
 """
 
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
 import logging
 import threading
@@ -279,6 +280,40 @@ async def _run_placement_job_async(job_id: str) -> None:
         raise
 
 
+#: Seconds a synchronous placement mutator waits for a busy board before
+#: returning an error.  A placement job can hold the board for tens of
+#: seconds; quick concurrent edits contend for milliseconds, so a few seconds
+#: keeps normal serialisation transparent without hanging the caller behind a
+#: full job.
+BOARD_LOCK_TIMEOUT_S: float = 3.0
+
+
+class _BoardBusyError(RuntimeError):
+    """Another placement operation holds the board lock."""
+
+
+@contextlib.contextmanager
+def _board_lock(pcb_path: str):
+    """Serialize one board's read-modify-write critical section.
+
+    The lock is the same per-board ``route_lock_for`` lock the placement job
+    uses.  Ownership boundary: the tool function owns the lock; no helper
+    called from inside the critical section may acquire it again
+    (``threading.Lock`` is not reentrant).
+    """
+    lock = route_lock_for(pcb_path)
+    if not lock.acquire(timeout=BOARD_LOCK_TIMEOUT_S):
+        raise _BoardBusyError(
+            f"Board {pcb_path!r} is busy: a placement job or another placement tool "
+            f"is modifying it. Wait for the running job (poll get_placement_job_status) "
+            f"and retry."
+        )
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def register_pcb_placement_tools(mcp: FastMCP) -> None:
     """Register PCB footprint placement tools with the MCP server."""
 
@@ -323,6 +358,13 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         applied and saved.  Empty or duplicate items are rejected up
         front, and malformed items (non-numeric coordinates) are
         rejected before anything is applied.
+
+        Board access is serialized per file with the analytic-placement job:
+        if a job or another placement tool holds the board, this tool waits up
+        to ``BOARD_LOCK_TIMEOUT_S`` (3 s) and then returns a ``busy`` error
+        naming the file.  No partial write or backup is left behind.  A manual
+        edit is therefore refused during a job instead of being silently
+        overwritten by the job's final write.
 
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
@@ -379,97 +421,102 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         if len(set(refs)) != len(refs):
             return {"error": "items must not contain duplicate references"}
 
-        data = load_pcb(pcb_path)
+        try:
+            with _board_lock(pcb_path):
+                data = load_pcb(pcb_path)
 
-        def place_one(item: dict[str, Any]) -> dict[str, Any]:
-            ref = item["reference"]
-            x = item.get("x")
-            y = item.get("y")
-            rotation = item.get("rotation")
-            try:
-                fp = find_footprint(data, ref)
-            except KeyError as exc:
-                return {"error": str(exc), "reference": ref}
+                def place_one(item: dict[str, Any]) -> dict[str, Any]:
+                    ref = item["reference"]
+                    x = item.get("x")
+                    y = item.get("y")
+                    rotation = item.get("rotation")
+                    try:
+                        fp = find_footprint(data, ref)
+                    except KeyError as exc:
+                        return {"error": str(exc), "reference": ref}
 
-            old_x, old_y, old_rot = get_fp_at(fp)
-            new_x = old_x if x is None else float(x)
-            new_y = old_y if y is None else float(y)
-            new_rot = old_rot if rotation is None else float(rotation)
-            req_x, req_y = new_x, new_y  # save before possible auto-adjustment
+                    old_x, old_y, old_rot = get_fp_at(fp)
+                    new_x = old_x if x is None else float(x)
+                    new_y = old_y if y is None else float(y)
+                    new_rot = old_rot if rotation is None else float(rotation)
+                    req_x, req_y = new_x, new_y  # save before possible auto-adjustment
 
-            # Collision check (footprint vs footprint only; board bounds not enforced)
-            collisions = find_collisions(data, [(ref, new_x, new_y, new_rot)])
-            adjusted_position: tuple[float, float] | None = None
-            if collisions and not force:
-                free = find_nearest_free_position(data, ref, new_x, new_y, new_rot)
-                if free is None:
-                    overlapping = collisions[0]["overlapping_with"]
-                    return {
-                        "error": "Placement rejected: courtyard would overlap at the proposed position. Footprint was NOT moved.",
+                    # Collision check (footprint vs footprint only; board bounds not enforced)
+                    collisions = find_collisions(data, [(ref, new_x, new_y, new_rot)])
+                    adjusted_position: tuple[float, float] | None = None
+                    if collisions and not force:
+                        free = find_nearest_free_position(data, ref, new_x, new_y, new_rot)
+                        if free is None:
+                            overlapping = collisions[0]["overlapping_with"]
+                            return {
+                                "error": "Placement rejected: courtyard would overlap at the proposed position. Footprint was NOT moved.",
+                                "reference": ref,
+                                "proposed_position_overlaps": overlapping,
+                                "proposed_position": {"x": new_x, "y": new_y, "rotation": new_rot},
+                                "current_position": {"x": old_x, "y": old_y, "rotation": old_rot},
+                                "hint": "No free spot found within 20 mm. You may need to move the interfering component first.",
+                            }
+                        adjusted_position = free
+                        new_x, new_y = free
+
+                    set_fp_at(fp, new_x, new_y, new_rot)
+
+                    result: dict[str, Any] = {
+                        "success": True,
+                        "status": "placed",
                         "reference": ref,
-                        "proposed_position_overlaps": overlapping,
-                        "proposed_position": {"x": new_x, "y": new_y, "rotation": new_rot},
-                        "current_position": {"x": old_x, "y": old_y, "rotation": old_rot},
-                        "hint": "No free spot found within 20 mm. You may need to move the interfering component first.",
+                        "moved_from": {"x": old_x, "y": old_y, "rotation": old_rot},
+                        "placed_at": {"x": new_x, "y": new_y, "rotation": new_rot},
                     }
-                adjusted_position = free
-                new_x, new_y = free
+                    if adjusted_position is not None:
+                        result["status"] = "placed_at_adjusted_position"
+                        result["requested_position"] = {"x": req_x, "y": req_y, "rotation": new_rot}
+                    if collisions and force:
+                        result["warnings"] = {
+                            "courtyard_overlaps": collisions[0]["overlapping_with"],
+                            "message": "Footprint placed successfully at the new position. Courtyard overlaps detected (force=True was used).",
+                        }
+                    return result
 
-            set_fp_at(fp, new_x, new_y, new_rot)
+                results: list[dict[str, Any]] = []
+                for item in items:
+                    ref = item["reference"]
+                    try:
+                        results.append(place_one(item))
+                    except Exception as exc:
+                        log.warning("set_footprint_position: reference %r failed: %s", ref, exc)
+                        results.append({"error": f"{ref}: {exc}", "reference": ref})
 
-            result: dict[str, Any] = {
-                "success": True,
-                "status": "placed",
-                "reference": ref,
-                "moved_from": {"x": old_x, "y": old_y, "rotation": old_rot},
-                "placed_at": {"x": new_x, "y": new_y, "rotation": new_rot},
-            }
-            if adjusted_position is not None:
-                result["status"] = "placed_at_adjusted_position"
-                result["requested_position"] = {"x": req_x, "y": req_y, "rotation": new_rot}
-            if collisions and force:
-                result["warnings"] = {
-                    "courtyard_overlaps": collisions[0]["overlapping_with"],
-                    "message": "Footprint placed successfully at the new position. Courtyard overlaps detected (force=True was used).",
-                }
-            return result
+                applied_count = sum(1 for r in results if r.get("success"))
 
-        results: list[dict[str, Any]] = []
-        for item in items:
-            ref = item["reference"]
-            try:
-                results.append(place_one(item))
-            except Exception as exc:
-                log.warning("set_footprint_position: reference %r failed: %s", ref, exc)
-                results.append({"error": f"{ref}: {exc}", "reference": ref})
+                backup_path: str | None = None
+                if applied_count > 0:
+                    try:
+                        backup_path = save_pcb(pcb_path, data)
+                    except OSError as exc:
+                        return {
+                            "error": f"Failed to write PCB file: {exc}",
+                            "success": False,
+                            "results": results,
+                            "count": len(results),
+                            "applied_count": applied_count,
+                            "failure_count": len(results) - applied_count,
+                            "backup_path": None,
+                            "pcb_path": pcb_path,
+                        }
 
-        applied_count = sum(1 for r in results if r.get("success"))
-
-        backup_path: str | None = None
-        if applied_count > 0:
-            try:
-                backup_path = save_pcb(pcb_path, data)
-            except OSError as exc:
                 return {
-                    "error": f"Failed to write PCB file: {exc}",
-                    "success": False,
+                    "success": applied_count == len(results) and len(results) > 0,
                     "results": results,
                     "count": len(results),
                     "applied_count": applied_count,
                     "failure_count": len(results) - applied_count,
-                    "backup_path": None,
+                    "backup_path": backup_path,
                     "pcb_path": pcb_path,
                 }
 
-        return {
-            "success": applied_count == len(results) and len(results) > 0,
-            "results": results,
-            "count": len(results),
-            "applied_count": applied_count,
-            "failure_count": len(results) - applied_count,
-            "backup_path": backup_path,
-            "pcb_path": pcb_path,
-        }
+        except _BoardBusyError as exc:
+            return {"error": str(exc), "pcb_path": pcb_path}
 
     @mcp.tool()
     async def flip_footprint(
@@ -495,6 +542,13 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
 
         A .kicad_pcb.bak backup is created before writing.
 
+        Board access is serialized per file with the analytic-placement job:
+        if a job or another placement tool holds the board, this tool waits up
+        to ``BOARD_LOCK_TIMEOUT_S`` (3 s) and then returns a ``busy`` error
+        naming the file.  No partial write or backup is left behind.  A manual
+        edit is therefore refused during a job instead of being silently
+        overwritten by the job's final write.
+
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
             reference: Footprint reference designator, e.g. ``"U1"``.
@@ -503,54 +557,59 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         Returns:
             dict with reference, previous_layer, new_layer, backup_path.
         """
-        data = load_pcb(pcb_path)
         try:
-            fp = find_footprint(data, reference)
-        except KeyError as exc:
-            return {"error": str(exc)}
+            with _board_lock(pcb_path):
+                data = load_pcb(pcb_path)
+                try:
+                    fp = find_footprint(data, reference)
+                except KeyError as exc:
+                    return {"error": str(exc)}
 
-        old_layer = get_fp_layer(fp) or "unknown"
-        fp_x, fp_y, _ = get_fp_at(fp)
-        copper_stack = get_copper_layer_stack(data)
-        # Mirror the geometry first (this also rewrites the footprint's own
-        # rotation to (180 - rot) % 360), then move every layer token — inner
-        # copper layers mirror across the stackup when the board declares them.
-        flip_fp_geometry(fp)
-        flip_fp_layers(fp, len(copper_stack) or None, copper_stack or None)
-        new_layer = get_fp_layer(fp) or "unknown"
-        _, _, new_rot = get_fp_at(fp)
+                old_layer = get_fp_layer(fp) or "unknown"
+                fp_x, fp_y, _ = get_fp_at(fp)
+                copper_stack = get_copper_layer_stack(data)
+                # Mirror the geometry first (this also rewrites the footprint's own
+                # rotation to (180 - rot) % 360), then move every layer token — inner
+                # copper layers mirror across the stackup when the board declares them.
+                flip_fp_geometry(fp)
+                flip_fp_layers(fp, len(copper_stack) or None, copper_stack or None)
+                new_layer = get_fp_layer(fp) or "unknown"
+                _, _, new_rot = get_fp_at(fp)
 
-        # Collision check: the flipped footprint now lives on the destination
-        # layer with its mirrored geometry and new rotation, so only same-side
-        # footprints can conflict — and the bbox must be computed from the
-        # flipped node, not the pre-flip shape.
-        collisions = find_collisions(
-            data,
-            [(reference, fp_x, fp_y, new_rot)],
-            layer=new_layer,
-        )
-        if collisions:
-            overlapping = collisions[0]["overlapping_with"]
-            return {
-                "error": (
-                    f"Collision detected: flipping '{reference}' to {new_layer} would "
-                    "overlap existing footprint(s) on that layer."
-                ),
-                "overlapping_with": overlapping,
-            }
+                # Collision check: the flipped footprint now lives on the destination
+                # layer with its mirrored geometry and new rotation, so only same-side
+                # footprints can conflict — and the bbox must be computed from the
+                # flipped node, not the pre-flip shape.
+                collisions = find_collisions(
+                    data,
+                    [(reference, fp_x, fp_y, new_rot)],
+                    layer=new_layer,
+                )
+                if collisions:
+                    overlapping = collisions[0]["overlapping_with"]
+                    return {
+                        "error": (
+                            f"Collision detected: flipping '{reference}' to {new_layer} would "
+                            "overlap existing footprint(s) on that layer."
+                        ),
+                        "overlapping_with": overlapping,
+                    }
 
-        try:
-            backup_path = save_pcb(pcb_path, data)
-        except OSError as exc:
-            return {"error": f"Failed to write PCB file: {exc}"}
+                try:
+                    backup_path = save_pcb(pcb_path, data)
+                except OSError as exc:
+                    return {"error": f"Failed to write PCB file: {exc}"}
 
-        return {
-            "reference": reference,
-            "previous_layer": old_layer,
-            "new_layer": new_layer,
-            "backup_path": backup_path,
-            "pcb_path": pcb_path,
-        }
+                return {
+                    "reference": reference,
+                    "previous_layer": old_layer,
+                    "new_layer": new_layer,
+                    "backup_path": backup_path,
+                    "pcb_path": pcb_path,
+                }
+
+        except _BoardBusyError as exc:
+            return {"error": str(exc), "pcb_path": pcb_path}
 
     @mcp.tool()
     async def align_footprints(
@@ -569,6 +628,13 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
 
         PCB coordinates: mm, +X right, **+Y down**.
         A .kicad_pcb.bak backup is created before writing.
+
+        Board access is serialized per file with the analytic-placement job:
+        if a job or another placement tool holds the board, this tool waits up
+        to ``BOARD_LOCK_TIMEOUT_S`` (3 s) and then returns a ``busy`` error
+        naming the file.  No partial write or backup is left behind.  A manual
+        edit is therefore refused during a job instead of being silently
+        overwritten by the job's final write.
 
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
@@ -590,64 +656,75 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         if not references:
             return {"error": "references list must not be empty."}
 
-        data = load_pcb(pcb_path)
-
-        fps = {}
-        not_found = []
-        for ref in references:
-            try:
-                fps[ref] = find_footprint(data, ref)
-            except KeyError:
-                not_found.append(ref)
-
-        if not fps:
-            return {"error": "None of the specified footprints were found.", "not_found": not_found}
-
-        positions = {ref: get_fp_at(fp) for ref, fp in fps.items()}
-
-        if coordinate is None:
-            if axis == "x":
-                target = sum(p[0] for p in positions.values()) / len(positions)
-            else:
-                target = sum(p[1] for p in positions.values()) / len(positions)
-        else:
-            target = float(coordinate)
-
-        aligned = []
-        proposals = []
-        for ref, fp in fps.items():
-            ox, oy, rot = positions[ref]
-            nx = target if axis == "x" else ox
-            ny = target if axis == "y" else oy
-            proposals.append((ref, nx, ny, rot))
-            aligned.append({"reference": ref, "old_x": ox, "old_y": oy, "new_x": nx, "new_y": ny})
-
-        collisions = find_collisions(data, proposals)
-        if collisions:
-            details = [
-                {"ref": c["ref"], "overlapping_with": c["overlapping_with"]} for c in collisions
-            ]
-            return {
-                "error": "Collision detected: one or more footprints would overlap after alignment.",
-                "collisions": details,
-            }
-
-        for ref, nx, ny, rot in proposals:
-            set_fp_at(fps[ref], nx, ny, rot)
-
         try:
-            backup_path = save_pcb(pcb_path, data)
-        except OSError as exc:
-            return {"error": f"Failed to write PCB file: {exc}"}
+            with _board_lock(pcb_path):
+                data = load_pcb(pcb_path)
 
-        return {
-            "aligned": aligned,
-            "target_coordinate": round(target, 4),
-            "axis": axis,
-            "not_found": not_found,
-            "backup_path": backup_path,
-            "pcb_path": pcb_path,
-        }
+                fps = {}
+                not_found = []
+                for ref in references:
+                    try:
+                        fps[ref] = find_footprint(data, ref)
+                    except KeyError:
+                        not_found.append(ref)
+
+                if not fps:
+                    return {
+                        "error": "None of the specified footprints were found.",
+                        "not_found": not_found,
+                    }
+
+                positions = {ref: get_fp_at(fp) for ref, fp in fps.items()}
+
+                if coordinate is None:
+                    if axis == "x":
+                        target = sum(p[0] for p in positions.values()) / len(positions)
+                    else:
+                        target = sum(p[1] for p in positions.values()) / len(positions)
+                else:
+                    target = float(coordinate)
+
+                aligned = []
+                proposals = []
+                for ref, fp in fps.items():
+                    ox, oy, rot = positions[ref]
+                    nx = target if axis == "x" else ox
+                    ny = target if axis == "y" else oy
+                    proposals.append((ref, nx, ny, rot))
+                    aligned.append(
+                        {"reference": ref, "old_x": ox, "old_y": oy, "new_x": nx, "new_y": ny}
+                    )
+
+                collisions = find_collisions(data, proposals)
+                if collisions:
+                    details = [
+                        {"ref": c["ref"], "overlapping_with": c["overlapping_with"]}
+                        for c in collisions
+                    ]
+                    return {
+                        "error": "Collision detected: one or more footprints would overlap after alignment.",
+                        "collisions": details,
+                    }
+
+                for ref, nx, ny, rot in proposals:
+                    set_fp_at(fps[ref], nx, ny, rot)
+
+                try:
+                    backup_path = save_pcb(pcb_path, data)
+                except OSError as exc:
+                    return {"error": f"Failed to write PCB file: {exc}"}
+
+                return {
+                    "aligned": aligned,
+                    "target_coordinate": round(target, 4),
+                    "axis": axis,
+                    "not_found": not_found,
+                    "backup_path": backup_path,
+                    "pcb_path": pcb_path,
+                }
+
+        except _BoardBusyError as exc:
+            return {"error": str(exc), "pcb_path": pcb_path}
 
     @mcp.tool()
     async def distribute_footprints(
@@ -667,73 +744,84 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
 
         PCB coordinates: mm, +X right, **+Y down**.
         A .kicad_pcb.bak backup is created before writing.
+
+        Board access is serialized per file with the analytic-placement job:
+        if a job or another placement tool holds the board, this tool waits up
+        to ``BOARD_LOCK_TIMEOUT_S`` (3 s) and then returns a ``busy`` error
+        naming the file.  No partial write or backup is left behind.
         """
         if axis not in ("x", "y"):
             return {"error": "axis must be 'x' or 'y'."}
         if len(references) < 2:
             return {"error": "At least 2 references are required."}
 
-        data = load_pcb(pcb_path)
-
-        fps = {}
-        not_found = []
-        for ref in references:
-            try:
-                fps[ref] = find_footprint(data, ref)
-            except KeyError:
-                not_found.append(ref)
-
-        if len(fps) < 2:
-            return {"error": "Fewer than 2 footprints found.", "not_found": not_found}
-
-        positions = {ref: get_fp_at(fp) for ref, fp in fps.items()}
-
-        key_idx = 0 if axis == "x" else 1
-        sorted_refs = sorted(fps.keys(), key=lambda r: positions[r][key_idx])
-
-        first_pos = positions[sorted_refs[0]][key_idx]
-        last_pos = positions[sorted_refs[-1]][key_idx]
-        n = len(sorted_refs)
-        spacing = (last_pos - first_pos) / (n - 1) if n > 1 else 0.0
-
-        distributed = []
-        proposals = []
-        for i, ref in enumerate(sorted_refs):
-            ox, oy, rot = positions[ref]
-            target_coord = first_pos + i * spacing
-            nx = target_coord if axis == "x" else ox
-            ny = target_coord if axis == "y" else oy
-            proposals.append((ref, nx, ny, rot))
-            distributed.append(
-                {"reference": ref, "old_x": ox, "old_y": oy, "new_x": nx, "new_y": ny}
-            )
-
-        collisions = find_collisions(data, proposals)
-        if collisions:
-            details = [
-                {"ref": c["ref"], "overlapping_with": c["overlapping_with"]} for c in collisions
-            ]
-            return {
-                "error": "Collision detected: one or more footprints would overlap after distribution.",
-                "collisions": details,
-            }
-
-        for ref, nx, ny, rot in proposals:
-            set_fp_at(fps[ref], nx, ny, rot)
-
         try:
-            backup_path = save_pcb(pcb_path, data)
-        except OSError as exc:
-            return {"error": f"Failed to write PCB file: {exc}"}
+            with _board_lock(pcb_path):
+                data = load_pcb(pcb_path)
 
-        return {
-            "distributed": distributed,
-            "axis": axis,
-            "spacing_mm": round(spacing, 4),
-            "not_found": not_found,
-            "backup_path": backup_path,
-            "pcb_path": pcb_path,
-        }
+                fps = {}
+                not_found = []
+                for ref in references:
+                    try:
+                        fps[ref] = find_footprint(data, ref)
+                    except KeyError:
+                        not_found.append(ref)
+
+                if len(fps) < 2:
+                    return {"error": "Fewer than 2 footprints found.", "not_found": not_found}
+
+                positions = {ref: get_fp_at(fp) for ref, fp in fps.items()}
+
+                key_idx = 0 if axis == "x" else 1
+                sorted_refs = sorted(fps.keys(), key=lambda r: positions[r][key_idx])
+
+                first_pos = positions[sorted_refs[0]][key_idx]
+                last_pos = positions[sorted_refs[-1]][key_idx]
+                n = len(sorted_refs)
+                spacing = (last_pos - first_pos) / (n - 1) if n > 1 else 0.0
+
+                distributed = []
+                proposals = []
+                for i, ref in enumerate(sorted_refs):
+                    ox, oy, rot = positions[ref]
+                    target_coord = first_pos + i * spacing
+                    nx = target_coord if axis == "x" else ox
+                    ny = target_coord if axis == "y" else oy
+                    proposals.append((ref, nx, ny, rot))
+                    distributed.append(
+                        {"reference": ref, "old_x": ox, "old_y": oy, "new_x": nx, "new_y": ny}
+                    )
+
+                collisions = find_collisions(data, proposals)
+                if collisions:
+                    details = [
+                        {"ref": c["ref"], "overlapping_with": c["overlapping_with"]}
+                        for c in collisions
+                    ]
+                    return {
+                        "error": "Collision detected: one or more footprints would overlap after distribution.",
+                        "collisions": details,
+                    }
+
+                for ref, nx, ny, rot in proposals:
+                    set_fp_at(fps[ref], nx, ny, rot)
+
+                try:
+                    backup_path = save_pcb(pcb_path, data)
+                except OSError as exc:
+                    return {"error": f"Failed to write PCB file: {exc}"}
+
+                return {
+                    "distributed": distributed,
+                    "axis": axis,
+                    "spacing_mm": round(spacing, 4),
+                    "not_found": not_found,
+                    "backup_path": backup_path,
+                    "pcb_path": pcb_path,
+                }
+
+        except _BoardBusyError as exc:
+            return {"error": str(exc), "pcb_path": pcb_path}
 
     @mcp.tool()
     async def move_footprints_by_delta(
@@ -743,59 +831,76 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         dy: float,
         ctx: Context | None,
     ) -> dict[str, Any]:
-        """Move a group of footprints by the same (dx, dy) offset."""
+        """Move a group of footprints by the same (dx, dy) offset.
+
+        Board access is serialized per file with the analytic-placement job:
+        if a job or another placement tool holds the board, this tool waits up
+        to ``BOARD_LOCK_TIMEOUT_S`` (3 s) and then returns a ``busy`` error
+        naming the file.  No partial write or backup is left behind.
+        """
         if dx == 0 and dy == 0:
             return {"error": "dx and dy are both zero — nothing to do."}
         if not references:
             return {"error": "references list must not be empty."}
 
-        data = load_pcb(pcb_path)
-
-        fps = {}
-        not_found = []
-        for ref in references:
-            try:
-                fps[ref] = find_footprint(data, ref)
-            except KeyError:
-                not_found.append(ref)
-
-        if not fps:
-            return {"error": "None of the specified footprints were found.", "not_found": not_found}
-
-        moved = []
-        proposals = []
-        for ref, fp in fps.items():
-            ox, oy, rot = get_fp_at(fp)
-            nx, ny = ox + dx, oy + dy
-            proposals.append((ref, nx, ny, rot))
-            moved.append({"reference": ref, "old_x": ox, "old_y": oy, "new_x": nx, "new_y": ny})
-
-        collisions = find_collisions(data, proposals, check_within_group=False)
-        if collisions:
-            details = [
-                {"ref": c["ref"], "overlapping_with": c["overlapping_with"]} for c in collisions
-            ]
-            return {
-                "error": "Collision detected: one or more footprints would overlap after the move.",
-                "collisions": details,
-            }
-
-        for ref, nx, ny, rot in proposals:
-            set_fp_at(fps[ref], nx, ny, rot)
-
         try:
-            backup_path = save_pcb(pcb_path, data)
-        except OSError as exc:
-            return {"error": f"Failed to write PCB file: {exc}"}
+            with _board_lock(pcb_path):
+                data = load_pcb(pcb_path)
 
-        return {
-            "moved": moved,
-            "dx": dx,
-            "dy": dy,
-            "not_found": not_found,
-            "backup_path": backup_path,
-            "pcb_path": pcb_path,
-        }
+                fps = {}
+                not_found = []
+                for ref in references:
+                    try:
+                        fps[ref] = find_footprint(data, ref)
+                    except KeyError:
+                        not_found.append(ref)
+
+                if not fps:
+                    return {
+                        "error": "None of the specified footprints were found.",
+                        "not_found": not_found,
+                    }
+
+                moved = []
+                proposals = []
+                for ref, fp in fps.items():
+                    ox, oy, rot = get_fp_at(fp)
+                    nx, ny = ox + dx, oy + dy
+                    proposals.append((ref, nx, ny, rot))
+                    moved.append(
+                        {"reference": ref, "old_x": ox, "old_y": oy, "new_x": nx, "new_y": ny}
+                    )
+
+                collisions = find_collisions(data, proposals, check_within_group=False)
+                if collisions:
+                    details = [
+                        {"ref": c["ref"], "overlapping_with": c["overlapping_with"]}
+                        for c in collisions
+                    ]
+                    return {
+                        "error": "Collision detected: one or more footprints would overlap after the move.",
+                        "collisions": details,
+                    }
+
+                for ref, nx, ny, rot in proposals:
+                    set_fp_at(fps[ref], nx, ny, rot)
+
+                try:
+                    backup_path = save_pcb(pcb_path, data)
+                except OSError as exc:
+                    return {"error": f"Failed to write PCB file: {exc}"}
+
+                return {
+                    "moved": moved,
+                    "dx": dx,
+                    "dy": dy,
+                    "not_found": not_found,
+                    "backup_path": backup_path,
+                    "pcb_path": pcb_path,
+                }
+
+        except _BoardBusyError as exc:
+            return {"error": str(exc), "pcb_path": pcb_path}
 
     @mcp.tool()
     async def start_placement_job(

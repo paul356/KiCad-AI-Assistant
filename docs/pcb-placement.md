@@ -199,6 +199,31 @@ only when the exact `J` improves) is **not implemented**.
   high-pad-count parts) are fixed; tiers 3 and 4 (crystals, relays, large and
   small passives) move.  Footprints without courtyard geometry are fixed.
 
+## Concurrency contract
+
+The placement job and the five synchronous placement mutators
+(`set_footprint_position`, `flip_footprint`, `align_footprints`,
+`distribute_footprints`, `move_footprints_by_delta`) share one per-board lock
+(`kcaa.utils.board_locks.route_lock_for`).  Each mutator holds the lock across
+the whole read → modify → write critical section, not just the write, so it
+cannot serialise a tree parsed before a concurrent job finished and silently
+discard that job's result.
+
+A mutator that finds the board held waits up to `BOARD_LOCK_TIMEOUT_S`
+(3 seconds) and then returns
+`{"error": "Board '<path>' is busy: ..."}`.  The timeout is orders of
+magnitude above a normal edit (milliseconds) but below a full job (tens of
+seconds on the benchmark): two quick edits still serialise transparently,
+while a manual edit issued during a job is refused with a clear message
+instead of hanging the caller or being lost.  The refused call performs no
+write and leaves no `.bak`.  If the job finishes within the timeout, the edit
+runs after it and survives.
+
+Scope, stated precisely: this contract covers the placement job and the five
+placement mutators; the routing tools use the same lock.  Other write sites in
+the tool surface — zone, text, edit, library and group tools — do **not** take
+this lock in this change and are not serialised by it.
+
 ## Background job
 
 `start_placement_job` is a cancellable background job, following the
