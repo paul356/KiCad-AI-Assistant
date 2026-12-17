@@ -3,7 +3,7 @@
 This module solves the continuous placement problem that precedes
 legalization.  It minimizes a *smooth surrogate*::
 
-    F(x) = WL_lse(x) / WL_lse(x0) + w_density * U(x) / U(x0)
+    F(x) = WL_lse(x) / WL_lse(x0) + w_density * U(x) / U(x0) + w_decap * D(x) / D(x0)
 
 * ``WL_lse`` is a log-sum-exp approximation of the exact half-perimeter
   wirelength.  HPWL is non-smooth (min/max), so it cannot drive a gradient
@@ -13,6 +13,13 @@ legalization.  It minimizes a *smooth surrogate*::
   treated as charge, and the potential is obtained with an FFT (DCT) Poisson
   solve.  The gradient of ``U`` is the electric field integrated over each
   footprint's courtyard box.
+* ``D`` is the mean distance from each decoupling capacitor's supply pad to the
+  nearest same-net IC power pad -- the same cap-to-IC pair definition the exact
+  objective uses -- normalized by its baseline ``D(x0)``.  Its negative
+  gradient is the unit vector from each movable capacitor toward the (fixed)
+  pad it serves, so the descent step acts as a spring pulling the capacitor
+  onto the IC it decouples.  It is omitted, like ``J``'s decap term, when the
+  board yields no such pairs.
 * The solver is Nesterov-accelerated projected gradient with Armijo
   backtracking; the projection keeps every movable courtyard inside the
   board's Edge.Cuts bounding box.
@@ -31,7 +38,9 @@ per 5 mm cell, while ``U`` is a smooth electrostatic surrogate of courtyard
 area density on a finer grid.  They are related but not identical.  The
 optimizer minimizes ``F`` above; it does **not** minimize ``J`` exactly.  A
 decrease in ``J`` is demonstrated empirically by the benchmark test, not
-assumed.  The decap-proximity term is likewise not part of ``F``.
+assumed.  The decap-proximity term **is** part of ``F``: it enters as a spring
+penalty pulling each decoupling capacitor toward the IC power pad it serves,
+mirroring ``J``'s decap term, so the two agree on what that term rewards.
 
 Anchors and semi-fixed footprints
 ---------------------------------
