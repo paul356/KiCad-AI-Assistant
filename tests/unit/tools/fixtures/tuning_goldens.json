@@ -1,0 +1,582 @@
+{
+  "provenance": {
+    "issue": "#423",
+    "base_sha": "cc83da26c2adfacccffe5c2b5d034f5d9bd822ac",
+    "captured_utc": "2026-12-17T14:31:25.283916+00:00",
+    "kicad_version_env": "10",
+    "render_env": "1",
+    "removed_keys": [
+      "render_image"
+    ],
+    "normalization": {
+      "<PCB_PATH>": "absolute path of the captured board",
+      "<BACKUP_PATH>": "the board's .bak path",
+      "render_image": "stripped render accounting (PNG bytes are not part of the golden)"
+    },
+    "notes": "mm-only requests captured on the pre-ps base; the R2 regression test replays them and compares payloads plus board bytes."
+  },
+  "cases": [
+    {
+      "name": "absolute_trombone",
+      "tool": "pcb_tune_length",
+      "request": {
+        "items": [
+          {
+            "net": "N1",
+            "target_mm": 25.0,
+            "tolerance_mm": 0.05
+          }
+        ],
+        "options": {
+          "style": "trombone"
+        }
+      },
+      "payload": {
+        "success": true,
+        "written": true,
+        "dry_run": false,
+        "style": "trombone",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "net": "N1",
+            "target": 25.0,
+            "tolerance": 0.05,
+            "region": null,
+            "current_mm": 20.0,
+            "copper_length_mm": 20.0,
+            "target_mm": 25.0,
+            "status": "tuned",
+            "achieved_mm": 25.0,
+            "added_mm": 5.0,
+            "amplitude_mm": 2.671681,
+            "style": "trombone",
+            "written_length_mm": 25.0
+          }
+        ],
+        "total_added_mm": 5.0,
+        "backup_path": "<BACKUP_PATH>",
+        "pcb_path": "<PCB_PATH>"
+      },
+      "board_sha256": "d16ce04b92c7e8b83ca2418758c732317440716ea9153faa913aa06aeaa61bce",
+      "bak_sha256_or_null": "14fb8c8c4b422cbb4d7d6c060a2e51b76469dc5eaa280c208c27db2f6ac57ec9"
+    },
+    {
+      "name": "absolute_accordion",
+      "tool": "pcb_tune_length",
+      "request": {
+        "items": [
+          {
+            "net": "N1",
+            "target_mm": 25.0,
+            "tolerance_mm": 0.05
+          }
+        ],
+        "options": {
+          "style": "accordion"
+        }
+      },
+      "payload": {
+        "success": true,
+        "written": true,
+        "dry_run": false,
+        "style": "accordion",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "net": "N1",
+            "target": 25.0,
+            "tolerance": 0.05,
+            "region": null,
+            "current_mm": 20.0,
+            "copper_length_mm": 20.0,
+            "target_mm": 25.0,
+            "status": "tuned",
+            "achieved_mm": 25.0,
+            "added_mm": 5.0,
+            "amplitude_mm": 2.671681,
+            "style": "accordion",
+            "written_length_mm": 25.0
+          }
+        ],
+        "total_added_mm": 5.0,
+        "backup_path": "<BACKUP_PATH>",
+        "pcb_path": "<PCB_PATH>"
+      },
+      "board_sha256": "3d653271e93c3afb94703579f3a6629b95c7ad39e99fb54a07ce8f464b4b9c3c",
+      "bak_sha256_or_null": "14fb8c8c4b422cbb4d7d6c060a2e51b76469dc5eaa280c208c27db2f6ac57ec9"
+    },
+    {
+      "name": "absolute_round",
+      "tool": "pcb_tune_length",
+      "request": {
+        "items": [
+          {
+            "net": "N1",
+            "target_mm": 25.0,
+            "tolerance_mm": 0.05
+          }
+        ],
+        "options": {
+          "style": "round"
+        }
+      },
+      "payload": {
+        "success": true,
+        "written": true,
+        "dry_run": false,
+        "style": "round",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "net": "N1",
+            "target": 25.0,
+            "tolerance": 0.05,
+            "region": null,
+            "current_mm": 20.0,
+            "copper_length_mm": 20.0,
+            "target_mm": 25.0,
+            "status": "tuned",
+            "achieved_mm": 25.0,
+            "added_mm": 5.0,
+            "amplitude_mm": 4.379846,
+            "style": "round",
+            "written_length_mm": 25.0
+          }
+        ],
+        "total_added_mm": 5.0,
+        "backup_path": "<BACKUP_PATH>",
+        "pcb_path": "<PCB_PATH>"
+      },
+      "board_sha256": "c6e39e820c43198b4490342feaab5b51ec20787c275371b42f4510cd3b4fc13f",
+      "bak_sha256_or_null": "14fb8c8c4b422cbb4d7d6c060a2e51b76469dc5eaa280c208c27db2f6ac57ec9"
+    },
+    {
+      "name": "group_longest",
+      "tool": "pcb_tune_length",
+      "request": {
+        "items": [
+          {
+            "net": "N1",
+            "target_mm": "longest",
+            "tolerance_mm": 0.05
+          },
+          {
+            "net": "N2",
+            "target_mm": "longest",
+            "tolerance_mm": 0.05
+          }
+        ]
+      },
+      "payload": {
+        "success": true,
+        "written": true,
+        "dry_run": false,
+        "style": "trombone",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "net": "N1",
+            "target": "longest",
+            "tolerance": 0.05,
+            "region": null,
+            "current_mm": 20.0,
+            "copper_length_mm": 20.0,
+            "target_mm": 20.0,
+            "status": "noop",
+            "achieved_mm": 20.0,
+            "added_mm": 0.0
+          },
+          {
+            "index": 1,
+            "errors": [],
+            "net": "N2",
+            "target": "longest",
+            "tolerance": 0.05,
+            "region": null,
+            "current_mm": 15.0,
+            "copper_length_mm": 15.0,
+            "target_mm": 20.0,
+            "status": "tuned",
+            "achieved_mm": 20.0,
+            "added_mm": 5.0,
+            "amplitude_mm": 2.671681,
+            "style": "trombone",
+            "written_length_mm": 20.0
+          }
+        ],
+        "total_added_mm": 5.0,
+        "backup_path": "<BACKUP_PATH>",
+        "pcb_path": "<PCB_PATH>"
+      },
+      "board_sha256": "8f107dfeeb89286d17e499622b068ac7fc8812965e131cb1cff8c407935344c5",
+      "bak_sha256_or_null": "14fb8c8c4b422cbb4d7d6c060a2e51b76469dc5eaa280c208c27db2f6ac57ec9"
+    },
+    {
+      "name": "noop_in_band",
+      "tool": "pcb_tune_length",
+      "request": {
+        "items": [
+          {
+            "net": "N1",
+            "target_mm": 20.0,
+            "tolerance_mm": 0.05
+          }
+        ]
+      },
+      "payload": {
+        "success": true,
+        "written": false,
+        "dry_run": false,
+        "style": "trombone",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "net": "N1",
+            "target": 20.0,
+            "tolerance": 0.05,
+            "region": null,
+            "current_mm": 20.0,
+            "copper_length_mm": 20.0,
+            "target_mm": 20.0,
+            "status": "noop",
+            "achieved_mm": 20.0,
+            "added_mm": 0.0
+          }
+        ],
+        "total_added_mm": 0.0,
+        "backup_path": null,
+        "pcb_path": "<PCB_PATH>"
+      },
+      "board_sha256": "14fb8c8c4b422cbb4d7d6c060a2e51b76469dc5eaa280c208c27db2f6ac57ec9",
+      "bak_sha256_or_null": null
+    },
+    {
+      "name": "refuse_shorten",
+      "tool": "pcb_tune_length",
+      "request": {
+        "items": [
+          {
+            "net": "N1",
+            "target_mm": 10.0,
+            "tolerance_mm": 0.05
+          }
+        ]
+      },
+      "payload": {
+        "success": false,
+        "written": false,
+        "style": "trombone",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "net": "N1",
+            "target": 10.0,
+            "tolerance": 0.05,
+            "region": null,
+            "current_mm": 20.0,
+            "copper_length_mm": 20.0,
+            "target_mm": 10.0,
+            "status": "refused",
+            "reason": "target 10.000000 mm is shorter than the net (20.000000 mm); shortening a net by deleting vias is out of scope for this issue",
+            "max_amplitude_mm": null,
+            "shortfall_mm": null
+          }
+        ],
+        "error": "N1: target 10.000000 mm is shorter than the net (20.000000 mm); shortening a net by deleting vias is out of scope for this issue"
+      },
+      "board_sha256": "14fb8c8c4b422cbb4d7d6c060a2e51b76469dc5eaa280c208c27db2f6ac57ec9",
+      "bak_sha256_or_null": null
+    },
+    {
+      "name": "refuse_amplitude",
+      "tool": "pcb_tune_length",
+      "request": {
+        "items": [
+          {
+            "net": "N1",
+            "target_mm": 500.0,
+            "tolerance_mm": 0.05
+          }
+        ]
+      },
+      "payload": {
+        "success": false,
+        "written": false,
+        "style": "trombone",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "net": "N1",
+            "target": 500.0,
+            "tolerance": 0.05,
+            "region": null,
+            "current_mm": 20.0,
+            "copper_length_mm": 20.0,
+            "target_mm": 500.0,
+            "status": "refused",
+            "reason": "insufficient amplitude",
+            "max_amplitude_mm": 9.9,
+            "shortfall_mm": 32.49735
+          }
+        ],
+        "reason": "insufficient amplitude",
+        "max_amplitude_mm": 9.9,
+        "shortfall_mm": 32.49735,
+        "error": "N1: insufficient amplitude"
+      },
+      "board_sha256": "14fb8c8c4b422cbb4d7d6c060a2e51b76469dc5eaa280c208c27db2f6ac57ec9",
+      "bak_sha256_or_null": null
+    },
+    {
+      "name": "dry_run",
+      "tool": "pcb_tune_length",
+      "request": {
+        "items": [
+          {
+            "net": "N1",
+            "target_mm": 25.0,
+            "tolerance_mm": 0.05
+          }
+        ],
+        "dry_run": true
+      },
+      "payload": {
+        "success": true,
+        "written": false,
+        "dry_run": true,
+        "style": "trombone",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "net": "N1",
+            "target": 25.0,
+            "tolerance": 0.05,
+            "region": null,
+            "current_mm": 20.0,
+            "copper_length_mm": 20.0,
+            "target_mm": 25.0,
+            "status": "tuned",
+            "achieved_mm": 25.0,
+            "added_mm": 5.0,
+            "amplitude_mm": 2.671681,
+            "style": "trombone"
+          }
+        ],
+        "total_added_mm": 5.0,
+        "backup_path": null,
+        "pcb_path": "<PCB_PATH>"
+      },
+      "board_sha256": "14fb8c8c4b422cbb4d7d6c060a2e51b76469dc5eaa280c208c27db2f6ac57ec9",
+      "bak_sha256_or_null": null
+    },
+    {
+      "name": "skew_tuned",
+      "tool": "pcb_tune_diff_pair_skew",
+      "request": {
+        "items": [
+          {
+            "pair": "USB_P",
+            "max_skew_mm": 0.01
+          }
+        ],
+        "options": {
+          "max_uncoupled_mm": 50.0
+        }
+      },
+      "payload": {
+        "success": true,
+        "written": true,
+        "dry_run": false,
+        "style": "trombone",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "pair": "USB_P",
+            "max_skew": 0.01,
+            "region": null,
+            "pair_label": "USB_P/USB_N",
+            "net_p": "USB_P",
+            "net_n": "USB_N",
+            "length_p_mm": 32.990116,
+            "length_n_mm": 32.990116,
+            "width_mm": 0.2,
+            "gap_mm": 0.2,
+            "max_skew_mm": 0.01,
+            "max_uncoupled_mm": 50.0,
+            "skew_before_mm": 0.628318,
+            "short_net": "USB_N",
+            "long_net": "USB_P",
+            "uncoupled_mm": 12.347627,
+            "status": "tuned",
+            "added_mm": 0.628318,
+            "amplitude_mm": 0.48584,
+            "style": "trombone",
+            "skew_after_mm": 0.0,
+            "written_skew_mm": 0.0,
+            "written_uncoupled_mm": 12.347627
+          }
+        ],
+        "total_added_mm": 0.628318,
+        "backup_path": "<BACKUP_PATH>",
+        "pcb_path": "<PCB_PATH>"
+      },
+      "board_sha256": "f6c29dac4fff817b7da57253bf3d40d539669f83cbf0e552c722243ac9428674",
+      "bak_sha256_or_null": "0e5660af9dccf2d8d51159b08f472786a36121bf14d6fb8cb20241e0f0eb925f"
+    },
+    {
+      "name": "skew_noop",
+      "tool": "pcb_tune_diff_pair_skew",
+      "request": {
+        "items": [
+          {
+            "pair": "USB_P",
+            "max_skew_mm": 1.0
+          }
+        ]
+      },
+      "payload": {
+        "success": true,
+        "written": false,
+        "dry_run": false,
+        "style": "trombone",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "pair": "USB_P",
+            "max_skew": 1.0,
+            "region": null,
+            "pair_label": "USB_P/USB_N",
+            "net_p": "USB_P",
+            "net_n": "USB_N",
+            "length_p_mm": 32.990116,
+            "length_n_mm": 32.361798,
+            "width_mm": 0.2,
+            "gap_mm": 0.2,
+            "max_skew_mm": 1.0,
+            "max_uncoupled_mm": null,
+            "skew_before_mm": 0.628318,
+            "status": "noop",
+            "added_mm": 0.0,
+            "skew_after_mm": 0.628318,
+            "uncoupled_mm": 11.720571
+          }
+        ],
+        "total_added_mm": 0.0,
+        "backup_path": null,
+        "pcb_path": "<PCB_PATH>"
+      },
+      "board_sha256": "0e5660af9dccf2d8d51159b08f472786a36121bf14d6fb8cb20241e0f0eb925f",
+      "bak_sha256_or_null": null
+    },
+    {
+      "name": "skew_refuse_amplitude",
+      "tool": "pcb_tune_diff_pair_skew",
+      "request": {
+        "items": [
+          {
+            "pair": "USB_P",
+            "max_skew_mm": 0.01
+          }
+        ],
+        "options": {
+          "amplitude_mm": 0.05
+        }
+      },
+      "payload": {
+        "success": false,
+        "written": false,
+        "style": "trombone",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "pair": "USB_P",
+            "max_skew": 0.01,
+            "region": null,
+            "pair_label": "USB_P/USB_N",
+            "net_p": "USB_P",
+            "net_n": "USB_N",
+            "length_p_mm": 32.990116,
+            "length_n_mm": 32.361798,
+            "width_mm": 0.2,
+            "gap_mm": 0.2,
+            "max_skew_mm": 0.01,
+            "max_uncoupled_mm": null,
+            "skew_before_mm": 0.628318,
+            "short_net": "USB_N",
+            "long_net": "USB_P",
+            "uncoupled_mm": 11.720571,
+            "status": "refused",
+            "reason": "insufficient amplitude",
+            "max_amplitude_mm": 0.0,
+            "shortfall_mm": 0.628318
+          }
+        ],
+        "reason": "insufficient amplitude",
+        "max_amplitude_mm": 0.0,
+        "shortfall_mm": 0.628318,
+        "error": "USB_P: insufficient amplitude"
+      },
+      "board_sha256": "0e5660af9dccf2d8d51159b08f472786a36121bf14d6fb8cb20241e0f0eb925f",
+      "bak_sha256_or_null": null
+    },
+    {
+      "name": "skew_refuse_uncoupled_cap",
+      "tool": "pcb_tune_diff_pair_skew",
+      "request": {
+        "items": [
+          {
+            "pair": "USB_P",
+            "max_skew_mm": 0.01
+          }
+        ],
+        "options": {
+          "max_uncoupled_mm": 11.9
+        }
+      },
+      "payload": {
+        "success": false,
+        "written": false,
+        "style": "trombone",
+        "items": [
+          {
+            "index": 0,
+            "errors": [],
+            "pair": "USB_P",
+            "max_skew": 0.01,
+            "region": null,
+            "pair_label": "USB_P/USB_N",
+            "net_p": "USB_P",
+            "net_n": "USB_N",
+            "length_p_mm": 32.990116,
+            "length_n_mm": 32.361798,
+            "width_mm": 0.2,
+            "gap_mm": 0.2,
+            "max_skew_mm": 0.01,
+            "max_uncoupled_mm": 11.9,
+            "skew_before_mm": 0.628318,
+            "short_net": "USB_N",
+            "long_net": "USB_P",
+            "uncoupled_mm": 12.348573,
+            "status": "refused",
+            "reason": "uncoupled limit exceeded"
+          }
+        ],
+        "error": "USB_P: uncoupled limit exceeded"
+      },
+      "board_sha256": "0e5660af9dccf2d8d51159b08f472786a36121bf14d6fb8cb20241e0f0eb925f",
+      "bak_sha256_or_null": null
+    }
+  ]
+}
