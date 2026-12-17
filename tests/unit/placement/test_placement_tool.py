@@ -428,8 +428,54 @@ def test_reporter_failure_after_write_reports_done(
 
     assert status["state"] == "done", status
     assert "result" not in status
+    assert "report_error" in status
+    assert "report failed" in status["report_error"]
+    assert "error" not in status
     assert board_path.read_bytes() != original
     assert board_path.with_suffix(".kicad_pcb.bak").exists()
+
+
+def test_done_job_is_never_observable_without_report(
+    placement_tools, board_path: Path, monkeypatch
+) -> None:
+    """While the report is being built the job is still ``running``.
+
+    Freezing ``_placement_payload`` before it returns and polling status must
+    never show ``done`` without either ``result`` or ``report_error``; the
+    transition publishes both together.
+    """
+    real_payload = placement_module._placement_payload
+    frozen = threading.Event()
+    release = threading.Event()
+
+    def slow_payload(*args, **kwargs):
+        frozen.set()
+        assert release.wait(15.0)
+        return real_payload(*args, **kwargs)
+
+    monkeypatch.setattr(placement_module, "_placement_payload", slow_payload)
+
+    async def scenario() -> dict:
+        start = await placement_tools["start_placement_job"](str(board_path), iterations=5)
+        deadline = time.monotonic() + 60.0
+        while not frozen.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert frozen.is_set()
+
+        for _ in range(5):
+            status = await placement_tools["get_placement_job_status"](start["job_id"])
+            has_report = "result" in status or "report_error" in status
+            assert not (status["state"] == "done" and not has_report), status
+            assert status["state"] == "running", status
+            await asyncio.sleep(0.01)
+
+        release.set()
+        return await _wait_terminal(placement_tools, start["job_id"])
+
+    status = asyncio.run(scenario())
+
+    assert status["state"] == "done", status
+    assert "result" in status
 
 
 def test_end_to_end_job_is_deterministic(placement_tools, tmp_path: Path) -> None:

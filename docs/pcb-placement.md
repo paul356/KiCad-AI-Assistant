@@ -219,11 +219,12 @@ the whole read → modify → write critical section, not just the write, so it
 cannot serialise a tree parsed before a concurrent job finished and silently
 discard that job's result.
 
-A mutator that finds the board held waits up to `BOARD_LOCK_TIMEOUT_S`
-(3 seconds) and then returns
+A mutator that finds the board held by a placement job or a routing operation
+waits up to `BOARD_LOCK_TIMEOUT_S` (3 seconds) and then returns
 `{"error": "Board '<path>' is busy: ..."}`.  The timeout is orders of
-magnitude above a normal edit (milliseconds) but below a full job (tens of
-seconds on the benchmark): two quick edits still serialise transparently,
+magnitude above a normal edit (milliseconds) but below a full job (about
+8 seconds on the benchmark in this environment at the default budget): two
+quick edits still serialise transparently,
 while a manual edit issued during a job is refused with a clear message
 instead of hanging the caller or being lost.  The refused call performs no
 write and leaves no `.bak`.  If the job finishes within the timeout, the edit
@@ -244,7 +245,9 @@ routing job pattern (`CancelToken`, `check_cancel`, `RouteCancelled`):
 
 * dispatch validates arguments and returns a `job_id` in well under a second;
 * poll `get_placement_job_status` for `state`/`phase`/`iteration` and the
-  result once done;
+  result once done.  A done job normally carries `result`; if building the
+  report failed after the board was committed, it carries `report_error`
+  instead (no `result`) and is still `done`, never `failed`;
 * `cancel_placement_job` sets the token; the solver checks it every iteration;
 * the board is written exactly once, atomically, after a final cancellation
   check.  A cancelled job leaves the board file byte-identical and creates no
@@ -253,9 +256,9 @@ routing job pattern (`CancelToken`, `check_cancel`, `RouteCancelled`):
   `_board_identity`) when it reads it, and re-checks the fingerprint
   immediately before the write.  If any writer changed the file in between,
   the job ends in the distinct `conflict` state with an error naming the file,
-  leaves the board byte-identical and creates no backup.  This covers the 24
-  write sites that do not take the placement lock; it is a check-then-write
-  rule, not a lock;
+  leaves the board byte-identical and creates no backup.  This covers the
+  other board-write sites — some already take the same board lock, the rest
+  are outside this change; it is a check-then-write rule, not a lock;
 * `dry_run=True` never writes, so content and mtime are unchanged.
 
 ## Reporting an improvement

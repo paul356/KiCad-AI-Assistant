@@ -90,7 +90,7 @@ def _mutator(tools: dict, name: str, path: Path):
     if name == "align_footprints":
         return tools[name](str(path), references=["R1", "C1"], axis="x", coordinate=None, ctx=None)
     if name == "distribute_footprints":
-        return tools[name](str(path), references=["R1", "C1", "J1"], axis="x", ctx=None)
+        return tools[name](str(path), references=["R1", "C1"], axis="x", ctx=None)
     return tools[name](str(path), references=["R1"], dx=0.1, dy=0.1, ctx=None)
 
 
@@ -119,6 +119,7 @@ def test_busy_board_is_refused_without_writing(
 
     assert "error" in result, result
     assert "busy" in result["error"]
+    assert "placement or routing" in result["error"]
     assert str(board_path) in result["error"]
     assert _sha256(board_path) == before_hash
     assert board_path.stat().st_mtime_ns == before_mtime
@@ -175,14 +176,17 @@ def test_lock_is_released_after_an_uncaught_exception(tools, board_path: Path, m
     assert "error" not in retry, retry
 
 
-def test_lock_covers_the_read_modify_write_window(tools, board_path: Path, monkeypatch) -> None:
-    """A writer between the tool's read and write is not clobbered.
+@pytest.mark.parametrize("name", MUTATORS)
+def test_lock_covers_the_read_modify_write_window(
+    tools, board_path: Path, monkeypatch, name: str
+) -> None:
+    """Every mutator reads inside the lock, so a concurrent writer is not clobbered.
 
     The tool's ``load_pcb`` is paused inside the critical section.  A second
-    writer changes ``C1`` using the same board lock.  With the lock spanning
-    the read, the writer can only run after the tool releases; both edits
-    survive.  If the lock wrapped only ``save_pcb``, the tool would overwrite
-    the writer's change with its older tree.
+    writer on the same board lock edits ``J1``, which no mutator call touches.
+    With the lock spanning the read, the writer can only run after the tool
+    releases; both edits survive.  If any mutator read outside the lock, its
+    later save would overwrite the writer's change with its older tree.
     """
     real_load = placement_module.load_pcb
     loaded = threading.Event()
@@ -199,14 +203,7 @@ def test_lock_covers_the_read_modify_write_window(tools, board_path: Path, monke
     tool_result: dict = {}
 
     def run_tool() -> None:
-        tool_result["value"] = asyncio.run(
-            tools["set_footprint_position"](
-                str(board_path),
-                items=[{"reference": "R1", "x": 10.5, "y": 20.5}],
-                ctx=None,
-                force=True,
-            )
-        )
+        tool_result["value"] = asyncio.run(_mutator(tools, name, board_path))
 
     tool_thread = threading.Thread(target=run_tool)
     tool_thread.start()
@@ -221,7 +218,7 @@ def test_lock_covers_the_read_modify_write_window(tools, board_path: Path, monke
         assert lock.acquire(timeout=15.0)
         try:
             data = load_pcb(str(board_path))
-            set_fp_at(find_footprint(data, "C1"), 20.0, 31.0, 90.0)
+            set_fp_at(find_footprint(data, "J1"), 30.0, 41.0, 0.0)
             save_pcb(str(board_path), data)
         finally:
             lock.release()
@@ -247,8 +244,7 @@ def test_lock_covers_the_read_modify_write_window(tools, board_path: Path, monke
     assert "error" not in tool_result["value"], tool_result["value"]
 
     data = load_pcb(str(board_path))
-    assert get_fp_at(find_footprint(data, "R1")) == (10.5, 20.5, 0.0)
-    assert get_fp_at(find_footprint(data, "C1")) == (20.0, 31.0, 90.0)
+    assert get_fp_at(find_footprint(data, "J1")) == (30.0, 41.0, 0.0)
 
 
 async def _await_terminal(tools: dict, job_id: str, timeout: float = 120.0) -> dict:

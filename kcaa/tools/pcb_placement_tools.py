@@ -85,6 +85,7 @@ class _PlacementJob:
     cancel_requested: bool = False
     result: dict[str, Any] | None = None
     error: str | None = None
+    report_error: str | None = None
     created_at: float = field(default_factory=time.time)
 
 
@@ -145,8 +146,11 @@ def _placement_status_payload(job: _PlacementJob) -> dict[str, Any]:
         "locked_refs": list(job.locked_refs),
         "weights": job.weights.as_dict(),
     }
-    if job.state == "done" and job.result is not None:
-        payload["result"] = job.result
+    if job.state == "done":
+        if job.result is not None:
+            payload["result"] = job.result
+        elif job.report_error is not None:
+            payload["report_error"] = job.report_error
     if job.state in {"failed", "conflict"}:
         payload["error"] = job.error or (
             "placement job failed" if job.state == "failed" else "board changed externally"
@@ -260,28 +264,29 @@ def _run_placement_job(job_id: str) -> None:
         if not job.dry_run:
             backup_path = save_pcb(job.pcb_path, data)
 
-        # The write (or the dry-run decision) is final at this point: report
-        # ``done`` first, then attach the report best-effort so a reporter
-        # failure can never mislabel a committed board as failed.
+        # The write (or the dry-run decision) is final at this point.  Build
+        # the report first, best-effort, then publish ``result``/``report_error``
+        # and ``state="done"`` together so a poller can never observe a done
+        # job without its report or the reason it is missing.  A reporter
+        # failure still leaves the committed board ``done`` (never ``failed``).
+        report_error: str | None = None
+        result: dict[str, Any] | None = None
+        try:
+            result = _placement_payload(job, plan, before, after, backup_path)
+        except Exception as exc:
+            log.exception(
+                "placement job %s committed the board but failed to build its report", job_id
+            )
+            report_error = str(exc)
         with _PLACEMENT_JOBS_LOCK:
             current = _PLACEMENT_JOBS.get(job_id)
             if current is None:
                 return
+            current.result = result
+            current.report_error = report_error
             current.state = "done"
             current.phase = "done"
             current.iteration = plan.analytic.iterations
-        try:
-            result = _placement_payload(job, plan, before, after, backup_path)
-        except Exception:
-            log.exception(
-                "placement job %s committed the board but failed to build its report", job_id
-            )
-            result = None
-        if result is not None:
-            with _PLACEMENT_JOBS_LOCK:
-                current = _PLACEMENT_JOBS.get(job_id)
-                if current is not None:
-                    current.result = result
     except _BoardConflictError as exc:
         with _PLACEMENT_JOBS_LOCK:
             job = _PLACEMENT_JOBS.get(job_id)
@@ -319,8 +324,9 @@ async def _run_placement_job_async(job_id: str) -> None:
 
 
 #: Seconds a synchronous placement mutator waits for a busy board before
-#: returning an error.  A placement job can hold the board for tens of
-#: seconds; quick concurrent edits contend for milliseconds, so a few seconds
+#: returning an error.  A placement job can hold the board for seconds to
+#: minutes (about 8 s on the benchmark in this environment at the default
+#: budget); quick concurrent edits contend for milliseconds, so a few seconds
 #: keeps normal serialisation transparent without hanging the caller behind a
 #: full job.
 BOARD_LOCK_TIMEOUT_S: float = 3.0
@@ -342,9 +348,9 @@ def _board_lock(pcb_path: str):
     lock = route_lock_for(pcb_path)
     if not lock.acquire(timeout=BOARD_LOCK_TIMEOUT_S):
         raise _BoardBusyError(
-            f"Board {pcb_path!r} is busy: a placement job or another placement tool "
-            f"is modifying it. Wait for the running job (poll get_placement_job_status) "
-            f"and retry."
+            f"Board {pcb_path!r} is busy: a placement or routing operation is "
+            f"modifying it. Wait for that operation to finish and retry; if it is a "
+            f"placement job, poll get_placement_job_status."
         )
     try:
         yield
@@ -398,7 +404,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         rejected before anything is applied.
 
         Board access is serialized per file with the analytic-placement job:
-        if a job or another placement tool holds the board, this tool waits up
+        if a placement job or a routing operation holds the board, this tool waits up
         to ``BOARD_LOCK_TIMEOUT_S`` (3 s) and then returns a ``busy`` error
         naming the file.  No partial write or backup is left behind.  A manual
         edit is therefore refused during a job instead of being silently
@@ -581,7 +587,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         A .kicad_pcb.bak backup is created before writing.
 
         Board access is serialized per file with the analytic-placement job:
-        if a job or another placement tool holds the board, this tool waits up
+        if a placement job or a routing operation holds the board, this tool waits up
         to ``BOARD_LOCK_TIMEOUT_S`` (3 s) and then returns a ``busy`` error
         naming the file.  No partial write or backup is left behind.  A manual
         edit is therefore refused during a job instead of being silently
@@ -668,7 +674,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         A .kicad_pcb.bak backup is created before writing.
 
         Board access is serialized per file with the analytic-placement job:
-        if a job or another placement tool holds the board, this tool waits up
+        if a placement job or a routing operation holds the board, this tool waits up
         to ``BOARD_LOCK_TIMEOUT_S`` (3 s) and then returns a ``busy`` error
         naming the file.  No partial write or backup is left behind.  A manual
         edit is therefore refused during a job instead of being silently
@@ -784,7 +790,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         A .kicad_pcb.bak backup is created before writing.
 
         Board access is serialized per file with the analytic-placement job:
-        if a job or another placement tool holds the board, this tool waits up
+        if a placement job or a routing operation holds the board, this tool waits up
         to ``BOARD_LOCK_TIMEOUT_S`` (3 s) and then returns a ``busy`` error
         naming the file.  No partial write or backup is left behind.
         """
@@ -872,7 +878,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         """Move a group of footprints by the same (dx, dy) offset.
 
         Board access is serialized per file with the analytic-placement job:
-        if a job or another placement tool holds the board, this tool waits up
+        if a placement job or a routing operation holds the board, this tool waits up
         to ``BOARD_LOCK_TIMEOUT_S`` (3 s) and then returns a ``busy`` error
         naming the file.  No partial write or backup is left behind.
         """
@@ -1026,8 +1032,11 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             ``get_placement_job_status``) carries ``objective_before``/
             ``objective_after``, both normalized term sets, metrics,
             ``effective_weight_sum``, ``placement`` diagnostics and
-            ``backup_path``.  A board changed behind the job's back ends in
-            the ``conflict`` state with an ``error`` and no result.
+            ``backup_path``.  A done job normally carries ``result``; if report
+            construction failed after the board was committed it carries
+            ``report_error`` instead (no ``result``).  A board changed behind
+            the job's back ends in the ``conflict`` state with an ``error`` and
+            no result.
 
         Raises:
             Nothing: invalid arguments are returned as ``{"error": ...}``;
@@ -1071,7 +1080,9 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         ``state`` is ``queued``, ``running``, ``done``, ``cancelled``,
         ``failed`` or ``conflict``; ``phase`` is ``solve``, ``write`` or
         ``done``; ``iteration`` reports completed solver iterations.  A done
-        job carries the full before/after report under ``result``; a failed
+        job carries the full before/after report under ``result``; if building
+        that report failed after the board was committed, the done job carries
+        ``report_error`` instead (never ``failed`` for that case).  A failed
         job carries ``error``.  ``conflict`` means the board changed
         externally before the write: nothing was written, and the job must be
         re-dispatched against the current board.
