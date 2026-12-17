@@ -407,6 +407,10 @@ kcaa
 | `pcb_add_vias` | Add one or more through-hole vias in a single write, pre-checked against netclass and clearance rules |
 | `pcb_delete_tracks` | Delete track segments and arcs matched by their endpoint coordinates |
 | `pcb_delete_vias` | Delete vias matched by their (x, y) position |
+| `pcb_get_length_report` | Read-only measurement of written copper length for nets, groups, differential pairs or the whole board: pad-to-pad and all-copper bases, per-layer delay, pair skew/coupling, and comparison with the board's `.kicad_dru` length/skew constraints |
+| `pcb_route_diff_pair` | Route a differential pair as one corridor expanded into two coupled traces: edge-to-edge gap from the pair netclass, cocircular bends, paired layer-change vias (`via_gap` is a lower bound, never a cap); the board gains the complete pair or stays byte-identical |
+| `pcb_tune_length` | Tune nets to an absolute copper length or match a group to its longest member with arc-based meanders; `tolerance_mm` is required, tuning only adds length (never shortens a net or deletes vias), all-or-nothing with post-write re-measure and rollback |
+| `pcb_tune_diff_pair_skew` | Lengthen only the short side of a differential pair inside its uncoupled sub-runs to bound skew; the long side and coupled copper stay untouched, `max_uncoupled_mm` is a hard limit, all-or-nothing with post-write re-measure and rollback |
 
 ### PCB Placement
 
