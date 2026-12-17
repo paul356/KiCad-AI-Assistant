@@ -33,8 +33,8 @@ exactly mirroring the PCB approach. This means:
 | 7 | `rotate_symbol_group` | Rigid rotate around anchor with collision check | `rotate_footprint_group` |
 
 Issue #415 retired the PCB group placer (the group placement tool and its
-grid/board-search helpers).  Board-wide automatic placement is now
-`place_components_analytic`, which optimizes the shared board objective and
+grid/board-search helpers).  Board-wide automatic placement is now the
+`start_placement_job` tool, which optimizes the shared board objective and
 legalizes the whole board rather than arranging members around a group anchor.
 The schematic group tools are unaffected: they remain group-scoped layout
 tools with their own grid/free-area model, so `place_symbol_group` has no PCB

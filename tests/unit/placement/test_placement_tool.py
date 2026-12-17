@@ -1,4 +1,4 @@
-"""Tests for the ``place_components_analytic`` job and its status/cancel tools.
+"""Tests for the ``start_placement_job`` job and its status/cancel tools.
 
 The job must report the shared objective from :mod:`kcaa.placement.objective`
 — the same numbers ``score_placement`` produces — and it must be cancellable
@@ -98,7 +98,7 @@ async def _wait_iteration(tools: dict, job_id: str, minimum: int, timeout: float
 
 def _run_placement(tools: dict, path: Path, **kwargs) -> tuple[dict, dict]:
     async def scenario() -> tuple[dict, dict]:
-        start = await tools["place_components_analytic"](str(path), **kwargs)
+        start = await tools["start_placement_job"](str(path), **kwargs)
         status = await _wait_terminal(tools, start["job_id"])
         return start, status
 
@@ -176,7 +176,7 @@ def test_dispatch_returns_in_under_one_second(placement_tools, board_path: Path)
     async def scenario() -> float:
         started = time.monotonic()
         start = await asyncio.wait_for(
-            placement_tools["place_components_analytic"](str(board_path), iterations=100),
+            placement_tools["start_placement_job"](str(board_path), iterations=100),
             timeout=1.0,
         )
         elapsed = time.monotonic() - started
@@ -210,7 +210,7 @@ def test_cancel_mid_run_leaves_board_byte_identical(placement_tools, board_path:
     before_mtime = board_path.stat().st_mtime_ns
 
     async def scenario() -> tuple[dict, int]:
-        start = await placement_tools["place_components_analytic"](str(board_path), iterations=500)
+        start = await placement_tools["start_placement_job"](str(board_path), iterations=500)
         running = await _wait_iteration(placement_tools, start["job_id"], 1)
         assert running["state"] == "running", running
         iteration_at_cancel = running["iteration"]
@@ -281,19 +281,15 @@ def test_unknown_locked_ref_fails_the_job(placement_tools, board_path: Path) -> 
 def test_tool_rejects_invalid_arguments(placement_tools, board_path: Path) -> None:
     """Invalid weights, iteration counts and argument types are errors."""
     negative = asyncio.run(
-        placement_tools["place_components_analytic"](str(board_path), weights={"hpwl": -1.0})
+        placement_tools["start_placement_job"](str(board_path), weights={"hpwl": -1.0})
     )
     zero = asyncio.run(
-        placement_tools["place_components_analytic"](
+        placement_tools["start_placement_job"](
             str(board_path), weights={"hpwl": 0.0, "density": 0.0, "decap": 0.0}
         )
     )
-    iterations = asyncio.run(
-        placement_tools["place_components_analytic"](str(board_path), iterations=0)
-    )
-    locks = asyncio.run(
-        placement_tools["place_components_analytic"](str(board_path), locked_refs=[1])
-    )
+    iterations = asyncio.run(placement_tools["start_placement_job"](str(board_path), iterations=0))
+    locks = asyncio.run(placement_tools["start_placement_job"](str(board_path), locked_refs=[1]))
     unknown_job = asyncio.run(placement_tools["get_placement_job_status"]("missing"))
 
     assert "error" in negative

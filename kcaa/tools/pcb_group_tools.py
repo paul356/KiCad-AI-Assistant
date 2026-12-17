@@ -14,8 +14,8 @@ Workflow:
   6. ``rotate_footprint_group``     — rotate a group around its anchor.
 
 Board-wide automatic placement is no longer a group operation: use
-``place_components_analytic`` (``kcaa.placement``), which optimizes the
-shared objective and legalizes the whole board.
+``start_placement_job`` (which drives ``kcaa.placement``), optimizing the
+shared objective and legalizing the whole board.
 
 PCB coordinate convention: mm, +X right, +Y down; file rotation is
 CCW-positive on screen (KiCad convention: 0=right, 90=up).

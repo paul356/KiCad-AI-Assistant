@@ -798,7 +798,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         }
 
     @mcp.tool()
-    async def place_components_analytic(
+    async def start_placement_job(
         pcb_path: str,
         weights: dict[str, float] | None = None,
         iterations: int = 100,

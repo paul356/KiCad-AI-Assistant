@@ -458,7 +458,7 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "add_sheet_pin": {"sheet_structure"},
     "remove_sheet_pin": {"sheet_structure"},
     # PCB mutations
-    "place_components_analytic": {"pcb_inventory", "pcb_placement"},
+    "start_placement_job": {"pcb_inventory", "pcb_placement"},
     "set_footprint_position": {"pcb_inventory", "pcb_placement"},
     "flip_footprint": {"pcb_inventory", "pcb_placement"},
     "set_footprint_property": {"pcb_properties"},

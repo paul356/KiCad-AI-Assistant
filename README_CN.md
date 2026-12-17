@@ -411,7 +411,7 @@ kcaa
 | `align_footprints` | 将封装对齐到同一坐标轴 |
 | `distribute_footprints` | 沿坐标轴等间距分布封装 |
 | `move_footprints_by_delta` | 将封装整体平移 (dx, dy) |
-| `place_components_analytic` | 全局解析摆放并做重叠/板框合法化，报告摆放前后的同一目标函数值 |
+| `start_placement_job` | 启动后台解析摆放任务（全局求解 + 重叠/板框合法化），报告摆放前后的同一目标函数值 |
 | `find_free_pcb_area` | 搜索板上不与已有封装重叠的空闲区域 |
 | `get_placement_job_status` | 查询后台解析摆放任务状态 |
 | `cancel_placement_job` | 请求取消后台解析摆放任务 |

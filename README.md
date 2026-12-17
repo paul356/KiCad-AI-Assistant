@@ -417,7 +417,7 @@ kcaa
 | `align_footprints` | Align footprints to the same axis |
 | `distribute_footprints` | Distribute footprints evenly along an axis |
 | `move_footprints_by_delta` | Translate footprints by (dx, dy) |
-| `place_components_analytic` | Global analytic placement plus overlap/outline legalization; reports the shared placement objective before and after |
+| `start_placement_job` | Start a background analytic-placement job (global solve + overlap/outline legalization); reports the shared placement objective before and after |
 | `find_free_pcb_area` | Find an area free of existing footprints |
 | `get_placement_job_status` | Poll a background analytic-placement job |
 | `cancel_placement_job` | Request cancellation of an analytic-placement job |

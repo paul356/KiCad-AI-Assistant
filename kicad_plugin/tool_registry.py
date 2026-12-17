@@ -256,7 +256,7 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     # The job writes by default (dry_run defaults to False), so
     # ``dry_run_arg`` is deliberately absent: a call that omits the argument
     # must still get the pre-call snapshot.
-    "place_components_analytic": ToolPolicy(
+    "start_placement_job": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
         auto_snapshot=True,

@@ -11,7 +11,8 @@ legalizer:
 | Orchestration | `kcaa/placement/planner.py` | solve + legalize in one call |
 
 `score_placement` reports the metrics and `J` from the objective module; the
-placer (`place_components_analytic`) reports the same `J` before and after.
+placement job started by `start_placement_job` reports the same `J` before and
+after.
 Neither path has a private copy of a metric.
 
 ## The objective
@@ -187,7 +188,7 @@ only when the exact `J` improves) is **not implemented**.
 
 * **KiCad `locked` flag** (`(locked yes)`): the footprint is never moved; the
   flag is read by `get_fp_locked`.
-* **`locked_refs`** (`place_components_analytic` argument): extra references
+* **`locked_refs`** (`start_placement_job` argument): extra references
   pinned for that run, even without the file flag.  They still contribute to
   the objective (their pads and courtyards are counted) but their coordinates
   are not variables; position and rotation are byte-identical afterwards.  An
@@ -200,7 +201,7 @@ only when the exact `J` improves) is **not implemented**.
 
 ## Background job
 
-`place_components_analytic` is a cancellable background job, following the
+`start_placement_job` is a cancellable background job, following the
 routing job pattern (`CancelToken`, `check_cancel`, `RouteCancelled`):
 
 * dispatch validates arguments and returns a `job_id` in well under a second;
@@ -214,8 +215,8 @@ routing job pattern (`CancelToken`, `check_cancel`, `RouteCancelled`):
 
 ## Reporting an improvement
 
-`place_components_analytic` captures the baseline from the board as it is
-before the job.  `objective_before` is therefore the sum of the contributing
+The job started by `start_placement_job` captures the baseline from the board
+as it is before the job.  `objective_before` is therefore the sum of the contributing
 weights (typically `1.5`), and `objective_after` is the exact `J` of the
 resulting board against that baseline.  On the real 112-footprint
 `google/mozc-dial` benchmark fixture the default run reports

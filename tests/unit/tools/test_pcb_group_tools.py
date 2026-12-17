@@ -106,7 +106,7 @@ def _run_placement_job(path: str, **kwargs) -> dict:
     tools = _placement_tools()
 
     async def scenario() -> dict:
-        start = await tools["place_components_analytic"](path, **kwargs)
+        start = await tools["start_placement_job"](path, **kwargs)
         deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
             status = await tools["get_placement_job_status"](start["job_id"])
