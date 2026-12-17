@@ -6,6 +6,7 @@ stackup, and the via barrel at the mean dielectric er.  Nothing is read back
 from the tuned implementation.
 """
 
+import asyncio
 import hashlib
 import json
 import math
@@ -750,6 +751,57 @@ class TestPsAcceptanceGaps:
         assert _hash(board) == before
 
 
+class TestPsPostWriteRollback:
+    def test_written_delay_mismatch_rolls_back_and_zeroes_ps(self, tools, tmp_path, monkeypatch):
+        import kcaa.tools.pcb_routing_tools as routing_tools
+
+        board = _cross_layer_board(tmp_path, name="ps_rollback")
+        current_ps = measure_net(board, "N2")["delay_ps"]
+        before = _hash(board)
+        real_save = routing_tools.save_pcb
+        real_measure = routing_tools.measure_net
+        armed = {"on": False}
+
+        def save_then_arm(path, data):
+            written = real_save(path, data)
+            armed["on"] = True
+            return written
+
+        def delay_off_by_one(path, net, **kwargs):
+            result = dict(real_measure(path, net, **kwargs))
+            if armed["on"] and net == "N2" and result.get("delay_ps") is not None:
+                result["delay_ps"] = result["delay_ps"] + 1.0
+            return result
+
+        monkeypatch.setattr(routing_tools, "save_pcb", save_then_arm)
+        monkeypatch.setattr(routing_tools, "measure_net", delay_off_by_one)
+
+        payload, _image = _run(
+            _call_length(
+                tools,
+                board,
+                [{"net": "N2", "target_ps": current_ps + 5.0, "tolerance_ps": 0.05}],
+            )
+        )
+
+        assert payload["success"] is False
+        assert payload["written"] is False
+        (item,) = payload["items"]
+        assert item["status"] == "error"
+        assert "post-write delay" in item["error"]
+        # The rollback/zeroing branch ran: the plan is kept, the measured
+        # added delay no longer claims to be on the board.
+        assert item["planned_added_ps"] > 0.0
+        assert item["added_ps"] == 0.0
+        assert payload["total_added_ps"] == 0.0
+        # written_* keeps the discarded write's measurement.  For ps items
+        # the length field is informational; delay is authoritative.
+        assert item["written_delay_ps"] is not None
+        assert item["written_length_mm"] is not None
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
+
+
 class TestSkewUnitFamilyErrors:
     def test_mm_and_ps_bands_are_mutually_exclusive(self, tools, tmp_path):
         board = skew_tests.make_pair_board(tmp_path, name="t9")
@@ -799,7 +851,10 @@ def _normalize(value, board):
 
 class TestGoldenRegression:
     def test_mm_only_requests_replay_byte_identically(self, tools, tmp_path, monkeypatch):
-        monkeypatch.setenv("KICAD_MCP_RENDER_ROUTE_PNG", "1")
+        # Rendering off: the golden locks the exact _route_payload text of the
+        # response itself, so serialization format (separators/indent) is part
+        # of the contract, not just the parsed object.
+        monkeypatch.setenv("KICAD_MCP_RENDER_ROUTE_PNG", "0")
         document = json.loads(_GOLDENS.read_text(encoding="utf-8"))
         assert len(document["cases"]) == 12
         assert document["provenance"]["base_sha"] == "cc83da26c2adfacccffe5c2b5d034f5d9bd822ac"
@@ -814,14 +869,22 @@ class TestGoldenRegression:
             else:
                 board = skew_tests.make_pair_board(workdir, name=case["name"])
                 raw = _call_skew(tools, board, request["items"], **kwargs)
-            payload, _image = _run(raw)
-            payload = _normalize(_strip_render(payload), board)
+            result = asyncio.run(raw)
+            raw_text, _image = result if isinstance(result, tuple) else (result, None)
+            normalized_text = raw_text.replace(board + ".bak", "<BACKUP_PATH>").replace(
+                board, "<PCB_PATH>"
+            )
+            # True byte identity of the response: the exact serialized text,
+            # not a re-serialized parse.  Serialization-format drift (spaces,
+            # indentation, ensure_ascii) fails here.
+            assert normalized_text == case["raw_text"], case["name"]
+
+            payload = _normalize(json.loads(raw_text), board)
 
             assert not (_PS_KEYS & set(payload)), case["name"]
             for item in payload.get("items", []):
                 assert not (_PS_KEYS & set(item)), case["name"]
-            # Same dumps call on both sides, no sort_keys: key order and the
-            # int/float spelling of every value are locked, not just equality.
+            # Keep the structural lock too: key order and int/float spelling.
             assert json.dumps(payload) == json.dumps(case["payload"]), case["name"]
             assert _hash(board) == case["board_sha256"], case["name"]
             bak = board + ".bak"

@@ -62,6 +62,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import re
 from typing import Any
 
 from shapely.geometry import LineString, Polygon, box
@@ -800,11 +801,21 @@ def _window_per_record(segments: list[CopperSegment]) -> list[CopperSegment]:
     return [window[key] for key in order]
 
 
+#: An mm figure in a fit-refusal sentence, e.g. ``12.345678 mm``.
+_MM_FIGURE = re.compile(r"(-?\d+(?:\.\d+)?) mm")
+
+
 def _ps_refusal(exc: MeanderRefused, rate: float) -> MeanderRefused:
     """Re-express a mm-worded fit refusal in ps for a ps-targeted plan."""
     shortfall = None if exc.shortfall_mm is None else round(exc.shortfall_mm * rate, 6)
+    reason = exc.reason
+    if shortfall is None:
+        # An overshoot refusal is pure wording (no numeric shortfall): say
+        # the same sentence with every figure converted at this fit's rate
+        # and the unit read as ps.  The mm path's wording is untouched.
+        reason = _MM_FIGURE.sub(lambda m: f"{float(m.group(1)) * rate:.6f} ps", reason)
     return MeanderRefused(
-        exc.reason,
+        reason,
         max_amplitude_mm=exc.max_amplitude_mm,
         hint=exc.hint,
         shortfall_ps=shortfall,

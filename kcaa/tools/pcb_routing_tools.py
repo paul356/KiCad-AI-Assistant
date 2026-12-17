@@ -1961,6 +1961,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                             None if actual is None else round(float(actual), 6)
                         )
                         if item.get("unit") == "ps":
+                            # Delay is authoritative for a ps item, so the
+                            # length growth check below (the mm ``elif``) is
+                            # skipped; ``written_length_mm`` set just above is
+                            # informational only, mirroring the mm field.
                             actual_ps = measured["delay_ps"]
                             expected_ps = item["current_ps"] + item["added_ps"]
                             item["written_delay_ps"] = (

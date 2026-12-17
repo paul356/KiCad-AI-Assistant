@@ -6,6 +6,7 @@ synthesis, exact added length and the local clearance audit.
 import json
 import math
 import os
+import re
 
 import pytest
 from shapely.geometry import LineString
@@ -579,6 +580,24 @@ class TestDelayMode:
         # mm-mode fields stay well-defined for consumers of the copper delta.
         assert plan.added_mm == pytest.approx(capacity_b + 0.5 * capacity_f, abs=1e-5)
         assert plan.achieved_mm == pytest.approx(current_mm + plan.added_mm, abs=1e-6)
+
+    def test_ps_overshoot_refusal_reason_is_worded_in_ps(self, tmp_path):
+        pcb = write_two_layer_board(tmp_path, name="delay_ps_reason")
+        current_mm, current_ps = self._measured(pcb)
+        item = TuneItem(net="N1", target_ps=current_ps + 1.0, tolerance_ps=0.0001)
+        with pytest.raises(MeanderRefused) as excinfo:
+            plan_tuning(pcb, item, current_mm, current_ps=current_ps)
+        reason = str(excinfo.value)
+        assert "smallest legal meander" in reason
+        assert " ps" in reason
+        assert " mm" not in reason
+        assert re.search(
+            r"adds \d+\.\d+ ps; that overshoots the target by "
+            r"\d+\.\d+ ps \(tolerance \d+\.\d+ ps\)",
+            reason,
+        )
+        assert excinfo.value.shortfall_mm is None
+        assert excinfo.value.shortfall_ps is None
 
     def test_capacity_refusal_reports_shortfall_ps_not_mm(self, tmp_path):
         pcb = write_two_layer_board(tmp_path, name="delay_capacity")
