@@ -83,34 +83,38 @@ Workflow: measure first, then route the pair, then match lengths, then
 close the skew.
 
 1. **Measure** — call ``pcb_get_length_report`` (read-only; it never
-   writes the board) with ``scope="pair"``: it reports each side's
-   copper length, the measured skew and coupled/uncoupled lengths, and
-   compares measurements with the board's ``.kicad_dru`` length/skew
-   constraints. Re-run it after every tuning step to verify the result.
+   writes the board) with ``scope="pair"`` (use ``scope="net"`` or
+   ``scope="group"`` when matching single nets or groups): it reports
+   each side's copper length, the measured skew and coupled/uncoupled
+   lengths, and compares measurements with the board's ``.kicad_dru``
+   length/skew constraints.  Re-run it after every tuning step to
+   verify the result.
 2. **Route the pair** — ``pcb_route_diff_pair`` routes one corridor and
-   expands it into two coupled traces. The gap is edge-to-edge and
-   resolves from the pair netclass's ``diff_pair_gap``; bends are
-   cocircular; a layer change places both vias at one station.
+   expands it into two coupled traces.  The gap is edge-to-edge and
+   resolves from the pair netclass's ``diff_pair_gap``, falling back to
+   the clearance single-net routing would use when ``gap=None``; bends
+   are cocircular; a layer change places both vias at one station.
    ``via_gap`` is a lower bound, never a cap: a station below the
    geometric minimum is widened until both rings clear the opposite
-   trace. The board gains the complete pair or stays byte-identical.
+   trace.  The board gains the complete pair or stays byte-identical.
 3. **Match lengths** — ``pcb_tune_length`` tunes nets to an absolute
    copper length (``target_mm``) or matches a group to the longest net
    in the submitted list (``target_mm="longest"``) with arc-based
-   meanders. ``tolerance_mm`` is required (> 0); there is no default.
+   meanders.  ``tolerance_mm`` is required (> 0); there is no default.
    Tuning only adds length: an item that would need shortening is
    rejected, and no via is ever deleted.
 4. **Close the skew** — ``pcb_tune_diff_pair_skew`` lengthens only the
    short side of a pair, fitting meanders into its uncoupled sub-runs
    until the measured skew is inside ``max_skew_mm`` (required per
-   item, > 0). The long side is never touched and coupled copper stays
-   byte-identical. ``max_uncoupled_mm`` is a hard limit: an item whose
-   meander would exceed it is refused, never silently relaxed.
+   item, > 0).  The long side is never touched and coupled copper stays
+   byte-identical.  ``max_uncoupled_mm``, when provided, is a hard
+   limit: an item whose meander would exceed it is refused, never
+   silently relaxed.
 
 Both tuning tools are all-or-nothing and re-measure the board after
 writing; an item that misses its band (or splits the net's copper
-islands) restores the exact pre-call bytes and reports ``written:
-false``.
+islands) restores the exact pre-call bytes and reports
+``written: false``.
 
 ## How routing works (algorithm switch)
 ``pcb_route_pad_to_pad`` takes an ``algorithm`` argument; a single route
