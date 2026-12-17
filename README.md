@@ -432,7 +432,6 @@ terms, the smooth surrogate, legalization guarantees and lock semantics.
 | `assign_footprints_to_group` | Assign footprints to a placement group |
 | `list_footprint_groups` | List all placement groups on the board |
 | `get_footprint_group` | Get details of a placement group |
-| `score_footprint_group` | Score intra-group placement quality |
 | `move_footprint_group` | Translate a placed group |
 | `rotate_footprint_group` | Rotate a placed group around its anchor |
 

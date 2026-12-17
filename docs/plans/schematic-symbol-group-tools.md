@@ -27,7 +27,7 @@ exactly mirroring the PCB approach. This means:
 | 1 | `assign_symbols_to_group` | Batch assign/unassign symbols to a named group | `assign_footprints_to_group` |
 | 2 | `list_symbol_groups` | List all groups with member count, anchor, bbox | `list_footprint_groups` |
 | 3 | `get_symbol_group` | Full member details: positions, rotations, pin counts, bboxes | `get_footprint_group` |
-| 4 | `score_symbol_group` | Proximity score: mean nearest-neighbor distance + centroid spread | `score_footprint_group` |
+| 4 | `score_symbol_group` | Proximity score: mean nearest-neighbor distance + centroid spread | (no PCB mirror after #419; board scoring: score_placement) |
 | 5 | `place_symbol_group` | Two-phase auto-layout: grid arrange + sheet free-area search | (no PCB mirror after #415) |
 | 6 | `move_symbol_group` | Rigid translate with automatic conflict avoidance | `move_footprint_group` |
 | 7 | `rotate_symbol_group` | Rigid rotate around anchor with collision check | `rotate_footprint_group` |

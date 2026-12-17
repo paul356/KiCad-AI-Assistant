@@ -346,48 +346,6 @@ def _compute_hpwl(data: list[Any]) -> float:
     return total
 
 
-def _compute_group_hpwl(data: list[Any], refs: set[str]) -> float:
-    """Compute HPWL for the subset of nets internal to a component group.
-
-    Only counts nets where at least two of the pads belong to footprints
-    in *refs*.  This measures how efficiently group members are arranged
-    relative to each other, independent of external connections.
-
-    Args:
-        data: Parsed PCB S-expression tree.
-        refs: Set of footprint reference designators in the group.
-
-    Returns:
-        Intra-group HPWL in mm.
-    """
-    net_pads: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    for item in data:
-        if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
-            continue
-        # extract reference
-        ref = ""
-        for sub in item:
-            if isinstance(sub, list) and len(sub) >= 3 and _sym(sub[0]) == "property":
-                pname = _sym(sub[1])
-                if pname == "Reference":
-                    ref = _sym(sub[2])
-                    break
-        if ref not in refs:
-            continue
-        for pad in _get_fp_pads_world(item):
-            if pad["net"]:
-                net_pads[pad["net"]].append((pad["x"], pad["y"]))
-
-    total = 0.0
-    for positions in net_pads.values():
-        if len(positions) < 2:
-            continue
-        xs = [p[0] for p in positions]
-        ys = [p[1] for p in positions]
-        total += (max(xs) - min(xs)) + (max(ys) - min(ys))
-    return total
-
-
 # ---------------------------------------------------------------------------
 # Public collision-check function (imported by positioning tools)
 # ---------------------------------------------------------------------------

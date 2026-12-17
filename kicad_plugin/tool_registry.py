@@ -366,7 +366,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     ),
     "list_footprint_groups": ToolPolicy(kind="query"),
     "get_footprint_group": ToolPolicy(kind="query"),
-    "score_footprint_group": ToolPolicy(kind="query"),
     "move_footprint_group": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",

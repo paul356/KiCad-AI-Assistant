@@ -9,9 +9,8 @@ Workflow:
   1. ``assign_footprints_to_group`` — tag footprints with a group name (batch).
   2. ``list_footprint_groups``      — inspect all groups on the board.
   3. ``get_footprint_group``        — details for one group (members, bbox, anchor).
-  4. ``score_footprint_group``      — intra-group HPWL quality metric.
-  5. ``move_footprint_group``       — translate a group as a rigid unit.
-  6. ``rotate_footprint_group``     — rotate a group around its anchor.
+  4. ``move_footprint_group``       — translate a group as a rigid unit.
+  5. ``rotate_footprint_group``     — rotate a group around its anchor.
 
 Board-wide automatic placement is no longer a group operation: use
 ``start_placement_job`` (which drives ``kcaa.placement``), optimizing the
@@ -30,7 +29,6 @@ from fastmcp import Context, FastMCP
 from kcaa.tools.pcb_placement_helpers import (
     _TIER_NAMES,
     _classify_footprint,
-    _compute_group_hpwl,
     find_collisions,
 )
 from kcaa.utils.pcb_footprint_utils import (
@@ -317,54 +315,6 @@ def register_pcb_group_tools(mcp: FastMCP) -> None:
                 "max_x": round(max(xs), 3),
                 "max_y": round(max(ys), 3),
             },
-        }
-
-    @mcp.tool()
-    async def score_footprint_group(
-        pcb_path: str,
-        group_name: str,
-        ctx: Context | None = None,
-    ) -> dict[str, Any]:
-        """Compute the intra-group placement quality for a named group.
-
-        Calculates the Half-Perimeter Wirelength (HPWL) using only the pads
-        of group members, for nets where at least two group members share the
-        net.  Lower is better — it measures how efficiently the group's
-        members are arranged relative to each other, independent of external
-        connections.
-
-        Also reports the mean distance between each member and the group
-        centroid as a spread metric.
-
-        Args:
-            pcb_path: Absolute path to the .kicad_pcb file.
-            group_name: Name of the group to score.
-
-        Returns:
-            dict with group_name, intra_hpwl_mm, mean_spread_mm,
-            member_count, anchor_ref.
-        """
-        data = load_pcb(pcb_path)
-        members = _get_group_members(data, group_name)
-
-        if not members:
-            return {"error": f"Group '{group_name}' not found or is empty."}
-
-        refs = {m["reference"] for m in members}
-        intra_hpwl = _compute_group_hpwl(data, refs)
-
-        # Mean distance from each member to the group centroid
-        cx = sum(m["x"] for m in members) / len(members)
-        cy = sum(m["y"] for m in members) / len(members)
-        mean_spread = sum(math.hypot(m["x"] - cx, m["y"] - cy) for m in members) / len(members)
-
-        anchor = _find_anchor(members)
-        return {
-            "group_name": group_name,
-            "intra_hpwl_mm": round(intra_hpwl, 2),
-            "mean_spread_mm": round(mean_spread, 2),
-            "member_count": len(members),
-            "anchor_ref": anchor["reference"] if anchor else None,
         }
 
     @mcp.tool()
