@@ -1,9 +1,9 @@
 """Stage B global routing: subnet decomposition and negotiated assignment.
 
 This module is read-only.  It splits each selected net into two-pin
-subnets (a rectilinear minimum spanning tree over pad centres) and assigns
-each subnet a coarse guide through the Stage-A region graph.  It emits no
-copper and writes no file.
+subnets (a capacity-aware rectilinear Steiner tree over pad centres, with
+a Kruskal MST floor) and assigns each subnet a coarse guide through the
+Stage-A region graph.  It emits no copper and writes no file.
 
 Negotiated congestion
 ---------------------
@@ -47,10 +47,20 @@ The input order of the ``nets`` argument and the order pads appear in the
 file must not affect the result.  Instead of trying to make PathFinder
 order-insensitive, subnets are canonicalized before the first iteration:
 pads are sorted by ``(ref, pad_name)`` (then centre as a duplicate-key
-tie-break), the MST is built by Kruskal over edges sorted by
-``(weight, endpoint_key_pair, indices)``, and subnets are sorted by
-``(net, min(endpoint_key), max(endpoint_key))``.  Dijkstra's heap entries
-are ``(cost, layer_index, col, row)``, so equal-cost paths resolve by the
+tie-break), the decomposition is built over points sorted by that same
+``order_key``, and subnets are sorted by
+``(net, min(endpoint_key), max(endpoint_key))``.  Steiner points are
+synthetic pads tagged with ``synthetic`` (a real pad named ``#steiner``
+stays a real pad), and their ``name`` encodes the centre exactly, so they
+slot into the same total order without a second keying scheme.  Each
+synthetic branch is a *single-layer* object: :func:`_branch_layer` picks
+one copper layer (minimum summed pairwise corridor cost, ties by sorted
+layer name) so every incident leg meets there without a via, and dict
+insertion order never reaches ``order_key``.  The exact Hanan-grid search
+breaks ties by ``(cost, number of Steiner points, sorted centres)``; the
+grid-Prim heuristic breaks heap ties by ``(weight, node, parent)`` and
+processes grid coordinates in sorted order.  Dijkstra's heap entries are
+``(cost, layer_index, col, row)``, so equal-cost paths resolve by the
 fixed node key rather than by insertion order.  Neighbour expansion is
 fixed: ``+col``, ``-col``, ``+row``, ``-row``, then layer transitions in
 board layer-table order.
@@ -64,6 +74,16 @@ supplied congestion map, carried edge history, per-region present-cost
 penalties and a subnet filter; the batch layer uses those to re-assign one
 subnet after a corridor violation without resetting the accumulated
 history.
+
+A synthetic Steiner endpoint is emitted with its explicit board coordinate
+under ``xy``.  Stage C turns that into :class:`kcaa.router.router.RouteRequest`
+virtual endpoint fields (``start_xy``/``end_xy`` plus the guide's layer), so
+the PNS engine routes to/from the branch coordinate as a real copper
+junction instead of looking up a pad that does not exist.  Because the
+branch itself is single-layer, every leg lands on that layer and the
+written copper meets there; a leg from a real pad on another layer may
+still take a via en route.  Real-pad endpoints keep the historical
+``{ref, pad}`` payload and pad lookup.
 
 Via legality (coarse, not DRC)
 ------------------------------
@@ -111,13 +131,14 @@ DEFAULT_PRES_FAC_CAP = 100.0
 
 @dataclass(frozen=True)
 class _Pad:
-    """A net-connected pad used as a subnet endpoint."""
+    """A net-connected pad, or a synthetic Steiner branch point."""
 
     ref: str
     name: str
     center: tuple[float, float]
     layers: tuple[str, ...]
     net: str
+    synthetic: bool = False
 
     @property
     def endpoint_key(self) -> tuple[str, str]:
@@ -126,7 +147,7 @@ class _Pad:
     @property
     def order_key(self) -> tuple[Any, ...]:
         """Total ordering, including a duplicate-name centre tie-break."""
-        return (self.ref, self.name, self.center, self.layers)
+        return (self.ref, self.name, self.center, self.layers, self.synthetic)
 
 
 @dataclass(frozen=True)
@@ -353,16 +374,15 @@ def _collect_pads(data: list[Any], layer_index: dict[str, int]) -> list[_Pad]:
     return pads
 
 
-def _corridor_cost(congestion_map: dict[str, Any]) -> Callable[[_Pad, _Pad], float]:
-    """Build the capacity-aware rectilinear corridor cost for MST edges.
-
-    The Stage-A payload has no usage yet, so the static congestion signal is
-    capacity: a step costs ``pitch * (1 + 1/capacity)``; a missing or
-    zero-capacity boundary is prohibitively expensive.  The cheapest of the
-    two L-shaped rectilinear corridors is used over every pad layer that is
-    present in the map (shared layers first; otherwise all layers of either
-    pad), so a multi-layer/THT candidate is not judged by one layer only.
-    """
+def _corridor_tables(
+    congestion_map: dict[str, Any],
+) -> tuple[
+    float,
+    float,
+    float,
+    dict[str, dict[tuple[tuple[int, int], tuple[int, int]], float]],
+]:
+    """Pitch, origin and per-layer capacity lookup for a Stage-A payload."""
     pitch_mm = float(congestion_map["pitch_mm"])
     origin_x, origin_y = congestion_map["origin"]
     edges_by_layer: dict[str, dict[tuple[tuple[int, int], tuple[int, int]], float]] = {}
@@ -378,55 +398,102 @@ def _corridor_cost(congestion_map: dict[str, Any]) -> Callable[[_Pad, _Pad], flo
                 a, b = b, a
             edges[(a, b)] = capacity
         edges_by_layer[layer] = edges
+    return pitch_mm, origin_x, origin_y, edges_by_layer
 
-    def step_cost(layer: str, a: tuple[int, int], b: tuple[int, int]) -> float:
+
+def _l_path_cost(
+    pad_a: _Pad,
+    pad_b: _Pad,
+    layer: str,
+    pitch_mm: float,
+    origin_x: float,
+    origin_y: float,
+    edges_by_layer: dict[str, dict[tuple[tuple[int, int], tuple[int, int]], float]],
+) -> float:
+    """Cheapest of the two L-shaped rectilinear corridors on one layer."""
+    edges = edges_by_layer.get(layer)
+    if edges is None:
+        return abs(pad_a.center[0] - pad_b.center[0]) + abs(pad_a.center[1] - pad_b.center[1])
+
+    def step_cost(a: tuple[int, int], b: tuple[int, int]) -> float:
         key = (a, b) if a < b else (b, a)
-        capacity = edges_by_layer[layer].get(key)
+        capacity = edges.get(key)
         if capacity is None:
             return pitch_mm * 1_000_000.0
         return pitch_mm * (1.0 + 1.0 / capacity)
 
+    col_a = math.floor((pad_a.center[0] - origin_x) / pitch_mm)
+    row_a = math.floor((pad_a.center[1] - origin_y) / pitch_mm)
+    col_b = math.floor((pad_b.center[0] - origin_x) / pitch_mm)
+    row_b = math.floor((pad_b.center[1] - origin_y) / pitch_mm)
+
+    def l_path(horizontal_first: bool) -> float:
+        total = 0.0
+        col, row = col_a, row_a
+        if horizontal_first:
+            while col != col_b:
+                next_col = col + (1 if col_b > col else -1)
+                total += step_cost((col, row), (next_col, row))
+                col = next_col
+            while row != row_b:
+                next_row = row + (1 if row_b > row else -1)
+                total += step_cost((col, row), (col, next_row))
+                row = next_row
+        else:
+            while row != row_b:
+                next_row = row + (1 if row_b > row else -1)
+                total += step_cost((col, row), (col, next_row))
+                row = next_row
+            while col != col_b:
+                next_col = col + (1 if col_b > col else -1)
+                total += step_cost((col, row), (next_col, row))
+                col = next_col
+        return total
+
+    return min(l_path(True), l_path(False))
+
+
+def _corridor_cost(congestion_map: dict[str, Any]) -> Callable[[_Pad, _Pad], float]:
+    """Build the capacity-aware rectilinear corridor cost for Steiner edges.
+
+    The Stage-A payload has no usage yet, so the static congestion signal is
+    capacity: a step costs ``pitch * (1 + 1/capacity)``; a missing or
+    zero-capacity boundary is prohibitively expensive.  The cheapest of the
+    two L-shaped rectilinear corridors is used over every pad layer that is
+    present in the map (shared layers first; otherwise all layers of either
+    pad), so a multi-layer/THT candidate is not judged by one layer only.
+
+    An edge incident to a synthetic Steiner point is evaluated on that
+    point's single branch layer: the synthetic pad carries exactly one
+    layer (see :func:`_branch_layer`), so the cost and the routed guide
+    agree on where the junction sits.
+    """
+    pitch_mm, origin_x, origin_y, edges_by_layer = _corridor_tables(congestion_map)
+
     def corridor_cost(pad_a: _Pad, pad_b: _Pad) -> float:
-        shared = [
-            layer for layer in pad_a.layers if layer in pad_b.layers and layer in edges_by_layer
-        ]
-        candidates = shared or [
-            layer for layer in edges_by_layer if layer in pad_a.layers or layer in pad_b.layers
-        ]
+        forced = sorted(
+            {
+                layer
+                for pad in (pad_a, pad_b)
+                if pad.synthetic
+                for layer in pad.layers
+                if layer in edges_by_layer
+            }
+        )
+        if forced:
+            candidates = forced
+        else:
+            shared = [
+                layer for layer in pad_a.layers if layer in pad_b.layers and layer in edges_by_layer
+            ]
+            candidates = shared or [
+                layer for layer in edges_by_layer if layer in pad_a.layers or layer in pad_b.layers
+            ]
         if not candidates:
             return abs(pad_a.center[0] - pad_b.center[0]) + abs(pad_a.center[1] - pad_b.center[1])
-        col_a = math.floor((pad_a.center[0] - origin_x) / pitch_mm)
-        row_a = math.floor((pad_a.center[1] - origin_y) / pitch_mm)
-        col_b = math.floor((pad_b.center[0] - origin_x) / pitch_mm)
-        row_b = math.floor((pad_b.center[1] - origin_y) / pitch_mm)
-
-        def l_path(layer: str, horizontal_first: bool) -> float:
-            total = 0.0
-            col, row = col_a, row_a
-            if horizontal_first:
-                while col != col_b:
-                    next_col = col + (1 if col_b > col else -1)
-                    total += step_cost(layer, (col, row), (next_col, row))
-                    col = next_col
-                while row != row_b:
-                    next_row = row + (1 if row_b > row else -1)
-                    total += step_cost(layer, (col, row), (col, next_row))
-                    row = next_row
-            else:
-                while row != row_b:
-                    next_row = row + (1 if row_b > row else -1)
-                    total += step_cost(layer, (col, row), (col, next_row))
-                    row = next_row
-                while col != col_b:
-                    next_col = col + (1 if col_b > col else -1)
-                    total += step_cost(layer, (col, row), (next_col, row))
-                    col = next_col
-            return total
-
         return min(
-            l_path(layer, horizontal_first)
+            _l_path_cost(pad_a, pad_b, layer, pitch_mm, origin_x, origin_y, edges_by_layer)
             for layer in candidates
-            for horizontal_first in (True, False)
         )
 
     return corridor_cost
@@ -475,6 +542,453 @@ def _mst_edges(
     return selected
 
 
+# Steiner points are internal: synthetic ``_Pad`` instances on the Hanan
+# grid, identified by the explicit ``synthetic`` flag -- never by the
+# ``ref`` string, because a real footprint may legitimately be named
+# "#steiner".  ``_Subnet`` therefore stays two-pin and ``assign_subnets``
+# and ``_pad_nodes`` keep consuming it unchanged.  The reserved ``ref`` is
+# only a readable label and ``name`` encodes the centre exactly, so a
+# synthetic point's ``order_key`` is unique and totally ordered against
+# real pads and other synthetic points.
+_STEINER_REF = "#steiner"
+
+# Exact Hanan-grid subset enumeration is 2**(n*n - n) trees: at four pins
+# at most 4*4 - 4 = 12 candidates -> 2**12 = 4096 trees; at five pins at
+# most 5*5 - 5 = 20 -> 2**20 = 1_048_576, a 256x jump for at most one more
+# degree-3 branch point.  The bounded grid-Prim heuristic below covers that
+# degree anyway, so the exact search stops at four pins.
+_STEINER_EXACT_MAX_PINS = 4
+
+# Worst-case Hanan grid for the high-degree heuristic (m x k nodes).
+# Board-scale nets fit comfortably; a pathological thousand-pad net falls
+# back to the Kruskal MST instead of making Stage B quadratic in pad count.
+_STEINER_GRID_MAX_CELLS = 4096
+
+
+def _pair_cost(
+    cost: Callable[[_Pad, _Pad], float] | None,
+) -> Callable[[_Pad, _Pad], float]:
+    """Return ``cost``, or the bare rectilinear distance when absent."""
+    if cost is not None:
+        return cost
+
+    def manhattan(pad_a: _Pad, pad_b: _Pad) -> float:
+        return abs(pad_a.center[0] - pad_b.center[0]) + abs(pad_a.center[1] - pad_b.center[1])
+
+    return manhattan
+
+
+def _branch_layer(net_pads: list[_Pad], congestion_map: dict[str, Any] | None) -> tuple[str, ...]:
+    """One deterministic copper layer for every synthetic branch on a net.
+
+    A branch point is a single-layer object: ``_pad_nodes`` then yields
+    exactly one node for it, every incident leg is forced onto that layer,
+    and the written copper meets there without a via.  The layer minimises
+    the summed corridor cost over a Manhattan Kruskal MST's edges (the
+    cheapest place for the tree), ties broken by sorted layer name so dict
+    insertion order can never leak into ``_Pad.order_key``.  Real pads keep
+    their own layers; a leg between a real pad on another layer and the
+    branch may still use a via en route.
+    """
+    if congestion_map is None:
+        return tuple(sorted({layer for pad in net_pads for layer in pad.layers}))[:1]
+    pitch_mm, origin_x, origin_y, edges_by_layer = _corridor_tables(congestion_map)
+    # A branch on a layer no pad carries would need a via on every leg.
+    # Consider the pad copper layers the map knows, and only fall back to
+    # every map layer when the pads share none with it.
+    pad_layers = {layer for pad in net_pads for layer in pad.layers if layer in edges_by_layer}
+    layers = sorted(pad_layers) or sorted(edges_by_layer)
+    if not layers:
+        return ()
+    # Price only the p-1 Kruskal MST edges instead of every pad pair on
+    # every layer: the full quadratic sweep doubles the expensive L-path
+    # evaluation for no selection benefit.  The Manhattan MST is one cheap
+    # arithmetic pass and is deterministic (order_key tie-break inside
+    # _mst_edges).
+    mst_edges = _mst_edges(net_pads, None)
+    best_layer = layers[0]
+    best_total = math.inf
+    for layer in layers:
+        total = sum(
+            _l_path_cost(
+                net_pads[left],
+                net_pads[right],
+                layer,
+                pitch_mm,
+                origin_x,
+                origin_y,
+                edges_by_layer,
+            )
+            for left, right in mst_edges
+        )
+        if total < best_total:
+            best_total = total
+            best_layer = layer
+    return (best_layer,)
+
+
+def _steiner_pad(net: str, center: tuple[float, float], layers: tuple[str, ...]) -> _Pad:
+    """Synthetic ``_Pad`` for a Hanan-grid branch point."""
+    x, y = center
+    return _Pad(
+        ref=_STEINER_REF,
+        name=f"{x!r},{y!r}",
+        center=(x, y),
+        layers=layers,
+        net=net,
+        synthetic=True,
+    )
+
+
+def _hanan_centers(net_pads: list[_Pad]) -> list[tuple[float, float]]:
+    """Every Hanan-grid intersection not already occupied by a pad."""
+    xs = sorted({pad.center[0] for pad in net_pads})
+    ys = sorted({pad.center[1] for pad in net_pads})
+    occupied = {pad.center for pad in net_pads}
+    return [(x, y) for x in xs for y in ys if (x, y) not in occupied]
+
+
+def _layer_region_cells(congestion_map: dict[str, Any], layer: str) -> set[tuple[int, int]]:
+    """Region cells present on one layer of the map."""
+    payload = congestion_map["layers"].get(layer)
+    if payload is None:
+        return set()
+    return {(int(region["col"]), int(region["row"])) for region in payload["regions"]}
+
+
+def _cell_of(congestion_map: dict[str, Any], center: tuple[float, float]) -> tuple[int, int]:
+    """Region cell containing ``center``."""
+    pitch_mm = float(congestion_map["pitch_mm"])
+    origin_x, origin_y = congestion_map["origin"]
+    return (
+        math.floor((center[0] - origin_x) / pitch_mm),
+        math.floor((center[1] - origin_y) / pitch_mm),
+    )
+
+
+def _pair_weights(points: list[_Pad], cost: Callable[[_Pad, _Pad], float]) -> list[list[float]]:
+    """Symmetric dense weight matrix over ``points``."""
+    count = len(points)
+    weights = [[0.0] * count for _ in range(count)]
+    for left in range(count):
+        for right in range(left + 1, count):
+            weight = cost(points[left], points[right])
+            weights[left][right] = weight
+            weights[right][left] = weight
+    return weights
+
+
+def _kruskal_tree(weights: list[list[float]]) -> list[tuple[int, int]]:
+    """Kruskal over a dense weight matrix.
+
+    Points are supplied in ``order_key`` order, so sorting by
+    ``(weight, left, right)`` is the same canonical tie-break as
+    :func:`_mst_edges`.
+    """
+    count = len(weights)
+    candidates = sorted(
+        (weights[left][right], left, right)
+        for left in range(count)
+        for right in range(left + 1, count)
+    )
+    parent = list(range(count))
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    selected: list[tuple[int, int]] = []
+    for _weight, left, right in candidates:
+        root_left = find(left)
+        root_right = find(right)
+        if root_left == root_right:
+            continue
+        parent[root_right] = root_left
+        selected.append((left, right))
+        if len(selected) == count - 1:
+            break
+    return selected
+
+
+def _degrees(count: int, edges: list[tuple[int, int]]) -> list[int]:
+    """Vertex degrees of an edge list."""
+    degree = [0] * count
+    for left, right in edges:
+        degree[left] += 1
+        degree[right] += 1
+    return degree
+
+
+def _tree_subnets(net: str, points: list[_Pad], edges: list[tuple[int, int]]) -> list[_Subnet]:
+    """Canonical two-pin subnets for a tree's edges."""
+    subnets: list[_Subnet] = []
+    for left, right in edges:
+        first, second = points[left], points[right]
+        if second.order_key < first.order_key:
+            first, second = second, first
+        subnets.append(_Subnet(net=net, a=first, b=second))
+    return subnets
+
+
+def _exact_steiner_subnets(
+    net_pads: list[_Pad],
+    cost: Callable[[_Pad, _Pad], float],
+    layers: tuple[str, ...],
+    congestion_map: dict[str, Any] | None,
+) -> list[_Subnet] | None:
+    """Exact Hanan-grid Steiner tree for a small net, or ``None``.
+
+    Hanan's theorem puts an optimal rectilinear Steiner point on the grid
+    of pin x/y coordinates, so enumerating every subset of grid points and
+    taking the cheapest MST over pins plus that subset is exact for the
+    rectilinear objective.  Under ``cost`` it optimizes the capacity-aware
+    objective instead, which is what lets a branch point move to where
+    capacity is available rather than merely where geometry is shortest.
+
+    Subsets leaving a synthetic point at degree <= 2 are rejected: such a
+    point is a relay, not a branch, and would add a subnet without changing
+    the tree's shape.  Mask 0 is the plain Kruskal MST and wins ties via
+    the ``(cost, point count, centres)`` key, so the result is only
+    returned when a Steiner topology is strictly cheaper.
+    """
+    net = net_pads[0].net
+    if congestion_map is not None:
+        # The branch is single-layer: a candidate must sit on a region of
+        # the branch layer itself, not merely on some layer.
+        cells = set().union(*(_layer_region_cells(congestion_map, layer) for layer in layers))
+    else:
+        cells = None
+    synthetic: list[_Pad] = []
+    for center in _hanan_centers(net_pads):
+        if cells is not None and _cell_of(congestion_map, center) not in cells:
+            continue
+        synthetic.append(_steiner_pad(net, center, layers))
+    if not synthetic:
+        return None
+
+    points = sorted([*net_pads, *synthetic], key=lambda pad: pad.order_key)
+    weights = _pair_weights(points, cost)
+    synthetic_indices = [index for index, pad in enumerate(points) if pad.synthetic]
+    terminal_indices = [index for index, pad in enumerate(points) if not pad.synthetic]
+
+    best_key: tuple[float, int, tuple[tuple[float, float], ...]] | None = None
+    best_active: list[int] | None = None
+    best_edges: list[tuple[int, int]] | None = None
+    for mask in range(1 << len(synthetic_indices)):
+        chosen = [index for bit, index in enumerate(synthetic_indices) if mask & (1 << bit)]
+        active = sorted([*terminal_indices, *chosen])
+        local_weights = [[weights[left][right] for right in active] for left in active]
+        local_edges = _kruskal_tree(local_weights)
+        local_degree = _degrees(len(active), local_edges)
+        chosen_here = {position for position, index in enumerate(active) if index in chosen}
+        if any(local_degree[position] <= 2 for position in chosen_here):
+            continue
+        total = sum(local_weights[left][right] for left, right in local_edges)
+        centers = tuple(sorted(points[index].center for index in chosen))
+        key = (total, len(chosen), centers)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_active = active
+            best_edges = local_edges
+
+    if best_key is None or best_key[1] == 0 or best_active is None or best_edges is None:
+        return None
+    edges = [(best_active[left], best_active[right]) for left, right in best_edges]
+    return _tree_subnets(net, points, edges)
+
+
+def _grid_steiner_subnets(
+    net_pads: list[_Pad],
+    cost: Callable[[_Pad, _Pad], float],
+    layers: tuple[str, ...],
+    congestion_map: dict[str, Any] | None,
+) -> list[_Subnet] | None:
+    """Bounded Hanan-grid Prim heuristic for a high-degree net, or ``None``.
+
+    Prim runs on the Hanan grid graph -- one node per grid intersection,
+    one edge per adjacent pair -- with corridor-cost weights.  Non-terminal
+    leaves are pruned and degree-2 non-terminals are contracted, leaving a
+    rectilinear Steiner tree whose branch points are Hanan intersections.
+    That is ``O(m*k log(m*k))`` for an ``m x k`` grid: cheap enough for
+    board-spanning power/ground nets, unlike a batched 1-Steiner pass whose
+    per-round gain evaluation is quadratic in the grid size.
+
+    The result is accepted only when its corridor cost strictly beats the
+    Kruskal MST, so the heuristic can never make the decomposition more
+    expensive; ties keep the MST (fewer subnets).
+    """
+    net = net_pads[0].net
+    xs = sorted({pad.center[0] for pad in net_pads})
+    ys = sorted({pad.center[1] for pad in net_pads})
+    if len(xs) * len(ys) > _STEINER_GRID_MAX_CELLS:
+        return None
+
+    by_center: dict[tuple[float, float], _Pad] = {}
+    for pad in net_pads:
+        by_center.setdefault(pad.center, pad)
+
+    grid: list[_Pad] = []
+    for y in ys:
+        for x in xs:
+            pad = by_center.get((x, y))
+            grid.append(pad if pad is not None else _steiner_pad(net, (x, y), layers))
+
+    points = list(grid)
+    representative = {pad.center: index for index, pad in enumerate(grid)}
+    forced: list[tuple[int, int]] = []
+    for pad in net_pads:
+        index = representative[pad.center]
+        if points[index] is pad:
+            continue
+        points.append(pad)
+        forced.append((index, len(points) - 1))
+
+    count = len(points)
+    adjacency: list[list[tuple[float, int]]] = [[] for _ in range(count)]
+    for row in range(len(ys)):
+        for col in range(len(xs)):
+            node = row * len(xs) + col
+            neighbours = []
+            if col + 1 < len(xs):
+                neighbours.append(node + 1)
+            if row + 1 < len(ys):
+                neighbours.append(node + len(xs))
+            for neighbour in neighbours:
+                weight = cost(points[node], points[neighbour])
+                adjacency[node].append((weight, neighbour))
+                adjacency[neighbour].append((weight, node))
+
+    terminals = [index for index, pad in enumerate(points) if not pad.synthetic]
+    if not terminals:
+        return None
+    start = min(terminals, key=lambda index: points[index].order_key)
+    in_tree = [False] * count
+    tree_edges: list[tuple[int, int]] = []
+    heap: list[tuple[float, int, int]] = [(0.0, start, start)]
+    while heap:
+        _weight, node, parent = heapq.heappop(heap)
+        if in_tree[node]:
+            continue
+        in_tree[node] = True
+        if node != parent:
+            tree_edges.append((parent, node))
+        for edge_weight, neighbour in adjacency[node]:
+            if not in_tree[neighbour]:
+                heapq.heappush(heap, (edge_weight, neighbour, node))
+    tree_edges.extend(forced)
+
+    links: dict[int, set[int]] = {index: set() for index in range(count)}
+    for left, right in tree_edges:
+        links[left].add(right)
+        links[right].add(left)
+
+    terminal = {index for index, pad in enumerate(points) if not pad.synthetic}
+    pruned: set[int] = set()
+    stack = [index for index in sorted(links) if index not in terminal and len(links[index]) <= 1]
+    while stack:
+        node = stack.pop()
+        if node in pruned or node in terminal or len(links[node]) > 1:
+            continue
+        pruned.add(node)
+        for neighbour in sorted(links[node]):
+            links[neighbour].discard(node)
+            if neighbour not in terminal and len(links[neighbour]) <= 1:
+                stack.append(neighbour)
+        links[node].clear()
+
+    while True:
+        target = next(
+            (
+                node
+                for node in sorted(links)
+                if node not in terminal and node not in pruned and len(links[node]) == 2
+            ),
+            None,
+        )
+        if target is None:
+            break
+        left, right = sorted(links[target])
+        links[left].discard(target)
+        links[right].discard(target)
+        links[left].add(right)
+        links[right].add(left)
+        links[target].clear()
+        pruned.add(target)
+
+    if congestion_map is not None:
+        cells = set().union(*(_layer_region_cells(congestion_map, layer) for layer in layers))
+        # A leaf-pruned or contracted node keeps an empty neighbour set; it
+        # is no longer part of the tree, so its cell being absent from the
+        # map must not veto a valid surviving branch.
+        for node, neighbours in links.items():
+            if not neighbours:
+                continue
+            pad = points[node]
+            if pad.synthetic and _cell_of(congestion_map, pad.center) not in cells:
+                return None
+
+    final_edges = sorted(
+        (node, neighbour)
+        for node, neighbours in links.items()
+        for neighbour in neighbours
+        if node < neighbour
+    )
+    if not final_edges:
+        return None
+    steiner_cost = sum(cost(points[left], points[right]) for left, right in final_edges)
+    mst_cost = sum(
+        cost(net_pads[left], net_pads[right]) for left, right in _mst_edges(net_pads, cost)
+    )
+    if steiner_cost >= mst_cost:
+        return None
+    return _tree_subnets(net, points, final_edges)
+
+
+def _steiner_subnets(
+    net_pads: list[_Pad],
+    cost: Callable[[_Pad, _Pad], float] | None,
+    congestion_map: dict[str, Any] | None,
+) -> list[_Subnet] | None:
+    """Steiner/RSMT decomposition for one net, or ``None`` for the MST."""
+    bounded_cost = _pair_cost(cost)
+    if len(net_pads) <= _STEINER_EXACT_MAX_PINS:
+        layers = _branch_layer(net_pads, congestion_map)
+        if not layers:
+            return None
+        return _exact_steiner_subnets(net_pads, bounded_cost, layers, congestion_map)
+    # Bail before the branch-layer pass when the Hanan grid already exceeds
+    # the heuristic budget: _grid_steiner_subnets would return None anyway.
+    xs = {pad.center[0] for pad in net_pads}
+    ys = {pad.center[1] for pad in net_pads}
+    if len(xs) * len(ys) > _STEINER_GRID_MAX_CELLS:
+        return None
+    layers = _branch_layer(net_pads, congestion_map)
+    if not layers:
+        return None
+    return _grid_steiner_subnets(net_pads, bounded_cost, layers, congestion_map)
+
+
+def _decompose_net(
+    net_pads: list[_Pad],
+    cost: Callable[[_Pad, _Pad], float] | None,
+    congestion_map: dict[str, Any] | None,
+) -> list[_Subnet]:
+    """Decompose one net, preferring Steiner and falling back to the MST."""
+    steiner = _steiner_subnets(net_pads, cost, congestion_map)
+    if steiner is not None:
+        return steiner
+    net = net_pads[0].net
+    subnets: list[_Subnet] = []
+    for left, right in _mst_edges(net_pads, cost):
+        first, second = net_pads[left], net_pads[right]
+        if second.order_key < first.order_key:
+            first, second = second, first
+        subnets.append(_Subnet(net=net, a=first, b=second))
+    return subnets
+
+
 def _select_nets(pads: list[_Pad], nets: list[str] | tuple[str, ...] | None) -> list[str]:
     """Return the selected net names, sorted, or raise for unknown names."""
     by_net: dict[str, list[_Pad]] = {}
@@ -504,9 +1018,27 @@ def build_subnets(
 ) -> list[_Subnet]:
     """Build canonical two-pin subnets for the selected nets.
 
-    When ``congestion_map`` is supplied, MST candidates are weighted by the
-    capacity-aware rectilinear corridor cost instead of bare Manhattan
-    distance.  The structure remains a Kruskal MST (no Steiner points).
+    Multi-pin nets are decomposed with a capacity-aware rectilinear
+    Steiner tree: nets of up to :data:`_STEINER_EXACT_MAX_PINS` pads use an
+    exact Hanan-grid subset search, larger nets a bounded Hanan-grid Prim
+    heuristic.  Steiner points are synthetic pads, so every returned subnet
+    stays two-pin.  When a Steiner tree costs no less than the plain
+    Kruskal MST over the pads, the MST is kept, so the decomposition never
+    becomes more expensive than the old MST-only one.
+
+    When ``congestion_map`` is supplied, both Steiner edges and the MST
+    fallback are weighted by the capacity-aware rectilinear corridor cost
+    instead of bare Manhattan distance.  Canonical ordering is preserved:
+    pads sort by ``order_key`` (a synthetic point's ``ref`` and
+    centre-encoding ``name`` give it a unique, total key), and returned
+    subnets sort by ``(net, a.order_key, b.order_key)``.
+
+    A synthetic endpoint is surfaced by :func:`assign_subnets` with an
+    explicit ``xy`` coordinate; Stage C's router consumes that as a virtual
+    endpoint and joins the leg copper at the branch point, while real pads
+    keep the normal pad lookup.  Each synthetic branch carries exactly one
+    copper layer (:func:`_branch_layer`), so the junction is a
+    single-layer object and its incident legs meet without a via there.
     """
     by_net: dict[str, list[_Pad]] = {}
     for pad in pads:
@@ -518,11 +1050,7 @@ def build_subnets(
         net_pads = sorted(by_net[net], key=lambda pad: pad.order_key)
         if len(net_pads) < 2:
             continue
-        for left, right in _mst_edges(net_pads, cost):
-            first, second = net_pads[left], net_pads[right]
-            if second.order_key < first.order_key:
-                first, second = second, first
-            subnets.append(_Subnet(net=net, a=first, b=second))
+        subnets.extend(_decompose_net(net_pads, cost, congestion_map))
     subnets.sort(key=lambda subnet: subnet.order_key)
     return subnets
 
@@ -734,6 +1262,21 @@ def guide_to_waypoints(
                 }
             )
     return waypoints
+
+
+def _endpoint_payload(pad: _Pad) -> dict[str, Any]:
+    """Serializable subnet endpoint.
+
+    A synthetic Steiner point also carries its explicit board coordinate
+    under ``xy``.  Stage C feeds that coordinate to the router as a
+    virtual endpoint, so it never has to parse the repr-encoded pad name
+    or look up a pad that does not exist.  Real pads keep the historical
+    ``{ref, pad}`` shape exactly.
+    """
+    entry: dict[str, Any] = {"ref": pad.ref, "pad": pad.name}
+    if pad.synthetic:
+        entry["xy"] = [pad.center[0], pad.center[1]]
+    return entry
 
 
 def assign_subnets(
@@ -1013,8 +1556,8 @@ def assign_subnets(
             unrouted.append(
                 {
                     "net": subnet.net,
-                    "from": {"ref": subnet.a.ref, "pad": subnet.a.name},
-                    "to": {"ref": subnet.b.ref, "pad": subnet.b.name},
+                    "from": _endpoint_payload(subnet.a),
+                    "to": _endpoint_payload(subnet.b),
                     "reason": unrouted_reasons.get(index, "unrouted"),
                 }
             )
@@ -1023,8 +1566,8 @@ def assign_subnets(
         routed_subnets.append(
             {
                 "net": subnet.net,
-                "from": {"ref": subnet.a.ref, "pad": subnet.a.name},
-                "to": {"ref": subnet.b.ref, "pad": subnet.b.name},
+                "from": _endpoint_payload(subnet.a),
+                "to": _endpoint_payload(subnet.b),
                 "path": region_path,
                 "vias": vias,
                 "cost": path.cost,

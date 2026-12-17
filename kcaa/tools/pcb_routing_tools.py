@@ -352,12 +352,33 @@ def _violated_regions(
     return offending
 
 
+def _virtual_endpoint(entry: dict[str, Any]) -> tuple[float, float] | None:
+    """Explicit coordinate of a synthetic Steiner endpoint, if any.
+
+    Stage B carries it as ``xy``; a real pad has no such key and keeps the
+    pad-lookup path.
+    """
+    xy = entry.get("xy")
+    if xy is None:
+        return None
+    return float(xy[0]), float(xy[1])
+
+
 def _stage_c_route_request(
     job: _GlobalRouteJob,
     subnet: dict[str, Any],
     map_payload: dict[str, Any],
 ) -> RouteRequest:
     path = subnet.get("path") or []
+    start_xy = _virtual_endpoint(subnet["from"])
+    end_xy = _virtual_endpoint(subnet["to"])
+    # A real start paired with a virtual end keeps the historical hint
+    # (the guide's first layer).  A virtual start paired with a real end
+    # must hint the real pad's layer, which is the guide's last layer.
+    if start_xy is not None and end_xy is None:
+        layer_hint = str(path[-1]["layer"]) if path else None
+    else:
+        layer_hint = str(path[0]["layer"]) if path else None
     return RouteRequest(
         pcb_path=job.pcb_path,
         ref_a=str(subnet["from"]["ref"]),
@@ -365,12 +386,16 @@ def _stage_c_route_request(
         ref_b=str(subnet["to"]["ref"]),
         pad_b=str(subnet["to"]["pad"]),
         net=str(subnet["net"]),
-        layer_hint=str(path[0]["layer"]) if path else None,
+        layer_hint=layer_hint,
         via_pairs=_stage_c_via_pairs(map_payload),
         width=float(job.options["track_width_mm"]),
         algorithm="pns",
         waypoints=guide_to_waypoints(subnet, map_payload),
         dry_run=True,
+        start_xy=start_xy,
+        end_xy=end_xy,
+        start_layer=str(path[0]["layer"]) if start_xy is not None and path else None,
+        end_layer=str(path[-1]["layer"]) if end_xy is not None and path else None,
     )
 
 

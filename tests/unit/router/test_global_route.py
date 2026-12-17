@@ -12,6 +12,7 @@ import pytest
 from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
+from kcaa.router import global_route
 from kcaa.router.congestion import build_congestion_map
 from kcaa.router.global_route import (
     _collect_pads,
@@ -775,7 +776,10 @@ class TestHistoryCarryOver:
 
 
 class TestCongestionAwareDecomposition:
-    def test_congested_corridor_changes_the_mst_edges(self, tmp_path: Path):
+    def test_congested_corridor_changes_the_mst_edges(self, tmp_path: Path, monkeypatch):
+        # Disable the Steiner step: this test proves capacity-aware *MST*
+        # edge selection, so a synthetic endpoint must not be what differs.
+        monkeypatch.setattr(global_route, "_steiner_subnets", lambda *args, **kwargs: None)
         text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
         pads = [
             _pad(index, x, y, "GRID")
@@ -799,6 +803,7 @@ class TestCongestionAwareDecomposition:
 
         plain = build_subnets(grid_pads, ["GRID"])
         aware = build_subnets(grid_pads, ["GRID"], congestion_map)
+        assert all(not pad.synthetic for subnet in plain + aware for pad in (subnet.a, subnet.b))
         plain_keys = {(subnet.a.name, subnet.b.name) for subnet in plain}
         aware_keys = {(subnet.a.name, subnet.b.name) for subnet in aware}
         assert plain_keys != aware_keys
@@ -806,7 +811,9 @@ class TestCongestionAwareDecomposition:
         reversed_aware = build_subnets(list(reversed(grid_pads)), ["GRID"], congestion_map)
         assert {(subnet.a.name, subnet.b.name) for subnet in reversed_aware} == aware_keys
 
-    def test_partial_capacity_flips_the_kruskal_order(self, tmp_path: Path):
+    def test_partial_capacity_flips_the_kruskal_order(self, tmp_path: Path, monkeypatch):
+        # Same MST-only proof as above: the flips are Kruskal's, not Steiner's.
+        monkeypatch.setattr(global_route, "_steiner_subnets", lambda *args, **kwargs: None)
         text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
         pads = [
             _pad(index, x, y, "GRID")
@@ -838,6 +845,7 @@ class TestCongestionAwareDecomposition:
 
         plain = build_subnets(grid_pads, ["GRID"])
         aware = build_subnets(grid_pads, ["GRID"], congestion_map)
+        assert all(not pad.synthetic for subnet in plain + aware for pad in (subnet.a, subnet.b))
         assert {(subnet.a.name, subnet.b.name) for subnet in plain} != {
             (subnet.a.name, subnet.b.name) for subnet in aware
         }
@@ -867,11 +875,18 @@ class TestSubnetCount:
         assert payload["pres_fac_final"] == pytest.approx(1.0, rel=1e-12)
         assert payload["net_selection"] == "explicit"
 
-    def test_three_pad_net_yields_two_subnets(self, oversubscribed_board: Path):
+    def test_collinear_three_pad_net_yields_two_mst_subnets(self, oversubscribed_board: Path):
+        # CH4's pads share one row, so the Hanan grid collapses onto that
+        # line and no Steiner point can exist: the count is the MST n-1.
         payload = _assign(oversubscribed_board, nets=["CH4"], max_iterations=1)
         assert len(payload["subnets"]) + len(payload["unrouted"]) == 2
         assert {subnet["net"] for subnet in payload["subnets"]} <= {"CH4"}
         assert {subnet["net"] for subnet in payload["unrouted"]} <= {"CH4"}
+        assert all(
+            subnet[side]["ref"] != "#steiner"
+            for subnet in payload["subnets"]
+            for side in ("from", "to")
+        )
 
 
 class _TinyGraph:
