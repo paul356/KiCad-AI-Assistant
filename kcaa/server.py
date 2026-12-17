@@ -37,6 +37,7 @@ from kcaa.tools.netlist_tools import register_netlist_tools
 from kcaa.tools.no_connect_tools import register_no_connect_tools
 from kcaa.tools.pcb_edit_tools import register_pcb_edit_tools
 from kcaa.tools.pcb_group_tools import register_pcb_group_tools
+from kcaa.tools.pcb_impedance_tools import register_pcb_impedance_tools
 from kcaa.tools.pcb_length_tools import register_pcb_length_tools
 from kcaa.tools.pcb_library_tools import register_pcb_library_tools
 from kcaa.tools.pcb_placement_helpers import register_pcb_placement_helper_tools
@@ -132,6 +133,7 @@ def _register_plugin_profile(mcp: FastMCP) -> None:
     register_pcb_library_tools(mcp)
     register_pcb_query_tools(mcp)
     register_pcb_length_tools(mcp)
+    register_pcb_impedance_tools(mcp)
     register_pcb_placement_tools(mcp)
     register_pcb_edit_tools(mcp)
     register_pcb_text_tools(mcp)
@@ -182,6 +184,7 @@ def _register_full_profile(mcp: FastMCP) -> None:
     register_pcb_library_tools(mcp)
     register_pcb_query_tools(mcp)
     register_pcb_length_tools(mcp)
+    register_pcb_impedance_tools(mcp)
     register_pcb_placement_tools(mcp)
     register_pcb_edit_tools(mcp)
     register_pcb_text_tools(mcp)

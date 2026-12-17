@@ -285,6 +285,106 @@ insufficient-amplitude refusal for a ps item carries `shortfall_ps`
 the call contains at least one ps item the envelope adds
 `total_added_ps`.
 
+## Impedance (Z0 / Zdiff) and width/gap solving
+
+`pcb_get_impedance` answers "what impedance is this trace?", and
+`pcb_solve_impedance` answers "what width (or gap) hits this target?".  Both
+are **read-only**: they read the board, its declared stackup and the
+project's net classes, and never write the board, a netclass or a design
+rule.  A solved dimension is a recommendation for the author.
+
+```python
+await pcb_get_impedance(pcb_path="/path/to/board.kicad_pcb",
+                        layer="F.Cu", net="USB_P", differential=True)
+await pcb_solve_impedance(pcb_path="/path/to/board.kicad_pcb",
+                          layer="F.Cu", target_ohm=50.0)          # -> width
+await pcb_solve_impedance(pcb_path="/path/to/board.kicad_pcb",
+                          layer="F.Cu", target_ohm=90.0,
+                          mode="zdiff", netclass="USB")           # -> gap
+```
+
+### Models
+
+The closed forms live in `kcaa/router/impedance.py` (pure arithmetic over
+the stackup records of `kcaa/router/length.py`): Hammerstad-Jensen
+microstrip (Qucs transcription, finite copper via the same thickness
+correction), IPC-2141A symmetric stripline, IPC-2141A 4.2.3 embedded
+microstrip, and the IPC-2141A edge-coupled `Zdiff` factor
+(`2 Z0 (1 - 0.48 exp(-0.96 s/h))` microstrip, `2 Z0 (1 - 0.374 exp(-2.9
+s/b))` stripline).  A pair's `eps_r_eff` is the single trace's: a
+quasi-static approximation that ignores the odd/even mode difference.
+`delay_ps_per_mm` follows the length report:
+`3.3356 * sqrt(eps_r_eff)`.
+
+Every result carries the model's fit range in `validity`, an `in_range`
+flag and `warnings`: microstrip `0.1 <= w/h <= 100`, `1 <= er < 128`
+(`t/h > 0.1` only warns `thickness_correction_accuracy_degraded`);
+embedded `0.1 <= w/h <= 2`, `1 <= er <= 15`, `cover >= 0` (`cover == 0`
+warns `no_cover_use_bare_microstrip`); stripline `w/(b-t) < 0.35`,
+`t/b < 0.25`, `1 <= er <= 15`; pairs `0.1 <= s/h <= 3` (or `s/b`).  A
+fit-range violation still returns the number but sets `in_range: false`
+and names the warning — nothing is extrapolated silently.  A physical
+violation (`w <= 0`, `b <= t`, `er < 1`, negative copper/cover, a missing
+dimension) is a structured failure (`success: false`), never a number.
+
+The embedded-microstrip form shipped with an errata and vendors transcribe
+it differently.  This implementation locks the physically consistent
+reading: the `ln` term keeps the fixed substrate height `h`, the cover
+only raises `eps_r_eff` toward the bulk `er` (so thicker cover means lower
+`Z0`, and `eps_r_eff -> er` as the cover grows).  The variant with `hp` in
+the `ln` numerator is non-monotonic in the cover thickness and is not used.
+
+### Geometry from the stackup
+
+`pcb_get_impedance` takes the target copper record's thickness as `t`
+(0.035 mm and a `copper_thickness_defaulted` warning when the stackup
+declares none), the consecutive dielectric records below it as the
+substrate (height and thickness-weighted `er`) and treats an inner copper
+layer as a symmetric stripline with `b = h_above + t + h_below`.  The
+bottom copper layer mirrors the delay model: its substrate is the
+dielectric **above** it.  A declared cover above the top copper (solder
+mask, prepreg skin) makes that layer embedded microstrip; embedded
+differential pairs are not modelled and are refused.  The nearest copper
+above and below is assumed to be a reference plane — a KiCad stackup does
+not mark planes — so every stackup-derived result warns
+`reference_plane_assumed`.
+
+An inner layer whose two dielectrics differ by more than 5 % in thickness
+is refused (`asymmetric_stripline_unsupported`, asymmetric stripline is
+out of scope); differing `er` values are thickness-weighted and warn
+`asymmetric_er_averaged`.  Without a stackup, a two-copper board splits
+its thickness into `thickness - 2 * t` with `er = 4.5` and flags
+`no_stackup_default_geometry` plus the thickness/eps sources; a board with
+more copper layers needs a stackup or an explicit geometry.
+
+Sources, in order: geometry from explicit
+`h_mm`/`er`/`b_mm`/`cover_mm`/`t_mm`, else the stackup.  Width from
+`width_mm`, else the net's dominant written width on the layer
+(length-weighted; mixed widths warn `multiple_widths`), else the netclass
+`track_width`/`diff_pair_width`.  Gap (differential) from `gap_mm`, else
+the netclass `diff_pair_gap`; without one the call fails with
+`gap_required_for_differential`.
+
+### Solving
+
+`pcb_solve_impedance` bisects the monotonic model.  `mode="z0"` solves the
+width; `mode="zdiff"` holds the width and solves the gap by default
+(`solve_for="gap"`), or holds the gap and solves the width
+(`solve_for="width"`).  The search bracket is the intersection of the
+caller's bounds and the model's fit range, so a solved geometry is always
+in range.  The result reports `solved_width_mm` / `solved_gap_mm`,
+`achieved_ohm`, the signed `residual_ohm` (recomputed at the rounded
+dimension, default tolerance `tol_ohm = 1e-4`) and the iteration count.
+
+An unreachable target returns `success: false`, `reason: "unreachable"`
+and `reachable_ohm` (the impedance span the allowed dimensions can
+produce); contradictory bounds return `reason: "invalid_constraints"`.
+When a net or netclass is named, `netclass_expressible` compares the
+class's current fields with the solved values (`matches_current`) so the
+author can see whether the class already encodes the answer.  The response
+always carries the note `rules are author-controlled; this tool never
+writes rules`.
+
 ## Differential-pair routing
 
 `pcb_route_diff_pair` routes a pair as **one corridor**, then expands it
