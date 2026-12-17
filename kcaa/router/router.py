@@ -430,6 +430,8 @@ def auto_route_pair(
     else:
         data = data if data is not None else load_pcb(req.pcb_path)
 
+    _validate_virtual_endpoint_layers(data, req)
+
     # Validate the routing algorithm selector early.
     if req.algorithm not in ("astar", "pns"):
         raise RouteFailure(
@@ -4294,7 +4296,7 @@ def _endpoint_union_bbox(
 
 
 def _validate_virtual_endpoints(req: RouteRequest) -> None:
-    """Require a layer for each virtual endpoint and forbid orphan layers."""
+    """Validate the coordinate/layer pairing of virtual endpoints."""
     for label, xy, layer in (
         ("start", req.start_xy, req.start_layer),
         ("end", req.end_xy, req.end_layer),
@@ -4303,6 +4305,26 @@ def _validate_virtual_endpoints(req: RouteRequest) -> None:
             raise RouteFailure(f"{label}_layer is required when {label}_xy is set")
         if xy is None and layer is not None:
             raise RouteFailure(f"{label}_layer is only valid when {label}_xy is set")
+        if xy is not None:
+            try:
+                values = tuple(float(value) for value in xy)
+            except (TypeError, ValueError):
+                raise RouteFailure(f"{label}_xy must be a finite [x, y] pair, got {xy!r}") from None
+            if len(values) != 2 or not all(math.isfinite(value) for value in values):
+                raise RouteFailure(f"{label}_xy must be a finite [x, y] pair, got {xy!r}")
+
+
+def _validate_virtual_endpoint_layers(data: list, req: RouteRequest) -> None:
+    """Reject a virtual endpoint on a non-copper layer (silk, edge, ...)."""
+    copper = {layer for layer in _pcb_layer_names(data) if layer.endswith(".Cu")}
+    for label, xy, layer in (
+        ("start", req.start_xy, req.start_layer),
+        ("end", req.end_xy, req.end_layer),
+    ):
+        if xy is not None and layer not in copper:
+            raise RouteFailure(
+                f"{label}_layer {layer!r} is not a copper layer; copper layers are {sorted(copper)}"
+            )
 
 
 def _pad_layer_choice(

@@ -337,6 +337,38 @@ def test_virtual_endpoint_requires_a_matching_layer(kwargs, match) -> None:
         auto_route_pair(req)
 
 
+@pytest.mark.parametrize("layer", ["F.SilkS", "Edge.Cuts"])
+def test_virtual_endpoint_rejects_non_copper_layers(layer) -> None:
+    req = RouteRequest(
+        pcb_path=_fixture_pcb(),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        start_xy=(30.0, 30.0),
+        start_layer=layer,
+    )
+    with pytest.raises(RouteFailure, match="not a copper layer"):
+        auto_route_pair(req)
+
+
+def test_virtual_endpoint_rejects_non_finite_coordinates() -> None:
+    req = RouteRequest(
+        pcb_path="unused",
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        start_xy=(float("nan"), 30.0),
+        start_layer="F.Cu",
+    )
+    with pytest.raises(RouteFailure, match="finite"):
+        auto_route_pair(req)
+
+
 def test_auto_route_pair_routes_between_two_virtual_endpoints() -> None:
     """Both ends can be Steiner branch coordinates: no pad lookup at all."""
     req = RouteRequest(

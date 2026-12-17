@@ -22,6 +22,8 @@ from kcaa.router.global_route import (
     _corridor_cost,
     _mst_edges,
     _Pad,
+    _steiner_pad,
+    _steiner_subnets,
     assign_subnets,
     build_subnets,
 )
@@ -35,12 +37,14 @@ _TRACK_WIDTH = 0.25
 _CLEARANCE = 0.2
 
 
-def _pad(number: int, x: float, y: float, net: str) -> str:
+def _pad(number: int, x: float, y: float, net: str, layer: str = "F.Cu") -> str:
+    mask = "F.Mask" if layer == "F.Cu" else "B.Mask"
+    paste = "F.Paste" if layer == "F.Cu" else "B.Paste"
     return (
         f'\t\t(pad "{number}" smd rect\n'
         f"\t\t\t(at {x} {y})\n"
         "\t\t\t(size 0.5 0.5)\n"
-        '\t\t\t(layers "F.Cu" "F.Mask" "F.Paste")\n'
+        f'\t\t\t(layers "{layer}" "{mask}" "{paste}")\n'
         f'\t\t\t(net "{net}")\n'
         "\t\t)\n"
     )
@@ -56,7 +60,9 @@ def _footprint(ref: str, pads: list[str]) -> str:
     )
 
 
-def _write_steiner_board(tmp_path: Path, *, reverse_pads: bool = False) -> Path:
+def _write_steiner_board(
+    tmp_path: Path, *, reverse_pads: bool = False, pad3_layer: str = "F.Cu"
+) -> Path:
     """Real routing board plus a three-pad T net ``ST``.
 
     ``ST.1`` is at (65, 45), ``ST.2`` at (40, 50) and ``ST.3`` at
@@ -79,11 +85,13 @@ def _write_steiner_board(tmp_path: Path, *, reverse_pads: bool = False) -> Path:
     pads = [
         _pad(1, 65, 45, "ST"),
         _pad(2, 40, 50, "ST"),
-        _pad(3, 40, 40.5, "ST"),
+        _pad(3, 40, 40.5, "ST", pad3_layer),
     ]
     if reverse_pads:
         pads.reverse()
     suffix = "_reversed" if reverse_pads else ""
+    if pad3_layer != "F.Cu":
+        suffix += "_multilayer"
     path = tmp_path / f"steiner{suffix}.kicad_pcb"
     path.write_text(text[:-1] + "\n" + _footprint("XA", pads) + ")\n", encoding="utf-8")
     project = _INTEGRATION_FIXTURE.with_suffix(".kicad_pro")
@@ -275,3 +283,137 @@ class TestSteinerOrderIndependence:
         first = _assign(steiner_board, nets=["ST", "VCC", "GND"])
         second = _assign(steiner_board, nets=["ST", "VCC", "GND"])
         assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+class TestSteinerRegressions:
+    def test_map_layer_insertion_order_does_not_change_the_decomposition(self, steiner_board: Path):
+        congestion_map, pads = _board_pads(steiner_board)
+        net_pads = [pad for pad in pads if pad.net == "ST"]
+        reversed_map = dict(congestion_map)
+        reversed_map["layers"] = dict(reversed(list(congestion_map["layers"].items())))
+
+        baseline = build_subnets(net_pads, ["ST"], congestion_map)
+        candidate = build_subnets(net_pads, ["ST"], reversed_map)
+
+        assert [subnet.order_key for subnet in candidate] == [
+            subnet.order_key for subnet in baseline
+        ]
+        # The branch is a single-layer object, not a copy of map insertion order.
+        assert {
+            pad.layers for subnet in baseline for pad in (subnet.a, subnet.b) if pad.synthetic
+        } == {("F.Cu",)}
+
+    def test_rsmt_survives_a_pruned_grid_cell_absent_from_the_map(self):
+        # Six-pin Hanan grid.  (13, 1) is the cell of Hanan point (33, 21),
+        # which the grid-Prim heuristic prunes away; the surviving branch is
+        # (33, 46).  The map covers every cell except that pruned one.
+        points = [
+            (33.0, 24.0),
+            (64.0, 46.0),
+            (40.0, 21.0),
+            (34.0, 60.0),
+            (50.0, 23.0),
+            (50.0, 21.0),
+        ]
+        pads = [
+            _Pad(
+                ref=f"P{index}",
+                name=str(index),
+                center=point,
+                layers=("F.Cu",),
+                net="RSMT",
+            )
+            for index, point in enumerate(points)
+        ]
+        origin_x, origin_y = 20.0, 20.0
+        cols = int(max(x for x, _ in points) - origin_x) + 2
+        rows = int(max(y for _, y in points) - origin_y) + 2
+        missing = (13, 1)
+        regions = []
+        present = set()
+        for row in range(rows):
+            for col in range(cols):
+                if (col, row) == missing:
+                    continue
+                regions.append(
+                    {
+                        "col": col,
+                        "row": row,
+                        "bbox": [
+                            origin_x + col,
+                            origin_y + row,
+                            origin_x + col + 1,
+                            origin_y + row + 1,
+                        ],
+                        "free_fraction": 1.0,
+                    }
+                )
+                present.add((col, row))
+        edges = []
+        for col, row in sorted(present):
+            for neighbour in ((col + 1, row), (col, row + 1)):
+                if neighbour not in present:
+                    continue
+                left, right = (col, row), neighbour
+                if right < left:
+                    left, right = right, left
+                edges.append(
+                    {
+                        "a": [left[0], left[1]],
+                        "b": [right[0], right[1]],
+                        "usable_mm": 1.0,
+                        "capacity": 3.0,
+                    }
+                )
+        congestion_map = {
+            "pitch_mm": 1.0,
+            "origin": [origin_x, origin_y],
+            "layers": {
+                "F.Cu": {
+                    "cols": cols,
+                    "rows": rows,
+                    "regions": regions,
+                    "edges": edges,
+                }
+            },
+        }
+
+        subnets = _steiner_subnets(pads, _corridor_cost(congestion_map), congestion_map)
+
+        assert subnets is not None
+        assert sorted(
+            {pad.center for subnet in subnets for pad in (subnet.a, subnet.b) if pad.synthetic}
+        ) == [(33.0, 46.0)]
+
+    def test_real_footprint_named_steiner_is_not_treated_as_synthetic(self, tmp_path: Path):
+        text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+        board = tmp_path / "collision.kicad_pcb"
+        board.write_text(
+            text[:-1]
+            + "\n"
+            + _footprint("#steiner", [_pad(1, 30, 45, "COL"), _pad(2, 50, 45, "COL")])
+            + _footprint("XB", [_pad(1, 40, 55, "COL")])
+            + ")\n",
+            encoding="utf-8",
+        )
+        shutil.copy(
+            _INTEGRATION_FIXTURE.with_suffix(".kicad_pro"),
+            board.with_suffix(".kicad_pro"),
+        )
+
+        payload = _assign(board, nets=["COL"], max_iterations=1)
+        sides = [
+            entry[side]
+            for entry in (*payload["subnets"], *payload["unrouted"])
+            for side in ("from", "to")
+        ]
+        real = [side for side in sides if side["ref"] == "#steiner" and side["pad"] in {"1", "2"}]
+        assert real
+        assert all("xy" not in side for side in real)
+        # The synthetic branch (same reserved ref) *does* carry its coordinate,
+        # so the two are not confused.
+        assert any("xy" in side for side in sides if side["ref"] == "#steiner")
+
+    def test_grid_heuristic_without_real_terminals_returns_none(self):
+        pads = [_steiner_pad("N", (30.0 + index, 40.0 + index), ("F.Cu",)) for index in range(5)]
+        assert _steiner_subnets(pads, None, None) is None

@@ -697,40 +697,59 @@ def test_successful_refine_writes_copper(tools, board_copy):
     )
 
 
-def _copper_edges_for_net(data: list, net: str) -> list[tuple[tuple[float, float], ...]]:
-    """Segment and arc endpoint chains for ``net`` (arc = start, mid, end)."""
-    edges: list[tuple[tuple[float, float], ...]] = []
+def _copper_connections_for_net(data: list, net: str) -> list[tuple[tuple[float, float, str], ...]]:
+    """Layer-aware copper connection chains for ``net``.
+
+    Segments connect their endpoints on one layer, arcs connect
+    start -> mid -> end on one layer, and a via connects the same (x, y)
+    across its two layers.  Keys include the layer, so a route that ends
+    on different layers at one coordinate is not mistaken for a junction.
+    """
+    edges: list[tuple[tuple[float, float, str], ...]] = []
     for node in data:
         if not (isinstance(node, list) and node):
             continue
         kind = str(node[0])
-        if kind not in ("segment", "arc"):
+        if kind not in ("segment", "arc", "via"):
             continue
         fields: dict[str, object] = {}
         for sub in node[1:]:
             if not (isinstance(sub, list) and sub):
                 continue
             key = str(sub[0])
-            if key in ("start", "mid", "end") and len(sub) >= 3:
+            if key in ("start", "mid", "end", "at") and len(sub) >= 3:
                 fields[key] = (float(sub[1]), float(sub[2]))
+            elif key == "layers" and len(sub) >= 3:
+                fields["layers"] = (str(sub[1]), str(sub[2]))
+            elif key == "layer" and len(sub) >= 2:
+                fields["layer"] = str(sub[1])
             elif key == "net" and len(sub) >= 2:
                 fields["net"] = str(sub[1])
         if fields.get("net") != net:
             continue
         if kind == "segment":
-            edges.append((fields["start"], fields["end"]))
+            layer = str(fields["layer"])
+            start = fields["start"]
+            end = fields["end"]
+            edges.append(((start[0], start[1], layer), (end[0], end[1], layer)))
+        elif kind == "arc":
+            layer = str(fields["layer"])
+            points = [fields["start"], fields["mid"], fields["end"]]
+            edges.append(tuple((x, y, layer) for x, y in points))
         else:
-            edges.append((fields["start"], fields["mid"], fields["end"]))
+            at = fields["at"]
+            first, second = fields["layers"]
+            edges.append(((at[0], at[1], first), (at[0], at[1], second)))
     return edges
 
 
 def _connected_groups(
-    edges: list[tuple[tuple[float, float], ...]],
-) -> list[set[tuple[float, float]]]:
-    """Connected components of the endpoint graph formed by copper primitives."""
-    parent: dict[tuple[float, float], tuple[float, float]] = {}
+    edges: list[tuple[tuple[float, float, str], ...]],
+) -> list[set[tuple[float, float, str]]]:
+    """Connected components of the (x, y, layer) endpoint graph."""
+    parent: dict[tuple[float, float, str], tuple[float, float, str]] = {}
 
-    def find(node: tuple[float, float]) -> tuple[float, float]:
+    def find(node: tuple[float, float, str]) -> tuple[float, float, str]:
         parent.setdefault(node, node)
         while parent[node] != node:
             parent[node] = parent[parent[node]]
@@ -742,7 +761,7 @@ def _connected_groups(
             root_left, root_right = find(left), find(right)
             if root_left != root_right:
                 parent[root_right] = root_left
-    groups: dict[tuple[float, float], set[tuple[float, float]]] = {}
+    groups: dict[tuple[float, float, str], set[tuple[float, float, str]]] = {}
     for node in parent:
         groups.setdefault(find(node), set()).add(node)
     return list(groups.values())
@@ -778,15 +797,64 @@ def test_steiner_virtual_endpoint_refines_end_to_end(tools, tmp_path):
     assert all(end["xy"] == [40.0, 45.0] for end in steiner_ends)
 
     data = load_pcb(board)
-    edges = _copper_edges_for_net(data, "ST")
+    edges = _copper_connections_for_net(data, "ST")
     assert edges
     groups = _connected_groups(edges)
     assert len(groups) == 1, groups
     # All three real pad centres and the synthetic branch meet as one net.
-    for point in ((40.0, 45.0), (65.0, 45.0), (40.0, 50.0), (40.0, 40.5)):
+    for point in (
+        (40.0, 45.0, "F.Cu"),
+        (65.0, 45.0, "F.Cu"),
+        (40.0, 50.0, "F.Cu"),
+        (40.0, 40.5, "F.Cu"),
+    ):
         assert point in groups[0]
+    # Single-layer branch: every copper node at the branch is on one layer.
+    assert {node[2] for node in groups[0] if node[:2] == (40.0, 45.0)} == {"F.Cu"}
     # Three legs terminate on the branch point: it is a real junction.
-    assert sum(1 for edge in edges for point in (edge[0], edge[-1]) if point == (40.0, 45.0)) >= 3
+    assert (
+        sum(1 for edge in edges for point in (edge[0], edge[-1]) if point == (40.0, 45.0, "F.Cu"))
+        >= 3
+    )
+    assert _vias_for_net(data, "ST") == []
+
+
+def test_multilayer_steiner_branch_is_one_layer_with_vias(tools, tmp_path):
+    """A B.Cu pad routes to the single-layer branch through a via, not an island."""
+    board = str(_write_steiner_board(tmp_path, pad3_layer="B.Cu"))
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board,
+            nets=["ST"],
+            dry_run=False,
+            options=_options(max_iterations=1),
+        )
+        return await _wait_terminal(tools, start["job_id"], timeout=120.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "done", done
+    records = [entry for entry in done["per_subnet"] if entry["net"] == "ST"]
+    assert len(records) == 3, records
+    assert [entry["status"] for entry in records] == ["refined"] * 3, records
+    for entry in records:
+        assert "not found" not in str(entry.get("reason") or ""), entry
+
+    data = load_pcb(board)
+    edges = _copper_connections_for_net(data, "ST")
+    assert edges
+    groups = _connected_groups(edges)
+    # Layer-aware connectivity: one component, so the B.Cu pad is not an island.
+    assert len(groups) == 1, groups
+    assert (40.0, 40.5, "B.Cu") in groups[0]
+    assert (65.0, 45.0, "F.Cu") in groups[0]
+    assert (40.0, 50.0, "F.Cu") in groups[0]
+
+    # The branch is a single-layer object: all its copper nodes share one layer.
+    branch_nodes = {node for node in groups[0] if node[:2] == (40.0, 45.0)}
+    assert len(branch_nodes) == 1, branch_nodes
+    assert sum(1 for edge in edges for point in (edge[0], edge[-1]) if point in branch_nodes) >= 3
+    assert _vias_for_net(data, "ST")
 
 
 def test_stage_c_route_request_carries_virtual_endpoints():

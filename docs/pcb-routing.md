@@ -39,10 +39,13 @@ with a Kruskal-MST fallback whenever the Steiner tree is not cheaper (so the
 decomposition never costs more than the old MST-only one).  Steiner branch
 points are internal synthetic pads: a dry-run payload may therefore show a
 subnet endpoint whose `ref` is the reserved `#steiner` name, with its
-position in `xy` (and `pad` as `x,y`).  Stage C feeds that coordinate to the
-PNS router as a virtual endpoint, so each leg starts or ends exactly at the
-branch point and the written copper meets there as a real junction; real-pad
-endpoints keep the normal pad lookup.
+position in `xy` (and `pad` as `x,y`).  A branch point is a single-layer
+object: the decomposition picks one copper layer for it, so every incident
+leg lands on that layer and the junction needs no via (a leg from a real pad
+on another layer may still take a via en route).  Stage C feeds the
+coordinate to the PNS router as a virtual endpoint, so each leg starts or
+ends exactly at the branch point and the written copper meets there as a
+real junction; real-pad endpoints keep the normal pad lookup.
 
 ```python
 start = await pcb_route_global(
