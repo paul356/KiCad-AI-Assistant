@@ -23,6 +23,7 @@ from tests.unit.router.test_global_route import (
     _write_oversubscribed,
     _zone,
 )
+from tests.unit.router.test_steiner_rsmt import _write_steiner_board
 
 _TESTS_DIR = Path(__file__).resolve().parents[2]
 _TOOL_FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -694,6 +695,139 @@ def test_successful_refine_writes_copper(tools, board_copy):
     assert any(
         abs(segment["width"] - 0.25) < 1e-9 and segment["layer"] == "F.Cu" for segment in after_vcc
     )
+
+
+def _copper_edges_for_net(data: list, net: str) -> list[tuple[tuple[float, float], ...]]:
+    """Segment and arc endpoint chains for ``net`` (arc = start, mid, end)."""
+    edges: list[tuple[tuple[float, float], ...]] = []
+    for node in data:
+        if not (isinstance(node, list) and node):
+            continue
+        kind = str(node[0])
+        if kind not in ("segment", "arc"):
+            continue
+        fields: dict[str, object] = {}
+        for sub in node[1:]:
+            if not (isinstance(sub, list) and sub):
+                continue
+            key = str(sub[0])
+            if key in ("start", "mid", "end") and len(sub) >= 3:
+                fields[key] = (float(sub[1]), float(sub[2]))
+            elif key == "net" and len(sub) >= 2:
+                fields["net"] = str(sub[1])
+        if fields.get("net") != net:
+            continue
+        if kind == "segment":
+            edges.append((fields["start"], fields["end"]))
+        else:
+            edges.append((fields["start"], fields["mid"], fields["end"]))
+    return edges
+
+
+def _connected_groups(
+    edges: list[tuple[tuple[float, float], ...]],
+) -> list[set[tuple[float, float]]]:
+    """Connected components of the endpoint graph formed by copper primitives."""
+    parent: dict[tuple[float, float], tuple[float, float]] = {}
+
+    def find(node: tuple[float, float]) -> tuple[float, float]:
+        parent.setdefault(node, node)
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    for edge in edges:
+        for left, right in zip(edge, edge[1:]):
+            root_left, root_right = find(left), find(right)
+            if root_left != root_right:
+                parent[root_right] = root_left
+    groups: dict[tuple[float, float], set[tuple[float, float]]] = {}
+    for node in parent:
+        groups.setdefault(find(node), set()).add(node)
+    return list(groups.values())
+
+
+def test_steiner_virtual_endpoint_refines_end_to_end(tools, tmp_path):
+    """Stage C routes the ``#steiner`` branch point as a real copper junction."""
+    board = str(_write_steiner_board(tmp_path))
+
+    async def scenario():
+        start = await tools["pcb_route_global"](
+            pcb_path=board,
+            nets=["ST"],
+            dry_run=False,
+            options=_options(max_iterations=1),
+        )
+        return await _wait_terminal(tools, start["job_id"], timeout=120.0)
+
+    done = asyncio.run(scenario())
+    assert done["state"] == "done", done
+    assert done["phase"] == "refine"
+
+    records = [entry for entry in done["per_subnet"] if entry["net"] == "ST"]
+    assert len(records) == 3, records
+    assert [entry["status"] for entry in records] == ["refined"] * 3, records
+    for entry in records:
+        assert "not found" not in str(entry.get("reason") or ""), entry
+
+    # The dry-run payload carries the branch coordinate explicitly.
+    guides = done["result"]["subnets"]
+    steiner_ends = [guide["from"] for guide in guides if guide["from"]["ref"] == "#steiner"]
+    assert len(steiner_ends) == 3
+    assert all(end["xy"] == [40.0, 45.0] for end in steiner_ends)
+
+    data = load_pcb(board)
+    edges = _copper_edges_for_net(data, "ST")
+    assert edges
+    groups = _connected_groups(edges)
+    assert len(groups) == 1, groups
+    # All three real pad centres and the synthetic branch meet as one net.
+    for point in ((40.0, 45.0), (65.0, 45.0), (40.0, 50.0), (40.0, 40.5)):
+        assert point in groups[0]
+    # Three legs terminate on the branch point: it is a real junction.
+    assert sum(1 for edge in edges for point in (edge[0], edge[-1]) if point == (40.0, 45.0)) >= 3
+
+
+def test_stage_c_route_request_carries_virtual_endpoints():
+    from types import SimpleNamespace
+
+    job = SimpleNamespace(
+        pcb_path="/unused/board.kicad_pcb",
+        options={"track_width_mm": 0.25},
+    )
+    subm = {
+        "net": "ST",
+        "from": {"ref": "#steiner", "pad": "40.0,45.0", "xy": [40.0, 45.0]},
+        "to": {"ref": "XA", "pad": "1"},
+        "path": [
+            {"layer": "F.Cu", "col": 20, "row": 25},
+            {"layer": "F.Cu", "col": 45, "row": 25},
+        ],
+    }
+    request = routing_tools._stage_c_route_request(
+        job, subm, {"layers": {"F.Cu": {}, "B.Cu": {}}, "pitch_mm": 1.0, "origin": [20.0, 20.0]}
+    )
+    assert request.start_xy == (40.0, 45.0)
+    assert request.end_xy is None
+    assert request.start_layer == "F.Cu"
+    assert request.end_layer is None
+    # A virtual start paired with a real end hints the real pad's layer.
+    assert request.layer_hint == "F.Cu"
+
+    reversed_request = routing_tools._stage_c_route_request(
+        job,
+        {
+            "net": "ST",
+            "from": {"ref": "XA", "pad": "1"},
+            "to": {"ref": "#steiner", "pad": "40.0,45.0", "xy": [40.0, 45.0]},
+            "path": list(reversed(subm["path"])),
+        },
+        {"layers": {"F.Cu": {}, "B.Cu": {}}, "pitch_mm": 1.0, "origin": [20.0, 20.0]},
+    )
+    assert reversed_request.start_xy is None
+    assert reversed_request.end_xy == (40.0, 45.0)
+    assert reversed_request.end_layer == "F.Cu"
 
 
 def test_forced_violation_reassigns_and_succeeds(monkeypatch, tools, board_copy):

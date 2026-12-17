@@ -216,6 +216,18 @@ class RouteRequest:
         dry_run: Route and return the result without writing anything to
             the PCB file.  The router never writes; this flag lets the
             tool layer skip its ``save_pcb`` step.
+        start_xy / end_xy: Optional virtual endpoint coordinates.  When
+            set, that end is NOT a pad: ``ref_*``/``pad_*`` are ignored for
+            it and the router uses the coordinate directly, with no pad
+            size, rotation, net lookup or pad-shape replacement.  The
+            matching ``start_layer``/``end_layer`` must name the copper
+            layer to route on.  Stage C uses this for the synthetic
+            Steiner branch points emitted by Stage B, whose ``ref`` is
+            ``#steiner``; real-pad endpoints leave these ``None`` and keep
+            the historical lookup path exactly.
+        start_layer / end_layer: Copper layer of a virtual endpoint
+            (required with the matching ``*_xy``; invalid without it).
+            The route's ``via_pairs`` still govern layer transitions.
 
         Clearing / via sizing / corner shape are NOT request knobs: they
         are always resolved from the board's design rules and netclasses
@@ -237,6 +249,10 @@ class RouteRequest:
     algorithm: str = "astar"  # astar (grid A*) | pns (walkaround + shove); tool layer picks pns for vision models
     waypoints: list[dict] = field(default_factory=list)
     dry_run: bool = False  # tool-layer hint: skip save_pcb (router never writes)
+    start_xy: tuple[float, float] | None = None  # virtual start point (no pad lookup)
+    end_xy: tuple[float, float] | None = None  # virtual end point (no pad lookup)
+    start_layer: str | None = None  # copper layer for start_xy
+    end_layer: str | None = None  # copper layer for end_xy
 
     pad_b_override: (
         tuple[
@@ -360,14 +376,27 @@ def auto_route_pair(
             each candidate's own failure.
         RouteCancelled: If *cancel* was set at a checkpoint.
     """
+    # A virtual endpoint is a coordinate, not a pad: it carries no
+    # ``ref``/``pad`` lookup and must name its layer explicitly.
+    _validate_virtual_endpoints(req)
     # A nested retry call carries the candidate resolved by the outer
     # frame; it must not re-enumerate (that would loop forever).
     if req.pad_b_override is None:
         check_cancel(cancel, "candidate")
         data0 = data if data is not None else load_pcb(req.pcb_path)
         start_layer0, end_layer0 = _resolve_layers(data0, req)
-        pad_a0 = _find_pad_center(data0, req.ref_a, req.pad_a, start_layer0)
-        candidates = _collect_pad_candidates(data0, req.ref_b, req.pad_b, end_layer0)
+        pad_a0 = (
+            req.start_xy
+            if req.start_xy is not None
+            else _find_pad_center(data0, req.ref_a, req.pad_a, start_layer0)
+        )
+        # A virtual end has exactly one landing point; there is no
+        # same-named real-pad candidate to retry.
+        candidates = (
+            []
+            if req.end_xy is not None
+            else _collect_pad_candidates(data0, req.ref_b, req.pad_b, end_layer0)
+        )
         if len(candidates) > 1:
             ranked = _rank_pad_candidates(candidates, pad_a0)
             failures: list[str] = []
@@ -464,9 +493,19 @@ def auto_route_pair(
     via_drill = _resolve_via_drill(req.pcb_path, net=req.net)
 
     # Pad center coordinates. The layer keeps center and size on the SAME
-    # pad when a footprint declares several pads with one name.
-    pad_a_xy = _find_pad_center(data, req.ref_a, req.pad_a, start_layer)
-    if req.pad_b_override is not None:
+    # pad when a footprint declares several pads with one name.  A virtual
+    # endpoint (Steiner branch point) is its coordinate; no pad lookup.
+    if req.start_xy is not None:
+        pad_a_xy: tuple[float, float] | None = req.start_xy
+    else:
+        pad_a_xy = _find_pad_center(data, req.ref_a, req.pad_a, start_layer)
+    if req.end_xy is not None:
+        pad_b_xy: tuple[float, float] | None = req.end_xy
+        pad_b_size_override = None
+        pad_b_net_override = None
+        pad_b_layers_override = None
+        pad_b_rot_override = None
+    elif req.pad_b_override is not None:
         # Nested retry call: the candidate pad is pinned -- its center,
         # size, net and layers are the resolved ones, so every lookup
         # below must use them instead of re-resolving the first
@@ -500,46 +539,60 @@ def auto_route_pair(
 
     # Validate pads exist on the resolved copper layers before doing
     # anything else (gives a clear error, not a confusing A* failure).
-    if _find_pad_size(data, req.ref_a, req.pad_a, start_layer) is None:
-        raise RouteFailure(
-            f"Pad {req.ref_a}/{req.pad_a} has no copper shape on layer "
-            f"{start_layer!r}; cannot route from there."
-        )
-    pad_b_size_from_board = _find_pad_size(data, req.ref_b, req.pad_b, end_layer)
-    if req.pad_b_override is not None:
-        if pad_b_size_override is None:
-            # Candidate pinned by retry: it must carry its OWN size.  A
-            # custom pad without a (size ...) node cannot be resolved to
-            # a concrete pad shape -- fail this candidate honestly
-            # instead of silently borrowing a sibling pad's size (which
-            # would pad-AABB-clear the wrong footprint area).
+    # A virtual endpoint has no pad shape: it is a point anchor, so the
+    # track starts/ends exactly at its coordinate (size None).
+    if req.start_xy is None:
+        pad_a_size_from_board = _find_pad_size(data, req.ref_a, req.pad_a, start_layer)
+        if pad_a_size_from_board is None:
             raise RouteFailure(
-                f"Pad {req.ref_b}/{req.pad_b} candidate at "
-                f"({pad_b_xy[0]:.3f}, {pad_b_xy[1]:.3f}) declares no pad size; "
-                "cannot route to it."
+                f"Pad {req.ref_a}/{req.pad_a} has no copper shape on layer "
+                f"{start_layer!r}; cannot route from there."
             )
-        pad_b_size = pad_b_size_override
     else:
-        if pad_b_size_from_board is None:
-            raise RouteFailure(
-                f"Pad {req.ref_b}/{req.pad_b} has no copper shape on layer "
-                f"{end_layer!r}; cannot route to there."
-            )
-        pad_b_size = pad_b_size_from_board
+        pad_a_size_from_board = None
+    if req.end_xy is not None:
+        pad_b_size_from_board = None
+        pad_b_size = None
+    else:
+        pad_b_size_from_board = _find_pad_size(data, req.ref_b, req.pad_b, end_layer)
+        if req.pad_b_override is not None:
+            if pad_b_size_override is None:
+                # Candidate pinned by retry: it must carry its OWN size.  A
+                # custom pad without a (size ...) node cannot be resolved to
+                # a concrete pad shape -- fail this candidate honestly
+                # instead of silently borrowing a sibling pad's size (which
+                # would pad-AABB-clear the wrong footprint area).
+                raise RouteFailure(
+                    f"Pad {req.ref_b}/{req.pad_b} candidate at "
+                    f"({pad_b_xy[0]:.3f}, {pad_b_xy[1]:.3f}) declares no pad size; "
+                    "cannot route to it."
+                )
+            pad_b_size = pad_b_size_override
+        else:
+            if pad_b_size_from_board is None:
+                raise RouteFailure(
+                    f"Pad {req.ref_b}/{req.pad_b} has no copper shape on layer "
+                    f"{end_layer!r}; cannot route to there."
+                )
+            pad_b_size = pad_b_size_from_board
 
     # Early net check: pads on different nets must not be routed together.
     # A foreign-net pad is an obstacle -- past the net check the world model
     # would dutifully treat it as one and fail deep inside A*, so fail fast
-    # with the actual cause.
-    for ref, pad, layer, override_net in (
-        (req.ref_a, req.pad_a, start_layer, None),
+    # with the actual cause.  A virtual endpoint has no pad net; it belongs
+    # to ``req.net`` by construction.
+    for ref, pad, layer, override_net, virtual in (
+        (req.ref_a, req.pad_a, start_layer, None, req.start_xy is not None),
         (
             req.ref_b,
             req.pad_b,
             end_layer,
             pad_b_net_override,
+            req.end_xy is not None,
         ),
     ):
+        if virtual:
+            continue
         pad_net = override_net if override_net is not None else _find_pad_net(data, ref, pad, layer)
         if pad_net is not None and pad_net != req.net:
             raise RouteFailure(
@@ -612,9 +665,9 @@ def auto_route_pair(
             return local_h, local_w
         return local_w, local_h
 
-    pad_a_size = _find_pad_size(data, req.ref_a, req.pad_a, start_layer)
-    # pad_b_size was resolved by the guard above (override candidate's
-    # own size, or the first same-named pad's when no retry).
+    pad_a_size = pad_a_size_from_board
+    # pad_b_size was resolved by the guard above (virtual point, override
+    # candidate's own size, or the first same-named pad's when no retry).
     pad_a_world_size = (
         _world_size(pad_a_size[0], pad_a_size[1], _fp_rotation(data, req.ref_a))
         if pad_a_size
@@ -634,13 +687,19 @@ def auto_route_pair(
     # builders so the wire is computed against the rotated pad rect
     # instead of its world AABB.  Matching follows the SIZE resolution
     # exactly: first same-named pad on the copper layer, or the pinned
-    # retry candidate's OWN rotation.
-    pad_a_rot = _find_pad_rotation(data, req.ref_a, req.pad_a, start_layer)
-    pad_b_rot = (
-        pad_b_rot_override
-        if req.pad_b_override is not None
-        else _find_pad_rotation(data, req.ref_b, req.pad_b, end_layer)
+    # retry candidate's OWN rotation.  A virtual endpoint has no pad rect,
+    # so it carries no rotation.
+    pad_a_rot = (
+        0.0
+        if req.start_xy is not None
+        else _find_pad_rotation(data, req.ref_a, req.pad_a, start_layer)
     )
+    if req.end_xy is not None:
+        pad_b_rot = 0.0
+    elif req.pad_b_override is not None:
+        pad_b_rot = pad_b_rot_override
+    else:
+        pad_b_rot = _find_pad_rotation(data, req.ref_b, req.pad_b, end_layer)
 
     # For multi-layer routing, clear the start/end pad areas from the
     # obstacle grid so A* can start from / end at the pad centres.
@@ -4234,6 +4293,58 @@ def _endpoint_union_bbox(
     )
 
 
+def _validate_virtual_endpoints(req: RouteRequest) -> None:
+    """Require a layer for each virtual endpoint and forbid orphan layers."""
+    for label, xy, layer in (
+        ("start", req.start_xy, req.start_layer),
+        ("end", req.end_xy, req.end_layer),
+    ):
+        if xy is not None and layer is None:
+            raise RouteFailure(f"{label}_layer is required when {label}_xy is set")
+        if xy is None and layer is not None:
+            raise RouteFailure(f"{label}_layer is only valid when {label}_xy is set")
+
+
+def _pad_layer_choice(
+    data: list,
+    ref: str,
+    pad_name: str,
+    layer_hint: str | None,
+) -> str:
+    """Copper layer for one real pad paired with a virtual endpoint.
+
+    Mirrors the per-pad half of :func:`_resolve_layers`: an SMD/connect
+    pad uses its fixed layer; a thru-hole pad prefers ``layer_hint`` and
+    otherwise falls back to its first copper layer.  The pad-vs-pad
+    shared-layer negotiation is irrelevant here because the other end is
+    a coordinate that accepts any copper layer.
+    """
+    fp = _find_footprint(data, ref)
+    if fp is None:
+        raise RouteFailure(f"Pad {ref}/{pad_name} not found")
+    nodes = [s for s in fp if _is_list(s) and str(s[0]) == "pad" and _get_pad_name(s) == pad_name]
+    if not nodes:
+        raise RouteFailure(f"Pad {ref}/{pad_name} not found")
+    pcb_copper = [layer for layer in _pcb_layer_names(data) if layer.endswith(".Cu")]
+    layers: list[str] = []
+    has_tht = False
+    for node in nodes:
+        if _pad_type(node) == "thru_hole":
+            has_tht = True
+        for layer in _pad_layers(node):
+            if layer.endswith(".Cu") and ".Mask" not in layer and layer not in layers:
+                layers.append(layer)
+    if has_tht:
+        layers = [layer for layer in layers if layer in pcb_copper]
+    if not layers:
+        raise RouteFailure(f"Pad {ref}/{pad_name} has no copper layer")
+    if not has_tht:
+        return layers[0]
+    if layer_hint and layer_hint in layers:
+        return layer_hint
+    return layers[0]
+
+
 def _resolve_layers(
     data: list,
     req: RouteRequest,
@@ -4250,6 +4361,10 @@ def _resolve_layers(
     used -- a THT pad named ``3v3`` makes the pad flexible across all
     copper layers even if the first same-named pad is SMD.
 
+    A virtual endpoint (``start_xy``/``end_xy``) is not a pad: its layer
+    comes from the explicit ``start_layer``/``end_layer`` and the real
+    end is resolved with :func:`_pad_layer_choice`.
+
     Returns ``(start_layer, end_layer)``.
 
     Raises :class:`RouteFailure` if either pad has no copper on any layer.
@@ -4257,6 +4372,21 @@ def _resolve_layers(
     pad's preferred layer, each pad falls back to its first available
     copper layer; the returned layers may then differ (staggered).
     """
+    if req.start_xy is not None or req.end_xy is not None:
+        if req.start_xy is not None:
+            if req.start_layer is None:
+                raise RouteFailure("start_layer is required when start_xy is set")
+            start_layer = req.start_layer
+        else:
+            start_layer = _pad_layer_choice(data, req.ref_a, req.pad_a, req.layer_hint)
+        if req.end_xy is not None:
+            if req.end_layer is None:
+                raise RouteFailure("end_layer is required when end_xy is set")
+            end_layer = req.end_layer
+        else:
+            end_layer = _pad_layer_choice(data, req.ref_b, req.pad_b, req.layer_hint)
+        return start_layer, end_layer
+
     fp_a = _find_footprint(data, req.ref_a)
     fp_b = _find_footprint(data, req.ref_b)
     if fp_a is None:

@@ -71,6 +71,13 @@ penalties and a subnet filter; the batch layer uses those to re-assign one
 subnet after a corridor violation without resetting the accumulated
 history.
 
+A synthetic Steiner endpoint is emitted with its explicit board coordinate
+under ``xy``.  Stage C turns that into :class:`kcaa.router.router.RouteRequest`
+virtual endpoint fields (``start_xy``/``end_xy`` plus the guide's layer), so
+the PNS engine routes to/from the branch coordinate as a real copper
+junction instead of looking up a pad that does not exist.  Real-pad
+endpoints keep the historical ``{ref, pad}`` payload and pad lookup.
+
 Via legality (coarse, not DRC)
 ------------------------------
 
@@ -905,6 +912,11 @@ def build_subnets(
     pads sort by ``order_key`` (a synthetic point's ``ref`` and
     centre-encoding ``name`` give it a unique, total key), and returned
     subnets sort by ``(net, a.order_key, b.order_key)``.
+
+    A synthetic endpoint is surfaced by :func:`assign_subnets` with an
+    explicit ``xy`` coordinate; Stage C's router consumes that as a virtual
+    endpoint and joins the leg copper at the branch point, while real pads
+    keep the normal pad lookup.
     """
     by_net: dict[str, list[_Pad]] = {}
     for pad in pads:
@@ -1128,6 +1140,21 @@ def guide_to_waypoints(
                 }
             )
     return waypoints
+
+
+def _endpoint_payload(pad: _Pad) -> dict[str, Any]:
+    """Serializable subnet endpoint.
+
+    A synthetic Steiner point also carries its explicit board coordinate
+    under ``xy``.  Stage C feeds that coordinate to the router as a
+    virtual endpoint, so it never has to parse the repr-encoded pad name
+    or look up a pad that does not exist.  Real pads keep the historical
+    ``{ref, pad}`` shape exactly.
+    """
+    entry: dict[str, Any] = {"ref": pad.ref, "pad": pad.name}
+    if pad.ref == _STEINER_REF:
+        entry["xy"] = [pad.center[0], pad.center[1]]
+    return entry
 
 
 def assign_subnets(
@@ -1407,8 +1434,8 @@ def assign_subnets(
             unrouted.append(
                 {
                     "net": subnet.net,
-                    "from": {"ref": subnet.a.ref, "pad": subnet.a.name},
-                    "to": {"ref": subnet.b.ref, "pad": subnet.b.name},
+                    "from": _endpoint_payload(subnet.a),
+                    "to": _endpoint_payload(subnet.b),
                     "reason": unrouted_reasons.get(index, "unrouted"),
                 }
             )
@@ -1417,8 +1444,8 @@ def assign_subnets(
         routed_subnets.append(
             {
                 "net": subnet.net,
-                "from": {"ref": subnet.a.ref, "pad": subnet.a.name},
-                "to": {"ref": subnet.b.ref, "pad": subnet.b.name},
+                "from": _endpoint_payload(subnet.a),
+                "to": _endpoint_payload(subnet.b),
                 "path": region_path,
                 "vias": vias,
                 "cost": path.cost,

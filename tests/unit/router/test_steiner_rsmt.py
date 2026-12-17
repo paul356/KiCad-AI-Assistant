@@ -59,20 +59,27 @@ def _footprint(ref: str, pads: list[str]) -> str:
 def _write_steiner_board(tmp_path: Path, *, reverse_pads: bool = False) -> Path:
     """Real routing board plus a three-pad T net ``ST``.
 
-    ``ST.1`` is at (65, 45), ``ST.2`` at (40, 50) and ``ST.3`` at (40, 40).
-    ``ST.2`` sits in the lower-left corner of region ``(20, 30)``, so its
-    own clearance-buffered copper blocks part of the region boundary below
-    it: that boundary fits ``11/9`` tracks.  A Kruskal MST connects
-    ``ST.2`` to both other pads, so two guides stack on that boundary; a
-    Steiner point at ``(40, 45)`` makes ``ST.2`` a leaf and only one guide
-    uses it.
+    ``ST.1`` is at (65, 45), ``ST.2`` at (40, 50) and ``ST.3`` at
+    (40, 40.5).  ``ST.2`` sits in the lower-left corner of region
+    ``(20, 30)``, so its own clearance-buffered copper blocks part of the
+    region boundary below it: that boundary fits ``11/9`` tracks.  A
+    Kruskal MST connects ``ST.2`` to both other pads, so two guides stack
+    on that boundary; a Steiner point at ``(40, 45)`` makes ``ST.2`` a
+    leaf and only one guide uses it.
+
+    ``ST.3`` is at y=40.5 rather than exactly y=40 because the real board
+    carries a ``tracks not_allowed`` keepout at (38,36)-(42,40) on F.Cu.
+    Its clearance-buffered area reaches y=40.325, so a pad centre at
+    (40,40) is unreachable for a real track; 0.5 mm above the keepout
+    keeps the fixture Stage-B-equivalent (same 7/9 overflow, same
+    ``(40,45)`` branch) while Stage C can route it for real.
     """
     text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
     assert text.endswith(")")
     pads = [
         _pad(1, 65, 45, "ST"),
         _pad(2, 40, 50, "ST"),
-        _pad(3, 40, 40, "ST"),
+        _pad(3, 40, 40.5, "ST"),
     ]
     if reverse_pads:
         pads.reverse()

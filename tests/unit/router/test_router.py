@@ -313,6 +313,53 @@ def _fixture_pcb() -> str:
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"start_xy": (40.0, 45.0)}, "start_layer is required"),
+        ({"end_xy": (40.0, 45.0)}, "end_layer is required"),
+        ({"start_layer": "F.Cu"}, "start_layer is only valid"),
+        ({"end_layer": "F.Cu"}, "end_layer is only valid"),
+    ],
+)
+def test_virtual_endpoint_requires_a_matching_layer(kwargs, match) -> None:
+    """A coordinate endpoint and its explicit layer must be supplied together."""
+    req = RouteRequest(
+        pcb_path="unused",
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        **kwargs,
+    )
+    with pytest.raises(RouteFailure, match=match):
+        auto_route_pair(req)
+
+
+def test_auto_route_pair_routes_between_two_virtual_endpoints() -> None:
+    """Both ends can be Steiner branch coordinates: no pad lookup at all."""
+    req = RouteRequest(
+        pcb_path=_fixture_pcb(),
+        ref_a="#steiner",
+        pad_a="40.0,45.0",
+        ref_b="#steiner",
+        pad_b="50.0,45.0",
+        net="VCC",
+        width=0.25,
+        algorithm="pns",
+        start_xy=(40.0, 45.0),
+        end_xy=(50.0, 45.0),
+        start_layer="F.Cu",
+        end_layer="F.Cu",
+    )
+    result = auto_route_pair(req)
+    assert result.start == (40.0, 45.0)
+    assert result.end == (50.0, 45.0)
+    assert result.segments
+    assert all(segment.layer == "F.Cu" for segment in result.segments)
+
+
 def test_auto_route_pair_translates_pro_missing_into_route_failure(
     tmp_path: Path, isolated_project_search
 ) -> None:
@@ -4940,7 +4987,10 @@ def test_issue359_pitch_pair_routes_in_both_directions(tmp_path: Path) -> None:
 def test_public_router_signatures_unchanged() -> None:
     """The #359 fix is internal: ``RouteRequest``, ``route_engine`` and
     ``EngineResult`` keep their public shape (``RouteFailure`` gained
-    optional diagnostics only)."""
+    optional diagnostics only).  #414 adds four optional, default-None
+    virtual endpoints (``start_xy``/``end_xy`` and their layers), which is
+    the authorized Stage-C extension; every real-pad request leaves them
+    unset and takes the historical path."""
     import dataclasses
     import inspect
 
@@ -4974,6 +5024,10 @@ def test_public_router_signatures_unchanged() -> None:
         "algorithm",
         "waypoints",
         "dry_run",
+        "start_xy",
+        "end_xy",
+        "start_layer",
+        "end_layer",
         "pad_b_override",
     ]
     assert [f.name for f in dataclasses.fields(EngineResult)] == [
