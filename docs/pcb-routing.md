@@ -382,7 +382,19 @@ dimension, default tolerance `tol_ohm = 1e-4`) and the iteration count.
 
 An unreachable target returns `success: false`, `reason: "unreachable"`
 and `reachable_ohm` (the impedance span the allowed dimensions can
-produce); contradictory bounds return `reason: "invalid_constraints"`.
+produce); contradictory bounds, a non-positive substrate height/spacing
+and other physical-domain violations return
+`reason: "invalid_constraints"`.
+
+Dimensions are reported on a 1e-6 mm grid, so on a thin substrate or a
+narrow trace, where the impedance moves faster than the grid, the closest
+expressible width can still miss `tol_ohm`.  That is reported as
+`success: false, reason: "tolerance_not_met"` **together with** the
+achieved dimension, `achieved_ohm` and `residual_ohm`: the dimension is
+the achievable answer and the residual is its accuracy.  Every unsolved
+result therefore carries a reason (`solved: false` never means "no idea
+why").
+
 When a net or netclass is named, `netclass_expressible` compares the
 class's current fields with the solved values (`matches_current`) so the
 author can see whether the class already encodes the answer.  The response

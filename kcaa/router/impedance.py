@@ -178,7 +178,24 @@ class LayerGeometry:
 
 @dataclass(frozen=True)
 class SolveResult:
-    """Outcome of a width/gap solve; ``solved=False`` always carries a reason."""
+    """Outcome of a width/gap solve.
+
+    ``solved=False`` always carries a ``reason``:
+
+    * ``"invalid_constraints"`` — the bounds are contradictory, empty once
+      intersected with the model's fit range, or the fixed geometry is a
+      physical-domain violation.  No dimension is reported.
+    * ``"unreachable"`` — the target lies outside the impedance span the
+      allowed dimensions produce; ``reachable_ohm`` reports that span.
+    * ``"tolerance_not_met"`` — the bracket is valid and the closest
+      geometry is reported (``solved_width_mm``/``solved_gap_mm``,
+      ``achieved_ohm``, ``residual_ohm``), but ``residual_ohm`` exceeds
+      ``tol_ohm``: the 1e-6 mm output grid cannot express a dimension that
+      lands closer.  Treat the reported dimension as the achievable answer
+      and the residual as its accuracy.
+
+    ``reason`` is ``None`` exactly when ``solved`` is ``True``.
+    """
 
     solved: bool
     solved_width_mm: float | None
@@ -186,7 +203,7 @@ class SolveResult:
     achieved_ohm: float | None
     residual_ohm: float | None  # achieved - target (signed)
     reachable_ohm: tuple[float, float] | None  # (Z at hi-x, Z at lo-x)
-    reason: str | None  # "unreachable"|"invalid_constraints"|None
+    reason: str | None  # "unreachable"|"invalid_constraints"|"tolerance_not_met"|None
     iterations: int
 
 
@@ -810,25 +827,31 @@ def _ratio_scaled(ratio: float, scale: float, *, upper: bool) -> float:
 
 
 def _width_bounds(model: str, geometry: dict) -> tuple[float, float]:
-    """The model's valid width interval, strictly interior at both ends."""
+    """The model's valid width interval, strictly interior at both ends.
+
+    The substrate height/spacing is validated here as well: the model cores
+    check it too, but this helper is reached first by the solvers, and a
+    zero or negative height must be a physical-domain violation rather than a
+    division inside :func:`_ratio_scaled`.
+    """
     er = _required(geometry, "er")
     t = _thickness(geometry)
     if model == "microstrip_hj":
         if not 1.0 <= er <= 128.0:
             raise ImpedanceError("er_out_of_range")
-        h = _required(geometry, "h_mm")
+        h = _positive("h_mm", _required(geometry, "h_mm"))
         low = _ratio_scaled(0.1, h, upper=False)
         high = _ratio_scaled(100.0, h, upper=True)
     elif model == "embedded_microstrip":
         if not 1.0 <= er <= 15.0:
             raise ImpedanceError("er_out_of_range")
-        h = _required(geometry, "h_mm")
+        h = _positive("h_mm", _required(geometry, "h_mm"))
         low = _ratio_scaled(0.1, h, upper=False)
         high = _ratio_scaled(2.0, h, upper=True)
     elif model == "symmetric_stripline":
         if not 1.0 <= er <= 15.0:
             raise ImpedanceError("er_out_of_range")
-        b = _required(geometry, "b_mm")
+        b = _positive("b_mm", _required(geometry, "b_mm"))
         if b <= t:
             raise ImpedanceError("b_mm must exceed t_mm")
         if t / b >= 0.25:
@@ -841,7 +864,8 @@ def _width_bounds(model: str, geometry: dict) -> tuple[float, float]:
 
 
 def _gap_bounds(model: str, geometry: dict) -> tuple[float, float]:
-    scale = _required(geometry, "b_mm" if model == "symmetric_stripline" else "h_mm")
+    key = "b_mm" if model == "symmetric_stripline" else "h_mm"
+    scale = _positive(key, _required(geometry, key))
     return _ratio_scaled(0.1, scale, upper=False), _ratio_scaled(3.0, scale, upper=True)
 
 
@@ -956,14 +980,15 @@ def _bisect(
         achieved = evaluate(solved_x)
         iterations += 1
     residual = achieved - target
+    solved = abs(residual) <= tol_ohm
     return SolveResult(
-        abs(residual) <= tol_ohm,
+        solved,
         solved_x if field == "width" else None,
         solved_x if field == "gap" else None,
         achieved,
         residual,
         None,
-        None,
+        None if solved else "tolerance_not_met",
         iterations,
     )
 

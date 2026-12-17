@@ -144,6 +144,8 @@ def _resolve_netclass(
     declare is an error (``"unknown_netclass"``), never an empty class: echoing
     the requested name back with no dimensions would hide the typo.
     """
+    if net is None and netclass is None:
+        return None, {}, None
     pro_path = find_project_file(pcb_path)
     settings = (load_net_settings(pro_path) if pro_path is not None else None) or {}
     classes = _class_table(settings)
@@ -235,21 +237,33 @@ def _derive_geometry(
         raise ImpedanceError("missing_h_mm")
 
     if explicit:
-        # Start from what the stackup reported and drop only the tokens whose
-        # field the caller supplied: an override of one dimension must not
-        # silence an unrelated defaulting warning.
-        warnings = list(derived.warnings) if derived is not None else []
+        # Keep what still applies: a token is dropped when the caller supplied
+        # the field it describes, or when the chosen model no longer takes any
+        # field from the stackup at all.  The no-stackup er default is
+        # signalled only by eps_source_default, so it is kept unless er itself
+        # is given.
+        if model == "symmetric_stripline":
+            supplied = (b_mm, er, t_mm)
+        elif model == "embedded_microstrip":
+            supplied = (h_mm, cover_mm, er, t_mm)
+        else:
+            supplied = (h_mm, er, t_mm)
+        used_derived = derived is not None and any(value is None for value in supplied)
+        warnings = list(derived.warnings) if used_derived else []
         if t_mm is not None:
             warnings = [warning for warning in warnings if warning != "copper_thickness_defaulted"]
         if er is not None:
-            warnings = [warning for warning in warnings if warning != "eps_defaulted"]
+            warnings = [
+                warning
+                for warning in warnings
+                if warning != "eps_defaulted" and not warning.startswith("eps_source_")
+            ]
         if h_mm is not None or b_mm is not None:
             warnings = [
                 warning
                 for warning in warnings
                 if warning != "no_stackup_default_geometry"
                 and not warning.startswith("thickness_source_")
-                and not warning.startswith("eps_source_")
             ]
         warnings.extend(warning for warning in defaulted if warning not in warnings)
         source = "explicit"
@@ -535,8 +549,15 @@ def register_pcb_impedance_tools(mcp: FastMCP) -> None:
         An unreachable target (outside the impedance span the allowed
         widths can produce) returns ``success: false`` with
         ``reason: "unreachable"`` and ``reachable_ohm`` — the span that
-        *was* reachable.  Contradictory bounds return
-        ``reason: "invalid_constraints"``.
+        *was* reachable.  Contradictory bounds, a non-positive substrate
+        height/spacing and other physical-domain violations return
+        ``reason: "invalid_constraints"``.  When the closest dimension the
+        1e-6 mm grid can express still misses ``tol_ohm`` (thin substrates
+        and narrow traces, where the impedance moves faster than the grid),
+        the call returns ``success: false`` with
+        ``reason: "tolerance_not_met"`` **and** the achieved dimension,
+        ``achieved_ohm`` and ``residual_ohm``: treat that dimension as the
+        achievable answer and the residual as its accuracy.
 
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.

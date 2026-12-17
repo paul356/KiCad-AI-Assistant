@@ -429,6 +429,29 @@ class TestWarningProvenance:
         assert fixed["success"] is True
         assert "copper_thickness_defaulted" not in fixed["warnings"]
 
+    def test_height_override_keeps_the_no_stackup_er_default(self, tools, plain_board):
+        """The no-stackup er default is signalled only by eps_source_default."""
+        plain = _get(tools, plain_board, "F.Cu", width_mm=0.25)
+        overridden = _get(tools, plain_board, "F.Cu", width_mm=0.25, h_mm=1.4)
+        fixed = _get(tools, plain_board, "F.Cu", width_mm=0.25, h_mm=1.4, er=4.0)
+
+        assert "eps_source_default" in plain["warnings"]
+        assert "eps_source_default" in overridden["warnings"]
+        assert overridden["geometry"]["h_mm"] == pytest.approx(1.4)
+        assert overridden["geometry"]["er"] == 4.5
+        assert "eps_source_default" not in fixed["warnings"]
+
+    def test_fully_explicit_geometry_drops_stackup_assumptions(self, tools, stackup_board):
+        """Nothing comes from the stackup, so nothing stackup-shaped is warned."""
+        result = _get(tools, stackup_board, "F.Cu", width_mm=0.3, h_mm=1.6, er=4.4, t_mm=0.035)
+        partial = _get(tools, stackup_board, "F.Cu", width_mm=0.3, t_mm=0.05)
+
+        assert result["success"] is True
+        assert result["geometry_source"] == "explicit"
+        assert result["warnings"] == []
+        # One field still derived => the reference-plane assumption stands.
+        assert "reference_plane_assumed" in partial["warnings"]
+
 
 class TestInputValidation:
     def test_non_copper_layer_is_refused_even_with_explicit_geometry(self, tools, stackup_board):
@@ -456,6 +479,33 @@ class TestInputValidation:
         assert result["width_source"] == "written"
         assert result["geometry"]["w_mm"] == pytest.approx(0.25)
         assert result["z0_ohm"] == pytest.approx(132.9922, abs=0.01)
+
+    def test_non_positive_substrate_is_a_structured_failure(self, tools, stackup_board):
+        """A zero height must not escape the tool as an exception."""
+        solved = _solve(tools, stackup_board, "F.Cu", 50.0, h_mm=0.0, er=4.4)
+        negative = _solve(tools, stackup_board, "F.Cu", 50.0, h_mm=-0.2, er=4.4)
+        forward = _get(tools, stackup_board, "F.Cu", width_mm=0.3, h_mm=0.0, er=4.4)
+
+        assert solved["success"] is False
+        assert solved["reason"] == "invalid_constraints"
+        assert negative["success"] is False
+        assert negative["reason"] == "invalid_constraints"
+        assert forward["success"] is False
+        assert "h_mm" in forward["reason"]
+
+    def test_no_project_read_without_a_net_or_netclass(self, tools, plain_board, monkeypatch):
+        """Neither net nor netclass named: the netclass resolver is never entered."""
+        from kcaa.tools import pcb_impedance_tools
+
+        def boom(_path):
+            raise AssertionError("project file read without net/netclass")
+
+        monkeypatch.setattr(pcb_impedance_tools, "find_project_file", boom)
+
+        result = _get(tools, plain_board, "F.Cu", width_mm=0.25)
+
+        assert result["success"] is True
+        assert result["netclass_context"] is None
 
 
 class TestSolveImpedance:
@@ -536,6 +586,17 @@ class TestSolveImpedance:
         assert result["reachable_ohm"] is not None
         assert len(result["reachable_ohm"]) == 2
         assert result["note"] == _NOTE
+
+    def test_tolerance_limited_solve_reports_the_achievable_width(self, tools, plain_board):
+        """h=0.1 mm: the 1e-6 grid misses 1e-4 ohm, and the reason says so."""
+        result = _solve(tools, plain_board, "F.Cu", 60.0, h_mm=0.1, er=4.2, t_mm=0.035)
+
+        assert result["success"] is False
+        assert result["solved"] is False
+        assert result["reason"] == "tolerance_not_met"
+        assert result["solved_width_mm"] == pytest.approx(0.118954, abs=1e-6)
+        assert result["achieved_ohm"] == pytest.approx(60.0, abs=1e-2)
+        assert result["residual_ohm"] is not None
 
     def test_fixed_dimension_is_required(self, tools, plain_board):
         no_width = _solve(tools, plain_board, "F.Cu", 90.0, mode="zdiff", h_mm=0.2, er=4.4)

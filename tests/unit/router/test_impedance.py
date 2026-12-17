@@ -366,21 +366,33 @@ class TestSolveWidthForZ0:
         assert result.reason == "unreachable"
         assert result.reachable_ohm[0] == pytest.approx(51.3169, abs=1e-3)
 
-    def test_solve_at_the_fit_boundary_returns_an_in_range_width(self):
-        """The widest answer stays strictly inside the fit range.
+    @pytest.mark.parametrize(
+        ("b_mm", "t_mm", "target"),
+        [
+            # 0.35*(0.3-0.015) = 0.09975 needs the floored grid (round(...,6)
+            # would land on 0.09975 = exactly w/(b-t) = 0.35).
+            (0.3, 0.015, 51.31693283460321),  # Z at w = 0.09975, er 4.4
+            # 0.35*(0.8-0.035) = 0.26775 is exactly representable on the 1e-6
+            # grid, so the ratio step and the grid floor are killed separately.
+            (0.8, 0.035, 51.72719468692534),  # Z at w = 0.26775, er 4.4
+        ],
+    )
+    def test_solve_at_the_fit_boundary_returns_an_in_range_width(self, b_mm, t_mm, target):
+        """The widest answer stays strictly inside the fit range, on the grid.
 
-        The old bracket ``nextafter(0.35*(b-t), 0)`` rounded back onto exactly
-        0.35 and returned an out-of-range width from ``_bisect``'s clamp.
+        The reported width must be a 1e-6 mm grid point (the old clamp returned
+        the bracket end, an off-grid float) and strictly below the ratio bound.
         """
-        geometry = {"model": "symmetric_stripline", "b_mm": 0.3, "er": 4.4, "t_mm": 0.015}
-        # Z(0.09975) = 51.31693 ohm; 5e-5 ohm above it lands in the last
-        # 1e-6 mm cell before the bound, where the old clamp returned 0.35.
-        result = solve_width_for_z0(51.3169828, geometry=geometry, w_min_mm=0.01, w_max_mm=1.0)
+        geometry = {"model": "symmetric_stripline", "b_mm": b_mm, "er": 4.4, "t_mm": t_mm}
+        result = solve_width_for_z0(
+            target, geometry=geometry, w_min_mm=0.01, w_max_mm=1.0, tol_ohm=1e-9
+        )
 
         assert result.solved_width_mm is not None
-        assert result.solved_width_mm / (0.3 - 0.015) < 0.35
-        assert symmetric_stripline(result.solved_width_mm, 0.3, 4.4, 0.015).in_range is True
-        assert result.solved == (abs(result.residual_ohm) <= 1e-4)
+        assert result.solved_width_mm == round(result.solved_width_mm, 6)
+        assert result.solved_width_mm / (b_mm - t_mm) < 0.35
+        assert symmetric_stripline(result.solved_width_mm, b_mm, 4.4, t_mm).in_range is True
+        assert result.solved or result.reason is not None
 
     def test_microstrip_solve_at_the_fit_boundary_is_in_range(self):
         geometry = self._geometry()
@@ -403,6 +415,40 @@ class TestSolveWidthForZ0:
         assert low_x == pytest.approx(21.7522, abs=0.01)  # Z at w_max
         assert high_x == pytest.approx(153.9470, abs=0.01)  # Z at w_min (0.1h)
 
+    @pytest.mark.parametrize(
+        "geometry",
+        [
+            {"model": "microstrip_hj", "h_mm": 0.0, "er": 4.4, "t_mm": 0.0},
+            {"model": "microstrip_hj", "h_mm": -0.2, "er": 4.4, "t_mm": 0.0},
+            {"model": "embedded_microstrip", "h_mm": 0.0, "cover_mm": 0.05, "er": 4.4, "t_mm": 0.0},
+            {
+                "model": "embedded_microstrip",
+                "h_mm": -0.2,
+                "cover_mm": 0.05,
+                "er": 4.4,
+                "t_mm": 0.0,
+            },
+            {"model": "symmetric_stripline", "b_mm": 0.0, "er": 4.4, "t_mm": 0.0},
+            {"model": "symmetric_stripline", "b_mm": -0.5, "er": 4.4, "t_mm": 0.0},
+        ],
+    )
+    def test_non_positive_substrate_is_a_structured_failure(self, geometry):
+        """h <= 0 / b <= 0 is a physical-domain violation, not a ZeroDivisionError."""
+        result = solve_width_for_z0(50.0, geometry=geometry, w_min_mm=0.1, w_max_mm=10.0)
+
+        assert result.solved is False
+        assert result.reason == "invalid_constraints"
+        assert result.solved_width_mm is None
+
+    def test_non_positive_substrate_is_refused_by_the_pair_solvers(self):
+        flat = {"model": "microstrip_hj", "h_mm": 0.0, "er": 4.4, "t_mm": 0.0}
+
+        gap = solve_gap_for_zdiff(90.0, geometry=flat, w_mm=0.3, gap_min_mm=0.05, gap_max_mm=5.0)
+        width = solve_width_for_zdiff(90.0, geometry=flat, gap_mm=0.2, w_min_mm=0.05, w_max_mm=5.0)
+
+        assert (gap.solved, gap.reason) == (False, "invalid_constraints")
+        assert (width.solved, width.reason) == (False, "invalid_constraints")
+
     def test_empty_bracket_is_invalid_constraints(self):
         result = solve_width_for_z0(50.0, geometry=self._geometry(), w_min_mm=5.0, w_max_mm=1.0)
 
@@ -417,6 +463,42 @@ class TestSolveWidthForZ0:
 
         assert result.solved is False
         assert result.reason == "invalid_constraints"
+
+
+class TestSolveToleranceReporting:
+    def test_grid_limited_answer_carries_a_reason(self):
+        """h=0.1 mm moves ~200 ohm/mm, so the 1e-6 grid cannot meet 1e-4 ohm."""
+        geometry = {"model": "microstrip_hj", "h_mm": 0.1, "er": 4.2, "t_mm": 0.035}
+        result = solve_width_for_z0(60.0, geometry=geometry, w_min_mm=0.05, w_max_mm=5.0)
+
+        assert result.solved is False
+        assert result.reason == "tolerance_not_met"
+        # The closest grid point and its accuracy are still reported.
+        assert result.solved_width_mm == pytest.approx(0.118955, abs=1e-6)
+        assert result.achieved_ohm == pytest.approx(60.0, abs=1e-2)
+        assert result.residual_ohm is not None
+        assert abs(result.residual_ohm) > 1e-4
+
+    def test_unsolved_results_always_carry_a_reason(self):
+        micro = {"model": "microstrip_hj", "h_mm": 1.6, "er": 4.4, "t_mm": 0.0}
+        thin = {"model": "microstrip_hj", "h_mm": 0.1, "er": 4.2, "t_mm": 0.035}
+        results = [
+            solve_width_for_z0(5.0, geometry=micro, w_min_mm=0.1, w_max_mm=10.0),
+            solve_width_for_z0(60.0, geometry=thin, w_min_mm=0.05, w_max_mm=5.0),
+            solve_width_for_z0(
+                50.0,
+                geometry={"model": "microstrip_hj", "h_mm": 0.0, "er": 4.4, "t_mm": 0.0},
+                w_min_mm=0.1,
+                w_max_mm=10.0,
+            ),
+        ]
+
+        assert [result.solved for result in results] == [False, False, False]
+        assert [result.reason for result in results] == [
+            "unreachable",
+            "tolerance_not_met",
+            "invalid_constraints",
+        ]
 
 
 class TestSolveDifferential:
