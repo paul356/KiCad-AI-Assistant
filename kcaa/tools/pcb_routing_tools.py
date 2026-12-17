@@ -4539,15 +4539,16 @@ def _skew_sync(
         item["length_n_mm"] = length_n
         item["width_mm"] = width
         item["gap_mm"] = gap
+        if is_ps:
+            item["max_skew_ps"] = item["max_skew"]
+        else:
+            item["max_skew_mm"] = item["max_skew"]
         item["max_uncoupled_mm"] = max_uncoupled
         item["skew_before_mm"] = round(abs(length_p - length_n), 6)
         if is_ps:
-            item["max_skew_ps"] = item["max_skew"]
             item["delay_p_ps"] = delay_p
             item["delay_n_ps"] = delay_n
             item["skew_before_ps"] = round(abs(delay_p - delay_n), 6)
-        else:
-            item["max_skew_mm"] = item["max_skew"]
 
         band_before = abs(delay_p - delay_n) if is_ps else abs(length_p - length_n)
         if band_before <= item["max_skew"] + 1e-9:

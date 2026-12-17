@@ -703,6 +703,8 @@ class TestGoldenRegression:
     def test_mm_only_requests_replay_byte_identically(self, tools, tmp_path, monkeypatch):
         monkeypatch.setenv("KICAD_MCP_RENDER_ROUTE_PNG", "1")
         document = json.loads(_GOLDENS.read_text(encoding="utf-8"))
+        assert len(document["cases"]) == 12
+        assert document["provenance"]["base_sha"] == "cc83da26c2adfacccffe5c2b5d034f5d9bd822ac"
         for case in document["cases"]:
             workdir = tmp_path / case["name"]
             workdir.mkdir()
@@ -720,7 +722,9 @@ class TestGoldenRegression:
             assert not (_PS_KEYS & set(payload)), case["name"]
             for item in payload.get("items", []):
                 assert not (_PS_KEYS & set(item)), case["name"]
-            assert payload == case["payload"], case["name"]
+            # Same dumps call on both sides, no sort_keys: key order and the
+            # int/float spelling of every value are locked, not just equality.
+            assert json.dumps(payload) == json.dumps(case["payload"]), case["name"]
             assert _hash(board) == case["board_sha256"], case["name"]
             bak = board + ".bak"
             assert (
