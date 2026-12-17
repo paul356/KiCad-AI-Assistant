@@ -51,7 +51,11 @@ escape a per-net ``region`` box.  That distance is the amplitude ceiling.
 The fitter then chooses the fewest units whose exact added length lands
 the net inside its tolerance.  A local clearance audit over the generated
 copper runs before the caller writes anything; a refusal reports the
-measured ``max_amplitude_mm`` and the ``shortfall_mm``.
+measured ``max_amplitude_mm`` and the ``shortfall_mm``.  A ps-targeted
+plan (``TuneItem.target_ps``) converts each fit's added copper with the
+er of the layer the meander lands on, sizes capacity and tolerance in ps,
+and reports every shortfall as ``shortfall_ps`` instead (never
+``shortfall_mm``); ``max_amplitude_mm`` stays a physical millimetre.
 """
 
 from __future__ import annotations
@@ -873,6 +877,10 @@ def plan_tuning(
         if stackup is None:
             stackup = parse_stackup(pcb_path, data=data)
     else:
+        if item.target_ps is not None or item.tolerance_ps is not None:
+            raise MeanderError(
+                "target_ps/tolerance_ps and target_mm/tolerance_mm are mutually exclusive."
+            )
         if item.target_mm is None or item.tolerance_mm is None:
             raise MeanderError("target_mm and tolerance_mm are required for a mm target.")
         if item.tolerance_mm <= 0:
@@ -1037,7 +1045,10 @@ def plan_tuning(
     if ps_mode:
         added_ps = math.fsum(plan.added_mm * rate for plan, rate in zip(plans, plan_rates))
         achieved = current_value + added_ps
-        if abs(achieved - target_value) > tolerance + 1e-9:
+        # ps capacity is composed from round6 added_mm values times each
+        # host's rate, so n fits accumulate up to ~n * 5e-7 * rate ~= 6e-6 ps
+        # of rounding.  The ps band absorbs that; the mm check keeps 1e-9.
+        if abs(achieved - target_value) > tolerance + 1e-5:
             if achieved < target_value:
                 raise MeanderRefused(
                     "insufficient amplitude",

@@ -522,6 +522,23 @@ class TestDelayMode:
         missing = TuneItem(net="N1", target_mm=current_mm + 5.0)
         with pytest.raises(MeanderError):
             plan_tuning(pcb, missing, current_mm)
+        # Symmetric guard: the mm family must reject stray ps fields too.
+        mm_with_tolerance_ps = TuneItem(
+            net="N1",
+            target_mm=current_mm + 5.0,
+            tolerance_mm=0.01,
+            tolerance_ps=0.5,
+        )
+        with pytest.raises(MeanderError, match="mutually exclusive"):
+            plan_tuning(pcb, mm_with_tolerance_ps, current_mm)
+        mm_with_target_ps = TuneItem(
+            net="N1",
+            target_mm=current_mm + 5.0,
+            tolerance_mm=0.01,
+            target_ps=current_ps + 5.0,
+        )
+        with pytest.raises(MeanderError, match="mutually exclusive"):
+            plan_tuning(pcb, mm_with_target_ps, current_mm)
 
     def test_target_ps_requires_current_ps(self, tmp_path):
         pcb = write_two_layer_board(tmp_path, name="delay_needs_current")
@@ -556,7 +573,7 @@ class TestDelayMode:
         assert plan.tolerance_ps == pytest.approx(1e-3)
         assert plan.added_ps == pytest.approx(delta_ps, abs=1e-5)
         assert plan.achieved_ps == pytest.approx(target_ps, abs=1e-5)
-        assert self._independent_added_ps(plan, stackup) == pytest.approx(plan.added_ps, abs=1e-6)
+        assert self._independent_added_ps(plan, stackup) == pytest.approx(plan.added_ps, abs=1e-5)
         # The plan really spans both layers, so the per-layer rate matters.
         assert {segment.layer for segment in plan.segments} == {"F.Cu", "B.Cu"}
         # mm-mode fields stay well-defined for consumers of the copper delta.
