@@ -32,6 +32,15 @@ corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
    written; a rejected subnet does not commit and its violations are
    surfaced in the per-subnet record.
 
+Multi-pin nets are decomposed into two-pin subnets by a capacity-aware
+rectilinear Steiner tree before assignment: an exact Hanan-grid search for
+nets of up to four pads, a bounded Hanan-grid Prim heuristic above that,
+with a Kruskal-MST fallback whenever the Steiner tree is not cheaper (so the
+decomposition never costs more than the old MST-only one).  Steiner branch
+points are internal synthetic pads: a dry-run payload may therefore show a
+subnet endpoint whose `ref` is the reserved `#steiner` name, with its
+position encoded in `pad` as `x,y`.
+
 ```python
 start = await pcb_route_global(
     pcb_path="/path/to/board.kicad_pcb",
