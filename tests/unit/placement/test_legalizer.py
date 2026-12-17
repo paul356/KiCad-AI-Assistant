@@ -69,10 +69,26 @@ def test_no_courtyard_overlaps_after_legalization(plan) -> None:
 
 
 def test_every_placed_footprint_is_inside_the_outline(plan) -> None:
-    """Every footprint the legalizer places lies inside the Edge.Cuts bounds."""
+    """Every footprint the legalizer places lies inside the Edge.Cuts bounds.
+
+    Fixed footprints are constraints: pre-existing overhang is reported in
+    ``outside_fixed`` and the footprint is not moved.
+    """
     data = _placed_board(plan)
     bounds = _get_board_bounds_or_fallback(data)
     bboxes = {item["ref"]: item for item in _get_all_footprint_bboxes(data)}
+
+    original_bounds = _get_board_bounds_or_fallback(load_pcb(str(FIXTURE)))
+    expected_outside = {
+        bbox["ref"]
+        for bbox in _get_all_footprint_bboxes(load_pcb(str(FIXTURE)))
+        if bbox["min_x"] < original_bounds["min_x"] - 1e-6
+        or bbox["min_y"] < original_bounds["min_y"] - 1e-6
+        or bbox["max_x"] > original_bounds["max_x"] + 1e-6
+        or bbox["max_y"] > original_bounds["max_y"] + 1e-6
+    }
+    assert set(plan.legalization.outside_fixed) == expected_outside
+    assert expected_outside  # the fixture really does have overhanging connectors
 
     for reference in plan.movable:
         bbox = bboxes[reference]

@@ -209,18 +209,24 @@ def test_cancel_mid_run_leaves_board_byte_identical(placement_tools, board_path:
     before_hash = _sha256(board_path)
     before_mtime = board_path.stat().st_mtime_ns
 
-    async def scenario() -> dict:
+    async def scenario() -> tuple[dict, int]:
         start = await placement_tools["place_components_analytic"](str(board_path), iterations=500)
         running = await _wait_iteration(placement_tools, start["job_id"], 1)
         assert running["state"] == "running", running
+        iteration_at_cancel = running["iteration"]
         reply = await placement_tools["cancel_placement_job"](start["job_id"])
         assert reply["cancel_requested"] is True
-        return await _wait_terminal(placement_tools, start["job_id"], timeout=30.0)
+        status = await _wait_terminal(placement_tools, start["job_id"], timeout=30.0)
+        return status, iteration_at_cancel
 
-    status = asyncio.run(scenario())
+    status, iteration_at_cancel = asyncio.run(scenario())
 
     assert status["state"] == "cancelled", status
     assert status["cancel_requested"] is True
+    # The token is observed at an iteration boundary: the solver must not run
+    # on to convergence (or only stop at the legalization checkpoint) after a
+    # cancel.  A few iterations may race with the cancel request.
+    assert status["iteration"] - iteration_at_cancel <= 5, status
     assert _sha256(board_path) == before_hash
     assert board_path.stat().st_mtime_ns == before_mtime
     assert not board_path.with_suffix(".kicad_pcb.bak").exists()
