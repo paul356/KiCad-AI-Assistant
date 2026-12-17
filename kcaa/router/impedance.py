@@ -913,7 +913,8 @@ def _bisect(
     so a bracketed geometry is never an extrapolation.  ``solved`` means the
     rounded answer met ``tol_ohm``; a bracketed answer that missed the
     tolerance still reports its width/gap, ``achieved_ohm`` and
-    ``residual_ohm`` with ``solved=False`` and ``reason=None``.
+    ``residual_ohm`` with ``solved=False`` and
+    ``reason="tolerance_not_met"``.
     """
     if not math.isfinite(target) or tol_ohm <= 0 or max_iter < 1:
         return _invalid()

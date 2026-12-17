@@ -396,10 +396,12 @@ result therefore carries a reason (`solved: false` never means "no idea
 why").
 
 When a net or netclass is named, `netclass_expressible` compares the
-class's current fields with the solved values (`matches_current`) so the
-author can see whether the class already encodes the answer.  The response
-always carries the note `rules are author-controlled; this tool never
-writes rules`.
+class's current fields with the reported values (`matches_current`) so the
+author can see whether the class already encodes the answer.  A
+`tolerance_not_met` answer participates with its achieved dimension; an
+unreachable or invalid solve has no dimension and reports empty
+`solved_values`.  The response always carries the note `rules are
+author-controlled; this tool never writes rules`.
 
 ## Differential-pair routing
 

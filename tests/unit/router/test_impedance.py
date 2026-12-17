@@ -373,7 +373,7 @@ class TestSolveWidthForZ0:
             # would land on 0.09975 = exactly w/(b-t) = 0.35).
             (0.3, 0.015, 51.31693283460321),  # Z at w = 0.09975, er 4.4
             # 0.35*(0.8-0.035) = 0.26775 is exactly representable on the 1e-6
-            # grid, so the ratio step and the grid floor are killed separately.
+            # grid, so the floor is exercised on a grid-exact bound too.
             (0.8, 0.035, 51.72719468692534),  # Z at w = 0.26775, er 4.4
         ],
     )
@@ -393,6 +393,43 @@ class TestSolveWidthForZ0:
         assert result.solved_width_mm / (b_mm - t_mm) < 0.35
         assert symmetric_stripline(result.solved_width_mm, b_mm, 4.4, t_mm).in_range is True
         assert result.solved or result.reason is not None
+
+    def test_width_bracket_ends_are_strictly_inside_the_fit_range(self):
+        """The bracket itself is pinned, not only the reported grid point.
+
+        ``_width_bounds`` must step the fit-range *ratio* before scaling: for
+        ``b-t = 0.285`` and ``b-t = 0.765`` the raw ``0.35*(b-t)`` product
+        recomputes to exactly 0.35, which the strict stripline bound rejects.
+        ``_quantize`` independently keeps the *reported* width inside, so an
+        end-to-end solve cannot see this branch — hence the direct check.
+        """
+        from kcaa.router.impedance import _width_bounds
+
+        stripline = [
+            (0.3, 0.015, 0.285),
+            (0.8, 0.035, 0.765),
+        ]
+        for b_mm, t_mm, scale in stripline:
+            geometry = {"model": "symmetric_stripline", "b_mm": b_mm, "er": 4.4, "t_mm": t_mm}
+            low, high = _width_bounds("symmetric_stripline", geometry)
+            assert high / scale < 0.35
+            assert low > 0
+
+        micro = {"model": "microstrip_hj", "h_mm": 1.6, "er": 4.4, "t_mm": 0.0}
+        low, high = _width_bounds("microstrip_hj", micro)
+        assert low / 1.6 > 0.1
+        assert high / 1.6 < 100.0
+
+        embedded = {
+            "model": "embedded_microstrip",
+            "h_mm": 0.2,
+            "cover_mm": 0.05,
+            "er": 4.4,
+            "t_mm": 0.0,
+        }
+        low, high = _width_bounds("embedded_microstrip", embedded)
+        assert low / 0.2 > 0.1
+        assert high / 0.2 < 2.0
 
     def test_microstrip_solve_at_the_fit_boundary_is_in_range(self):
         geometry = self._geometry()

@@ -756,14 +756,19 @@ def _netclass_expressible(
     fixed_width: float | None,
     fixed_gap: float | None,
 ) -> dict | None:
-    """Whether the resolved netclass already encodes the solved values."""
+    """Whether the resolved netclass already encodes the solved values.
+
+    The comparison uses a *reported* dimension, so a ``tolerance_not_met``
+    answer participates with its achieved width/gap; an unreachable or invalid
+    solve reports no dimension and therefore empty ``solved_values``.
+    """
     if class_name is None:
         return None
     current = _fields_snapshot(fields)
     solved: dict[str, float] = {}
     matches = False
     if mode == "z0":
-        if result is not None and result.solved and result.solved_width_mm is not None:
+        if result is not None and result.solved_width_mm is not None:
             solved["track_width"] = result.solved_width_mm
             current_width = current.get("track_width")
             matches = current_width is not None and (
@@ -772,14 +777,14 @@ def _netclass_expressible(
     elif solve_for == "gap":
         if fixed_width is not None:
             solved["diff_pair_width"] = round(fixed_width, 6)
-        if result is not None and result.solved and result.solved_gap_mm is not None:
+        if result is not None and result.solved_gap_mm is not None:
             solved["diff_pair_gap"] = result.solved_gap_mm
             current_gap = current.get("diff_pair_gap")
             matches = current_gap is not None and (abs(current_gap - result.solved_gap_mm) <= 1e-6)
     else:
         if fixed_gap is not None:
             solved["diff_pair_gap"] = round(fixed_gap, 6)
-        if result is not None and result.solved and result.solved_width_mm is not None:
+        if result is not None and result.solved_width_mm is not None:
             solved["diff_pair_width"] = result.solved_width_mm
             current_width = current.get("diff_pair_width")
             matches = current_width is not None and (

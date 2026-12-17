@@ -32,6 +32,8 @@ _PRO = {
                 "diff_pair_width": 0.2,
                 "diff_pair_gap": 0.15,
             },
+            # The width a grid-limited 60 ohm solve on a 0.1 mm substrate hits.
+            {"name": "THIN", "track_width": 0.118954},
         ],
         "netclass_patterns": [
             {"pattern": "N1", "netclass": "RF"},
@@ -597,6 +599,33 @@ class TestSolveImpedance:
         assert result["solved_width_mm"] == pytest.approx(0.118954, abs=1e-6)
         assert result["achieved_ohm"] == pytest.approx(60.0, abs=1e-2)
         assert result["residual_ohm"] is not None
+
+    def test_tolerance_limited_width_counts_for_netclass_expressibility(self, tools, stackup_board):
+        """A reported (if tolerance-limited) dimension is compared, not dropped."""
+        result = _solve(
+            tools,
+            stackup_board,
+            "F.Cu",
+            60.0,
+            netclass="THIN",
+            h_mm=0.1,
+            er=4.2,
+            t_mm=0.035,
+        )
+
+        assert result["reason"] == "tolerance_not_met"
+        assert result["solved_width_mm"] == pytest.approx(0.118954, abs=1e-6)
+        expressible = result["netclass_expressible"]
+        assert expressible["solved_values"]["track_width"] == pytest.approx(0.118954)
+        assert expressible["matches_current"] is True
+
+    def test_unreachable_solve_reports_no_solved_values(self, tools, stackup_board):
+        result = _solve(tools, stackup_board, "F.Cu", 5.0, netclass="RF", w_max_mm=1.0)
+
+        assert result["reason"] == "unreachable"
+        expressible = result["netclass_expressible"]
+        assert expressible["solved_values"] == {}
+        assert expressible["matches_current"] is False
 
     def test_fixed_dimension_is_required(self, tools, plain_board):
         no_width = _solve(tools, plain_board, "F.Cu", 90.0, mode="zdiff", h_mm=0.2, er=4.4)
