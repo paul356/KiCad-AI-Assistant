@@ -426,7 +426,6 @@ kcaa
 | `assign_footprints_to_group` | 将封装分配到摆放分组 |
 | `list_footprint_groups` | 列出板上所有摆放分组 |
 | `get_footprint_group` | 获取分组详情 |
-| `score_footprint_group` | 评估分组内摆放质量 |
 | `move_footprint_group` | 平移已放置的分组 |
 | `rotate_footprint_group` | 绕锚点旋转已放置的分组 |
 

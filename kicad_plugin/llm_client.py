@@ -412,7 +412,6 @@ QUERY_CATEGORY: dict[str, str] = {
     "find_free_pcb_area": "pcb_placement",
     "list_footprint_groups": "pcb_groups",
     "get_footprint_group": "pcb_groups",
-    "score_footprint_group": "pcb_groups",
     "list_symbol_groups": "symbol_groups",
     "get_symbol_group": "symbol_groups",
     "score_symbol_group": "symbol_groups",

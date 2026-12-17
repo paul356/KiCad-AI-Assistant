@@ -10,7 +10,6 @@ Covers:
                            add_board_outline_segment, add_board_outline_arc,
                            set_board_outline_rect
   - PCB Group:             assign_footprints_to_group, list_footprint_groups, get_footprint_group,
-                           score_footprint_group,
                            move_footprint_group, rotate_footprint_group
   - PCB Zone:              list_zones, add_zone, delete_zone
   - PCB Placement Helper:  find_free_pcb_area
@@ -712,32 +711,6 @@ class TestGroupTools:
             },
         )
         assert "error" in result
-
-    def test_score_group(self, mcp_server, tmp_path):
-        port, sid = mcp_server
-        pcb = _copy_pcb(tmp_path)
-        _call_tool(
-            port,
-            sid,
-            "assign_footprints_to_group",
-            {
-                "pcb_path": pcb,
-                "references": ["R1", "C1"],
-                "group_name": "score_footprint_group",
-            },
-        )
-        result = _call_tool(
-            port,
-            sid,
-            "score_footprint_group",
-            {
-                "pcb_path": pcb,
-                "group_name": "score_footprint_group",
-            },
-        )
-        assert "error" not in result, result
-        assert "intra_hpwl_mm" in result
-        assert "member_count" in result
 
     def test_move_group(self, mcp_server, tmp_path):
         port, sid = mcp_server
