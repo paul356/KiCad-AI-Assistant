@@ -1625,6 +1625,7 @@ def pair_skew_from_file(
     *,
     data: list | None = None,
     pad_to_pad: bool = True,
+    include_delay: bool = False,
 ) -> dict[str, Any]:
     """Report-side skew/uncoupled metrics from the written board.
 
@@ -1632,6 +1633,17 @@ def pair_skew_from_file(
     :func:`~kcaa.router.length.measure_net`, coupling from the same
     module's :func:`~kcaa.router.length.net_polylines` fed into
     :func:`couple_metrics`.
+
+    Args:
+        pcb_path: Board path.
+        net_p: Positive net.
+        net_n: Negative net.
+        data: Optional pre-parsed board tree.
+        pad_to_pad: Measure the pad-to-pad tree (default), not raw copper.
+        include_delay: Also return ``delay_p_ps``/``delay_n_ps`` and
+            ``skew_ps`` — the same ``measure_net`` delay values the length
+            report uses, or ``None`` for an unrouted side.  Off by default
+            so the existing response shape is unchanged.
     """
     p_measure = measure_net(pcb_path, net_p, pad_to_pad=pad_to_pad, data=data)
     n_measure = measure_net(pcb_path, net_n, pad_to_pad=pad_to_pad, data=data)
@@ -1640,6 +1652,11 @@ def pair_skew_from_file(
     skew = None
     if length_p is not None and length_n is not None:
         skew = round(abs(length_p - length_n), 6)
+    delay_p = p_measure.get("delay_ps")
+    delay_n = n_measure.get("delay_ps")
+    skew_ps = None
+    if delay_p is not None and delay_n is not None:
+        skew_ps = round(abs(delay_p - delay_n), 6)
     width = _netclass_number(pcb_path, net_p, "diff_pair_width")
     if width is None:
         width = _netclass_number(pcb_path, net_n, "diff_pair_width")
@@ -1654,7 +1671,7 @@ def pair_skew_from_file(
             width,
             gap,
         )
-    return {
+    metrics = {
         "length_p_mm": length_p,
         "length_n_mm": length_n,
         "skew_mm": skew,
@@ -1670,3 +1687,8 @@ def pair_skew_from_file(
             }
         ),
     }
+    if include_delay:
+        metrics["delay_p_ps"] = delay_p
+        metrics["delay_n_ps"] = delay_n
+        metrics["skew_ps"] = skew_ps
+    return metrics

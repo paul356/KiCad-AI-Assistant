@@ -22,6 +22,7 @@ from kcaa.router.length import (
     copper_component_count,
     measure_board,
     measure_net,
+    parse_stackup,
     read_stackup,
 )
 from kcaa.router.path_postprocess import (
@@ -226,6 +227,28 @@ class TestStackup:
         assert layer["layer"] == "F.Cu"
         assert layer["eps_r"] == DEFAULT_EPS_R
         assert layer["eps_source"] == "default"
+
+    def test_parse_stackup_matches_read_stackup(self, tmp_path):
+        path = _two_pad_board(tmp_path, stackup=_STACKUP)
+        data = load_pcb(path)
+
+        stackup = parse_stackup(path)
+        reported = read_stackup(path, data=data)
+
+        assert stackup == parse_stackup(path, data=data)
+        assert stackup.thickness_mm == pytest.approx(reported["thickness_mm"], abs=1e-9)
+        assert stackup.thickness_source == reported["thickness_source"]
+        assert stackup.layer_eps_r == {"F.Cu": 4.2, "B.Cu": 4.2}
+        assert stackup.eps_source == reported["eps_source"]
+        assert stackup.via_eps_r == pytest.approx(reported["via_eps_r"], abs=1e-9)
+        assert stackup.eps_for("F.Cu") == pytest.approx(4.2)
+        assert stackup.eps_source_for("B.Cu") == "stackup"
+
+    def test_parse_stackup_with_data_never_reads_the_path(self, tmp_path):
+        path = _two_pad_board(tmp_path, stackup=_STACKUP)
+        data = load_pcb(path)
+        stackup = parse_stackup("/nonexistent/board.kicad_pcb", data=data)
+        assert stackup.eps_for("F.Cu") == pytest.approx(4.2)
 
 
 class TestPadToPad:

@@ -6,11 +6,12 @@ synthesis, exact added length and the local clearance audit.
 import json
 import math
 import os
+import re
 
 import pytest
 from shapely.geometry import LineString
 
-from kcaa.router.length import measure_net
+from kcaa.router.length import PS_PER_MM, arc_length_mm, measure_net, measure_nets, parse_stackup
 from kcaa.router.meander import (
     MeanderError,
     MeanderPlan,
@@ -70,6 +71,86 @@ def write_board(tmp_path, *, name="tune", blockers=()):
             1,
         )
     pcb.write_text(text, encoding="utf-8")
+    save_pcb(str(pcb), load_pcb(str(pcb)))
+    if os.path.exists(str(pcb) + ".bak"):
+        os.remove(str(pcb) + ".bak")
+
+    pro = tmp_path / f"{name}.kicad_pro"
+    pro.write_text(
+        json.dumps(
+            {
+                "board": {
+                    "design_settings": {"rules": {"min_clearance": 0.2, "min_track_width": 0.15}}
+                },
+                "net_settings": {
+                    "classes": [
+                        {
+                            "name": "Default",
+                            "clearance": 0.2,
+                            "track_width": 0.2,
+                        }
+                    ],
+                    "netclass_patterns": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    set_net_class_in_pro(str(pro), "Default", {"track_width": 0.2})
+    return str(pcb)
+
+
+_TWO_LAYER_STACKUP = (
+    '\t\t\t(layer "F.Cu" (type "copper") (thickness 0.035))\n'
+    '\t\t\t(layer "dielectric 1" (type "core") (thickness 0.7) (epsilon_r 4.5))\n'
+    '\t\t\t(layer "dielectric 2" (type "core") (thickness 0.7) (epsilon_r 2.2))\n'
+    '\t\t\t(layer "B.Cu" (type "copper") (thickness 0.035))\n'
+)
+
+_TWO_LAYER_BOARD = """(kicad_pcb
+\t(version 20260206)
+\t(generator "pcbnew")
+\t(generator_version "10.0")
+\t(general
+\t\t(thickness 1.6)
+\t)
+\t(layers
+\t\t(0 "F.Cu" signal)
+\t\t(31 "B.Cu" signal)
+\t\t(44 "Edge.Cuts" user)
+\t)
+\t(setup
+\t\t(stackup
+{stackup}\t\t)
+\t)
+\t(net "N1")
+\t(net "GND")
+\t(footprint "Test:J1"
+\t\t(layer "F.Cu")
+\t\t(at 0 0)
+\t\t(property "Reference" "J1")
+\t\t(pad "1" thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.4)
+\t\t\t(layers "*.Cu" "*.Mask") (net "N1"))
+\t)
+\t(footprint "Test:J2"
+\t\t(layer "F.Cu")
+\t\t(at 10 0)
+\t\t(property "Reference" "J2")
+\t\t(pad "1" thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.4)
+\t\t\t(layers "*.Cu" "*.Mask") (net "N1"))
+\t)
+\t(segment (start 0 0) (end 4 0) (width 0.2) (layer "F.Cu") (net "N1"))
+\t(segment (start 4 0) (end 10 0) (width 0.2) (layer "B.Cu") (net "N1"))
+\t(via (at 4 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "N1"))
+\t(gr_rect (start -10 -10) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+)
+"""
+
+
+def write_two_layer_board(tmp_path, *, name="delay"):
+    """Two hosts with different er (F.Cu 4.5, B.Cu 2.2) joined by a via."""
+    pcb = tmp_path / f"{name}.kicad_pcb"
+    pcb.write_text(_TWO_LAYER_BOARD.format(stackup=_TWO_LAYER_STACKUP), encoding="utf-8")
     save_pcb(str(pcb), load_pcb(str(pcb)))
     if os.path.exists(str(pcb) + ".bak"):
         os.remove(str(pcb) + ".bak")
@@ -349,3 +430,206 @@ class TestAddedDeltaGuard:
 
         assert plan.added_mm == pytest.approx(5.0, abs=1e-6)
         assert _independent_added(plan) == pytest.approx(5.0, abs=1e-6)
+
+
+class TestDelayMode:
+    """ps-targeted tuning: rate per host layer, no mm-shaped refusals."""
+
+    @staticmethod
+    def _measured(pcb):
+        entry = measure_nets(pcb, ["N1"])[0]
+        return entry["length_mm"], entry["delay_ps"]
+
+    @staticmethod
+    def _rate(stackup, layer):
+        return PS_PER_MM * math.sqrt(stackup.eps_for(layer))
+
+    @staticmethod
+    def _independent_added_ps(plan, stackup):
+        """ps delta recomputed from emitted copper, layer by layer."""
+        per_layer: dict[str, float] = {}
+        for segment in plan.segments:
+            per_layer[segment.layer] = per_layer.get(segment.layer, 0.0) + math.hypot(
+                segment.x2 - segment.x1, segment.y2 - segment.y1
+            )
+        for arc in plan.arcs:
+            per_layer[arc.layer] = per_layer.get(arc.layer, 0.0) + arc_length_mm(
+                arc.start, arc.mid, arc.end
+            )
+        for removed in plan.removed:
+            per_layer[removed.layer] = per_layer.get(removed.layer, 0.0) - removed.length_mm
+        return math.fsum(
+            length * PS_PER_MM * math.sqrt(stackup.eps_for(layer))
+            for layer, length in per_layer.items()
+        )
+
+    @staticmethod
+    def _trombone_capacity_mm(length_mm):
+        """Documented trombone capacity of one straight segment.
+
+        The 0.5 mm end margins leave ``window = length - 1.0``; a unit
+        advances 4*r = 0.8 mm (r = 0.2 mm track width) and adds
+        ``2*amp + (2*pi - 8)*r`` with ``amp`` = window length.
+        """
+        window = length_mm - 1.0
+        units = int(window / 0.8)
+        return units * (2.0 * window + (2.0 * math.pi - 8.0) * 0.2)
+
+    def test_fixture_stackup_has_different_layer_er(self, tmp_path):
+        pcb = write_two_layer_board(tmp_path, name="delay_sanity")
+        stackup = parse_stackup(pcb)
+        assert stackup.eps_for("F.Cu") == pytest.approx(4.5)
+        assert stackup.eps_for("B.Cu") == pytest.approx(2.2)
+        assert stackup.via_eps_r == pytest.approx(3.35)
+
+    def test_noop_within_ps_tolerance(self, tmp_path):
+        pcb = write_two_layer_board(tmp_path, name="delay_noop")
+        current_mm, current_ps = self._measured(pcb)
+        item = TuneItem(net="N1", target_ps=current_ps + 0.5, tolerance_ps=1.0)
+        assert plan_tuning(pcb, item, current_mm, current_ps=current_ps) is None
+
+    def test_shortening_target_in_ps_is_refused(self, tmp_path):
+        pcb = write_two_layer_board(tmp_path, name="delay_shorter")
+        current_mm, current_ps = self._measured(pcb)
+        item = TuneItem(net="N1", target_ps=current_ps - 10.0, tolerance_ps=0.01)
+        with pytest.raises(MeanderRefused) as excinfo:
+            plan_tuning(pcb, item, current_mm, current_ps=current_ps)
+        assert "shortening" in str(excinfo.value)
+        assert excinfo.value.shortfall_mm is None
+        assert excinfo.value.shortfall_ps == pytest.approx(10.0, abs=1e-9)
+
+    def test_non_positive_ps_tolerance_is_an_error(self, tmp_path):
+        pcb = write_two_layer_board(tmp_path, name="delay_tol")
+        current_mm, current_ps = self._measured(pcb)
+        item = TuneItem(net="N1", target_ps=current_ps + 5.0, tolerance_ps=0.0)
+        with pytest.raises(MeanderError):
+            plan_tuning(pcb, item, current_mm, current_ps=current_ps)
+
+    def test_mm_and_ps_targets_are_mutually_exclusive(self, tmp_path):
+        pcb = write_two_layer_board(tmp_path, name="delay_exclusive")
+        current_mm, current_ps = self._measured(pcb)
+        both = TuneItem(
+            net="N1",
+            target_mm=current_mm + 5.0,
+            tolerance_mm=0.01,
+            target_ps=current_ps + 5.0,
+            tolerance_ps=0.01,
+        )
+        with pytest.raises(MeanderError):
+            plan_tuning(pcb, both, current_mm, current_ps=current_ps)
+        mixed = TuneItem(net="N1", target_ps=current_ps + 5.0, tolerance_mm=0.01)
+        with pytest.raises(MeanderError):
+            plan_tuning(pcb, mixed, current_mm, current_ps=current_ps)
+        missing = TuneItem(net="N1", target_mm=current_mm + 5.0)
+        with pytest.raises(MeanderError):
+            plan_tuning(pcb, missing, current_mm)
+        # Symmetric guard: the mm family must reject stray ps fields too.
+        mm_with_tolerance_ps = TuneItem(
+            net="N1",
+            target_mm=current_mm + 5.0,
+            tolerance_mm=0.01,
+            tolerance_ps=0.5,
+        )
+        with pytest.raises(MeanderError, match="mutually exclusive"):
+            plan_tuning(pcb, mm_with_tolerance_ps, current_mm)
+        mm_with_target_ps = TuneItem(
+            net="N1",
+            target_mm=current_mm + 5.0,
+            tolerance_mm=0.01,
+            target_ps=current_ps + 5.0,
+        )
+        with pytest.raises(MeanderError, match="mutually exclusive"):
+            plan_tuning(pcb, mm_with_target_ps, current_mm)
+
+    def test_target_ps_requires_current_ps(self, tmp_path):
+        pcb = write_two_layer_board(tmp_path, name="delay_needs_current")
+        current_mm, current_ps = self._measured(pcb)
+        item = TuneItem(net="N1", target_ps=current_ps + 5.0, tolerance_ps=0.01)
+        with pytest.raises(MeanderError):
+            plan_tuning(pcb, item, current_mm)
+
+    def test_cross_layer_added_ps_uses_each_host_layer(self, tmp_path):
+        pcb = write_two_layer_board(tmp_path, name="delay_cross_layer")
+        current_mm, current_ps = self._measured(pcb)
+        stackup = parse_stackup(pcb, data=load_pcb(pcb))
+        rate_f = self._rate(stackup, "F.Cu")
+        rate_b = self._rate(stackup, "B.Cu")
+        capacity_f = self._trombone_capacity_mm(4.0)
+        capacity_b = self._trombone_capacity_mm(6.0)
+        # The fitter consumes the roomier host first (B.Cu), then half of
+        # the F.Cu host, so the plan really spans both layers.
+        delta_ps = capacity_b * rate_b + 0.5 * capacity_f * rate_f
+        target_ps = current_ps + delta_ps
+
+        plan = plan_tuning(
+            pcb,
+            TuneItem(net="N1", target_ps=target_ps, tolerance_ps=1e-3),
+            current_mm,
+            current_ps=current_ps,
+        )
+
+        assert plan is not None
+        assert plan.current_ps == pytest.approx(current_ps, abs=1e-9)
+        assert plan.target_ps == pytest.approx(target_ps, abs=1e-6)
+        assert plan.tolerance_ps == pytest.approx(1e-3)
+        assert plan.added_ps == pytest.approx(delta_ps, abs=1e-5)
+        assert plan.achieved_ps == pytest.approx(target_ps, abs=1e-5)
+        assert self._independent_added_ps(plan, stackup) == pytest.approx(plan.added_ps, abs=1e-5)
+        # The plan really spans both layers, so the per-layer rate matters.
+        assert {segment.layer for segment in plan.segments} == {"F.Cu", "B.Cu"}
+        # mm-mode fields stay well-defined for consumers of the copper delta.
+        assert plan.added_mm == pytest.approx(capacity_b + 0.5 * capacity_f, abs=1e-5)
+        assert plan.achieved_mm == pytest.approx(current_mm + plan.added_mm, abs=1e-6)
+
+    def test_ps_overshoot_refusal_reason_is_worded_in_ps(self, tmp_path):
+        pcb = write_two_layer_board(tmp_path, name="delay_ps_reason")
+        current_mm, current_ps = self._measured(pcb)
+        item = TuneItem(net="N1", target_ps=current_ps + 1.0, tolerance_ps=0.0001)
+        with pytest.raises(MeanderRefused) as excinfo:
+            plan_tuning(pcb, item, current_mm, current_ps=current_ps)
+        reason = str(excinfo.value)
+        assert "smallest legal meander" in reason
+        assert " ps" in reason
+        assert " mm" not in reason
+        assert re.search(
+            r"adds \d+\.\d+ ps; that overshoots the target by "
+            r"\d+\.\d+ ps \(tolerance \d+\.\d+ ps\)",
+            reason,
+        )
+        assert excinfo.value.shortfall_mm is None
+        assert excinfo.value.shortfall_ps is None
+
+    def test_capacity_refusal_reports_shortfall_ps_not_mm(self, tmp_path):
+        pcb = write_two_layer_board(tmp_path, name="delay_capacity")
+        current_mm, current_ps = self._measured(pcb)
+        stackup = parse_stackup(pcb)
+        capacity_ps = self._trombone_capacity_mm(4.0) * self._rate(
+            stackup, "F.Cu"
+        ) + self._trombone_capacity_mm(6.0) * self._rate(stackup, "B.Cu")
+        target_ps = current_ps + capacity_ps + 100.0
+        with pytest.raises(MeanderRefused) as excinfo:
+            plan_tuning(
+                pcb,
+                TuneItem(net="N1", target_ps=target_ps, tolerance_ps=0.01),
+                current_mm,
+                current_ps=current_ps,
+            )
+        refusal = excinfo.value
+        assert refusal.reason == "insufficient amplitude"
+        assert refusal.shortfall_mm is None
+        assert refusal.shortfall_ps == pytest.approx(100.0, abs=1e-6)
+        # The roomier host (B.Cu, 6 mm -> 5 mm window) sets the ceiling.
+        assert refusal.max_amplitude_mm == pytest.approx(5.0, abs=1e-6)
+
+    def test_mm_mode_plan_has_no_ps_fields(self, tmp_path):
+        pcb = write_board(tmp_path, name="mm_fields")
+        current = _current(pcb)
+        plan = plan_tuning(pcb, TuneItem("N1", current + 5.0, 0.01), current)
+        assert plan is not None
+        assert plan.current_ps is None
+        assert plan.target_ps is None
+        assert plan.tolerance_ps is None
+        assert plan.achieved_ps is None
+        assert plan.added_ps is None
+        assert plan.added_mm == pytest.approx(5.0, abs=1e-6)
+        assert plan.achieved_mm == pytest.approx(current + 5.0, abs=1e-6)

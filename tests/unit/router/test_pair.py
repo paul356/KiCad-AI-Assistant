@@ -19,6 +19,7 @@ from kcaa.router.pair import (
     PairRouteFailure,
     PairRouteRequest,
     couple_metrics,
+    pair_skew_from_file,
     route_diff_pair,
 )
 from kcaa.router.pns.direction45 import ArcSeg
@@ -821,3 +822,71 @@ class TestViaAfterWaypoint:
         message = str(excinfo.value)
         assert "corner is too sharp" in message
         assert "nets touching" not in message
+
+
+class TestPairSkewDelayReport:
+    """``pair_skew_from_file(include_delay=...)`` is strictly additive."""
+
+    _MM_KEYS = {
+        "length_p_mm",
+        "length_n_mm",
+        "skew_mm",
+        "width_mm",
+        "gap_mm",
+        "coupled_mm",
+        "uncoupled_mm",
+        "coupled_ratio",
+        "measured_gap_mm",
+    }
+    _DELAY_KEYS = {"delay_p_ps", "delay_n_ps", "skew_ps"}
+
+    @staticmethod
+    def _routed_board(tmp_path, *, name):
+        from kcaa.router.path_postprocess import OutputSegment, emit_segment_nodes
+
+        pcb = write_pair_board(tmp_path, name=name)
+        data = load_pcb(pcb)
+        data.extend(
+            emit_segment_nodes(
+                [
+                    OutputSegment(
+                        x1=0.0, y1=-1.6, x2=20.0, y2=-1.6, width=0.2, layer="F.Cu", net="USB_P"
+                    ),
+                    OutputSegment(
+                        x1=0.0, y1=1.6, x2=10.0, y2=5.0, width=0.2, layer="F.Cu", net="USB_N"
+                    ),
+                    OutputSegment(
+                        x1=10.0, y1=5.0, x2=20.0, y2=1.6, width=0.2, layer="F.Cu", net="USB_N"
+                    ),
+                ]
+            )
+        )
+        save_pcb(pcb, data)
+        return pcb
+
+    def test_default_key_set_is_unchanged(self, tmp_path):
+        pcb = self._routed_board(tmp_path, name="delay_default")
+        metrics = pair_skew_from_file(pcb, "USB_P", "USB_N")
+        assert set(metrics) == self._MM_KEYS
+
+    def test_include_delay_reuses_measure_net_delay(self, tmp_path):
+        pcb = self._routed_board(tmp_path, name="delay_on")
+        metrics = pair_skew_from_file(pcb, "USB_P", "USB_N", include_delay=True)
+        delay_p = measure_net(pcb, "USB_P")["delay_ps"]
+        delay_n = measure_net(pcb, "USB_N")["delay_ps"]
+
+        assert set(metrics) == self._MM_KEYS | self._DELAY_KEYS
+        assert metrics["delay_p_ps"] == pytest.approx(delay_p, abs=0.0)
+        assert metrics["delay_n_ps"] == pytest.approx(delay_n, abs=0.0)
+        assert metrics["skew_ps"] == pytest.approx(round(abs(delay_p - delay_n), 6), abs=0.0)
+        assert metrics["skew_mm"] == pytest.approx(
+            round(abs(metrics["length_p_mm"] - metrics["length_n_mm"]), 6), abs=0.0
+        )
+        assert metrics["skew_ps"] > 0
+
+    def test_include_delay_reports_none_for_an_unrouted_pair(self, tmp_path):
+        pcb = write_pair_board(tmp_path, name="delay_unrouted")
+        metrics = pair_skew_from_file(pcb, "USB_P", "USB_N", include_delay=True)
+        assert metrics["delay_p_ps"] is None
+        assert metrics["delay_n_ps"] is None
+        assert metrics["skew_ps"] is None
