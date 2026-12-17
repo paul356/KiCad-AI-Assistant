@@ -28,9 +28,17 @@ exactly mirroring the PCB approach. This means:
 | 2 | `list_symbol_groups` | List all groups with member count, anchor, bbox | `list_footprint_groups` |
 | 3 | `get_symbol_group` | Full member details: positions, rotations, pin counts, bboxes | `get_footprint_group` |
 | 4 | `score_symbol_group` | Proximity score: mean nearest-neighbor distance + centroid spread | `score_footprint_group` |
-| 5 | `place_symbol_group` | Two-phase auto-layout: grid arrange + sheet free-area search | `place_footprint_group` |
+| 5 | `place_symbol_group` | Two-phase auto-layout: grid arrange + sheet free-area search | (no PCB mirror after #415) |
 | 6 | `move_symbol_group` | Rigid translate with automatic conflict avoidance | `move_footprint_group` |
 | 7 | `rotate_symbol_group` | Rigid rotate around anchor with collision check | `rotate_footprint_group` |
+
+Issue #415 retired the PCB group placer (the group placement tool and its
+grid/board-search helpers).  Board-wide automatic placement is now the
+`start_placement_job` tool, which optimizes the shared board objective and
+legalizes the whole board rather than arranging members around a group anchor.
+The schematic group tools are unaffected: they remain group-scoped layout
+tools with their own grid/free-area model, so `place_symbol_group` has no PCB
+mirror.
 
 ## Key Differences from PCB
 

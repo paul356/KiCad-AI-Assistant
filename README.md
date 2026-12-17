@@ -417,7 +417,13 @@ kcaa
 | `align_footprints` | Align footprints to the same axis |
 | `distribute_footprints` | Distribute footprints evenly along an axis |
 | `move_footprints_by_delta` | Translate footprints by (dx, dy) |
+| `start_placement_job` | Start a background analytic-placement job (global solve + overlap/outline legalization); reports the shared placement objective before and after |
 | `find_free_pcb_area` | Find an area free of existing footprints |
+| `get_placement_job_status` | Poll a background analytic-placement job |
+| `cancel_placement_job` | Request cancellation of an analytic-placement job |
+
+See [the placement objective guide](docs/pcb-placement.md) for the objective
+terms, the smooth surrogate, legalization guarantees and lock semantics.
 
 ### PCB Groups
 
@@ -427,7 +433,6 @@ kcaa
 | `list_footprint_groups` | List all placement groups on the board |
 | `get_footprint_group` | Get details of a placement group |
 | `score_footprint_group` | Score intra-group placement quality |
-| `place_footprint_group` | Place all members of a group |
 | `move_footprint_group` | Translate a placed group |
 | `rotate_footprint_group` | Rotate a placed group around its anchor |
 

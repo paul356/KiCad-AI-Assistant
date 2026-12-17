@@ -3,12 +3,19 @@ Unit tests for kcaa/tools/pcb_placement_tools.py
 """
 
 import asyncio
+import math
 import os
 import shutil
 
 import pytest
 import sexpdata
 
+from kcaa.placement.analytic import apply_positions
+from kcaa.placement.legalizer import legalize_placement
+from kcaa.tools.pcb_placement_helpers import (
+    _bboxes_overlap,
+    _get_all_footprint_bboxes,
+)
 from kcaa.utils.pcb_footprint_utils import (
     find_footprint,
     flip_fp_geometry,
@@ -23,6 +30,7 @@ BOARD_FIXTURE = os.path.join(FIXTURE_DIR, "test_board.kicad_pcb")
 BOARD_WITH_OUTLINE_FIXTURE = os.path.join(FIXTURE_DIR, "test_board_with_outline.kicad_pcb")
 GROUP_PLACEMENT_FIXTURE = os.path.join(FIXTURE_DIR, "test_group_placement.kicad_pcb")
 SIDES_FIXTURE = os.path.join(FIXTURE_DIR, "test_board_sides.kicad_pcb")
+_GRID_TOLERANCE = 0.2  # legalizer snap (1.27 mm grid) moves an anchor at most one step
 FOUR_LAYER_FIXTURE = os.path.join(FIXTURE_DIR, "test_board_four_layers.kicad_pcb")
 ROUTING_BOARD_FIXTURE = os.path.normpath(
     os.path.join(
@@ -1215,136 +1223,46 @@ class TestSideAwareCollisions:
         assert "error" in entry
         assert entry["proposed_position_overlaps"] == ["R1", "R2"]
 
-    def test_group_position_ignores_opposite_side_static(self, sides_board_copy):
-        """A B.Cu member over the F.Cu R1 is clear and is not relocated."""
-        from kcaa.tools.pcb_placement_helpers import _find_group_board_position
-
+    def test_legalizer_allows_opposite_side_target_overlap(self, sides_board_copy):
+        """A B.Cu footprint targeted over an F.Cu courtyard is not displaced."""
         data = load_pcb(sides_board_copy)
-        x, y, found_clear, push_list = _find_group_board_position(
-            data,
-            {"R2"},
-            [{"ref": "R2", "dx": 0.0, "dy": 0.0, "rotation": 0.0}],
-            anchor_current_pos=(10.0, 10.0),
-        )
-        assert found_clear is True
-        assert x == pytest.approx(10.16)
-        assert y == pytest.approx(10.16)
-        assert push_list == []
 
-    def test_group_position_still_blocked_by_same_side_static(self, sides_board_copy):
-        """An F.Cu member over the F.Cu R3 cannot keep its position."""
-        from kcaa.tools.pcb_placement_helpers import _find_group_board_position
+        result = legalize_placement(data, {"R2": (10.0, 10.0)}, {"R2"})
 
+        x, y = result.positions["R2"]
+        assert abs(x - 10.0) < _GRID_TOLERANCE
+        assert abs(y - 10.0) < _GRID_TOLERANCE
+
+    def test_legalizer_relocates_same_side_target_overlap(self, sides_board_copy):
+        """An F.Cu footprint targeted onto an F.Cu courtyard is moved clear."""
         data = load_pcb(sides_board_copy)
-        x, y, found_clear, _ = _find_group_board_position(
-            data,
-            {"R1"},
-            [{"ref": "R1", "dx": 0.0, "dy": 0.0, "rotation": 0.0}],
-            anchor_current_pos=(30.0, 10.0),
-        )
-        started_clear = found_clear and x == pytest.approx(30.48) and y == pytest.approx(10.16)
-        assert not started_clear
 
-    def test_push_shove_ignores_opposite_side_conflict(self):
-        """Pushing an F.Cu part onto a B.Cu courtyard is not a new conflict."""
-        from kcaa.tools.pcb_placement_helpers import _resolve_push_shove
+        result = legalize_placement(data, {"R1": (30.0, 10.0)}, {"R1"})
 
-        member = {"min_x": -0.5, "min_y": -0.5, "max_x": 1.5, "max_y": 0.5}
-        pushed = {
-            "ref": "A",
-            "layer": "F.Cu",
-            "min_x": -1.0,
-            "min_y": -0.5,
-            "max_x": 1.0,
-            "max_y": 0.5,
-        }
-        opposite = {
-            "ref": "B",
-            "layer": "B.Cu",
-            "min_x": -1.0,
-            "min_y": 0.9,
-            "max_x": 1.0,
-            "max_y": 1.9,
-        }
-        result = _resolve_push_shove({"A": [member]}, [pushed, opposite], 2.0)
-        assert result is not None
-        assert result[0]["ref"] == "A"
-        assert result[0]["push_dy"] == pytest.approx(1.27)
+        x, y = result.positions["R1"]
+        assert math.hypot(x - 30.0, y - 10.0) > 1.0
+        placed = load_pcb(sides_board_copy)
+        apply_positions(placed, result.positions)
+        bboxes = {b["ref"]: b for b in _get_all_footprint_bboxes(placed)}
+        assert not _bboxes_overlap(bboxes["R1"], bboxes["R3"])
 
-    def test_push_shove_blocked_by_same_side_conflict(self):
-        """The same push is rejected when the obstruction is on the same side."""
-        from kcaa.tools.pcb_placement_helpers import _resolve_push_shove
+    def test_legalizer_separates_two_same_side_targets(self, sides_board_copy):
+        """The replacement for the push-shove cross-check: both moves stay legal.
 
-        member = {"min_x": -0.5, "min_y": -0.5, "max_x": 1.5, "max_y": 0.5}
-        pushed = {
-            "ref": "A",
-            "layer": "F.Cu",
-            "min_x": -1.0,
-            "min_y": -0.5,
-            "max_x": 1.0,
-            "max_y": 0.5,
-        }
-        same_side = {
-            "ref": "B",
-            "layer": "F.Cu",
-            "min_x": -1.0,
-            "min_y": 0.9,
-            "max_x": 1.0,
-            "max_y": 1.9,
-        }
-        assert _resolve_push_shove({"A": [member]}, [pushed, same_side], 2.0) is None
-
-    def test_push_shove_cross_check_blocks_same_side_pushed_pair(self):
-        """Two pushed F.Cu parts that overlap each other after the push are rejected.
-
-        A is pushed down by 1.27 and B up by 1.27; they start 2 mm apart, so
-        their original courtyards do not touch, and the per-push new-conflict
-        loop skips both refs because both are in ``conflicting``.  Only the
-        final pushed-vs-pushed cross-check can reject this push set.
+        The retired push-shove path could accept two pushed footprints that
+        overlapped each other.  The legalizer places movable footprints one at
+        a time against the already-placed set, so a same-side pair targeted at
+        the same point cannot overlap.
         """
+        data = load_pcb(sides_board_copy)
 
-        def box(ref: str, layer: str, cy: float) -> dict:
-            return {
-                "ref": ref,
-                "layer": layer,
-                "min_x": -0.5,
-                "min_y": cy - 0.5,
-                "max_x": 0.5,
-                "max_y": cy + 0.5,
-            }
+        result = legalize_placement(data, {"R1": (30.0, 10.0), "R3": (30.0, 10.0)}, {"R1", "R3"})
 
-        from kcaa.tools.pcb_placement_helpers import _resolve_push_shove
-
-        member_a = {"min_x": -0.5, "min_y": -1.5, "max_x": 0.5, "max_y": -0.2}
-        member_b = {"min_x": -0.5, "min_y": 3.2, "max_x": 0.5, "max_y": 4.5}
-        conflicting = {"A": [member_a], "B": [member_b]}
-        statics = [box("A", "F.Cu", 0.0), box("B", "F.Cu", 3.0)]
-        assert _resolve_push_shove(conflicting, statics, 2.0) is None
-
-    def test_push_shove_cross_check_allows_opposite_side_pushed_pair(self):
-        """The same overlapping push pair is accepted when the sides differ."""
-
-        def box(ref: str, layer: str, cy: float) -> dict:
-            return {
-                "ref": ref,
-                "layer": layer,
-                "min_x": -0.5,
-                "min_y": cy - 0.5,
-                "max_x": 0.5,
-                "max_y": cy + 0.5,
-            }
-
-        from kcaa.tools.pcb_placement_helpers import _resolve_push_shove
-
-        member_a = {"min_x": -0.5, "min_y": -1.5, "max_x": 0.5, "max_y": -0.2}
-        member_b = {"min_x": -0.5, "min_y": 3.2, "max_x": 0.5, "max_y": 4.5}
-        conflicting = {"A": [member_a], "B": [member_b]}
-        statics = [box("A", "F.Cu", 0.0), box("B", "B.Cu", 3.0)]
-        pushes = _resolve_push_shove(conflicting, statics, 2.0)
-        assert pushes == [
-            {"ref": "A", "push_dx": 0.0, "push_dy": pytest.approx(1.27)},
-            {"ref": "B", "push_dx": 0.0, "push_dy": pytest.approx(-1.27)},
-        ]
+        placed = load_pcb(sides_board_copy)
+        apply_positions(placed, result.positions)
+        bboxes = {b["ref"]: b for b in _get_all_footprint_bboxes(placed)}
+        assert not _bboxes_overlap(bboxes["R1"], bboxes["R3"])
+        assert result.positions["R1"] != result.positions["R3"]
 
 
 class TestFootprintTextAngleTracksRotation:

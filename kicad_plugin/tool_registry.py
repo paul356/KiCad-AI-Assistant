@@ -253,6 +253,17 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "suggest_placement_order": ToolPolicy(kind="query"),
     "export_pcb_layer_image": ToolPolicy(kind="query"),
     # PCB placement tools
+    # The job writes by default (dry_run defaults to False), so
+    # ``dry_run_arg`` is deliberately absent: a call that omits the argument
+    # must still get the pre-call snapshot.
+    "start_placement_job": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "get_placement_job_status": ToolPolicy(kind="query"),
+    "cancel_placement_job": ToolPolicy(kind="query"),
     "set_footprint_position": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
@@ -356,12 +367,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "list_footprint_groups": ToolPolicy(kind="query"),
     "get_footprint_group": ToolPolicy(kind="query"),
     "score_footprint_group": ToolPolicy(kind="query"),
-    "place_footprint_group": ToolPolicy(
-        kind="file_mutation",
-        path_arg="pcb_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
     "move_footprint_group": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",

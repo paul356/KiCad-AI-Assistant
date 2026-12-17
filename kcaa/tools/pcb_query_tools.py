@@ -11,19 +11,23 @@ import contextlib
 import fnmatch
 import logging
 import math
-import re
 from typing import Any
 
 from fastmcp import Context, FastMCP
 
+from kcaa.placement.objective import (
+    ObjectiveBaseline,
+    ObjectiveWeights,
+    PlacementObjective,
+    decap_proximity_mm,
+    hpwl_mm,
+    peak_density,
+    worst_contributors,
+)
 from kcaa.router.length import pour_connected_pads
 from kcaa.tools.pcb_placement_helpers import (
     _TIER_NAMES,
     _classify_footprint,
-    _compute_hpwl,
-    _get_all_footprint_bboxes,
-    _get_board_bounds_or_fallback,
-    _get_fp_pads_world,
 )
 from kcaa.utils.pcb_board_utils import get_fp_courtyard_bbox, get_fp_edge_cuts_items
 from kcaa.utils.pcb_footprint_utils import (
@@ -977,6 +981,8 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
     @mcp.tool()
     async def score_placement(
         pcb_path: str,
+        baseline: dict[str, float | None] | None = None,
+        weights: dict[str, float] | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Score the current PCB component placement quality.
@@ -996,150 +1002,111 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             ``null`` when no decoupling capacitors are detected.
           - **worst_contributors**: Top-5 footprints whose connections
             contribute most to HPWL — the best candidates to reposition first.
+            Diagnostic only; not part of the objective.
+
+        The reported metrics come from :mod:`kcaa.placement.objective` — the
+        same unrounded values the placement optimizer consumes.
+
+        Objective (``objective`` key)::
+
+            J = w_hpwl    * hpwl_mm    / HPWL_0
+              + w_density * peak_density / peak_0
+              + w_decap   * decap_proximity_mm / decap_0
+
+        The reference values (``HPWL_0``, ``peak_0``, ``decap_0``) must be
+        captured *before* optimization and supplied via *baseline* — typically
+        ``ObjectiveBaseline.from_board(data)`` on the pre-optimization board.
+        Without a baseline ``objective`` is ``None``: deriving one from the
+        current board would make J a constant equal to the weight sum.  It is
+        also ``None`` when no term contributes at all (every metric/baseline
+        unavailable or zero): an undefined objective is not reported as
+        ``0.0``, which would read as a perfect placement.  The corresponding
+        ``effective_weight_sum`` is ``0.0`` in that case.
+
+        A term is omitted (not treated as zero) when its current value or its
+        baseline is ``None`` or non-positive.  ``objective_terms`` exposes the
+        three normalized components (``hpwl``, ``density``, ``decap``): each is
+        ``metric / baseline`` or ``None`` when the term was omitted.
+        ``objective_basis`` echoes the baseline, the weights, and
+        ``effective_weight_sum`` — the sum of the weights that actually
+        contributed — so a caller can reproduce J exactly.  It always reports
+        the weights and whether a basis was supplied, even when ``objective``
+        is ``None``.  Without a baseline no normalized component exists, so all
+        three ``objective_terms`` values are ``None``.
 
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
+            baseline: Optional reference metrics keyed
+                ``hpwl_mm``/``peak_density``/``decap_proximity_mm``; values may
+                be ``None``.  When omitted, ``objective`` is ``None``.
+            weights: Optional objective weights keyed ``hpwl``/``density``/
+                ``decap``.  Defaults to 1.0/0.3/0.2.  Negative or all-zero
+                weights are rejected.
+            ctx: MCP context (unused).
 
         Returns:
-            dict with hpwl_mm, congestion, decap_proximity_mm,
-            worst_contributors.
+            dict with the legacy report keys (hpwl_mm, congestion,
+            decap_proximity_mm, worst_contributors) plus ``objective`` (J
+            rounded to 6 decimals, or ``None``), ``objective_terms`` (the
+            three unrounded normalized components, ``None`` when omitted) and
+            ``objective_basis``.
+
+        Raises:
+            ValueError: *weights* or *baseline* has an unknown key or a
+                non-numeric value, a weight is negative, or all weights are
+                zero.
         """
         data = load_pcb(pcb_path)
 
-        # --- HPWL ----------------------------------------------------------------
-        hpwl = _compute_hpwl(data)
+        hpwl_value = hpwl_mm(data)
+        density = peak_density(data)
+        decap_value = decap_proximity_mm(data)
+        contributors = worst_contributors(data)
 
-        # Per-net HPWL contributions (for worst_contributors)
-        net_pads: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
-        fp_position: dict[str, tuple[float, float]] = {}
-        fp_pad_count: dict[str, int] = defaultdict(int)
-
-        for item in data:
-            if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
-                continue
-            ref = get_fp_property(item, "Reference") or ""
-            x, y, _ = get_fp_at(item)
-            fp_position[ref] = (x, y)
-            for pad in _get_fp_pads_world(item):
-                if pad["net"]:
-                    net_pads[pad["net"]].append((ref, pad["x"], pad["y"]))
-                    fp_pad_count[ref] += 1
-
-        # Per-net HPWL
-        net_hpwl: dict[str, float] = {}
-        for net_name, pads in net_pads.items():
-            if len(pads) < 2:
-                continue
-            xs = [p[1] for p in pads]
-            ys = [p[2] for p in pads]
-            net_hpwl[net_name] = (max(xs) - min(xs)) + (max(ys) - min(ys))
-
-        # Per-footprint displacement: distance from component to its net centroids
-        fp_displacement: dict[str, float] = {}
-        for ref, (fx, fy) in fp_position.items():
-            connected_nets = [n for n, pads in net_pads.items() if any(p[0] == ref for p in pads)]
-            if not connected_nets:
-                continue
-            total_dist = 0.0
-            for net_name in connected_nets:
-                pads = net_pads[net_name]
-                cx = sum(p[1] for p in pads) / len(pads)
-                cy = sum(p[2] for p in pads) / len(pads)
-                total_dist += math.hypot(fx - cx, fy - cy)
-            fp_displacement[ref] = total_dist / len(connected_nets)
-
-        worst = sorted(fp_displacement.items(), key=lambda kv: kv[1], reverse=True)[:5]
-        worst_contributors = [
-            {"reference": ref, "avg_displacement_mm": round(dist, 2)} for ref, dist in worst
-        ]
-
-        # --- Congestion grid (5 mm cells) ----------------------------------------
-        GRID = 5.0
-        bounds = _get_board_bounds_or_fallback(data)
-        cell_counts: dict[tuple[int, int], int] = defaultdict(int)
-
-        for fp_bbox in _get_all_footprint_bboxes(data):
-            cx = (fp_bbox["min_x"] + fp_bbox["max_x"]) / 2
-            cy = (fp_bbox["min_y"] + fp_bbox["max_y"]) / 2
-            cell = (
-                int((cx - bounds["min_x"]) / GRID),
-                int((cy - bounds["min_y"]) / GRID),
-            )
-            cell_counts[cell] += 1
-
-        if cell_counts:
-            peak_cell = max(cell_counts, key=lambda k: cell_counts[k])
-            peak_density = cell_counts[peak_cell]
-            hotspot_x = round(bounds["min_x"] + (peak_cell[0] + 0.5) * GRID, 2)
-            hotspot_y = round(bounds["min_y"] + (peak_cell[1] + 0.5) * GRID, 2)
-        else:
-            peak_density, hotspot_x, hotspot_y = 0, 0.0, 0.0
-
-        # --- Decap proximity -----------------------------------------------------
-        _POWER_NET_RE = re.compile(
-            r"VCC|VDD|VEE|VSS|VBAT|3V3|3\.3V|5V|12V|\bPWR\b|AVCC|DVCC", re.IGNORECASE
-        )
-        # Ground-return nets connect to a copper plane, so their physical
-        # proximity to IC pads is irrelevant for decoupling effectiveness.
-        # VSS and VEE match _POWER_NET_RE but must be excluded when recording
-        # decap supply pads to avoid measuring GND-plane distance instead of
-        # supply-trace distance.  The pad ordering in the S-expression is not
-        # guaranteed, so a ground-pad-first footprint would silently record the
-        # wrong pad if we relied on _POWER_NET_RE alone.
-        _GROUND_NET_RE = re.compile(r"VSS|VEE|GND|AGND|DGND|PGND", re.IGNORECASE)
-
-        # Collect IC power pads: U/IC prefix, on a power net
-        ic_power_pads: list[tuple[str, str, float, float]] = []  # (ref, net, x, y)
-        decap_positions: list[tuple[str, float, float]] = []  # (net, x, y)
-
-        for item in data:
-            if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
-                continue
-            ref = get_fp_property(item, "Reference") or ""
-            m = re.match(r"[A-Za-z]+", ref)
-            prefix = m.group(0).upper() if m else ""
-            pads = _get_fp_pads_world(item)
-            pad_count = len(pads)
-
-            if prefix in ("U", "IC") or pad_count > 8:
-                for pad in pads:
-                    if pad["net"] and _POWER_NET_RE.search(pad["net"]):
-                        ic_power_pads.append((ref, pad["net"], pad["x"], pad["y"]))
-            elif prefix == "C" and pad_count <= 2:
-                # Record the supply-rail pad of the decoupling cap (not the GND
-                # return pad — that connects to a copper plane and its proximity
-                # to IC GND pins is irrelevant).  break after the first supply
-                # pad because a decap typically has exactly one supply net.
-                for pad in pads:
-                    if (
-                        pad["net"]
-                        and _POWER_NET_RE.search(pad["net"])
-                        and not _GROUND_NET_RE.search(pad["net"])
-                    ):
-                        decap_positions.append((pad["net"], pad["x"], pad["y"]))
-                        break
-
-        decap_proximity_mm: float | None = None
-        if decap_positions and ic_power_pads:
-            distances = []
-            for cap_net, cap_x, cap_y in decap_positions:
-                same_net_pads = [(px, py) for _, pnet, px, py in ic_power_pads if pnet == cap_net]
-                if same_net_pads:
-                    min_dist = min(math.hypot(cap_x - px, cap_y - py) for px, py in same_net_pads)
-                    distances.append(min_dist)
-            if distances:
-                decap_proximity_mm = round(sum(distances) / len(distances), 2)
+        weights_used = ObjectiveWeights.from_mapping(weights)
+        baseline_used: ObjectiveBaseline | None = None
+        objective: float | None = None
+        objective_terms: dict[str, float | None] = {
+            "hpwl": None,
+            "density": None,
+            "decap": None,
+        }
+        effective_weight_sum: float | None = None
+        if baseline is not None:
+            baseline_used = ObjectiveBaseline.from_mapping(baseline)
+            evaluated = PlacementObjective(weights_used, baseline_used).evaluate(data)
+            objective = None if evaluated.j is None else round(evaluated.j, 6)
+            objective_terms = {
+                "hpwl": evaluated.hpwl_term,
+                "density": evaluated.density_term,
+                "decap": evaluated.decap_term,
+            }
+            effective_weight_sum = evaluated.effective_weight_sum
 
         return {
-            "hpwl_mm": round(hpwl, 2),
+            "hpwl_mm": round(hpwl_value, 2),
             "congestion": {
-                "peak_density": peak_density,
-                "hotspot_x": hotspot_x,
-                "hotspot_y": hotspot_y,
-                "grid_size_mm": GRID,
+                "peak_density": density.peak,
+                "hotspot_x": round(density.hotspot_x, 2),
+                "hotspot_y": round(density.hotspot_y, 2),
+                "grid_size_mm": density.grid_size_mm,
             },
-            "decap_proximity_mm": decap_proximity_mm,
-            "worst_contributors": worst_contributors,
+            "decap_proximity_mm": None if decap_value is None else round(decap_value, 2),
+            "worst_contributors": [
+                {
+                    "reference": contributor.reference,
+                    "avg_displacement_mm": round(contributor.avg_displacement_mm, 2),
+                }
+                for contributor in contributors
+            ],
+            "objective": objective,
+            "objective_terms": objective_terms,
+            "objective_basis": {
+                "baseline": baseline_used.as_dict() if baseline_used is not None else None,
+                "weights": weights_used.as_dict(),
+                "effective_weight_sum": effective_weight_sum,
+                "baseline_supplied": baseline is not None,
+            },
         }
 
     @mcp.tool()
@@ -1156,8 +1123,8 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
 
         Tier definitions:
           1 ``anchor``    — connectors, mounting holes, test points.
-          2 ``semi-fixed``— ICs, transistors, voltage regulators.
-          3 ``flexible``  — crystals, relays, larger passives.
+          2 ``semi-fixed``— ICs, transistors, voltage regulators, relays.
+          3 ``flexible``  — crystals, larger passives (relays are tier 2).
           4 ``free``      — resistors, small capacitors, inductors, diodes.
 
         Args:

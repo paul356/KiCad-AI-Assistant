@@ -411,7 +411,13 @@ kcaa
 | `align_footprints` | 将封装对齐到同一坐标轴 |
 | `distribute_footprints` | 沿坐标轴等间距分布封装 |
 | `move_footprints_by_delta` | 将封装整体平移 (dx, dy) |
+| `start_placement_job` | 启动后台解析摆放任务（全局求解 + 重叠/板框合法化），报告摆放前后的同一目标函数值 |
 | `find_free_pcb_area` | 搜索板上不与已有封装重叠的空闲区域 |
+| `get_placement_job_status` | 查询后台解析摆放任务状态 |
+| `cancel_placement_job` | 请求取消后台解析摆放任务 |
+
+目标函数、平滑代理、合法化保证与锁定语义见
+[摆放目标指南](docs/pcb-placement.md)。
 
 ### PCB 分组
 
@@ -421,7 +427,6 @@ kcaa
 | `list_footprint_groups` | 列出板上所有摆放分组 |
 | `get_footprint_group` | 获取分组详情 |
 | `score_footprint_group` | 评估分组内摆放质量 |
-| `place_footprint_group` | 放置分组中的所有成员 |
 | `move_footprint_group` | 平移已放置的分组 |
 | `rotate_footprint_group` | 绕锚点旋转已放置的分组 |
 

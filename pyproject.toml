@@ -54,6 +54,7 @@ dependencies = [
     "numpy>=1.21",         # Bulk visibility-graph construction (shapely ufunc arrays)
     "certifi>=2026.2.25",
     "matplotlib>=3.8.0",
+    "scipy==1.15.3",       # Analytic placer: FFT Poisson density solve
 ] 
 
 [project.urls]

@@ -120,6 +120,18 @@ def get_fp_at(fp_node: list[Any]) -> tuple[float, float, float]:
     return 0.0, 0.0, 0.0
 
 
+def get_fp_locked(fp_node: list[Any]) -> bool:
+    """Return True when the footprint carries a ``(locked yes)`` child.
+
+    KiCad writes ``(locked yes)`` only for locked footprints; an absent node
+    means unlocked.
+    """
+    for sub in fp_node:
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "locked":
+            return _sym(sub[1]) == "yes"
+    return False
+
+
 # Children that carry board-space geometry or per-instance data.  The
 # footprint-level ``uuid`` and ``at`` must precede every one of them (see
 # ``fp_header_insert_index``).
