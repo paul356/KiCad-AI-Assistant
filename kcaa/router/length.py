@@ -138,6 +138,7 @@ __all__ = [
     "net_polylines",
     "net_segments",
     "pad_to_pad_segments",
+    "parse_stackup",
     "pour_connected_pads",
     "read_stackup",
 ]
@@ -307,6 +308,23 @@ def _parse_stackup(data: list[Any]) -> Stackup:
     )
 
 
+def parse_stackup(pcb_path: str, *, data: list[Any] | None = None) -> Stackup:
+    """Return the stackup facts this module measures with, as a :class:`Stackup`.
+
+    This is the same parser :func:`read_stackup` reports from — one
+    implementation of the er/stackup rules, not a second one.  Callers that
+    need typed per-layer er (the delay-aware tuner) take this; callers that
+    need the JSON report shape take :func:`read_stackup`.
+
+    Args:
+        pcb_path: Absolute path to the ``.kicad_pcb`` file.
+        data: Optional pre-parsed tree of *pcb_path*; when given the file is
+            not read.
+    """
+    tree = data if data is not None else load_pcb(pcb_path)
+    return _parse_stackup(tree)
+
+
 def read_stackup(pcb_path: str, *, data: list[Any] | None = None) -> dict[str, Any]:
     """Return the stackup facts this module measures with.
 
@@ -319,7 +337,7 @@ def read_stackup(pcb_path: str, *, data: list[Any] | None = None) -> dict[str, A
         "layer_eps_source", "eps_source", "via_eps_r", "default_eps_r"}``.
     """
     tree = data if data is not None else load_pcb(pcb_path)
-    stackup = _parse_stackup(tree)
+    stackup = parse_stackup(pcb_path, data=tree)
     copper_layers = _copper_layers(tree)
     return {
         "thickness_mm": _dvalue(stackup.thickness_mm),

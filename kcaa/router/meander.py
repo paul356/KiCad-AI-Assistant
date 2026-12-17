@@ -63,7 +63,14 @@ from typing import Any
 from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
 
-from kcaa.router.length import CopperSegment, arc_length_mm, net_segments
+from kcaa.router.length import (
+    PS_PER_MM,
+    CopperSegment,
+    Stackup,
+    arc_length_mm,
+    net_segments,
+    parse_stackup,
+)
 from kcaa.router.path_postprocess import OutputArc, OutputSegment
 from kcaa.router.router import _default_clearance
 from kcaa.router.world_model import build_world_model
@@ -105,22 +112,31 @@ class MeanderRefused(MeanderError):
         max_amplitude_mm: float | None = None,
         shortfall_mm: float | None = None,
         hint: str | None = None,
+        shortfall_ps: float | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.max_amplitude_mm = max_amplitude_mm
         self.shortfall_mm = shortfall_mm
         self.hint = hint
+        self.shortfall_ps = shortfall_ps
 
 
 @dataclass(frozen=True)
 class TuneItem:
-    """One homogeneous tuning item."""
+    """One homogeneous tuning item.
+
+    Exactly one unit is targeted: ``target_mm``/``tolerance_mm`` or
+    ``target_ps``/``tolerance_ps``.  Supplying both is an error, never a
+    silent precedence.
+    """
 
     net: str
-    target_mm: float  # resolved: an absolute copper length in mm
-    tolerance_mm: float
+    target_mm: float | None = None  # resolved: an absolute copper length in mm
+    tolerance_mm: float | None = None
     region: tuple[float, float, float, float] | None = None
+    target_ps: float | None = None  # resolved: an absolute propagation delay
+    tolerance_ps: float | None = None
 
 
 @dataclass
@@ -129,8 +145,8 @@ class MeanderPlan:
 
     net: str
     current_mm: float
-    target_mm: float
-    tolerance_mm: float
+    target_mm: float | None
+    tolerance_mm: float | None
     achieved_mm: float
     added_mm: float
     style: str
@@ -143,6 +159,12 @@ class MeanderPlan:
     # these, not the whole replaced record).
     replacements: list[CopperSegment] = field(default_factory=list)
     points: list[tuple[float, float]] = field(default_factory=list)
+    # ps-targeted plans only; every field stays None for a mm target.
+    current_ps: float | None = None
+    target_ps: float | None = None
+    tolerance_ps: float | None = None
+    achieved_ps: float | None = None
+    added_ps: float | None = None
 
 
 @dataclass(frozen=True)
@@ -774,6 +796,17 @@ def _window_per_record(segments: list[CopperSegment]) -> list[CopperSegment]:
     return [window[key] for key in order]
 
 
+def _ps_refusal(exc: MeanderRefused, rate: float) -> MeanderRefused:
+    """Re-express a mm-worded fit refusal in ps for a ps-targeted plan."""
+    shortfall = None if exc.shortfall_mm is None else round(exc.shortfall_mm * rate, 6)
+    return MeanderRefused(
+        exc.reason,
+        max_amplitude_mm=exc.max_amplitude_mm,
+        hint=exc.hint,
+        shortfall_ps=shortfall,
+    )
+
+
 def plan_tuning(
     pcb_path: str,
     item: TuneItem,
@@ -785,12 +818,19 @@ def plan_tuning(
     data: list | None = None,
     segments: list[CopperSegment] | None = None,
     cancel: CancelToken | None = None,
+    current_ps: float | None = None,
+    stackup: Stackup | None = None,
 ) -> MeanderPlan | None:
     """Plan the meanders for one net.
 
+    The target unit is chosen by the item: ``target_ps`` selects delay
+    tuning (the added copper is converted to ps with the er of the layer
+    each meander actually lands on), otherwise ``target_mm`` tunes
+    geometry.  The two are mutually exclusive.
+
     Args:
         pcb_path: Board path.
-        item: Net, absolute target, tolerance and optional region.
+        item: Net, target, tolerance and optional region.
         current_mm: The net's written copper length (from ``length.py``).
         style: ``trombone`` (default), ``accordion`` or ``round``.
         amplitude_mm: Explicit amplitude cap; ``None`` lets the fitter use
@@ -799,37 +839,78 @@ def plan_tuning(
         segments: Restrict meander placement to these segments (used by the
             diff-pair skew tuner, which may only touch uncoupled spans).
             ``None`` considers every straight segment of the net.
+        current_ps: The net's measured delay (from ``length.py``); required
+            when ``item.target_ps`` is set.
+        stackup: Stackup to read layer er from; ``None`` parses it from
+            *pcb_path* (or *data*) with :func:`kcaa.router.length.parse_stackup`.
 
     Returns:
         A :class:`MeanderPlan`, or ``None`` when the net is already inside
         its tolerance (no-op).
 
     Raises:
-        MeanderRefused: the legal window cannot add the required length.
-        MeanderError: invalid target/geometry (e.g. target would shorten).
+        MeanderRefused: the legal window cannot add the required length or
+            delay.
+        MeanderError: invalid target/geometry (e.g. target would shorten,
+            both units given, or ``current_ps`` missing).
     """
     check_cancel(cancel, "meander")
     if style not in ("trombone", "accordion", "round"):
         raise MeanderError(f"unknown style {style!r}.")
-    if item.tolerance_mm <= 0:
-        raise MeanderError("tolerance_mm must be > 0.")
-    delta = item.target_mm - current_mm
-    if abs(delta) <= item.tolerance_mm:
+    ps_mode = item.target_ps is not None
+    if ps_mode:
+        if item.target_mm is not None or item.tolerance_mm is not None:
+            raise MeanderError(
+                "target_ps/tolerance_ps and target_mm/tolerance_mm are mutually exclusive."
+            )
+        if item.tolerance_ps is None or item.tolerance_ps <= 0:
+            raise MeanderError("tolerance_ps must be > 0.")
+        if current_ps is None:
+            raise MeanderError("current_ps is required when target_ps is set.")
+        tolerance = item.tolerance_ps
+        target_value = item.target_ps
+        current_value = current_ps
+        if stackup is None:
+            stackup = parse_stackup(pcb_path, data=data)
+    else:
+        if item.target_mm is None or item.tolerance_mm is None:
+            raise MeanderError("target_mm and tolerance_mm are required for a mm target.")
+        if item.tolerance_mm <= 0:
+            raise MeanderError("tolerance_mm must be > 0.")
+        tolerance = item.tolerance_mm
+        target_value = item.target_mm
+        current_value = current_mm
+    delta = target_value - current_value
+    if abs(delta) <= tolerance:
         return None
     if delta < 0:
+        if ps_mode:
+            raise MeanderRefused(
+                f"target {target_value:.6f} ps is shorter than the net "
+                f"({current_value:.6f} ps); shortening a net by deleting vias is "
+                "out of scope for this issue",
+                shortfall_ps=round(current_value - target_value, 6),
+            )
         raise MeanderRefused(
-            f"target {item.target_mm:.6f} mm is shorter than the net "
-            f"({current_mm:.6f} mm); shortening a net by deleting vias is "
+            f"target {target_value:.6f} mm is shorter than the net "
+            f"({current_value:.6f} mm); shortening a net by deleting vias is "
             "out of scope for this issue"
         )
     all_segments = (
         list(segments) if segments is not None else net_segments(pcb_path, item.net, data=data)
     )
+
+    def unit_shortfall(value: float) -> dict[str, float]:
+        """A shortfall is reported in the unit the target was given in."""
+        if ps_mode:
+            return {"shortfall_ps": round(value, 6)}
+        return {"shortfall_mm": round(value, 6)}
+
     if not all_segments:
         raise MeanderRefused(
             f"net {item.net!r} has no eligible segment to tune.",
             max_amplitude_mm=0.0,
-            shortfall_mm=round(max(delta, 0.0), 6),
+            **unit_shortfall(max(delta, 0.0)),
         )
     keys = [id(seg.source) if seg.source is not None else id(seg) for seg in all_segments]
     one_window_hint = (
@@ -847,8 +928,8 @@ def plan_tuning(
         raise MeanderRefused(
             f"net {item.net!r} has no segment long enough for a meander.",
             max_amplitude_mm=0.0,
-            shortfall_mm=round(max(delta, 0.0), 6),
             hint=one_window_hint,
+            **unit_shortfall(max(delta, 0.0)),
         )
     foreign, outline = _foreign_geometry(pcb_path, item.net, data)
     region_box = box(*item.region) if item.region is not None else None
@@ -858,7 +939,7 @@ def plan_tuning(
         raise MeanderError(f"net {item.net!r} has no track width on its segments.")
     clearance = _default_clearance(pcb_path, net=item.net)
 
-    measured: list[tuple[float, _SegmentFit]] = []
+    measured: list[tuple[float, _SegmentFit, float | None]] = []
     best_amp = 0.0
     for seg in candidates:
         check_cancel(cancel, "meander-window")
@@ -880,36 +961,50 @@ def plan_tuning(
         if capacity <= 0:
             continue
         best_amp = max(best_amp, fit.amp_max)
-        measured.append((capacity, fit))
+        if ps_mode:
+            # The copper this fit adds lands on the host segment's layer, so
+            # its delay rate is that layer's rate, not the trunk's.
+            rate = PS_PER_MM * math.sqrt(stackup.eps_for(seg.layer))
+            measured.append((capacity * rate, fit, rate))
+        else:
+            measured.append((capacity, fit, None))
 
     if not measured:
         raise MeanderRefused(
             "insufficient amplitude",
             max_amplitude_mm=round(best_amp, 6),
-            shortfall_mm=round(delta, 6),
             hint=one_window_hint,
+            **unit_shortfall(delta),
         )
-    total_capacity = math.fsum(capacity for capacity, _ in measured)
-    if total_capacity + item.tolerance_mm < delta:
+    total_capacity = math.fsum(capacity for capacity, _, _ in measured)
+    if total_capacity + tolerance < delta:
         raise MeanderRefused(
             "insufficient amplitude",
             max_amplitude_mm=round(best_amp, 6),
-            shortfall_mm=round(delta - total_capacity, 6),
             hint=one_window_hint,
+            **unit_shortfall(delta - total_capacity),
         )
 
-    measured.sort(key=lambda pair: pair[0], reverse=True)
+    measured.sort(key=lambda entry: entry[0], reverse=True)
     plans: list[MeanderPlan] = []
+    plan_rates: list[float] = []
     remaining = delta
-    for capacity, fit in measured:
+    last_fit_refusal: tuple[MeanderRefused, float] | None = None
+    for capacity, fit, rate in measured:
         if remaining <= 1e-9:
             break
         take = min(remaining, capacity)
+        if ps_mode:
+            take_mm = take / rate
+            fit_tolerance = tolerance / rate
+        else:
+            take_mm = take
+            fit_tolerance = tolerance
         try:
             plan = _fit_segment(
                 fit,
-                take,
-                item.tolerance_mm,
+                take_mm,
+                fit_tolerance,
                 style,
                 amplitude_mm,
                 spacing_mm,
@@ -919,36 +1014,80 @@ def plan_tuning(
                 region_box,
                 cancel,
             )
-        except MeanderRefused:
+        except MeanderRefused as exc:
+            if ps_mode:
+                last_fit_refusal = (exc, rate)
             continue
         plans.append(plan)
-        remaining -= plan.added_mm
+        if ps_mode:
+            plan_rates.append(rate)
+            remaining -= plan.added_mm * rate
+        else:
+            remaining -= plan.added_mm
     if not plans:
+        if ps_mode and last_fit_refusal is not None:
+            raise _ps_refusal(*last_fit_refusal)
         raise MeanderRefused(
             "insufficient amplitude",
             max_amplitude_mm=round(best_amp, 6),
-            shortfall_mm=round(delta, 6),
+            **unit_shortfall(delta),
         )
 
     added = math.fsum(plan.added_mm for plan in plans)
+    if ps_mode:
+        added_ps = math.fsum(plan.added_mm * rate for plan, rate in zip(plans, plan_rates))
+        achieved = current_value + added_ps
+        if abs(achieved - target_value) > tolerance + 1e-9:
+            if achieved < target_value:
+                raise MeanderRefused(
+                    "insufficient amplitude",
+                    max_amplitude_mm=round(best_amp, 6),
+                    shortfall_ps=round(target_value - achieved, 6),
+                )
+            raise MeanderRefused(
+                f"planned copper reaches {achieved:.6f} ps, outside the target "
+                f"{target_value:.6f} +/- {tolerance:.6f} ps"
+            )
+        return MeanderPlan(
+            net=item.net,
+            current_mm=round(current_mm, 6),
+            target_mm=None,
+            tolerance_mm=None,
+            achieved_mm=round(current_mm + added, 6),
+            added_mm=round(added, 6),
+            style=style,
+            amplitude_mm=round(max(plan.amplitude_mm for plan in plans), 6),
+            segments=[seg for plan in plans for seg in plan.segments],
+            arcs=[arc for plan in plans for arc in plan.arcs],
+            chain=[item for plan in plans for item in plan.chain],
+            removed=[seg for plan in plans for seg in plan.removed],
+            replacements=[seg for plan in plans for seg in plan.replacements],
+            points=[pt for plan in plans for pt in plan.points],
+            current_ps=round(current_value, 6),
+            target_ps=round(target_value, 6),
+            tolerance_ps=tolerance,
+            achieved_ps=round(achieved, 6),
+            added_ps=round(added_ps, 6),
+        )
+
     achieved = current_mm + added
-    if abs(achieved - item.target_mm) > item.tolerance_mm + 1e-9:
-        if achieved < item.target_mm:
+    if abs(achieved - target_value) > tolerance + 1e-9:
+        if achieved < target_value:
             raise MeanderRefused(
                 "insufficient amplitude",
                 max_amplitude_mm=round(best_amp, 6),
-                shortfall_mm=round(item.target_mm - achieved, 6),
+                shortfall_mm=round(target_value - achieved, 6),
             )
         raise MeanderRefused(
             f"planned copper reaches {achieved:.6f} mm, outside the target "
-            f"{item.target_mm:.6f} +/- {item.tolerance_mm:.6f} mm"
+            f"{target_value:.6f} +/- {tolerance:.6f} mm"
         )
 
     return MeanderPlan(
         net=item.net,
         current_mm=round(current_mm, 6),
-        target_mm=round(item.target_mm, 6),
-        tolerance_mm=item.tolerance_mm,
+        target_mm=round(target_value, 6),
+        tolerance_mm=tolerance,
         achieved_mm=round(achieved, 6),
         added_mm=round(added, 6),
         style=style,
