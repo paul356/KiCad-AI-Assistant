@@ -100,7 +100,7 @@ never a routing search-grid metric — and is strictly read-only:
 ```python
 await pcb_get_length_report(
     pcb_path="/path/to/board.kicad_pcb",
-    scope="pair",                # "net" | "pair" | "board"
+    scope="pair",                # "net" | "pair" | "group" | "board"
     names=["USB_P"],             # pair identifiers, or None for scope="board"
     options={
         "pad_to_pad": True,      # minimum copper tree joining pad centres
