@@ -652,6 +652,104 @@ class TestSkewPsSideSelection:
         assert _hash(board) == before
 
 
+class TestPsAcceptanceGaps:
+    def test_cross_family_keys_are_rejected_both_ways(self, tools, tmp_path):
+        board = _cross_layer_board(tmp_path, name="g1")
+        before = _hash(board)
+        for raw in (
+            {"net": "N1", "target_mm": 25.0, "tolerance_ps": 0.5},
+            {"net": "N1", "target_ps": 200.0, "tolerance_mm": 0.05},
+        ):
+            payload, _image = _run(_call_length(tools, board, [raw]))
+            assert payload["success"] is False
+            assert payload["written"] is False
+            (item,) = payload["items"]
+            assert item["status"] == "error"
+            assert "mutually exclusive" in item["error"]
+            assert _hash(board) == before
+            assert not os.path.exists(board + ".bak")
+
+    def test_mixed_units_one_refusal_blocks_the_tunable_mm_item(self, tools, tmp_path):
+        board = _cross_layer_board(tmp_path, name="g2")
+        current_ps = measure_net(board, "N2")["delay_ps"]
+        before = _hash(board)
+        payload, _image = _run(
+            _call_length(
+                tools,
+                board,
+                [
+                    {"net": "N1", "target_mm": 25.0, "tolerance_mm": 0.05},
+                    {"net": "N2", "target_ps": current_ps + 100000.0, "tolerance_ps": 0.05},
+                ],
+            )
+        )
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert payload["reason"] == "insufficient amplitude"
+        assert payload["shortfall_ps"] > 0
+        items = _items_by_net(payload)
+        assert items["N1"]["status"] == "tuned"
+        assert items["N1"]["added_mm"] > 0
+        assert items["N2"]["status"] == "refused"
+        assert _hash(board) == before
+        assert not os.path.exists(board + ".bak")
+
+    def test_non_positive_tolerance_ps_is_a_structured_error(self, tools, tmp_path):
+        board = _cross_layer_board(tmp_path, name="g3")
+        before = _hash(board)
+        for tolerance in (0.0, -0.5):
+            payload, _image = _run(
+                _call_length(
+                    tools,
+                    board,
+                    [{"net": "N1", "target_ps": 200.0, "tolerance_ps": tolerance}],
+                )
+            )
+            assert payload["success"] is False
+            assert payload["written"] is False
+            (item,) = payload["items"]
+            assert item["status"] == "error"
+            assert "tolerance_ps" in item["error"]
+            assert _hash(board) == before
+
+    def test_boolean_target_ps_is_rejected(self, tools, tmp_path):
+        board = _cross_layer_board(tmp_path, name="g4")
+        before = _hash(board)
+        payload, _image = _run(
+            _call_length(
+                tools,
+                board,
+                [{"net": "N1", "target_ps": True, "tolerance_ps": 0.5}],
+            )
+        )
+        assert payload["success"] is False
+        assert payload["written"] is False
+        (item,) = payload["items"]
+        assert item["status"] == "error"
+        assert "target_ps" in item["error"]
+        assert _hash(board) == before
+
+    def test_refusal_envelope_shortfall_ps_is_the_full_unmet_delta(self, tools, tmp_path):
+        board = _cross_layer_board(tmp_path, name="g5")
+        current_ps = measure_net(board, "N2")["delay_ps"]
+        before = _hash(board)
+        payload, _image = _run(
+            _call_length(
+                tools,
+                board,
+                [{"net": "N2", "target_ps": current_ps + 12.5, "tolerance_ps": 0.05}],
+                options={"amplitude_mm": 0.05},
+            )
+        )
+        assert payload["success"] is False
+        assert payload["written"] is False
+        assert payload["reason"] == "insufficient amplitude"
+        assert payload["shortfall_ps"] == pytest.approx(12.5, abs=1e-6)
+        (item,) = payload["items"]
+        assert item["shortfall_ps"] == pytest.approx(12.5, abs=1e-6)
+        assert _hash(board) == before
+
+
 class TestSkewUnitFamilyErrors:
     def test_mm_and_ps_bands_are_mutually_exclusive(self, tools, tmp_path):
         board = skew_tests.make_pair_board(tmp_path, name="t9")

@@ -378,7 +378,7 @@ is converted with the er of the layer it lands on, so a side whose copper
 is geometrically shorter but electrically longer is never lengthened.
 Delays use the same model as `pcb_tune_length` (`3.3356 ps/mm ×
 sqrt(eps_r_eff)`, per-layer er, via barrel at the mean dielectric er);
-the fixture case where the mm-short side is already the ps-long side
+the test fixture case where the mm-short side is already the ps-long side
 therefore *is* the reason this variant exists.
 `max_uncoupled_mm` remains a hard geometric cap, the coupled span and the
 long side stay byte-identical, and all-or-nothing behaviour is unchanged.

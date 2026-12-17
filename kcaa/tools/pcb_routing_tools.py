@@ -1966,9 +1966,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                             item["written_delay_ps"] = (
                                 None if actual_ps is None else round(float(actual_ps), 6)
                             )
+                            # ps targets compose round6 added_mm with each
+                            # host's rate (<= ~6e-6 ps); the band absorbs
+                            # that, the mm branch below keeps 1e-9.
                             if (
                                 actual_ps is None
-                                or abs(actual_ps - expected_ps) > item["tolerance_ps"] + 1e-9
+                                or abs(actual_ps - expected_ps) > item["tolerance_ps"] + 1e-5
                             ):
                                 item["status"] = "error"
                                 item["error"] = (
@@ -4416,7 +4419,9 @@ def _measure_written_skew(pcb_path: str, items: list[dict]) -> list[dict]:
         if is_ps:
             limit_ps = item.get("max_skew_ps")
             after_ps = item.get("written_skew_ps")
-            if limit_ps is not None and after_ps is not None and after_ps > limit_ps + 1e-9:
+            # ps skew is measured on round6 delays; absorb the compose
+            # error (<= ~6e-6 ps).  The mm branch below keeps 1e-9.
+            if limit_ps is not None and after_ps is not None and after_ps > limit_ps + 1e-5:
                 item["status"] = "error"
                 item["error"] = (
                     f"post-write skew {after_ps:.6f} ps exceeds max_skew_ps "
