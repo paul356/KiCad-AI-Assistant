@@ -240,18 +240,18 @@ def _derive_geometry(
         # silence an unrelated defaulting warning.
         warnings = list(derived.warnings) if derived is not None else []
         if t_mm is not None:
-            warnings = [token for token in warnings if token != "copper_thickness_defaulted"]
+            warnings = [warning for warning in warnings if warning != "copper_thickness_defaulted"]
         if er is not None:
-            warnings = [token for token in warnings if token != "eps_defaulted"]
+            warnings = [warning for warning in warnings if warning != "eps_defaulted"]
         if h_mm is not None or b_mm is not None:
             warnings = [
-                token
-                for token in warnings
-                if token != "no_stackup_default_geometry"
-                and not token.startswith("thickness_source_")
-                and not token.startswith("eps_source_")
+                warning
+                for warning in warnings
+                if warning != "no_stackup_default_geometry"
+                and not warning.startswith("thickness_source_")
+                and not warning.startswith("eps_source_")
             ]
-        warnings.extend(token for token in defaulted if token not in warnings)
+        warnings.extend(warning for warning in defaulted if warning not in warnings)
         source = "explicit"
     else:
         warnings = list(derived.warnings)
