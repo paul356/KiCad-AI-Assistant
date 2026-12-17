@@ -411,6 +411,8 @@ kcaa
 | `pcb_route_diff_pair` | Route a differential pair as one corridor expanded into two coupled traces: edge-to-edge gap from the pair netclass, cocircular bends, paired layer-change vias (`via_gap` is a lower bound, never a cap); the board gains the complete pair or stays byte-identical |
 | `pcb_tune_length` | Tune nets to an absolute copper length or match a group to its longest member with arc-based meanders; `tolerance_mm` is required, tuning only adds length (never shortens a net or deletes vias), all-or-nothing with post-write re-measure and rollback |
 | `pcb_tune_diff_pair_skew` | Lengthen only the short side of a differential pair inside its uncoupled sub-runs to bound skew; the long side and coupled copper stay untouched, `max_uncoupled_mm` is a hard limit when provided, all-or-nothing with post-write re-measure and rollback |
+| `pcb_get_impedance` | Read-only closed-form impedance of a trace on one copper layer: Hammerstad-Jensen microstrip, embedded microstrip, IPC-2141A stripline and edge-coupled `Zdiff` from the board's own stackup, with the model's validity range and any out-of-range warning in the response |
+| `pcb_solve_impedance` | Read-only solver: bisect the width for a target `Z0`, or the gap (default) / width for a target `Zdiff`, bracketing inside the model's fit range; an unreachable target reports the reachable span, and no rule or netclass is ever written |
 
 ### PCB Placement
 

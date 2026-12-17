@@ -59,6 +59,7 @@ _MANDATORY_SOURCES: frozenset[str] = frozenset(
         "pcb_placement_tools.py",
         "pcb_placement_helpers.py",
         "pcb_group_tools.py",
+        "pcb_impedance_tools.py",
         "pcb_library_tools.py",
         "pcb_zone_tools.py",
         "drc_tools.py",

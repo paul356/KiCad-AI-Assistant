@@ -1,8 +1,8 @@
 ---
 name: pcb-routing
 priority: 95
-description: "PCB pad-to-pad and differential-pair routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_diff_pair, length measurement and length/skew tuning, failure retry"
-tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew]
+description: "PCB pad-to-pad and differential-pair routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_diff_pair, length measurement and length/skew tuning, impedance (Z0/Zdiff) lookup and width/gap solving, failure retry"
+tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance]
 ---
 # PCB routing workflow
 Connect pads belonging to the same net with DRC-clean tracks.
@@ -115,6 +115,30 @@ Both tuning tools are all-or-nothing and re-measure the board after
 writing; an item that misses its band (or splits the net's copper
 islands) restores the exact pre-call bytes and reports
 ``written: false``.
+
+## Impedance (read-only)
+
+Two read-only tools answer the stackup questions that decide the widths and
+gaps this workflow writes.  Neither one writes the board, a netclass or a
+rule: a solved dimension is a recommendation for the author.
+
+1. **Forward** — ``pcb_get_impedance(pcb_path, layer, net=...,
+   differential=...)`` reports ``z0_ohm`` (one trace) and, for
+   ``differential=True``, ``zdiff_ohm``, with ``eps_r_eff``,
+   ``delay_ps_per_mm``, the model's ``validity`` range, ``in_range`` and
+   ``warnings``.  Width and gap resolve from the written capture, then the
+   netclass; an outer layer with a declared cover (solder mask) is embedded
+   microstrip, an inner layer is stripline.  Read ``in_range``: a number
+   outside the model's fit range is reported, never extrapolated silently.
+2. **Inverse** — ``pcb_solve_impedance(pcb_path, layer, target_ohm)`` solves
+   the width for ``Z0``; ``mode="zdiff"`` solves the gap at the resolved
+   width (``solve_for="width"`` solves the width at a fixed gap instead).
+   The bracket stays inside the model's fit range.  ``success: false`` with
+   ``reason: "unreachable"`` means the target is outside what the allowed
+   dimensions can produce; ``reachable_ohm`` shows the span that was
+   reachable.  ``netclass_expressible`` compares the current class fields
+   with the solved values — apply a change by editing the netclass, never by
+   expecting these tools to write it.
 
 ## How routing works (algorithm switch)
 ``pcb_route_pad_to_pad`` takes an ``algorithm`` argument; a single route

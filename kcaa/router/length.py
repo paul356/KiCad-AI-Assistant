@@ -35,8 +35,9 @@ the dielectric below it, or the one above when it is the bottom copper
 layer), else :data:`DEFAULT_EPS_R`.  A via barrel uses the mean dielectric
 ``epsilon_r``.
 
-This is a transmission-line approximation, not a field solver:
-impedance, eye diagrams and loss are out of scope.
+This is a transmission-line approximation, not a field solver: closed-form
+impedance (Z0/Zdiff) lives in :mod:`kcaa.router.impedance`; eye diagrams,
+insertion loss and field solving are out of scope.
 
 Zones and pours
 ---------------
@@ -130,6 +131,7 @@ __all__ = [
     "DEFAULT_BOARD_THICKNESS_MM",
     "DEFAULT_EPS_R",
     "PS_PER_MM",
+    "StackupLayer",
     "arc_length_mm",
     "board_nets",
     "measure_board",
@@ -170,6 +172,22 @@ _COINCIDENT_MM = 1e-3
 
 
 @dataclass(frozen=True)
+class StackupLayer:
+    """One ``(layer ...)`` record of the board's ``(stackup ...)`` block.
+
+    ``kind`` is ``"copper"`` for copper, else the record's raw ``type``
+    (``"core"``, ``"prepreg"``, ``"Top Solder Mask", ...) or
+    ``"dielectric"`` when the record declares no type.  ``thickness_mm`` and
+    ``epsilon_r`` are ``None`` when the record does not declare them.
+    """
+
+    name: str
+    kind: str
+    thickness_mm: float | None
+    epsilon_r: float | None
+
+
+@dataclass(frozen=True)
 class Stackup:
     """Board thickness and per-copper-layer dielectric constant."""
 
@@ -178,6 +196,7 @@ class Stackup:
     layer_eps_r: dict[str, float]
     eps_source: str  # "stackup" | "default"
     via_eps_r: float
+    layers: tuple[StackupLayer, ...] = ()
 
     def eps_for(self, layer: str) -> float:
         return self.layer_eps_r.get(layer, DEFAULT_EPS_R)
@@ -234,12 +253,13 @@ def _parse_stackup(data: list[Any]) -> Stackup:
     eps_by_layer: dict[str, float] = {}
     stackup_thickness = 0.0
     eps_values: list[float] = []
+    records: list[StackupLayer] = []
 
     setup = _find_top(data, "setup")
     stack = _find_sub(setup, "stackup") if setup is not None else None
 
     if stack is not None:
-        entries: list[tuple[str, bool, bool, float | None]] = []
+        entries: list[tuple[str, bool, bool, float | None, float | None, str]] = []
         for child in stack[1:]:
             if not (isinstance(child, list) and len(child) >= 2):
                 continue
@@ -265,17 +285,19 @@ def _parse_stackup(data: list[Any]) -> Stackup:
                 eps_values.append(epsilon)
             if thickness is not None and (is_copper or is_dielectric):
                 stackup_thickness += thickness
-            entries.append((name, is_copper, is_dielectric, epsilon))
+            kind = "copper" if is_copper else (layer_type or "dielectric")
+            entries.append((name, is_copper, is_dielectric, epsilon, thickness, kind))
+            records.append(StackupLayer(name, kind, thickness, epsilon))
 
         dielectric = [
             (i, eps)
-            for i, (_, _, is_dielectric, eps) in enumerate(entries)
+            for i, (_, _, is_dielectric, eps, _, _) in enumerate(entries)
             if is_dielectric and eps is not None
         ]
         # A copper layer is referenced to the dielectric below it (the next
         # one in stack order); the bottom copper layer has none below, so it
         # falls back to the dielectric above it.
-        for i, (name, is_copper, _, _) in enumerate(entries):
+        for i, (name, is_copper, _, _, _, _) in enumerate(entries):
             if not is_copper:
                 continue
             below = next((eps for j, eps in dielectric if j > i), None)
@@ -305,6 +327,7 @@ def _parse_stackup(data: list[Any]) -> Stackup:
         layer_eps_r=eps_by_layer,
         eps_source="stackup" if eps_by_layer else "default",
         via_eps_r=via_eps,
+        layers=tuple(records),
     )
 
 
@@ -334,7 +357,9 @@ def read_stackup(pcb_path: str, *, data: list[Any] | None = None) -> dict[str, A
 
     Returns:
         ``{"thickness_mm", "thickness_source", "layer_eps_r",
-        "layer_eps_source", "eps_source", "via_eps_r", "default_eps_r"}``.
+        "layer_eps_source", "eps_source", "via_eps_r", "default_eps_r",
+        "layers"}``.  ``layers`` is the ordered ``(layer ...)`` record list
+        (empty when the board declares no stackup).
     """
     tree = data if data is not None else load_pcb(pcb_path)
     stackup = parse_stackup(pcb_path, data=tree)
@@ -347,6 +372,17 @@ def read_stackup(pcb_path: str, *, data: list[Any] | None = None) -> dict[str, A
         "eps_source": stackup.eps_source,
         "via_eps_r": _dvalue(stackup.via_eps_r),
         "default_eps_r": DEFAULT_EPS_R,
+        "layers": [
+            {
+                "name": record.name,
+                "kind": record.kind,
+                "thickness_mm": None
+                if record.thickness_mm is None
+                else _dvalue(record.thickness_mm),
+                "epsilon_r": record.epsilon_r,
+            }
+            for record in stackup.layers
+        ],
     }
 
 
