@@ -60,6 +60,11 @@ smooth surrogate:
 F(x) = WL_lse(x) / WL_lse(x0) + w_density * U(x) / U(x0) + w_decap * D(x) / D(x0)
 ```
 
+`w_hpwl` does not appear in `F`: the wirelength term is normalized by its own
+initial value with unit coefficient.  Only `density` and `decap` shape the
+surrogate; the `hpwl` weight still weights the exact `J` that is reported and
+compared.
+
 * **Wirelength** — log-sum-exp in each axis with `gamma = 0.5 mm`
   (`LSE_GAMMA_MM`).  The gradient is the softmax difference between the
   `+x`/`-x` (and `+y`/`-y`) terms; fixed footprints still appear in the sums
@@ -104,12 +109,19 @@ that is a known gap in the issue's design section.
 After the continuous solve, the legalizer (`legalize_placement`) produces a
 placement with these guarantees:
 
-1. **No same-side courtyard overlap.**  Courtyards are the AABB of the
+1. **No same-side courtyard overlap among the footprints it places.**  Every
+   placed (movable) courtyard is checked against every fixed courtyard and
+   against the other placed courtyards; pre-existing fixed-fixed overlaps
+   remain the designer's input and are not "fixed" by moving anchors.
+   Courtyards are the AABB of the
    courtyard-layer graphics (`get_fp_courtyard_bbox`), falling back to all
    footprint graphics for footprints without courtyard layers.  Overlap uses
    `_bboxes_overlap`, where touching edges count as overlap.  Footprints on
    opposite sides (`F.Cu` vs `B.Cu`) may share XY area; an unknown side
-   conservatively collides with both.
+   conservatively collides with both.  The **authoritative** verdict for the
+   completed placement is `kcaa.tools.pcb_placement_helpers.find_collisions`:
+   `legalize_placement` passes every placed footprint through it and raises
+   `PlacementLegalizationError` if it reports any conflict.
 2. **Containment of every placed footprint.**  The legalizer places movable
    footprints so their courtyard stays inside the Edge.Cuts bounding box.
    Fixed footprints are constraints: they keep their exact position, and any
@@ -126,10 +138,50 @@ nearest its analytic target (1.27 mm pitch, `_GRID_MM`).  If no legal position
 exists, `PlacementLegalizationError` is raised instead of writing an
 overlapping board.
 
+### What is shared and what is re-implemented
+
+`find_collisions` is the single authoritative collision rule.  The candidate
+search does **not** call it per candidate because that function re-derives
+every static courtyard box on every call.  Measured on the 112-footprint
+benchmark: one `find_collisions` call costs about 4.8 ms, and the scan
+evaluates 396 candidates, so a per-candidate reuse would cost about 1.9 s
+against about 0.14 s for the scan alone (about 0.17 s including the one-time
+verification, which costs about 27 ms).
+
+The scan therefore uses a private `_is_clear` filter composed from the same
+two primitives as `find_collisions` — `_bboxes_overlap` and
+`_sides_can_collide` — with the side read from the same
+`_get_footprint_sides` map.  `tests/unit/placement/test_legalizer_differential.py`
+pins pair-for-pair agreement with `find_collisions` on the benchmark and on
+constructed opposite-side and unknown-side cases, and a monkeypatch test pins
+that the authoritative check is wired in.
+
+The free-position search is likewise private (`_nearest_free`) and differs
+from `kcaa.tools.pcb_placement_helpers.find_nearest_free_position` in three
+deliberate ways:
+
+* it is board-bounded — candidates must keep the courtyard inside the
+  Edge.Cuts bounding box, while `find_nearest_free_position` knows no outline
+  and can return an out-of-board anchor (pinned by
+  `test_legalizer_containment_is_stricter_than_nearest_free_helper`);
+* it excludes every not-yet-placed movable footprint, whereas the helper
+  excludes only the footprint being moved (the legalizer has a mutable placed
+  set, not a single static tree);
+* it has no search-radius cap (the helper defaults to 20 mm and returns
+  `None` beyond it), scanning the whole board lattice nearest-first.  One
+  helper call at a 20 mm radius costs about 6.7 ms on the benchmark; the
+  legalizer's whole board-bounded scan for 61 footprints costs about 0.14 s.
+
+`find_nearest_free_position` remains the collision guard for direct placement
+(`set_footprint_position`), where a 20 mm local search is the intended
+behaviour.
+
 Limits: containment is checked against the outline's bounding box, not a
 non-rectangular polygon; courtyard geometry without usable line/rect/arc/
 circle items cannot be bounded and stays fixed; the model does not enforce
-copper clearance, keepouts or DRC rules.
+copper clearance, keepouts or DRC rules.  The detailed-improvement stage
+(single-component relocation, pairwise swap and 90-degree rotation accepted
+only when the exact `J` improves) is **not implemented**.
 
 ## Lock semantics
 

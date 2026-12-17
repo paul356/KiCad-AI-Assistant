@@ -314,51 +314,6 @@ def _get_fp_pads_world(fp_node: list[Any]) -> list[dict[str, Any]]:
     return pads
 
 
-def _get_fp_local_pads(fp_node: list[Any]) -> list[dict[str, Any]]:
-    """Return all pads with raw local coordinates (no fp position/rotation applied).
-
-    Unlike ``_get_fp_pads_world``, this does NOT apply the footprint's
-    position or rotation — it returns pad coordinates in the footprint's
-    own reference frame (origin at the footprint anchor, rotation = 0).
-    Callers apply hypothetical rotations and offsets for scoring purposes.
-
-    Returns:
-        List of ``{lx, ly, net}`` dicts in local mm.
-    """
-    pads: list[dict[str, Any]] = []
-    for sub in fp_node:
-        if not (isinstance(sub, list) and len(sub) >= 4 and _sym(sub[0]) == "pad"):
-            continue
-        lx, ly = 0.0, 0.0
-        pad_rot = 0.0
-        pad_w, pad_h = 0.0, 0.0
-        net_name = ""
-        for psub in sub:
-            if isinstance(psub, list) and len(psub) >= 3 and _sym(psub[0]) == "at":
-                try:
-                    lx, ly = float(psub[1]), float(psub[2])
-                    if len(psub) >= 4:
-                        pad_rot = float(psub[3])
-                except (ValueError, TypeError):
-                    pass
-            elif isinstance(psub, list) and len(psub) >= 3 and _sym(psub[0]) == "size":
-                with contextlib.suppress(ValueError, TypeError):
-                    pad_w, pad_h = float(psub[1]), float(psub[2])
-            elif isinstance(psub, list) and len(psub) >= 2 and _sym(psub[0]) == "net":
-                net_name = _sym(psub[1]) if isinstance(psub[1], str) else ""
-        pads.append(
-            {
-                "lx": lx,
-                "ly": ly,
-                "net": net_name,
-                "pad_rot": pad_rot,
-                "pad_w": pad_w,
-                "pad_h": pad_h,
-            }
-        )
-    return pads
-
-
 def _compute_hpwl(data: list[Any]) -> float:
     """Compute total Half-Perimeter Wirelength (HPWL) for the board.
 
@@ -421,55 +376,6 @@ def _compute_group_hpwl(data: list[Any], refs: set[str]) -> float:
         for pad in _get_fp_pads_world(item):
             if pad["net"]:
                 net_pads[pad["net"]].append((pad["x"], pad["y"]))
-
-    total = 0.0
-    for positions in net_pads.values():
-        if len(positions) < 2:
-            continue
-        xs = [p[0] for p in positions]
-        ys = [p[1] for p in positions]
-        total += (max(xs) - min(xs)) + (max(ys) - min(ys))
-    return total
-
-
-def _compute_layout_hpwl(
-    fp_cache: dict[str, list[Any]],
-    layout: list[dict[str, Any]],
-) -> float:
-    """Compute intra-group HPWL for a hypothetical relative layout.
-
-    All positions are given as anchor-relative offsets; no world coordinates
-    are read from the PCB tree.  This is translation-invariant and suitable
-    for scoring candidate group orientations before board placement.
-
-    Args:
-        fp_cache: ``{ref: fp_node}`` mapping for all group members.
-        layout: List of ``{ref, dx, dy, rotation}`` dicts.  The anchor
-            should be included at (dx=0, dy=0).
-
-    Returns:
-        Intra-group HPWL in mm.  Only counts nets where ≥2 pads from
-        different layout members share the same net name.
-    """
-    net_pads: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    for pos in layout:
-        fp_node = fp_cache.get(pos["ref"])
-        if fp_node is None:
-            continue
-        local_pads = _get_fp_local_pads(fp_node)
-        theta = math.radians(pos.get("rotation", 0.0))
-        cos_t = math.cos(theta)
-        sin_t = math.sin(theta)
-        dx = pos.get("dx", 0.0)
-        dy = pos.get("dy", 0.0)
-        for pad in local_pads:
-            if not pad["net"]:
-                continue
-            # KiCad rotation is CCW on screen:
-            #   x' = dx + lx*cos + ly*sin,  y' = dy - lx*sin + ly*cos
-            wx = dx + pad["lx"] * cos_t + pad["ly"] * sin_t
-            wy = dy - pad["lx"] * sin_t + pad["ly"] * cos_t
-            net_pads[pad["net"]].append((wx, wy))
 
     total = 0.0
     for positions in net_pads.values():
@@ -652,67 +558,6 @@ def find_nearest_free_position(
             return (cx, cy)
 
     return None
-
-
-def _compute_min_push(
-    static_box: dict[str, float],
-    member_bboxes: list[dict[str, float]],
-) -> tuple[float, float] | None:
-    """Compute the minimum axis-aligned push to clear *static_box* from all *member_bboxes*.
-
-    The axis (X or Y) with the smaller maximum required displacement is
-    chosen.  Returns ``(push_dx, push_dy)`` or ``None`` if the overlaps
-    demand pushes in opposite directions on both axes (unresolvable with a
-    single rigid translation).
-    """
-    s_cx = (static_box["min_x"] + static_box["max_x"]) / 2.0
-    s_cy = (static_box["min_y"] + static_box["max_y"]) / 2.0
-
-    best_dx = 0.0
-    best_dy = 0.0
-    x_conflict = False
-    y_conflict = False
-
-    for mb in member_bboxes:
-        ov_x = min(static_box["max_x"], mb["max_x"]) - max(static_box["min_x"], mb["min_x"])
-        ov_y = min(static_box["max_y"], mb["max_y"]) - max(static_box["min_y"], mb["min_y"])
-        if ov_x <= 0.0 or ov_y <= 0.0:
-            continue  # not actually overlapping
-
-        m_cx = (mb["min_x"] + mb["max_x"]) / 2.0
-        m_cy = (mb["min_y"] + mb["max_y"]) / 2.0
-
-        dx = ov_x if s_cx >= m_cx else -ov_x
-        dy = ov_y if s_cy >= m_cy else -ov_y
-
-        if best_dx == 0.0:
-            best_dx = dx
-        elif (best_dx > 0) != (dx > 0):
-            x_conflict = True
-        elif abs(dx) > abs(best_dx):
-            best_dx = dx
-
-        if best_dy == 0.0:
-            best_dy = dy
-        elif (best_dy > 0) != (dy > 0):
-            y_conflict = True
-        elif abs(dy) > abs(best_dy):
-            best_dy = dy
-
-    if best_dx == 0.0 and best_dy == 0.0:
-        return (0.0, 0.0)  # no actual overlap
-
-    # Choose the axis with the smaller required displacement; skip axes
-    # where members sit on both sides (conflicting directions).
-    if not x_conflict and not y_conflict:
-        if abs(best_dx) <= abs(best_dy):
-            return (best_dx, 0.0)
-        return (0.0, best_dy)
-    if not x_conflict:
-        return (best_dx, 0.0)
-    if not y_conflict:
-        return (0.0, best_dy)
-    return None  # both axes conflict — unresolvable
 
 
 # ---------------------------------------------------------------------------

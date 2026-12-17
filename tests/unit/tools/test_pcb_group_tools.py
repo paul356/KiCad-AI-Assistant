@@ -30,15 +30,11 @@ from kcaa.tools.pcb_group_tools import _rotate_layout
 from kcaa.tools.pcb_placement_helpers import (
     _GRID_MM,
     _bboxes_overlap,
-    _compute_layout_hpwl,
     _fp_side,
     _get_all_footprint_bboxes,
     _get_board_bounds_or_fallback,
-    _get_fp_local_pads,
-    _get_fp_pads_world,
     _sides_can_collide,
 )
-from kcaa.utils.pcb_board_utils import get_fp_courtyard_bbox
 from kcaa.utils.pcb_footprint_utils import (
     _fp_property_is_hidden,
     find_footprint,
@@ -83,16 +79,6 @@ def _run(coro):
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def pcb_data():
-    return load_pcb(FIXTURE_PCB)
-
-
-@pytest.fixture(scope="module")
-def fp_cache(pcb_data):
-    return {ref: find_footprint(pcb_data, ref) for ref in _USB_C_REFS}
 
 
 @pytest.fixture(scope="module")
@@ -202,104 +188,6 @@ class TestAssignToGroupHiddenMarker:
             reference = _prop_node(fp, "Reference")
             assert reference is not None
             assert _fp_property_is_hidden(reference) is False
-
-
-# ---------------------------------------------------------------------------
-# _get_fp_local_pads
-# ---------------------------------------------------------------------------
-
-
-class TestGetFpLocalPads:
-    """Verify that local pad coordinates are read correctly in KiCad 8.x format."""
-
-    def test_j3_pad_count(self, fp_cache):
-        """J3 has 22 pads (2 NPTH + 16 SMD signals + 4 shield THT)."""
-        pads = _get_fp_local_pads(fp_cache["J3"])
-        assert len(pads) == 22
-
-    def test_kicad8x_net_format_parsed(self, fp_cache):
-        """KiCad 8.x two-element ``(net "name")`` nodes are read correctly."""
-        pads = _get_fp_local_pads(fp_cache["J3"])
-        nets = {p["net"] for p in pads if p["net"]}
-        assert "GND" in nets
-        assert "Net-(D1-A)" in nets
-        assert "Net-(J3-CC1)" in nets
-        assert "Net-(J3-CC2)" in nets
-        # Regression: old format used integer IDs — make sure none slip through.
-        for net in nets:
-            assert not net.isdigit(), f"Net name looks like integer ID: {net!r}"
-
-    def test_r1_local_coords_match_real_pcb(self, fp_cache):
-        """R1 pad 1 is at local (-0.825, 0) and pad 2 at (+0.825, 0)."""
-        pads = _get_fp_local_pads(fp_cache["R1"])
-        assert len(pads) == 2
-        lxs = sorted(round(p["lx"], 3) for p in pads)
-        assert lxs == [-0.825, 0.825]
-
-    def test_local_coords_are_not_world_coords(self, fp_cache):
-        """Local X of R1 pads is ~±0.825, not the world X (~105–108 mm)."""
-        local = _get_fp_local_pads(fp_cache["R1"])
-        world = _get_fp_pads_world(fp_cache["R1"])
-        local_xs = {abs(round(p["lx"], 1)) for p in local}
-        world_xs = {round(abs(p["x"]), 0) for p in world}
-        assert local_xs == {0.8}  # ±0.825 → abs rounds to 0.8
-        assert all(x > 10.0 for x in world_xs)  # world X is ~105–108 mm
-
-    def test_d1_pads_have_expected_nets(self, fp_cache):
-        """D1 pad 1 → /VCC_SYS, pad 2 → Net-(D1-A)."""
-        pads = _get_fp_local_pads(fp_cache["D1"])
-        nets = {p["net"] for p in pads if p["net"]}
-        assert "/VCC_SYS" in nets
-        assert "Net-(D1-A)" in nets
-
-
-# ---------------------------------------------------------------------------
-# _compute_layout_hpwl
-# ---------------------------------------------------------------------------
-
-
-class TestComputeLayoutHpwl:
-    """Verify the translation-invariant HPWL helper."""
-
-    def test_positive_hpwl_for_shared_nets(self, pcb_data, fp_cache):
-        """With members at their real PCB positions HPWL ≈ 82.61 mm."""
-        j3_x, j3_y, _ = get_fp_at(fp_cache["J3"])
-        layout = []
-        for ref in _USB_C_REFS:
-            x, y, rot = get_fp_at(fp_cache[ref])
-            layout.append({"ref": ref, "dx": x - j3_x, "dy": y - j3_y, "rotation": rot})
-        hpwl = _compute_layout_hpwl(fp_cache, layout)
-        assert hpwl > 0.0
-        assert abs(hpwl - 82.61) < 0.5, f"Expected ≈82.61 mm, got {hpwl:.3f} mm"
-
-    def test_zero_hpwl_when_no_nets_shared(self, fp_cache):
-        """D1 and R2 share no net → HPWL = 0."""
-        cache = {"D1": fp_cache["D1"], "R2": fp_cache["R2"]}
-        layout = [
-            {"ref": "D1", "dx": 0.0, "dy": 0.0, "rotation": 0.0},
-            {"ref": "R2", "dx": 5.0, "dy": 0.0, "rotation": 0.0},
-        ]
-        assert _compute_layout_hpwl(cache, layout) == 0.0
-
-    def test_translation_invariance(self, fp_cache):
-        """Shifting the entire layout by (100, 200) does not change HPWL."""
-        cache = {r: fp_cache[r] for r in ("J3", "R1", "C1", "D1")}
-        base = [
-            {"ref": "J3", "dx": 0.0, "dy": 0.0, "rotation": -90.0},
-            {"ref": "R1", "dx": 10.0, "dy": 0.0, "rotation": 0.0},
-            {"ref": "C1", "dx": -10.0, "dy": 0.0, "rotation": 0.0},
-            {"ref": "D1", "dx": 0.0, "dy": 10.0, "rotation": 0.0},
-        ]
-        shifted = [{**p, "dx": p["dx"] + 100.0, "dy": p["dy"] + 200.0} for p in base]
-        h1 = _compute_layout_hpwl(cache, base)
-        h2 = _compute_layout_hpwl(cache, shifted)
-        assert abs(h1 - h2) < 1e-6
-
-    def test_all_at_origin_gives_known_value(self, fp_cache):
-        """With all 5 members at (0,0,0°) HPWL ≈ 34.12 mm (pad spread only)."""
-        layout = [{"ref": r, "dx": 0.0, "dy": 0.0, "rotation": 0.0} for r in _USB_C_REFS]
-        hpwl = _compute_layout_hpwl(fp_cache, layout)
-        assert abs(hpwl - 34.12) < 0.5, f"Expected ≈34.12 mm, got {hpwl:.3f} mm"
 
 
 # ---------------------------------------------------------------------------
@@ -477,123 +365,15 @@ class TestAnalyticPlacementOfGroup:
         assert os.path.exists(result["backup_path"])
 
 
-# ---------------------------------------------------------------------------
-# _generate_grid_candidates
-# ---------------------------------------------------------------------------
-
-
-class TestGenerateGridCandidates:
-    """Verify the grid candidate generator used by the retired group layout."""
-
-    def test_anchor_position_included(self):
-        """(0, 0) must be in the list so the overlap check can reject it."""
-        from kcaa.tools.pcb_group_tools import _generate_grid_candidates
-
-        cands = _generate_grid_candidates(5.0)
-        assert (0.0, 0.0) in cands
-
-    def test_sorted_by_distance_from_origin(self):
-        """Candidates are sorted closest-first when center is (0, 0)."""
-        from kcaa.tools.pcb_group_tools import _generate_grid_candidates
-
-        cands = _generate_grid_candidates(5.0)
-        dists = [x * x + y * y for x, y in cands]
-        assert dists == sorted(dists)
-
-    def test_center_offset_pulls_first_candidate_near_center(self):
-        """With center_x=-5, center_y=0 the first candidate is close to (-5, 0)."""
-        from kcaa.tools.pcb_group_tools import _generate_grid_candidates
-
-        cands = _generate_grid_candidates(10.0, center_x=-5.0, center_y=0.0)
-        first = cands[0]
-        assert math.hypot(first[0] + 5.0, first[1]) < _GRID_MM * 1.5
-
-    def test_sorted_by_distance_from_center(self):
-        """Candidates are sorted by distance from the given center."""
-        from kcaa.tools.pcb_group_tools import _generate_grid_candidates
-
-        cx, cy = -3.81, 2.54
-        cands = _generate_grid_candidates(10.0, center_x=cx, center_y=cy)
-        dists = [(x - cx) ** 2 + (y - cy) ** 2 for x, y in cands]
-        assert dists == sorted(dists)
-
-    def test_deterministic_for_same_center(self):
-        """Two calls with identical parameters return identical lists."""
-        from kcaa.tools.pcb_group_tools import _generate_grid_candidates
-
-        a = _generate_grid_candidates(8.0, center_x=-2.54, center_y=1.27)
-        b = _generate_grid_candidates(8.0, center_x=-2.54, center_y=1.27)
-        assert a == b
-
-    def test_all_positions_on_grid(self):
-        """Every returned position is a multiple of _GRID_MM."""
-        from kcaa.tools.pcb_group_tools import _generate_grid_candidates
-
-        cands = _generate_grid_candidates(5.0)
-        for x, y in cands:
-            assert abs(round(x / _GRID_MM) * _GRID_MM - x) < 1e-6, f"{x} not on grid"
-            assert abs(round(y / _GRID_MM) * _GRID_MM - y) < 1e-6, f"{y} not on grid"
-
-
-# ---------------------------------------------------------------------------
-# _choose_rotation_for_grid
-# ---------------------------------------------------------------------------
-
-
-class TestChooseRotationForGrid:
-    """Verify edge-perpendicular rotation selection."""
-
-    def _wide_fp(self, pcb_data):
-        """R1 at 0° is wider than tall (0603 landscape)."""
-        return find_footprint(pcb_data, "R1")
-
-    def test_horizontal_zone_prefers_wide_rotation(self, pcb_data):
-        """Component to the left/right should be rotated so bbox.width >= bbox.height."""
-        from kcaa.tools.pcb_group_tools import _choose_rotation_for_grid
-
-        mfp = self._wide_fp(pcb_data)
-        # Place to the right (cx=10, cy=0) — horizontal zone
-        rot = _choose_rotation_for_grid(mfp, cx=10.0, cy=0.0, base_rot=0.0, connecting_pairs=[])
-        bb = get_fp_courtyard_bbox(mfp, 0.0, 0.0, rot)
-        assert bb is not None
-        w = bb["max_x"] - bb["min_x"]
-        h = bb["max_y"] - bb["min_y"]
-        assert w >= h, f"Expected wide orientation for horizontal zone, got w={w:.3f} h={h:.3f}"
-
-    def test_no_connecting_pairs_returns_zero(self, pcb_data):
-        """When connecting_pairs is empty, function returns 0 (base rotation not used)."""
-        from kcaa.tools.pcb_group_tools import _choose_rotation_for_grid
-
-        mfp = self._wide_fp(pcb_data)
-        # No connecting pairs → returns 0 regardless of position or base_rot
-        rot = _choose_rotation_for_grid(mfp, cx=0.0, cy=-10.0, base_rot=45.0, connecting_pairs=[])
-        assert rot == 0, f"Expected 0 when no connecting_pairs, got {rot}"
-
-    def test_with_connecting_pairs_returns_90_degree_step(self, pcb_data):
-        """When connecting_pairs provided, result is a 90° step (0, 90, 180, 270)."""
-        from kcaa.tools.pcb_group_tools import _choose_rotation_for_grid
-
-        mfp = self._wide_fp(pcb_data)
-        # Provide a connecting pair: (lx, ly, ax, ay, aw, ah, mw, mh)
-        # lx,ly = member pad local coords, ax,ay = anchor pad coords
-        pairs = [(1.0, 0.0, 5.0, 0.0, 1.0, 1.0, 1.0, 1.0)]
-        rot = _choose_rotation_for_grid(mfp, cx=5.0, cy=0.0, base_rot=45.0, connecting_pairs=pairs)
-        valid = {0.0, 90.0, 180.0, 270.0}
-        assert rot in valid, f"Rotation {rot} not in expected set {valid}"
-
-
-# ---------------------------------------------------------------------------
-# Group grid candidates
-# ---------------------------------------------------------------------------
-
-
 # The retired group grid-layout tests (member count, intra-group and
 # anchor-overlap absence, grid-near positions, connected-first bias and the
 # warning path) are superseded by ``TestAnalyticPlacementOfGroup`` above: it
 # pins that every group member survives placement, that member courtyards do
 # not overlap, that the legalizer snaps movable anchors exactly to the layout
-# grid, and that the shared objective improves.  The connected-first bias and
-# warning paths were properties of the retired heuristic with no counterpart.
+# grid, and that the shared objective improves.  The grid-packer unit tests
+# exercised helpers of a removed packer and were deleted with them; the
+# connected-first bias and warning paths were properties of that heuristic
+# with no counterpart.
 
 
 # ---------------------------------------------------------------------------

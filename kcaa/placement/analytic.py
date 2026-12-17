@@ -183,8 +183,10 @@ def solve_analytic_placement(
         data: Parsed PCB S-expression tree.
         iterations: Maximum Nesterov iterations; must be positive.
         weights: Objective weights.  ``density`` and ``decap`` enter the
-            smooth surrogate alongside the normalized wirelength term;
-            ``hpwl`` scales both sides of that term and cancels.
+            smooth surrogate; ``hpwl`` does not, because the wirelength term
+            is normalized by its own initial value with unit coefficient.
+            The ``hpwl`` weight still affects the exact ``J`` reported by
+            the caller.
         locked_refs: References treated as fixed in addition to the KiCad
             ``locked`` flag.  Unknown references are ignored here; the
             planner validates them.

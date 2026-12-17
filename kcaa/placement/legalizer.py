@@ -3,18 +3,31 @@
 The analytic solver returns overlapping continuous positions.  This module
 turns them into a legal board placement with three guarantees:
 
-1. no two footprint courtyards on the same board side overlap;
+1. no courtyard the legalizer places overlaps a fixed courtyard or another
+   placed courtyard on the same board side (fixed-fixed pairs are input);
 2. every courtyard stays inside the board's Edge.Cuts bounding box;
 3. locked footprints and every footprint the solver was not allowed to move
    keep their exact original position.
 
 The geometry helpers are the shared ones: courtyard boxes come from
 :func:`kcaa.utils.pcb_board_utils.get_fp_courtyard_bbox`, board bounds from
-:func:`kcaa.tools.pcb_placement_helpers._get_board_bounds_or_fallback`, and
-overlap/side semantics from ``_bboxes_overlap`` / ``_sides_can_collide`` in
-the same helper module.  Containment is checked against the outline's bounding
-box; for a rectangular Edge.Cuts outline (the common case) that is exactly the
-outline interior.
+:func:`kcaa.tools.pcb_placement_helpers._get_board_bounds_or_fallback`, and the
+**authoritative** courtyard verdict from
+:func:`kcaa.tools.pcb_placement_helpers.find_collisions`.  Every completed
+placement is re-checked with ``find_collisions`` and a disagreement raises
+instead of returning an overlapping board.
+
+Candidate scanning uses a private :func:`_is_clear` filter built from the same
+``_bboxes_overlap`` / ``_sides_can_collide`` primitives.  It exists because
+``find_collisions`` re-derives every static courtyard bbox per call: on the
+112-footprint benchmark it costs about 5.2 ms per candidate, and the search
+evaluates ~400 candidates (about 2 s), versus ~0.14 s for the whole
+legalization.  The differential tests in
+``tests/unit/placement/test_legalizer_differential.py`` pin pair-for-pair
+agreement with ``find_collisions``, including opposite-side and unknown-side
+footprints.  Containment is checked against the outline's bounding box; for a
+rectangular Edge.Cuts outline (the common case) that is exactly the outline
+interior.
 
 The legalizer places components in decreasing courtyard size, then by target
 position, on the standard 1.27 mm layout grid.  For each component it scans
@@ -37,6 +50,7 @@ from kcaa.tools.pcb_placement_helpers import (
     _get_board_bounds_or_fallback,
     _get_footprint_sides,
     _sides_can_collide,
+    find_collisions,
 )
 from kcaa.utils.pcb_board_utils import get_fp_courtyard_bbox
 from kcaa.utils.pcb_footprint_utils import get_fp_at, get_fp_locked, get_fp_property
@@ -185,6 +199,24 @@ def legalize_placement(
         item.movable = False  # it is now part of the static set
         positions[item.reference] = (new_x, new_y)
         placed.append(item)
+
+    # Authoritative verdict from the shared collision rule.  The scan above is
+    # only an accelerator; if it disagrees, refuse to return an illegal board.
+    if targets:
+        rotations = {item.reference: item.rotation for item in items}
+        proposals = [
+            (reference, positions[reference][0], positions[reference][1], rotations[reference])
+            for reference in targets
+        ]
+        conflicts = find_collisions(data, proposals)
+        if conflicts:
+            details = "; ".join(
+                f"{entry['ref']} overlaps {', '.join(entry['overlapping_with'])}"
+                for entry in conflicts
+            )
+            raise PlacementLegalizationError(
+                f"legalized placement fails the shared courtyard collision check: {details}"
+            )
 
     return LegalizationResult(
         positions=positions,
