@@ -34,3 +34,29 @@ the source design (their courtyard boxes cross the Edge.Cuts rectangle by
 0.731 mm and 1.069 mm).  They are tier-1 anchors, so the placer holds them
 fixed; the legalizer reports them through `outside_fixed` rather than moving
 them.  Every footprint the legalizer places is fully inside the outline.
+
+## Synthetic asymmetric B-side mirror fixture
+
+| Fixture | Purpose |
+| --- | --- |
+| `board_b_side_asym.kicad_pcb` | Pin KiCad 10 B-side mirror semantics (issue #431) |
+
+A synthetic 40 x 40 mm board with six footprints, all placed on F.Cu:
+`J1` (`Fixture:ASYM_CONN`, anchor (10, 10)) has three pads at asymmetric local
+offsets, an L-shaped courtyard polygon and one `fp_line` on `In1.Cu`; `U1`
+(`Fixture:IC4`, (25, 25)) has four pads on VCC/GND/NET_A/NET_B; `C1` (100n,
+(20, 20)) and `R1`/`R2` (10k, (15, 10) and (15, 20)) are two-pad 0603 parts;
+`R3` (10k, (30, 10)) is the same part rotated 90 deg.  The four copper layers
+are `F.Cu`, `In1.Cu`, `In2.Cu`, `B.Cu`, and the nets are `NET_A`, `NET_B`,
+`VCC`, `GND`.
+
+The file is KiCad 10 native output: pads carry the `(net "name")` form with no
+numeric net id.  It is committed byte-for-byte as generated; do not hand-edit
+or regenerate it, because the regression test pins exact KiCad-verified
+coordinates.
+
+Ground truth for the expected coordinates was calibrated with `kicad-cli`
+10.0.6: `pcb export ipcd356` (0.1 mil quantisation) for pad world positions and
+`pcb export gerbers --layers F.CrtYd|B.CrtYd` for courtyard vertices.  See
+`docs/pcb-b-side-mirror-verification.md` for the measured values, the method,
+and the known divergences.
