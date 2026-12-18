@@ -146,7 +146,7 @@ automated review/steering loop future
   router routes one net at a time over a world model (obstacles →
   visibility graph → A*), but nothing inspects the routed result or
   steers the router mid-flight. A congested corridor, a via farm or a
-  detour net is only caught afterwards by DRC (`run_drc_via_ipc`).
+  detour net is only caught afterwards by DRC (`run_drc_check`).
 - Raster feedback is implemented: `export_pcb_layer_image`
   (`kcaa/tools/render_board_tools.py`) returns an Image MCP content
   block for vision-capable models (`return report_text,
@@ -193,7 +193,7 @@ automated review/steering loop future
   settings-driven (`llm_supports_vision`), and the automated
   review/steering loop (fix items 2–4) is not implemented yet.
 - Visual review is a *hint*, not geometry truth — final acceptance must
-  stay with `run_drc_via_ipc`; the summary is a heuristic gate, not a
+  stay with `run_drc_check`; the summary is a heuristic gate, not a
   validation path.
 
 #### Validation

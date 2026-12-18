@@ -482,8 +482,9 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "list_tracks": ToolPolicy(kind="query"),
     "list_vias": ToolPolicy(kind="query"),
     # DRC tools
+    # run_drc_check runs headless kicad-cli pcb drc (read-only; never writes the board).
     "run_drc_check": ToolPolicy(
-        kind="ipc_action",
+        kind="query",
         path_arg="project_path",
     ),
     # ERC tool (headless kicad-cli, read-only)

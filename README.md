@@ -236,7 +236,7 @@ kcaa
 - **PCB synchronisation** — Trigger *Update PCB from Schematic* via KiCad's IPC API
 - **PCB placement** — Query, move, rotate, flip, align, and distribute footprints; define or clear the board outline
 - **Design rules** — View and modify board-level design rules, net classes, and custom DRC rules
-- **DRC** — Open KiCad's DRC dialog from the plugin; violations are shown in KiCad
+- **DRC** — Run Design Rules Check headlessly via kicad-cli; structured violations are returned to the assistant
 - **Context management** — Automatic compaction of the LLM context window when it approaches the limit
 - **Session management** — Save, restore, and reset the current conversation; save design snapshots for rollback
 - **Skill system** — On-demand workflow guidance for the LLM via user-definable Markdown skill files
@@ -462,7 +462,7 @@ terms, the smooth surrogate, legalization guarantees and lock semantics.
 | `delete_net_class` | Delete a net class |
 | `add_custom_rule` | Add a custom DRC rule to the project |
 | `del_custom_rule` | Delete a custom DRC rule by name |
-| `run_drc_check` | Open the KiCad DRC dialog |
+| `run_drc_check` | Run Design Rules Check (headless kicad-cli) and return violations |
 | `analyze_bom` | Analyze the bill of materials |
 | `export_bom_csv` | Export the BOM to CSV |
 

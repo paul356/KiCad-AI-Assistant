@@ -230,7 +230,7 @@ kcaa
 - **PCB 同步** — 通过 KiCad IPC 接口触发"从原理图更新 PCB"操作
 - **PCB 摆放** — 查询、移动、旋转、翻转、对齐、等间距分布封装；定义或清除板框
 - **设计规则** — 查看和修改板级设计规则、网络类以及自定义 DRC 规则
-- **DRC** — 从插件打开 KiCad 的 DRC 对话框；检查结果显示在 KiCad 中
+- **DRC** — 调用无界面的 kicad-cli 运行设计规则检查，向助手返回结构化违规项
 - **上下文管理** — 当 LLM 上下文接近上限时自动压缩历史消息
 - **会话管理** — 保存、恢复、重置当前会话；保存快照以便回退修改
 - **技能系统** — 通过用户可定义的 Markdown 技能文件，为 LLM 提供按需工作流指导
@@ -456,7 +456,7 @@ kcaa
 | `delete_net_class` | 删除网络类 |
 | `add_custom_rule` | 向项目添加自定义 DRC 规则 |
 | `del_custom_rule` | 按名称删除自定义 DRC 规则 |
-| `run_drc_check` | 打开 KiCad DRC 对话框 |
+| `run_drc_check` | 运行设计规则检查（调用无界面的 kicad-cli）并返回违规项 |
 | `analyze_bom` | 分析物料清单 |
 | `export_bom_csv` | 导出 BOM 为 CSV |
 
