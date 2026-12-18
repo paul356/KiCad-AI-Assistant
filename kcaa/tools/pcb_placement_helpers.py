@@ -551,7 +551,8 @@ def register_pcb_placement_helper_tools(mcp: FastMCP) -> None:
 
         The board Edge.Cuts outline is used as the candidate search area.
         A rectangular board is confined to its AABB (legacy behaviour); a
-        single non-rectangular outline is enforced as its real polygon.
+        single non-rectangular outline and a panel are enforced as real
+        polygons (a panel uses the router's max-area face).
         Candidates that intrude into a blocking keepout zone are excluded
         (``footprints allowed`` keepouts still permit them).
 
@@ -586,10 +587,10 @@ def register_pcb_placement_helper_tools(mcp: FastMCP) -> None:
         data = load_pcb(pcb_path)
 
         # Shared hard-legality geometry: keepouts come from the router's
-        # parser, a non-rectangular outline is enforced as a real polygon and
-        # internal cutouts are filtered on rectangular boards too.  On a
-        # rectangular board with no keepouts or cutouts the extra filter is a
-        # no-op beyond the AABB scan bounds below.
+        # parser, a non-rectangular outline and a panel are enforced as real
+        # polygons, and internal cutouts are filtered on rectangular boards
+        # too.  On a rectangular board with no keepouts or cutouts the extra
+        # filter is a no-op beyond the AABB scan bounds below.
         from kcaa.placement.legality import (
             CourtyardBox,
             keepout_rules,

@@ -1049,8 +1049,9 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         1.27 mm lattice anchored at each snapped target (a board-edge clamp can
         leave a position off the global grid), removes same-side courtyard
         overlaps, keeps every placed courtyard inside the true Edge.Cuts
-        outline (the AABB for rectangular, panel or open outlines) and out of
-        keepout zones and internal openings.
+        outline (the AABB for rectangular or open outlines; for a panel, the
+        router's max-area face) and out of keepout zones and internal
+        openings.
 
         A hard legality gate runs again on the planned positions before the
         board tree is modified.  If it reports any blocking violation

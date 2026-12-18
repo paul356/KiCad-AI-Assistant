@@ -342,6 +342,116 @@ def test_legalizer_raises_with_violations_when_target_is_outside() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Panels: containment follows the router's max-area outline (issue #445)
+# ---------------------------------------------------------------------------
+
+#: Minimal panel: 40x40 face at (0,0) and 40x30 face at (60,0); R1 in the gap.
+_PANEL_BOARD = """(kicad_pcb (version 20260206) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 40 0) (end 40 40) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 40 40) (end 0 40) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 0 40) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 60 0) (end 100 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 100 0) (end 100 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 100 30) (end 60 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 60 30) (end 60 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (footprint "Fixture:R_0402"
+    (layer "F.Cu")
+    (at {x!r} {y!r} 0)
+    (property "Reference" "R1")
+    (pad "1" smd rect (at -0.5 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask"))
+    (pad "2" smd rect (at 0.5 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask"))
+    (fp_rect
+      (start -1 -1)
+      (end 1 1)
+      (stroke (width 0.05) (type solid))
+      (fill no)
+      (layer "F.CrtYd")
+    )
+  )
+)
+"""
+
+
+def _write_panel_board(tmp_path: Path, *, x: float = 50.0, y: float = 15.0) -> Path:
+    """Write the two-face panel board with R1 at ``(x, y)``."""
+    board = tmp_path / "panel.kicad_pcb"
+    board.write_text(_PANEL_BOARD.format(x=x, y=y), encoding="utf-8")
+    return board
+
+
+def test_panel_gap_target_is_refused_by_the_hard_gate(tmp_path: Path) -> None:
+    """A courtyard between disjoint panel faces is an outline violation."""
+    data = load_pcb(str(_write_panel_board(tmp_path)))
+    geometry = outline_geometry(data)
+    assert geometry.mode == "true_outline"
+
+    node = _footprint(data, "R1")
+    box = courtyard_box_at(node, 50.0, 15.0, 0.0)
+    assert outline_excess_area(box, geometry) == pytest.approx(4.0)
+
+    violations = measure_violations(
+        data,
+        {"R1": (50.0, 15.0)},
+        edge_clearance_mm=0.5,
+        movable={"R1"},
+    )
+    outline = [violation for violation in violations if violation.rule == "outline_violation"]
+    assert len(outline) == 1
+    assert outline[0].to_dict()["value"] == 4.0
+    assert hard_gate(violations, {"R1"}) == outline
+
+
+def _panel_plan() -> object:
+    """Plan that puts R1's courtyard (49,14)-(51,16) in the inter-board gap."""
+    return type(
+        "Plan",
+        (),
+        {
+            "positions": {"R1": (50.0, 15.0)},
+            "movable": frozenset({"R1"}),
+            "legalization": type(
+                "Legalization",
+                (),
+                {"moved": 0, "max_displacement_mm": 0.0, "outside_fixed": ()},
+            )(),
+            "analytic": type(
+                "Analytic",
+                (),
+                {"iterations": 0, "smooth_objective_initial": 0.0, "smooth_objective": 0.0},
+            )(),
+        },
+    )()
+
+
+def test_job_gate_refuses_a_courtyard_in_the_panel_gap(
+    placement_tools, tmp_path: Path, monkeypatch
+) -> None:
+    """The job-level backstop refuses a plan in the gap between panel faces."""
+    board = _write_panel_board(tmp_path)
+    before_bytes = board.read_bytes()
+    before_hash = _sha256(board)
+    before_mtime = board.stat().st_mtime_ns
+    monkeypatch.setattr(placement_module, "plan_placement", lambda *args, **kwargs: _panel_plan())
+
+    status = _run_placement(placement_tools, board, iterations=5)
+
+    assert status["state"] == "failed", status
+    assert status["error"].startswith("Hard legality gate failed:")
+    assert status["violations"]
+    assert {entry["rule"] for entry in status["violations"]} == {"outline_violation"}
+    outline = status["violations"][0]
+    assert set(outline) >= {"reference", "rule", "value", "limit", "location"}
+    assert outline["reference"] == "R1"
+    assert outline["value"] == 4.0
+    assert board.read_bytes() == before_bytes
+    assert _sha256(board) == before_hash
+    assert board.stat().st_mtime_ns == before_mtime
+    assert _backups(board) == []
+
+
+# ---------------------------------------------------------------------------
 # Rectangular boards with internal cutouts (issue #443)
 # ---------------------------------------------------------------------------
 

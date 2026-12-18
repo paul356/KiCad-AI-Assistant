@@ -19,9 +19,11 @@ Rules
     area.  Touching edges and zero-area contact are legal, matching
     ``_bboxes_overlap``.  An unknown side collides with both sides.
 ``outline_violation``
-    A courtyard extends outside the board.  On a non-rectangular outline the
-    reference is the true Edge.Cuts polygon; on a rectangular (or panel/open)
-    outline it is the Edge.Cuts AABB.
+    A courtyard extends outside the board.  On a non-rectangular single
+    outline and on a panel the reference is the true Edge.Cuts polygon the
+    router fences to (for a panel, the maximum-area face returned by
+    ``world_model._board_outline``); on a rectangular or open outline it is
+    the Edge.Cuts AABB.
 ``keepout_violation``
     A courtyard intrudes into a ``(zone (keepout ...))`` polygon whose
     ``(footprints ...)`` flag is ``not_allowed`` or absent.  A keepout zone
@@ -32,10 +34,11 @@ Rules
 ``opening_violation``
     A courtyard intrudes into an internal Edge.Cuts opening (a closed loop
     inside the outer outline).  Openings match every copper layer.  Openings
-    are considered in every mode that has a closed outer outline: a
-    non-rectangular ``true_outline`` board and a rectangular ``bounding_box``
-    board both enforce them.  Panel and open outlines still fall back to the
-    AABB without opening enforcement.
+    are considered in every mode that has a closed outer polygon: a
+    non-rectangular ``true_outline`` board, a panel (the selected max-area
+    face's interior rings) and a rectangular ``bounding_box`` board all
+    enforce them.  An open/absent outline still falls back to the AABB
+    without opening enforcement.
 ``edge_clearance``
     Distance from a tier-1 anchor courtyard (connectors, mounting holes,
     test points, single-pad parts) to the board edge is below the configured
@@ -57,13 +60,17 @@ Outline modes
 
 ``bounding_box``
     Used for a rectangular outline (including a rectangular board with an
-    internal cutout, whose openings are still enforced), for a panel with
-    several disjoint faces, and for an open/absent outline.  Containment
-    stays the historical AABB; a rectangular board without cutouts is
-    byte-identical to the previous behaviour.
+    internal cutout, whose openings are still enforced) and for an
+    open/absent outline.  Containment stays the historical AABB; a
+    rectangular board without cutouts is byte-identical to the previous
+    behaviour.
 ``true_outline``
-    Used for a single closed, non-rectangular Edge.Cuts face.  Containment
-    and openings are evaluated against the real polygon.
+    Used for a single closed, non-rectangular Edge.Cuts face and for a panel
+    with several disjoint faces.  Containment and openings are evaluated
+    against the real polygon: for a panel that is the router's usable
+    outline, the maximum-area face returned by ``_board_outline``, so a part
+    in the gap between panel boards is refused exactly as the router refuses
+    copper there.
 
 Arc discretisation is inherited from the router: every arc is sampled into
 16 chords through the start/mid/end points, and the sampled endpoints are
@@ -185,6 +192,17 @@ class OutlineGeometry:
 # ---------------------------------------------------------------------------
 
 
+def _face_openings(polygon: Polygon) -> tuple[Polygon, ...]:
+    """Return the interior rings of *polygon* as opening polygons.
+
+    Used by the panel branch so opening enforcement is confined to the same
+    max-area face the containment check uses.  Same validity filter as
+    :func:`kcaa.router.world_model._edge_cuts_openings`.
+    """
+    openings = (Polygon(ring) for ring in polygon.interiors)
+    return tuple(p for p in openings if p.is_valid and not p.is_empty and p.area > 0)
+
+
 def outline_geometry(data: list[Any]) -> OutlineGeometry:
     """Classify the board outline and return the geometry the rules use."""
     bbox = _get_board_bounds_or_fallback(data)
@@ -199,7 +217,19 @@ def outline_geometry(data: list[Any]) -> OutlineGeometry:
         # A face outside the largest face's shell means a panel with several
         # disjoint outlines, not one board.  Internal cutout loops are faces
         # fully covered by the shell and therefore do not trigger this.
-        return OutlineGeometry(mode="bounding_box", bbox=bbox, polygon=None, openings=())
+        #
+        # Confine containment to the router's usable outline: ``_board_outline``
+        # returned the maximum-area face, and the router fences copper to that
+        # same polygon.  A courtyard in the gap between panel faces is outside
+        # it, so placement refuses exactly the positions the router refuses.
+        # Openings are the selected face's interior rings, matching the face
+        # the containment check uses.
+        return OutlineGeometry(
+            mode="true_outline",
+            bbox=bbox,
+            polygon=polygon,
+            openings=_face_openings(polygon),
+        )
 
     bbox_box = _shapely_box(bbox["min_x"], bbox["min_y"], bbox["max_x"], bbox["max_y"])
     if shell.symmetric_difference(bbox_box).area <= AREA_EPS_MM2:

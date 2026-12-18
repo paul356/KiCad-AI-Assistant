@@ -6,11 +6,12 @@ turns them into a legal board placement with four guarantees:
 1. no courtyard the legalizer places overlaps a fixed courtyard or another
    placed courtyard on the same board side (fixed-fixed pairs are input);
 2. every courtyard stays inside the board outline — the true Edge.Cuts
-   polygon for a non-rectangular single outline, the Edge.Cuts bounding box
-   for a rectangular, panel or open outline (the historical behaviour);
+   polygon for a non-rectangular single outline, the router's usable
+   max-area face for a panel, and the Edge.Cuts bounding box for a
+   rectangular or open outline (the historical behaviour);
 3. no courtyard the legalizer places intrudes into a blocking keepout zone
    or an internal Edge.Cuts opening (openings are enforced on non-rectangular
-   outlines and on rectangular boards with cutouts);
+   and panel outlines and on rectangular boards with cutouts);
 4. locked footprints and every footprint the solver was not allowed to move
    keep their exact original position.
 
