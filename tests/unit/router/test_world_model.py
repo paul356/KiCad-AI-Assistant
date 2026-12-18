@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 import sexpdata
+from shapely.geometry import Point
 
 from kcaa.router.world_model import (
     WorldModel,
@@ -517,6 +518,28 @@ class TestBoardOutline:
         # Polygon area excludes the interior ring: 50 - 2 slot = 48.
         assert abs(m.board_outline.area - 48.0) < 1e-9
         assert len(m.board_outline.interiors) == 1
+
+    def test_panel_outline_is_the_max_area_face(self, tmp_path):
+        # Two disjoint faces: 10x5 at x=0 and 10x3 at x=20.  The usable
+        # outline is the larger face; the gap between the boards is outside
+        # it, so the router's fence refuses copper there.
+        gr = [
+            _gr_line(0.0, 0.0, 10.0, 0.0),
+            _gr_line(10.0, 0.0, 10.0, 5.0),
+            _gr_line(10.0, 5.0, 0.0, 5.0),
+            _gr_line(0.0, 5.0, 0.0, 0.0),
+            _gr_line(20.0, 0.0, 30.0, 0.0),
+            _gr_line(30.0, 0.0, 30.0, 3.0),
+            _gr_line(30.0, 3.0, 20.0, 3.0),
+            _gr_line(20.0, 3.0, 20.0, 0.0),
+        ]
+        path = _write_pcb(tmp_path, _make_outline_pcb(gr))
+        m = build_world_model(path)
+        assert m.board_outline is not None
+        assert m.board_outline.bounds == (0.0, 0.0, 10.0, 5.0)
+        assert abs(m.board_outline.area - 50.0) < 1e-9
+        assert not m.board_outline.covers(Point(15.0, 1.0))
+        assert not m.board_outline.covers(Point(25.0, 1.0))
 
 
 class TestBareSymbolAtoms:

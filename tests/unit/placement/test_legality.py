@@ -22,11 +22,13 @@ from kcaa.placement.legality import (
     keepout_matches_side,
     keepout_rules,
     measure_violations,
+    outline_excess_area,
     outline_geometry,
+    placement_clear,
     resolve_edge_clearance_mm,
 )
 from kcaa.placement.legalizer import _is_clear, _Item
-from kcaa.router.world_model import build_world_model
+from kcaa.router.world_model import _board_outline, build_world_model
 from kcaa.utils.pcb_sexp_utils import load_pcb
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
@@ -59,6 +61,21 @@ def _outline_panel() -> str:
     (gr_line (start 100 0) (end 100 40) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
     (gr_line (start 100 40) (end 60 40) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
     (gr_line (start 60 40) (end 60 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    """
+    return _outline_rect() + second
+
+
+def _outline_uneven_panel() -> str:
+    """Two disjoint faces; the left 40x40 face has the larger area.
+
+    The router's usable outline is the left face, so the right 40x30 face and
+    the x in (40, 60) gap are both outside the confined containment region.
+    """
+    second = """
+    (gr_line (start 60 0) (end 100 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    (gr_line (start 100 0) (end 100 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    (gr_line (start 100 30) (end 60 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    (gr_line (start 60 30) (end 60 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
     """
     return _outline_rect() + second
 
@@ -518,13 +535,75 @@ def test_mode_nonrectangular_board_uses_true_outline() -> None:
     assert geometry.openings == ()
 
 
-def test_mode_panel_and_open_outlines_fall_back_to_bounding_box() -> None:
-    panel = outline_geometry(_board(_outline_panel()))
-    assert panel.mode == "bounding_box"
+def test_mode_panel_confines_containment_to_the_router_outline() -> None:
+    """A panel is contained to the max-area face, exactly like the router."""
+    board = _board(_outline_panel())
+    panel = outline_geometry(board)
+
+    assert panel.mode == "true_outline"
+    assert panel.polygon is not None
+    assert panel.polygon.equals(_board_outline(board))
     assert panel.openings == ()
+
+
+def test_mode_open_outline_falls_back_to_bounding_box() -> None:
     open_ = outline_geometry(_board(_outline_open()))
     assert open_.mode == "bounding_box"
+    assert open_.polygon is None
     assert open_.openings == ()
+
+
+def test_panel_gap_courtyard_is_an_outline_violation_and_is_refused() -> None:
+    """A part between disjoint panel faces is outside the router's outline."""
+    board = _board(_outline_uneven_panel())
+    geometry = outline_geometry(board)
+    # Gap courtyard (49,14)-(51,16): wholly between the x=40 and x=60 edges.
+    box = CourtyardBox(min_x=49.0, min_y=14.0, max_x=51.0, max_y=16.0)
+
+    assert outline_excess_area(box, geometry) == 4.0
+    assert not placement_clear(box, "F", geometry, keepout_rules(board))
+
+    payloads = _violations(_board(_outline_uneven_panel(), _fp("R1", 50, 15)), {})
+
+    assert _rules(payloads) == ["outline_violation"]
+    assert payloads[0]["reference"] == "R1"
+    assert payloads[0]["value"] == 4.0
+    assert payloads[0]["location"] == {"x": 50.0, "y": 15.0}
+
+
+def test_panel_part_on_the_max_area_face_is_accepted() -> None:
+    """A courtyard wholly on the selected face has no outline finding."""
+    board = _board(_outline_uneven_panel(), _fp("R1", 20, 20))
+    geometry = outline_geometry(board)
+    box = CourtyardBox(min_x=19.0, min_y=19.0, max_x=21.0, max_y=21.0)
+
+    assert outline_excess_area(box, geometry) == 0.0
+    assert placement_clear(box, "F", geometry, keepout_rules(board))
+    assert _violations(board, {}) == []
+
+
+def test_panel_part_on_the_smaller_face_is_refused_like_the_router() -> None:
+    """The non-selected face gets no copper from the router, so no part either."""
+    board = _board(_outline_uneven_panel(), _fp("R1", 80, 15))
+    geometry = outline_geometry(board)
+    box = CourtyardBox(min_x=79.0, min_y=14.0, max_x=81.0, max_y=16.0)
+
+    assert outline_excess_area(box, geometry) == 4.0
+    assert not placement_clear(box, "F", geometry, keepout_rules(board))
+    assert _rules(_violations(board, {})) == ["outline_violation"]
+
+
+def test_panel_placement_outline_matches_the_router_usable_outline() -> None:
+    """Cross-validation: placement and routing confine to the same polygon."""
+    board = _board(_outline_uneven_panel())
+    geometry = outline_geometry(board)
+    world = build_world_model("<in-memory>", data=board)
+
+    assert world.board_outline is not None
+    assert geometry.polygon is not None
+    assert geometry.polygon.equals(world.board_outline)
+    assert geometry.polygon.symmetric_difference(world.board_outline).area == 0.0
+    assert geometry.polygon.equals(_board_outline(board))
 
 
 def test_mode_rectangular_board_with_cutout_stays_bounding_box_and_enforces_openings() -> None:

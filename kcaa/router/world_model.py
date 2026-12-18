@@ -873,12 +873,12 @@ def _edge_cuts_faces(data: list[Any]) -> list[Polygon]:
 
 
 def _board_outline(data: list[Any]) -> Polygon | None:
-    """Return the Edge.Cuts outer outline as a polygon, or None.
+    """Return the Edge.Cuts usable outline as a polygon, or None.
 
-    The outer outline is the maximum-area polygonised face.  Panel files
-    with several disjoint outlines are not a single outer outline; the
-    router treats each face as its own boundary and falls back to the
-    AABB fence in that case (``None`` here means "no single outline").
+    The usable outline is the maximum-area polygonised face.  For a panel
+    file with several disjoint board outlines that is the face the router
+    fences copper to, and placement confines containment to the same face.
+    ``None`` means there is no closed face (open or absent Edge.Cuts).
     """
     faces = _edge_cuts_faces(data)
     if not faces:

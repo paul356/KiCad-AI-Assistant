@@ -131,9 +131,11 @@ placement with these guarantees:
    `legalize_placement` passes every placed footprint through it and raises
    `PlacementLegalizationError` if it reports any conflict.
 2. **Containment of every placed footprint.**  On a non-rectangular single
-   Edge.Cuts outline the courtyard must lie inside the **true polygon**; on a
-   rectangular, panel or open outline the historical Edge.Cuts bounding box
-   is used (see the mode table below).  Fixed footprints are constraints:
+   Edge.Cuts outline and on a panel the courtyard must lie inside the **true
+   polygon**; for a panel that is the max-area face the router fences copper
+   to (`world_model._board_outline`).  On a rectangular or open outline the
+   historical Edge.Cuts bounding box is used (see the mode table below).
+   Fixed footprints are constraints:
    they keep their exact position, and any that already overhangs the outline
    are reported in `outside_fixed` instead of being moved.  (Real edge
    connectors commonly overhang; the guarantee is "no footprint the legalizer
@@ -259,7 +261,7 @@ reported under the later reference in sort order.
 | single closed rectangular face | `bounding_box` | Edge.Cuts AABB | not enforced |
 | rectangular face with internal cutout | `bounding_box` | Edge.Cuts AABB | enforced |
 | single closed non-rectangular face | `true_outline` | real polygon | enforced |
-| panel (several disjoint faces) | `bounding_box` | Edge.Cuts AABB | not enforced |
+| panel (several disjoint faces) | `true_outline` | max-area face polygon (router parity) | enforced on that face |
 | open or absent outline | `bounding_box` | Edge.Cuts AABB (footprint fallback) | not enforced |
 
 The outline, its openings and keepout polygons are parsed by
@@ -323,18 +325,20 @@ therefore never refuses a placement.
   routing treats the zone as an obstacle on every listed layer.  A
   keepout restricted to inner copper (`(layers "In1.Cu" "In2.Cu")`) is still
   parsed as a routing obstacle but does not block surface placement.
-* Panel files and open outlines fall back to the AABB.  This is **not** router
-  parity: `world_model._board_outline` returns the max-area face for a panel,
-  and the router confines copper to that face, while placement's AABB covers
-  every panel outline including the gaps between boards.  Placement is
-  therefore looser on panels (follow-up).
+* Panel files achieve router parity: placement confines containment to the
+  same usable outline as the router, the max-area face returned by
+  `world_model._board_outline`.  A part in the gap between panel boards is
+  outside that face, so `score_placement` reports `outline_violation` and the
+  hard gate refuses it — the same positions where the router refuses copper.
+  A part on a smaller, non-selected face is refused too, because the router
+  would refuse copper there.  Open and absent outlines still fall back to the
+  AABB (follow-up).
 * Internal cutouts on a rectangular board are enforced as openings in
   `bounding_box` mode (issue #443): `score_placement` reports
   `opening_violation` and the legalizer rejects candidates inside the cutout.
   The outer containment stays the historical AABB, so a rectangular board
-  without cutouts is byte-identical to the prior behaviour.  Enforcing panel
-  and open-outline geometry beyond the AABB remains a follow-up behaviour
-  change.
+  without cutouts is byte-identical to the prior behaviour.  Enforcing
+  open-outline geometry beyond the AABB remains a follow-up behaviour change.
 * Manual positioning (`set_footprint_position`, and the
   `find_nearest_free_position` helper it uses) is explicit user intent and is
   not subject to the hard gate; `distribute_footprints` is gated, while `align`,
