@@ -49,8 +49,11 @@ Details that matter for reproduction:
 
 ## 3. Fixture
 
-Committed at `tests/unit/placement/fixtures/board_b_side_asym.kicad_pcb`
-(byte-for-byte the file used by the probe).  It is a synthetic, deliberately
+Committed at `tests/unit/placement/fixtures/board_b_side_asym.kicad_pcb`.
+Its geometry is identical to the file used by the probe; the only change is
+that the `(layers ...)` block ids were canonicalized to KiCad 10 file-format
+ids (inner copper `In{n}.Cu = 2n+2`, front/back pairs odd/even) for the
+`test_fixtures_are_kicad10.py` guard.  It is a synthetic, deliberately
 asymmetric 40 x 40 mm board:
 
 | Reference | Footprint | Anchor (mm) | Rotation | Notable geometry |

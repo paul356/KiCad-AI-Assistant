@@ -51,9 +51,11 @@ are `F.Cu`, `In1.Cu`, `In2.Cu`, `B.Cu`, and the nets are `NET_A`, `NET_B`,
 `VCC`, `GND`.
 
 The file is KiCad 10 native output: pads carry the `(net "name")` form with no
-numeric net id.  It is committed byte-for-byte as generated; do not hand-edit
-or regenerate it, because the regression test pins exact KiCad-verified
-coordinates.
+numeric net id.  Its geometry is identical to the probe fixture; only the
+`(layers ...)` block ids were canonicalized to KiCad 10 file-format ids
+(inner copper `In{n}.Cu = 2n+2`, front/back pairs odd/even) to satisfy the
+`test_fixtures_are_kicad10.py` guard.  Do not renumber or regenerate it,
+because the regression test pins exact KiCad-verified coordinates.
 
 Ground truth for the expected coordinates was calibrated with `kicad-cli`
 10.0.6: `pcb export ipcd356` (0.1 mil quantisation) for pad world positions and

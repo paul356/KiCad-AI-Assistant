@@ -461,8 +461,10 @@ def test_renamed_inner_layers_mirror_by_stack_position(tools: dict, tmp_path: Pa
     """
     renamed = tmp_path / "renamed.kicad_pcb"
     text = FIXTURE.read_text()
-    text = text.replace('(1 "In1.Cu" signal)', '(1 "GND" signal)')
-    text = text.replace('(2 "In2.Cu" signal)', '(2 "PWR" signal)')
+    # Layer-table ids are file-format ids (In1.Cu = 4, In2.Cu = 6); rename by
+    # name so the rewrite does not depend on the numeric id.
+    text = text.replace('"In1.Cu" signal)', '"GND" signal)')
+    text = text.replace('"In2.Cu" signal)', '"PWR" signal)')
     text = text.replace('(layer "In1.Cu")', '(layer "GND")')
     renamed.write_text(text)
     assert "In1.Cu" not in renamed.read_text()
