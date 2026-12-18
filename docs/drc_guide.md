@@ -9,8 +9,7 @@ files KiCad uses.
 
 ## How DRC Runs
 
-The server does **not** implement its own DRC engine. `run_drc_check` resolves
-the project's board and runs KiCad's headless CLI:
+`run_drc_check` resolves the project's board and runs KiCad's headless CLI:
 
 ```
 kicad-cli pcb drc <board> --format json --output <report>

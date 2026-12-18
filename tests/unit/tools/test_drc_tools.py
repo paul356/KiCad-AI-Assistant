@@ -31,6 +31,7 @@ SAMPLE_DRC_REPORT = {
                 "Clearance violation (netclass 'Default'; clearance 0.2000 mm; actual 0.1500 mm)"
             ),
             "severity": "error",
+            "layer": "F.Cu",
             "items": [
                 {
                     "uuid": "11111111-1111-1111-1111-111111111111",
@@ -189,6 +190,12 @@ class TestRunDrcParsing:
         assert v0["severity"] == "error"
         assert v0["excluded"] is False
         assert v0["category"] == "violations"
+        assert v0["description"] == (
+            "Clearance violation (netclass 'Default'; clearance 0.2000 mm; actual 0.1500 mm)"
+        )
+        assert v0["layer"] == "F.Cu"
+        assert v0["pos"] is None
+        assert v0["items"][0]["description"] == "Track [Net-(R1-Pad1)] on F.Cu"
         assert v0["items"][0]["x"] == 10.0
         assert v0["items"][0]["y"] == 20.0
         assert v0["items"][0]["uuid"] == "11111111-1111-1111-1111-111111111111"
@@ -197,6 +204,63 @@ class TestRunDrcParsing:
         assert len(unconnected) == 1
         assert unconnected[0]["category"] == "unconnected_items"
         assert unconnected[0]["severity"] == "error"
+        assert unconnected[0]["layer"] == ""
+
+    def test_violation_pos_with_empty_items(self, tools, board):
+        report = {
+            "source": "/board/test_board.kicad_pcb",
+            "kicad_version": "10.0.8",
+            "coordinate_units": "mm",
+            "violations": [
+                {
+                    "type": "clearance",
+                    "description": "Clearance violation with unresolved items",
+                    "severity": "error",
+                    "pos": {"x": 12.5, "y": 34.5},
+                    "items": [],
+                }
+            ],
+            "unconnected_items": [],
+            "schematic_parity": [],
+        }
+
+        with patch("kcaa.tools.drc_tools.run_kicad_command_async", new=_fake_cli(report)):
+            result = asyncio.run(tools["run_drc_check"](project_path=str(board)))
+
+        assert result["success"] is True
+        violation = result["violations"][0]
+        assert violation["pos"] == {"x": 12.5, "y": 34.5}
+        assert violation["items"] == []
+
+    def test_missing_item_pos_yields_none(self, tools, board):
+        report = {
+            "source": "/board/test_board.kicad_pcb",
+            "kicad_version": "10.0.8",
+            "coordinate_units": "mm",
+            "violations": [
+                {
+                    "type": "clearance",
+                    "description": "Partial report",
+                    "severity": "error",
+                    "items": [
+                        {
+                            "uuid": "77777777-7777-7777-7777-777777777777",
+                            "description": "Track without coordinates",
+                        }
+                    ],
+                }
+            ],
+            "unconnected_items": [],
+            "schematic_parity": [],
+        }
+
+        with patch("kcaa.tools.drc_tools.run_kicad_command_async", new=_fake_cli(report)):
+            result = asyncio.run(tools["run_drc_check"](project_path=str(board)))
+
+        assert result["success"] is True
+        item = result["violations"][0]["items"][0]
+        assert item["x"] is None
+        assert item["y"] is None
 
     def test_excluded_counted_separately(self, tools, board):
         report = copy.deepcopy(SAMPLE_DRC_REPORT)
@@ -529,6 +593,7 @@ class TestRunDrcLive:
         assert isinstance(result["warning_count"], int)
         for violation in result["violations"]:
             assert violation["severity"] in {"error", "warning"}
+            assert "description" in violation
             assert violation["category"] in {
                 "violations",
                 "unconnected_items",

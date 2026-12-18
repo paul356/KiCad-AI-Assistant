@@ -52,8 +52,8 @@ def _flatten_drc_report(report: dict[str, Any]) -> list[dict[str, Any]]:
                 items.append(
                     {
                         "description": it.get("description", ""),
-                        "x": pos.get("x", 0.0),
-                        "y": pos.get("y", 0.0),
+                        "x": pos.get("x"),
+                        "y": pos.get("y"),
                         "uuid": it.get("uuid", ""),
                     }
                 )
@@ -66,6 +66,7 @@ def _flatten_drc_report(report: dict[str, Any]) -> list[dict[str, Any]]:
                     "description": v.get("description", ""),
                     "category": bucket,
                     "layer": v.get("layer", ""),
+                    "pos": v.get("pos"),
                     "items": items,
                 }
             )
@@ -114,7 +115,7 @@ def register_drc_tools(mcp: FastMCP) -> None:
             dict with keys: success (bool), violation_count (int),
             error_count, warning_count, exclusion_count, violations (list of
             {type, severity, excluded, comment, description, category, layer,
-            items:[{description, x, y, uuid}]}), pcb_file, kicad_version,
+            pos, items:[{description, x, y, uuid}]}), pcb_file, kicad_version,
             source, coordinate_units. On failure: {success: False, error: str}.
         """
         if severity not in _SEVERITY_FLAGS:
