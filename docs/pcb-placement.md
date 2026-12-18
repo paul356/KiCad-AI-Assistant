@@ -283,8 +283,9 @@ once (they are disjoint).
 ### Keepouts
 
 A zone with a `(keepout ...)` child becomes an obstacle exactly as in the
-router (`world_model._keepout_obstacle`): its first `(layer ...)` and its
-first `(polygon ...)`.  Placement-specific flag handling:
+router (`world_model._keepout_obstacle`): its layers from either a single
+`(layer ...)` or a multi-layer `(layers ...)` node, and its first
+`(polygon ...)`.  Placement-specific flag handling:
 
 * `(footprints allowed)` permits placement inside the zone;
 * `(footprints not_allowed)` **or a missing flag** blocks placement
@@ -316,9 +317,12 @@ therefore never refuses a placement.
 
 ### Known limitations
 
-* Multi-layer `(layers "F.Cu" "B.Cu")` keepouts are not parsed by either side
-  (`world_model._get_layer_str` reads only a single `(layer ...)`); this is a
-  shared router/placement limitation and is not extended here.
+* Multi-layer `(layers "F.Cu" "B.Cu")` keepouts are parsed by the shared
+  router/placement parser (`world_model._keepout_obstacle`) and enforced on
+  both sides: placement blocks a footprint on any matching copper layer, and
+  routing treats the zone as an obstacle on every listed layer.  A
+  keepout restricted to inner copper (`(layers "In1.Cu" "In2.Cu")`) is still
+  parsed as a routing obstacle but does not block surface placement.
 * Panel files and open outlines fall back to the AABB.  This is **not** router
   parity: `world_model._board_outline` returns the max-area face for a panel,
   and the router confines copper to that face, while placement's AABB covers

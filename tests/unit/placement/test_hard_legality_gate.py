@@ -88,6 +88,53 @@ def _write_cutout_board(tmp_path: Path, *, x: float = 15.0, y: float = 15.0) -> 
     return board
 
 
+#: Rectangular board with R1 inside an (F.Cu, B.Cu) keepout at (15,3)-(30,12).
+_MULTILAYER_KEEPOUT_BOARD = """(kicad_pcb (version 20260206) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 40 0) (end 40 40) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 40 40) (end 0 40) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 0 40) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (zone
+    (net 0 "")
+    (layers "F.Cu" "B.Cu")
+    (keepout
+      (tracks not_allowed)
+      (vias not_allowed)
+      (pads not_allowed)
+      (copperpour not_allowed)
+      (footprints not_allowed)
+    )
+    (hatch edge 0.5)
+    (polygon
+      (pts (xy 15 3) (xy 30 3) (xy 30 12) (xy 15 12))
+    )
+  )
+  (footprint "Fixture:R_0402"
+    (layer "{side}")
+    (at 20 7 0)
+    (property "Reference" "R1")
+    (pad "1" smd rect (at -0.5 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask"))
+    (pad "2" smd rect (at 0.5 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask"))
+    (fp_rect
+      (start -1 -1)
+      (end 1 1)
+      (stroke (width 0.05) (type solid))
+      (fill no)
+      (layer "F.CrtYd")
+    )
+  )
+)
+"""
+
+
+def _write_multilayer_keepout_board(tmp_path: Path, *, side: str) -> Path:
+    """Write a board with R1 on *side* inside an (F.Cu, B.Cu) keepout."""
+    board = tmp_path / "multilayer_keepout.kicad_pcb"
+    board.write_text(_MULTILAYER_KEEPOUT_BOARD.format(side=side), encoding="utf-8")
+    return board
+
+
 class _MockMCP:
     def __init__(self) -> None:
         self.tools: dict = {}
@@ -595,6 +642,48 @@ def test_job_gate_refuses_an_illegal_plan_before_apply(
     assert status["violations"]
     assert {entry["rule"] for entry in status["violations"]} == {"keepout_violation"}
     assert _sha256(board) == before_hash
+    assert _backups(board) == []
+
+
+@pytest.mark.parametrize(("side", "keepout_layer"), [("F.Cu", "F.Cu"), ("B.Cu", "B.Cu")])
+def test_job_refuses_multi_layer_keepout_and_writes_nothing(
+    placement_tools, tmp_path: Path, monkeypatch, side: str, keepout_layer: str
+) -> None:
+    """A multi-layer keepout fails the job on either side, writing nothing."""
+    board = _write_multilayer_keepout_board(tmp_path, side=side)
+    before_bytes = board.read_bytes()
+    before_hash = _sha256(board)
+    before_mtime = board.stat().st_mtime_ns
+
+    plan = type(
+        "Plan",
+        (),
+        {
+            "positions": {"R1": (20.0, 7.0)},
+            "movable": frozenset({"R1"}),
+            "legalization": type(
+                "Legalization",
+                (),
+                {"moved": 0, "max_displacement_mm": 0.0, "outside_fixed": ()},
+            )(),
+            "analytic": type(
+                "Analytic",
+                (),
+                {"iterations": 0, "smooth_objective_initial": 0.0, "smooth_objective": 0.0},
+            )(),
+        },
+    )()
+    monkeypatch.setattr(placement_module, "plan_placement", lambda *args, **kwargs: plan)
+
+    status = _run_placement(placement_tools, board, iterations=5)
+
+    assert status["state"] == "failed", status
+    assert status["error"].startswith("Hard legality gate failed:")
+    assert {entry["rule"] for entry in status["violations"]} == {"keepout_violation"}
+    assert {entry["keepout_layer"] for entry in status["violations"]} == {keepout_layer}
+    assert board.read_bytes() == before_bytes
+    assert _sha256(board) == before_hash
+    assert board.stat().st_mtime_ns == before_mtime
     assert _backups(board) == []
 
 
