@@ -359,6 +359,38 @@ class TestKeepoutObstacle:
         assert o.layers == frozenset({"F.Cu"})
         assert o.shape.area == pytest.approx(100.0, abs=1e-6)
 
+    def test_multi_layer_keepout_zone_becomes_obstacle(self, tmp_path):
+        zone = [
+            _sym("zone"),
+            [_sym("net"), ""],
+            [_sym("net_name"), ""],
+            [_sym("layers"), "F.Cu", "B.Cu"],
+            [
+                _sym("keepout"),
+                [_sym("tracks"), _sym("not_allowed")],
+            ],
+            [
+                _sym("polygon"),
+                [
+                    _sym("pts"),
+                    [_sym("xy"), 10.0, 10.0],
+                    [_sym("xy"), 20.0, 10.0],
+                    [_sym("xy"), 20.0, 20.0],
+                    [_sym("xy"), 10.0, 20.0],
+                ],
+            ],
+        ]
+        path = _write_pcb(tmp_path, _make_pcb(zones=[zone]))
+        m = build_world_model(path)
+        keepouts = [o for o in m.obstacles if o.kind == "keepout"]
+        assert len(keepouts) == 1
+        o = keepouts[0]
+        assert o.layers == frozenset({"F.Cu", "B.Cu"})
+        assert o.shape.area == pytest.approx(100.0, abs=1e-6)
+        assert o in m.on_layer("F.Cu")
+        assert o in m.on_layer("B.Cu")
+        assert m.on_layer("In1.Cu") == []
+
     def test_copper_pour_zone_is_not_obstacle(self, tmp_path):
         zone = [
             _sym("zone"),

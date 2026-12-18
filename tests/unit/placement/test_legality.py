@@ -7,7 +7,6 @@ edge-distance threshold).
 
 from __future__ import annotations
 
-import logging
 import math
 from pathlib import Path
 
@@ -20,12 +19,14 @@ from kcaa.placement.legality import (
     Violation,
     courtyard_overlap_area,
     hard_gate,
+    keepout_matches_side,
     keepout_rules,
     measure_violations,
     outline_geometry,
     resolve_edge_clearance_mm,
 )
 from kcaa.placement.legalizer import _is_clear, _Item
+from kcaa.router.world_model import build_world_model
 from kcaa.utils.pcb_sexp_utils import load_pcb
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
@@ -369,24 +370,91 @@ def test_keepout_layer_matching() -> None:
     assert _violations(inner_front, {}) == []
 
 
-def test_multi_layer_keepout_warns(caplog) -> None:
-    """A (layers ...) keepout is not enforced, but the limitation is observable."""
+def test_multi_layer_keepout_is_enforced() -> None:
+    """A (layers ...) keepout blocks a footprint on a matching side."""
     zone = _zone(
         [(15, 3), (30, 3), (30, 12), (15, 12)],
         layers=("F.Cu", "B.Cu"),
     )
     board = _board(_outline_rect(), _fp("R1", 20, 7), zone)
 
-    with caplog.at_level(logging.WARNING, logger="kcaa.placement.legality"):
-        assert keepout_rules(board) == ()
+    rules = keepout_rules(board)
+    assert len(rules) == 1
+    assert rules[0].obstacle.layers == frozenset({"F.Cu", "B.Cu"})
 
-    messages = [record.message for record in caplog.records]
-    assert len(messages) == 1
-    message = messages[0]
-    assert "multi-layer keepout" in message.lower()
-    assert "zone #1" in message
-    assert "layers=F.Cu,B.Cu" in message
-    assert "Symbol(" not in message
+    payloads = _violations(board, {})
+
+    assert _rules(payloads) == ["keepout_violation"]
+    assert payloads[0]["value"] == 4.0
+    assert payloads[0]["keepout_layer"] == "F.Cu"
+
+
+def test_multi_layer_keepout_blocks_both_outer_sides() -> None:
+    """The same (F.Cu, B.Cu) zone blocks F- and B-side footprints."""
+    zone = _zone([(15, 3), (30, 3), (30, 12), (15, 12)], layers=("F.Cu", "B.Cu"))
+
+    front = _board(_outline_rect(), _fp("R1", 20, 7, layer="F.Cu"), zone)
+    front_payloads = _violations(front, {})
+    assert _rules(front_payloads) == ["keepout_violation"]
+    assert front_payloads[0]["keepout_layer"] == "F.Cu"
+
+    back = _board(_outline_rect(), _fp("R1", 20, 7, layer="B.Cu"), zone)
+    back_payloads = _violations(back, {})
+    assert _rules(back_payloads) == ["keepout_violation"]
+    assert back_payloads[0]["keepout_layer"] == "B.Cu"
+
+
+def test_multi_layer_inner_keepout_does_not_block_surface_footprints() -> None:
+    """An (In1.Cu, In2.Cu) zone is parsed but does not block a surface part."""
+    zone = _zone([(15, 3), (30, 3), (30, 12), (15, 12)], layers=("In1.Cu", "In2.Cu"))
+    board = _board(_outline_rect(), _fp("R1", 20, 7, layer="F.Cu"), zone)
+
+    rules = keepout_rules(board)
+    assert len(rules) == 1
+    assert rules[0].obstacle.layers == frozenset({"In1.Cu", "In2.Cu"})
+    assert not keepout_matches_side(rules[0], "F")
+    assert not keepout_matches_side(rules[0], "B")
+
+    assert _violations(board, {}) == []
+
+
+def test_multi_layer_keepout_footprints_allowed_does_not_block() -> None:
+    """The (footprints allowed) flag is honored for multi-layer keepouts."""
+    zone = _zone(
+        [(15, 3), (30, 3), (30, 12), (15, 12)],
+        layers=("F.Cu", "B.Cu"),
+        footprints="allowed",
+    )
+    board = _board(_outline_rect(), _fp("R1", 20, 7), zone)
+
+    assert [rule.footprints_allowed for rule in keepout_rules(board)] == [True]
+    assert _violations(board, {}) == []
+
+
+def test_placement_and_routing_agree_on_a_multi_layer_keepout() -> None:
+    """One fixture: both sides see the same layers/polygon and conclusion."""
+    zone = _zone([(15, 3), (30, 3), (30, 12), (15, 12)], layers=("F.Cu", "B.Cu"))
+    board = _board(_outline_rect(), _fp("R1", 20, 7, layer="F.Cu"), zone)
+
+    rules = keepout_rules(board)
+    assert len(rules) == 1
+    placement_obstacle = rules[0].obstacle
+    assert placement_obstacle.layers == frozenset({"F.Cu", "B.Cu"})
+
+    world = build_world_model("<in-memory>", data=board)
+    routing_keepouts = [o for o in world.obstacles if o.kind == "keepout"]
+    assert len(routing_keepouts) == 1
+    routing_obstacle = routing_keepouts[0]
+    assert routing_obstacle.layers == placement_obstacle.layers
+    assert routing_obstacle.shape.symmetric_difference(placement_obstacle.shape).area == 0.0
+
+    assert routing_obstacle in world.on_layer("F.Cu")
+    assert routing_obstacle in world.on_layer("B.Cu")
+    assert world.on_layer("In1.Cu") == []
+    assert keepout_matches_side(rules[0], "F")
+    assert keepout_matches_side(rules[0], "B")
+
+    assert _rules(_violations(board, {})) == ["keepout_violation"]
 
 
 def test_keepout_unknown_side_blocks_both() -> None:

@@ -82,7 +82,6 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass, field
-import logging
 import math
 from typing import Any, NamedTuple
 
@@ -119,8 +118,6 @@ BLOCKING_RULES = frozenset(
 
 #: KiCad's default ``min_copper_edge_clearance`` in mm.
 DEFAULT_EDGE_CLEARANCE_MM = 0.5
-
-log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -230,25 +227,11 @@ def keepout_rules(data: list[Any]) -> tuple[KeepoutRule, ...]:
     as ``not_allowed``.
     """
     rules: list[KeepoutRule] = []
-    zone_index = 0
     for node in data:
         if not (isinstance(node, list) and node and _sym(node[0]) == "zone"):
             continue
-        zone_index += 1
         obstacle = world_model._keepout_obstacle(node)
         if obstacle is None:
-            layers = world_model._get_sub(node, "layers")
-            if world_model._get_sub(node, "keepout") is not None and layers is not None:
-                layer_names = ",".join(_sym(value) for value in layers[1:])
-                net = world_model._get_sub(node, "net")
-                net_name = _sym(net[-1]) if isinstance(net, list) and len(net) >= 2 else ""
-                log.warning(
-                    "Ignoring multi-layer keepout zone #%d (net=%s, layers=%s): the shared "
-                    "parser reads only a single (layer ...), so placement cannot enforce it",
-                    zone_index,
-                    net_name or "?",
-                    layer_names or "?",
-                )
             continue
         keepout = world_model._get_sub(node, "keepout")
         flag = world_model._get_sub(keepout, "footprints") if keepout is not None else None
@@ -320,6 +303,24 @@ def keepout_matches_side(rule: KeepoutRule, side: str | None) -> bool:
         return "B.Cu" in layers
     # Unknown side conservatively matches both outer copper layers.
     return bool(layers & {"F.Cu", "B.Cu"})
+
+
+def _matched_keepout_layer(rule: KeepoutRule, side: str | None) -> str:
+    """Copper layer of *rule* that applies to a footprint on *side*.
+
+    A single-layer zone yields its only layer (the historical output).  A
+    multi-layer zone yields the outer layer matching the footprint side, or
+    the first outer layer for an unknown side.
+    """
+    layers = rule.obstacle.layers
+    if side == "F" and "F.Cu" in layers:
+        return "F.Cu"
+    if side == "B" and "B.Cu" in layers:
+        return "B.Cu"
+    outer = layers & {"F.Cu", "B.Cu"}
+    if outer:
+        return sorted(outer)[0]
+    return sorted(layers)[0]
 
 
 def outline_excess_area(box: CourtyardBox, geometry: OutlineGeometry) -> float:
@@ -538,7 +539,7 @@ def measure_violations(
                     value=float(intersection.area),
                     limit=0.0,
                     location=_region_point(intersection),
-                    extra={"keepout_layer": sorted(rule.obstacle.layers)[0]},
+                    extra={"keepout_layer": _matched_keepout_layer(rule, entry.side)},
                 )
             )
 

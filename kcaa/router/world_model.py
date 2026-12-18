@@ -484,7 +484,7 @@ _ALL_COPPER_LAYERS = frozenset({"F.Cu", "B.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "I
 
 
 def _pad_copper_layers(layers_node: list[Any]) -> frozenset[str]:
-    """Extract copper layers from a pad's ``(layers ...)`` node.
+    """Extract copper layers from a node's ``(layers ...)`` node.
 
     Handles explicit layer names (``"F.Cu"``) and the KiCad wildcard
     ``*.Cu`` (a ``Symbol('*.Cu')``) which matches all copper layers.
@@ -693,12 +693,31 @@ def _npth_obstacle(
     )
 
 
+def _zone_layers(zone_node: list[Any]) -> frozenset[str]:
+    """Return a zone's copper layers from ``(layers ...)`` or ``(layer ...)``.
+
+    Multi-layer zones use ``(layers "F.Cu" "B.Cu" ...)``; single-layer zones
+    use ``(layer "F.Cu")``.  The ``(layers ...)`` form is preferred when
+    present, matching KiCad's own output.  Returns an empty frozenset when
+    neither form yields a usable layer.
+    """
+    layers_node = _get_sub(zone_node, "layers")
+    if layers_node is not None:
+        layers = _pad_copper_layers(layers_node)
+        if layers:
+            return layers
+    layer = _get_layer_str(zone_node)
+    if layer is None:
+        return frozenset()
+    return frozenset({layer})
+
+
 def _keepout_obstacle(zone_node: list[Any]) -> Obstacle | None:
     """If this zone is a keepout, build an obstacle from its polygon."""
     if _get_sub(zone_node, "keepout") is None:
         return None
-    layer = _get_layer_str(zone_node)
-    if layer is None:
+    layers = _zone_layers(zone_node)
+    if not layers:
         return None
     polygon_sub = _get_sub(zone_node, "polygon")
     if polygon_sub is None:
@@ -718,7 +737,7 @@ def _keepout_obstacle(zone_node: list[Any]) -> Obstacle | None:
     poly = Polygon(coords)
     if poly.is_empty or not poly.is_valid:
         return None
-    return Obstacle(shape=poly, layers=frozenset({layer}), net=None, kind="keepout")
+    return Obstacle(shape=poly, layers=layers, net=None, kind="keepout")
 
 
 _EDGE_GRAPHICS = {
