@@ -33,6 +33,7 @@ def test_edits_only_the_target_sub_values_and_keeps_every_other_byte(tmp_path):
     )
     assert after == expected
     assert after != before
+    assert result["changed"] is True
     assert Path(result["backup_path"]).read_bytes() == before
     assert result["backup_path"] == path + ".bak"
 
@@ -45,6 +46,7 @@ def test_success_reports_written_values_and_derived_board_thickness(tmp_path):
     assert "error" not in result
     assert result["pcb_path"] == path
     assert result["layer_name"] == _DIELECTRIC
+    assert result["changed"] is True
     assert result["thickness_mm"] == pytest.approx(1.0)
     assert result["epsilon_r"] == pytest.approx(4.7)
     assert result["board_thickness_mm"] == pytest.approx(0.035 + 1.0 + 0.035)
@@ -126,9 +128,7 @@ def test_missing_epsilon_r_is_inserted_inside_the_record_only(tmp_path):
     assert "error" not in result
     after = _read_bytes(path)
     old_record = b'(layer "dielectric 1" (type "core") (thickness 1.53))'
-    new_record = (
-        b'(layer "dielectric 1" (type "core") (thickness 1.53) (epsilon_r 4.7))'
-    )
+    new_record = b'(layer "dielectric 1" (type "core") (thickness 1.53) (epsilon_r 4.7))'
     assert after == before.replace(old_record, new_record)
     assert read_stackup(path)["layers"][1]["epsilon_r"] == pytest.approx(4.7)
 
@@ -185,3 +185,142 @@ def test_only_the_named_dielectric_record_changes(tmp_path):
     after = _read_bytes(path)
     assert after == before.replace(b"(epsilon_r 4.6)", b"(epsilon_r 4.9)")
     assert read_stackup(path)["layers"][1]["epsilon_r"] == pytest.approx(4.3)
+
+
+def test_malformed_bracket_atom_returns_a_structured_error(tmp_path):
+    path = _board(tmp_path, name="bracket")
+    text = Path(path).read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    Path(path).write_text(text[:-1] + "\t(a ])\n)\n", encoding="utf-8")
+    before = _read_bytes(path)
+
+    result = set_stackup_layer(path, _DIELECTRIC, thickness_mm=1.0)
+
+    assert "error" in result
+    assert _read_bytes(path) == before
+    assert not Path(path + ".bak").exists()
+
+
+def test_oversized_integer_returns_a_structured_error(tmp_path):
+    path = _board(tmp_path, name="huge")
+    before = _read_bytes(path)
+
+    result = set_stackup_layer(path, _DIELECTRIC, thickness_mm=10**400)
+
+    assert "error" in result
+    assert "finite" in result["error"]
+    assert _read_bytes(path) == before
+    assert not Path(path + ".bak").exists()
+
+
+def test_epsilon_r_on_copper_is_refused(tmp_path):
+    path = _board(tmp_path, name="er_on_copper")
+    before = _read_bytes(path)
+
+    result = set_stackup_layer(path, "F.Cu", epsilon_r=6.0)
+
+    assert "error" in result
+    assert "dielectric" in result["error"]
+    assert _read_bytes(path) == before
+    assert not Path(path + ".bak").exists()
+
+
+def test_thickness_on_copper_is_still_allowed(tmp_path):
+    path = _board(tmp_path, name="thickness_on_copper")
+
+    result = set_stackup_layer(path, "F.Cu", thickness_mm=0.07)
+
+    assert "error" not in result
+    assert result["changed"] is True
+    layer = next(item for item in read_stackup(path)["layers"] if item["name"] == "F.Cu")
+    assert layer["thickness_mm"] == pytest.approx(0.07)
+
+
+def test_duplicate_layer_names_are_refused_as_ambiguous(tmp_path):
+    stackup = (
+        '\t\t\t(layer "F.Cu" (type "copper") (thickness 0.035))\n'
+        '\t\t\t(layer "dielectric 1" (type "prepreg") (thickness 0.4) (epsilon_r 4.3))\n'
+        '\t\t\t(layer "dielectric 1" (type "core") (thickness 0.5) (epsilon_r 4.6))\n'
+        '\t\t\t(layer "B.Cu" (type "copper") (thickness 0.035))\n'
+    )
+    path = _board(tmp_path, stackup=stackup, name="duplicate")
+    before = _read_bytes(path)
+
+    result = set_stackup_layer(path, _DIELECTRIC, thickness_mm=0.3)
+
+    assert "error" in result
+    assert "ambiguous" in result["error"]
+    assert _read_bytes(path) == before
+    assert not Path(path + ".bak").exists()
+
+
+def test_quoted_parens_and_escaped_quotes_are_preserved(tmp_path):
+    stackup = (
+        '\t\t\t(layer "F.Cu" (type "copper") (thickness 0.035))\n'
+        '\t\t\t(layer "dielectric 1" (type "core") (thickness 1.53) '
+        '(material "FR4 ) \\"high\\" (Tg)") (epsilon_r 4.2))\n'
+        '\t\t\t(layer "B.Cu" (type "copper") (thickness 0.035))\n'
+    )
+    path = _board(tmp_path, stackup=stackup, name="quoted")
+    before = _read_bytes(path)
+
+    result = set_stackup_layer(path, _DIELECTRIC, thickness_mm=1.2, epsilon_r=6.0)
+
+    assert "error" not in result
+    after = _read_bytes(path)
+    expected = before.replace(b"(thickness 1.53)", b"(thickness 1.2)").replace(
+        b"(epsilon_r 4.2)", b"(epsilon_r 6)"
+    )
+    assert after == expected
+    assert b'(material "FR4 ) \\"high\\" (Tg)")' in after
+
+
+def test_leading_bom_is_preserved(tmp_path):
+    path = _board(tmp_path, name="bom")
+    raw = _read_bytes(path)
+    Path(path).write_bytes(b"\xef\xbb\xbf" + raw)
+
+    result = set_stackup_layer(path, _DIELECTRIC, epsilon_r=5.0)
+
+    assert "error" not in result
+    after = _read_bytes(path)
+    assert after.startswith(b"\xef\xbb\xbf")
+    assert after == b"\xef\xbb\xbf" + raw.replace(b"(epsilon_r 4.2)", b"(epsilon_r 5)")
+
+
+def test_substring_layer_names_select_the_exact_record(tmp_path):
+    stackup = (
+        '\t\t\t(layer "F.Cu" (type "copper") (thickness 0.035))\n'
+        '\t\t\t(layer "dielectric 1" (type "prepreg") (thickness 0.4) (epsilon_r 4.3))\n'
+        '\t\t\t(layer "dielectric 10" (type "core") (thickness 0.5) (epsilon_r 4.6))\n'
+        '\t\t\t(layer "B.Cu" (type "copper") (thickness 0.035))\n'
+    )
+    path = _board(tmp_path, stackup=stackup, name="substring")
+    before = _read_bytes(path)
+
+    result = set_stackup_layer(path, _DIELECTRIC, thickness_mm=0.3)
+
+    assert "error" not in result
+    after = _read_bytes(path)
+    expected = before.replace(
+        b'(layer "dielectric 1" (type "prepreg") (thickness 0.4)',
+        b'(layer "dielectric 1" (type "prepreg") (thickness 0.3)',
+    )
+    assert after == expected
+    records = {item["name"]: item for item in read_stackup(path)["layers"]}
+    assert records["dielectric 1"]["thickness_mm"] == pytest.approx(0.3)
+    assert records["dielectric 10"]["thickness_mm"] == pytest.approx(0.5)
+
+
+def test_noop_edit_skips_the_write_and_backup_rotation(tmp_path):
+    path = _board(tmp_path, name="noop")
+    Path(path + ".bak").write_bytes(b"sentinel")
+    before = _read_bytes(path)
+
+    result = set_stackup_layer(path, _DIELECTRIC, epsilon_r=4.2)
+
+    assert "error" not in result
+    assert result["changed"] is False
+    assert result["backup_path"] is None
+    assert _read_bytes(path) == before
+    assert Path(path + ".bak").read_bytes() == b"sentinel"

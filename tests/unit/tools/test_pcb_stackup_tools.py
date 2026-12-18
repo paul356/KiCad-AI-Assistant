@@ -75,6 +75,23 @@ def test_tool_is_registered_with_a_file_mutation_policy(stackup_tools):
     policy = TOOL_POLICIES["set_stackup_layer"]
     assert policy.kind == "file_mutation"
     assert policy.path_arg == "pcb_path"
+    assert policy.auto_snapshot is True
+    assert policy.mark_dirty is True
+
+
+def test_every_board_writer_policy_snapshots_and_marks_dirty():
+    board_writers = {
+        name: policy
+        for name, policy in TOOL_POLICIES.items()
+        if policy.kind == "file_mutation" and policy.path_arg == "pcb_path"
+    }
+    assert board_writers
+    missing = [
+        name
+        for name, policy in board_writers.items()
+        if not (policy.auto_snapshot and policy.mark_dirty)
+    ]
+    assert not missing, f"board writers without snapshot/dirty flags: {missing}"
 
 
 def test_tool_is_declared_in_the_routing_skill():
@@ -95,6 +112,7 @@ def test_tool_writes_and_returns_the_structured_result(stackup_tools, tmp_path):
     assert result["pcb_path"] == path
     assert result["backup_path"] == path + ".bak"
     assert result["layer_name"] == "dielectric 1"
+    assert result["changed"] is True
     assert result["thickness_mm"] == pytest.approx(1.0)
     assert result["epsilon_r"] == pytest.approx(4.7)
     assert result["board_thickness_mm"] == pytest.approx(1.07)
@@ -116,9 +134,7 @@ def test_er_edit_changes_the_length_report_delay(length_tools, stackup_tools, tm
     path = _routed_board(tmp_path)
     before = _length_report(length_tools, path)
     before_layer = next(row for row in before["nets"][0]["per_layer"] if row["layer"] == "F.Cu")
-    assert before_layer["delay_ps"] == pytest.approx(
-        PS_PER_MM * 10.0 * (4.2**0.5), abs=1e-6
-    )
+    assert before_layer["delay_ps"] == pytest.approx(PS_PER_MM * 10.0 * (4.2**0.5), abs=1e-6)
 
     written = stackup_tools["set_stackup_layer"](path, "dielectric 1", epsilon_r=6.0)
 
@@ -132,7 +148,9 @@ def test_er_edit_changes_the_length_report_delay(length_tools, stackup_tools, tm
     assert after["stackup"]["thickness_mm"] == pytest.approx(1.6)
 
 
-def test_thickness_edit_changes_the_impedance(length_tools, impedance_tools, stackup_tools, tmp_path):
+def test_thickness_edit_changes_the_impedance(
+    length_tools, impedance_tools, stackup_tools, tmp_path
+):
     path = _routed_board(tmp_path)
     before = _impedance(impedance_tools, path)
     assert before["success"] is True

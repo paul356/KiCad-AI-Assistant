@@ -25,6 +25,21 @@ import sexpdata
 from kcaa.router.length import parse_stackup
 from kcaa.utils.atomic_io import atomic_write_text
 
+# ``sexpdata``'s parse failures are plain ``Exception`` subclasses without a
+# common parent, so they must be named explicitly to honour the structured
+# error contract.
+_SEXPDATA_ERRORS = (
+    sexpdata.ExpectClosingBracket,
+    sexpdata.ExpectNothing,
+    sexpdata.ExpectSExp,
+)
+_PARSE_ERRORS = (OSError, ValueError, *_SEXPDATA_ERRORS)
+
+# Layer kinds that accept ``epsilon_r``.  ``parse_stackup`` classifies a copper
+# record as ``"copper"``, a typed dielectric as its type, and an untyped
+# dielectric as ``"dielectric"``.
+_DIELECTRIC_KINDS = frozenset({"core", "prepreg", "dielectric"})
+
 
 @dataclass(frozen=True)
 class _Atom:
@@ -81,7 +96,11 @@ def _parse_list(text: str, pos: int) -> tuple[_Node, int]:
             else:
                 raise ValueError(f"unterminated string at offset {atom_start}")
         else:
-            while pos < len(text) and not text[pos].isspace() and text[pos] not in "()":
+            # A bare atom cannot contain square brackets: rejecting them here
+            # keeps the locator in agreement with sexpdata, which treats
+            # ``[``/``]`` as structural and would otherwise raise a plain
+            # Exception after the scanner had accepted the atom.
+            while pos < len(text) and not text[pos].isspace() and text[pos] not in "()[]":
                 pos += 1
             if pos == atom_start:
                 raise ValueError(f"unexpected character {char!r} at offset {pos}")
@@ -118,15 +137,17 @@ def _atom_value(atom: _Atom) -> str:
     return atom.text
 
 
-def _find_layer(stackup: _Node, layer_name: str) -> _Node | None:
+def _find_layers(stackup: _Node, layer_name: str) -> list[_Node]:
+    """Return every ``(layer ...)`` record whose name matches exactly."""
+    matches: list[_Node] = []
     for item in stackup.items:
         if not (isinstance(item, _Node) and _head(item) == "layer"):
             continue
         if len(item.items) < 2 or not isinstance(item.items[1], _Atom):
             continue
         if _atom_value(item.items[1]) == layer_name:
-            return item
-    return None
+            matches.append(item)
+    return matches
 
 
 def _format_number(value: float) -> str:
@@ -182,7 +203,10 @@ def _checked_number(
         return None, None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None, f"{name} must be a number"
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, TypeError):
+        return None, f"{name} must be a finite number"
     if not math.isfinite(number):
         return None, f"{name} must be a finite number"
     if exclusive:
@@ -203,27 +227,29 @@ def set_stackup_layer(
 
     Only the target record's ``(thickness ...)`` and ``(epsilon_r ...)``
     sub-expressions are changed; the rest of the file is preserved byte for
-    byte.  A missing sub-field is inserted inside that one record.  The board
-    file is written atomically with a ``.bak`` backup.
+    byte.  A missing sub-field is inserted inside that one record.  A real
+    change is written atomically with a ``.bak`` backup; writing a value the
+    record already declares is a no-op (``changed: false``, no backup
+    rotation, file untouched).
 
     Args:
         pcb_path: Path to the ``.kicad_pcb`` file.
         layer_name: Name of an existing ``(layer "<name>" ...)`` stackup record.
         thickness_mm: New dielectric thickness in mm; must be > 0.
-        epsilon_r: New relative permittivity; must be >= 1.
+        epsilon_r: New relative permittivity; must be >= 1 and only applies to
+            a dielectric record (``core``/``prepreg``/``dielectric``).
 
     Returns:
-        On success ``pcb_path``, ``backup_path``, ``layer_name``, the current
-        ``thickness_mm`` / ``epsilon_r`` after the edit, the derived
-        ``board_thickness_mm`` and its ``thickness_source``.  On failure
-        ``{"error": "<message>"}`` with the file unchanged.
+        On success ``pcb_path``, ``backup_path`` (``None`` on a no-op),
+        ``layer_name``, ``changed``, the current ``thickness_mm`` /
+        ``epsilon_r`` after the edit, the derived ``board_thickness_mm`` and
+        its ``thickness_source``.  On failure ``{"error": "<message>"}`` with
+        the file unchanged.
     """
     if thickness_mm is None and epsilon_r is None:
         return {"error": "at least one of thickness_mm or epsilon_r is required"}
 
-    checked_thickness, error = _checked_number(
-        thickness_mm, "thickness_mm", 0.0, exclusive=True
-    )
+    checked_thickness, error = _checked_number(thickness_mm, "thickness_mm", 0.0, exclusive=True)
     if error is not None:
         return {"error": error}
     checked_epsilon, error = _checked_number(epsilon_r, "epsilon_r", 1.0, exclusive=False)
@@ -253,21 +279,42 @@ def set_stackup_layer(
     try:
         parsed_tree = sexpdata.loads(text.lstrip("\ufeff"))
         stackup = parse_stackup(path, data=parsed_tree)
-    except (OSError, ValueError) as exc:
+    except _PARSE_ERRORS as exc:
         return {"error": f"Cannot read PCB stackup: {exc}"}
-    if layer_name not in {record.name for record in stackup.layers}:
+    existing = [record for record in stackup.layers if record.name == layer_name]
+    if not existing:
         return {"error": f"layer {layer_name!r} is not declared in the board stackup"}
+    if len(existing) > 1:
+        return {
+            "error": (
+                f"layer {layer_name!r} appears {len(existing)} times in the board "
+                "stackup; refusing an ambiguous edit"
+            )
+        }
+    if checked_epsilon is not None and existing[0].kind not in _DIELECTRIC_KINDS:
+        return {
+            "error": (
+                f"epsilon_r applies only to dielectric layers (core/prepreg); "
+                f"layer {layer_name!r} is {existing[0].kind!r}"
+            )
+        }
 
-    layer_node = _find_layer(stackup_node, layer_name)
-    if layer_node is None:
+    layer_nodes = _find_layers(stackup_node, layer_name)
+    if len(layer_nodes) > 1:
+        return {
+            "error": (
+                f"layer {layer_name!r} appears {len(layer_nodes)} times in the "
+                "stackup text; refusing an ambiguous edit"
+            )
+        }
+    if not layer_nodes:
         return {"error": f"Cannot locate the text of layer {layer_name!r} in the stackup"}
+    layer_node = layer_nodes[0]
 
     edits: list[tuple[int, int, str]] = []
     appended: list[str] = []
     if checked_thickness is not None:
-        _field_edit(
-            layer_node, "thickness", checked_thickness, edits=edits, appended=appended
-        )
+        _field_edit(layer_node, "thickness", checked_thickness, edits=edits, appended=appended)
     if checked_epsilon is not None:
         _field_edit(layer_node, "epsilon_r", checked_epsilon, edits=edits, appended=appended)
     if appended:
@@ -281,7 +328,7 @@ def set_stackup_layer(
     try:
         new_tree = sexpdata.loads(new_text.lstrip("\ufeff"))
         new_stackup = parse_stackup(path, data=new_tree)
-    except (OSError, ValueError) as exc:
+    except _PARSE_ERRORS as exc:
         return {"error": f"edited stackup would be unreadable: {exc}"}
     record = next((item for item in new_stackup.layers if item.name == layer_name), None)
     if record is None:
@@ -297,15 +344,19 @@ def set_stackup_layer(
     ):
         return {"error": "edited epsilon_r did not read back as written"}
 
-    try:
-        backup_path = atomic_write_text(path, new_text, create_backup=True)
-    except OSError as exc:
-        return {"error": f"Failed to write PCB file: {exc}"}
+    changed = new_text != text
+    backup_path: str | None = None
+    if changed:
+        try:
+            backup_path = atomic_write_text(path, new_text, create_backup=True)
+        except OSError as exc:
+            return {"error": f"Failed to write PCB file: {exc}"}
 
     return {
         "pcb_path": path,
         "backup_path": backup_path,
         "layer_name": layer_name,
+        "changed": changed,
         "thickness_mm": None if record.thickness_mm is None else round(record.thickness_mm, 6),
         "epsilon_r": None if record.epsilon_r is None else round(record.epsilon_r, 6),
         "board_thickness_mm": round(new_stackup.thickness_mm, 6),

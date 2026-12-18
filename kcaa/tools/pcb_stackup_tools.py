@@ -30,10 +30,13 @@ def register_pcb_stackup_tools(mcp: FastMCP) -> None:
 
         Format-preserving: only the target ``(layer ...)`` record's
         ``(thickness ...)`` / ``(epsilon_r ...)`` value(s) change; every other
-        byte of the ``.kicad_pcb`` file is kept and a ``.bak`` backup is
-        written atomically.  At least one of *thickness_mm* / *epsilon_r* is
-        required.  The layer must already exist — this tool never creates,
-        removes, or reorders stackup layers.  A board without a
+        byte of the ``.kicad_pcb`` file is kept and a real change is written
+        atomically with a ``.bak`` backup.  Writing a value the record already
+        declares is a no-op (``changed: false``, no backup rotation).  At least
+        one of *thickness_mm* / *epsilon_r* is required.  The layer must already
+        exist — this tool never creates, removes, or reorders stackup layers.
+        ``epsilon_r`` only applies to a dielectric record (core/prepreg); it is
+        refused on copper and other layers.  A board without a
         ``(stackup ...)`` block is refused with an error telling the user to
         define one in KiCad.
 
@@ -48,12 +51,14 @@ def register_pcb_stackup_tools(mcp: FastMCP) -> None:
             layer_name: Existing stackup layer record name, e.g.
                 ``"dielectric 1"``.
             thickness_mm: New thickness in mm; must be > 0.
-            epsilon_r: New relative permittivity; must be >= 1.
+            epsilon_r: New relative permittivity; must be >= 1 and only applies
+                to a dielectric layer.
 
         Returns:
-            On success a dict with ``pcb_path``, ``backup_path``,
-            ``layer_name``, the resulting ``thickness_mm`` / ``epsilon_r``,
-            the derived ``board_thickness_mm`` and its ``thickness_source``.
-            On failure ``{"error": "<message>"}``; the file is unchanged.
+            On success a dict with ``pcb_path``, ``backup_path`` (``None`` on a
+            no-op), ``layer_name``, ``changed``, the resulting
+            ``thickness_mm`` / ``epsilon_r``, the derived ``board_thickness_mm``
+            and its ``thickness_source``.  On failure ``{"error": "<message>"}``;
+            the file is unchanged.
         """
         return _set_stackup_layer(pcb_path, layer_name, thickness_mm, epsilon_r)
