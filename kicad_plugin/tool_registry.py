@@ -251,6 +251,12 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "pcb_get_length_report": ToolPolicy(kind="query"),
     "pcb_get_impedance": ToolPolicy(kind="query"),
     "pcb_solve_impedance": ToolPolicy(kind="query"),
+    "set_stackup_layer": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
     "score_placement": ToolPolicy(kind="query"),
     "suggest_placement_order": ToolPolicy(kind="query"),
     "export_pcb_layer_image": ToolPolicy(kind="query"),
