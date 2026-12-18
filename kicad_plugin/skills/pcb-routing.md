@@ -154,8 +154,11 @@ and let the same readers confirm the result:
    thickness_mm=..., epsilon_r=...)``.  One existing layer per call, at
    least one field required.  Only that record's ``(thickness ...)`` /
    ``(epsilon_r ...)`` values change; every other byte is preserved and a
-   real change is written atomically with a ``.bak`` backup (setting a value
-   the record already declares is ``changed: false``, no backup rotation).
+   real change is written atomically with a ``.bak`` backup.  The no-op check
+   is byte-level: only when the resulting file bytes are identical does the
+   call report ``changed: false``, write nothing and leave the file and any
+   existing ``.bak`` untouched; a numerically equal value in a different
+   lexical form still rewrites and reports ``changed: true``.
    A missing sub-field is inserted inside that one record.  The layer must
    already exist exactly once: the tool never adds, removes or reorders
    layers, refuses a duplicate name as ambiguous, and refuses a board with

@@ -430,8 +430,12 @@ The write is format-preserving and atomic: only the target record's
 `(thickness ...)` and/or `(epsilon_r ...)` value is rewritten (a missing
 sub-field is inserted inside that one record), every other byte of the file
 is preserved, and a real change is replaced through the shared atomic-write
-path with a `.bak` backup.  Writing the value a record already declares is a
-no-op (`changed: false`, no backup rotation, file untouched).  Validation
+path with a `.bak` backup.  The no-op check is byte-level: an edit is a
+no-op only when the resulting file bytes are identical (`new_text == text`),
+in which case `changed: false`, nothing is written, and the file and any
+existing `.bak` are left untouched.  A numerically equal value in a different
+lexical form (for example existing `(epsilon_r 4.20)` versus a requested
+`4.2`) still rewrites the value and reports `changed: true`.  Validation
 finishes before anything is written: `thickness_mm` must be > 0, `epsilon_r`
 must be >= 1 and is accepted only on a dielectric record (core/prepreg), the
 layer must exist exactly once (a duplicate name is refused as ambiguous),
