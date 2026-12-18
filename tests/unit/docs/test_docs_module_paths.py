@@ -30,6 +30,10 @@ ALLOWED_MISSING = {
         "docs/plans/vlm-feedback-routing.md describes Plan B, a proposed "
         "integration that was not implemented"
     ),
+    "kcaa/utils/ipc_drc.py": (
+        "docs/drc-ipc-design.md is preserved historical design context; the IPC "
+        "DRC module was deleted when run_drc_check moved to headless kicad-cli (#437)"
+    ),
 }
 
 # Modules that were referenced by the docs but never existed.  They may not be

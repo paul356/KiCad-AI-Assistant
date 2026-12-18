@@ -1,18 +1,18 @@
-"""
-Design Rule Check (DRC) tools for KiCad PCB files.
+"""Design Rule Check (DRC) tools for KiCad PCB files.
+
+``run_drc_check`` runs ``kicad-cli pcb drc`` headlessly and returns the
+violations as structured data. It is read-only: it never writes the board.
 """
 
+import json
 import os
-
-# import logging # <-- Remove if no other logging exists
 from typing import Any
 
 from fastmcp import Context, FastMCP
 
+from kcaa.tools.erc_tools import _SEVERITY_FLAGS
 from kcaa.utils.file_utils import get_project_files
-
-# Import implementations
-from kcaa.utils.ipc_drc import run_drc_via_ipc
+from kcaa.utils.kicad_cli import KiCadCLIError, get_kicad_version
 from kcaa.utils.net_settings import (
     assign_nets_to_class_in_pro,
     delete_net_class_from_pro,
@@ -25,6 +25,51 @@ from kcaa.utils.pcb_design_rules import (
     remove_custom_rule_from_file,
     update_design_rules_in_file,
 )
+from kcaa.utils.secure_subprocess import (
+    create_temp_file,
+    run_kicad_command_async,
+)
+
+
+def _refill_zones_supported(version: str | None) -> bool:
+    """--refill-zones exists only in KiCad 10+ (absent from the 9.x CLI)."""
+    if not version:
+        return False
+    try:
+        return int(version.split(".")[0]) >= 10
+    except (ValueError, IndexError):
+        return False
+
+
+def _flatten_drc_report(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten the three flat violation buckets of a kicad-cli DRC report."""
+    violations: list[dict[str, Any]] = []
+    for bucket in ("violations", "unconnected_items", "schematic_parity"):
+        for v in report.get(bucket, []) or []:
+            items = []
+            for it in v.get("items", []) or []:
+                pos = it.get("pos") or {}
+                items.append(
+                    {
+                        "description": it.get("description", ""),
+                        "x": pos.get("x", 0.0),
+                        "y": pos.get("y", 0.0),
+                        "uuid": it.get("uuid", ""),
+                    }
+                )
+            violations.append(
+                {
+                    "type": v.get("type", ""),
+                    "severity": v.get("severity", ""),
+                    "excluded": bool(v.get("excluded", False)),
+                    "comment": v.get("comment", ""),
+                    "description": v.get("description", ""),
+                    "category": bucket,
+                    "layer": v.get("layer", ""),
+                    "items": items,
+                }
+            )
+    return violations
 
 
 def register_drc_tools(mcp: FastMCP) -> None:
@@ -35,28 +80,169 @@ def register_drc_tools(mcp: FastMCP) -> None:
     """
 
     @mcp.tool()
-    async def run_drc_check(project_path: str, ctx: Context | None) -> dict[str, Any]:
-        """Open the Design Rules Checker dialog in KiCad.
+    async def run_drc_check(
+        project_path: str,
+        severity: str = "default",
+        schematic_parity: bool = False,
+        all_track_errors: bool = False,
+        refill_zones: bool = False,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Run KiCad's Design Rule Check (DRC) on a PCB.
 
-        Opens the DRC dialog via kipy IPC.  Click **Run DRC** in the
-        dialog to check for violations.  Results are displayed in the
-        dialog's list view.
+        Runs ``kicad-cli pcb drc`` headlessly (no GUI, no IPC socket needed)
+        and returns the violations as structured data. The check is
+        read-only: the board is never written.
 
         Args:
-            project_path: Path to the KiCad project file (.kicad_pro)
-            ctx: MCP context for progress reporting
+            project_path: Path to the KiCad project file (.kicad_pro), or to
+                a file inside the project; the board is resolved through
+                ``get_project_files``.
+            severity: Which violations to report: "default" (errors +
+                warnings), "all" (also excluded), "error" (errors only), or
+                "warning" (warnings only).
+            schematic_parity: Also compare the board against the schematic
+                (``--schematic-parity``). Off by default.
+            all_track_errors: Report every error per track instead of only
+                the first one (``--all-track-errors``). Off by default.
+            refill_zones: Refill copper zones before checking
+                (``--refill-zones``). Requires KiCad 10 or later; the refill
+                happens in memory and does not modify the board on disk.
+            ctx: MCP context for progress reporting.
 
         Returns:
-            ``{"success": True}`` when the dialog was opened.
+            dict with keys: success (bool), violation_count (int),
+            error_count, warning_count, exclusion_count, violations (list of
+            {type, severity, excluded, comment, description, category, layer,
+            items:[{description, x, y, uuid}]}), pcb_file, kicad_version,
+            source, coordinate_units. On failure: {success: False, error: str}.
         """
+        if severity not in _SEVERITY_FLAGS:
+            return {
+                "success": False,
+                "error": (
+                    f"Invalid severity '{severity}'. Must be one of: "
+                    f"{', '.join(sorted(_SEVERITY_FLAGS))}"
+                ),
+            }
         if not os.path.exists(project_path):
             return {"success": False, "error": f"Project not found: {project_path}"}
 
-        files = get_project_files(project_path)
-        if "pcb" not in files:
+        try:
+            files = get_project_files(project_path)
+        except (ValueError, FileNotFoundError) as exc:
+            return {"success": False, "error": str(exc)}
+
+        pcb = files.get("pcb")
+        if not pcb or not os.path.isfile(pcb):
             return {"success": False, "error": "PCB file not found in project"}
 
-        return await run_drc_via_ipc(files["pcb"], ctx)
+        # --refill-zones only exists in KiCad 10+; gate before doing any work
+        # so an unsupported CLI leaves no temporary files behind.
+        if refill_zones:
+            version = get_kicad_version()
+            if not _refill_zones_supported(version):
+                return {
+                    "success": False,
+                    "error": (
+                        "refill_zones requires KiCad 10 or later "
+                        f"(detected: {version or 'unknown'})"
+                    ),
+                }
+
+        if ctx is not None:
+            ctx.info(f"Running DRC (headless kicad-cli) on {pcb}")
+            await ctx.report_progress(10, 100)
+
+        out_path = create_temp_file(suffix=".json", prefix="kcaa_drc_")
+        command = [
+            "pcb",
+            "drc",
+            pcb,
+            "--format",
+            "json",
+            "--output",
+            out_path,
+            *_SEVERITY_FLAGS[severity],
+        ]
+        if schematic_parity:
+            command.append("--schematic-parity")
+        if all_track_errors:
+            command.append("--all-track-errors")
+        if refill_zones:
+            command.append("--refill-zones")
+
+        # Deliberately omit --exit-code-violations so a board with violations
+        # still exits 0; a nonzero code then signals a real failure.
+        # Never pass --save-board: upstream JobExportDrc only writes the board
+        # when BOTH --refill-zones and --save-board are set; refill alone stays
+        # in memory.
+        try:
+            try:
+                result = await run_kicad_command_async(
+                    command,
+                    input_files=[pcb],
+                    output_files=[out_path],
+                    timeout=300.0,
+                )
+            except KiCadCLIError as exc:
+                return {"success": False, "error": str(exc)}
+            except Exception as exc:  # noqa: BLE001 — surface CLI/subprocess failures
+                return {"success": False, "error": f"DRC failed: {exc}"}
+
+            if result.returncode != 0:
+                stderr = (result.stderr or "").strip()
+                return {
+                    "success": False,
+                    "error": f"kicad-cli pcb drc failed (exit {result.returncode}): {stderr}",
+                }
+
+            try:
+                with open(out_path, encoding="utf-8") as f:
+                    text = f.read()
+            except OSError as exc:
+                return {"success": False, "error": f"Failed to read DRC report: {exc}"}
+            if not text.strip():
+                return {"success": False, "error": "kicad-cli produced no DRC report"}
+            try:
+                report = json.loads(text)
+            except json.JSONDecodeError as exc:
+                return {"success": False, "error": f"Failed to read DRC report: {exc}"}
+        finally:
+            # Always clean up the temp report, including on the error returns above.
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+
+        violations = _flatten_drc_report(report)
+        # Excluded markers keep their underlying severity but must not count as
+        # live errors/warnings; they are tallied separately.
+        error_count = sum(1 for v in violations if v["severity"] == "error" and not v["excluded"])
+        warning_count = sum(
+            1 for v in violations if v["severity"] == "warning" and not v["excluded"]
+        )
+        exclusion_count = sum(1 for v in violations if v["excluded"])
+
+        if ctx is not None:
+            await ctx.report_progress(100, 100)
+            ctx.info(
+                f"DRC complete: {error_count} error(s), {warning_count} warning(s), "
+                f"{exclusion_count} excluded"
+            )
+
+        return {
+            "success": True,
+            "violation_count": len(violations),
+            "error_count": error_count,
+            "warning_count": warning_count,
+            "exclusion_count": exclusion_count,
+            "violations": violations,
+            "pcb_file": pcb,
+            "kicad_version": report.get("kicad_version", ""),
+            "source": report.get("source", ""),
+            "coordinate_units": report.get("coordinate_units", "mm"),
+        }
 
     @mcp.tool()
     def get_effective_design_rules(project_path: str) -> dict[str, Any]:
