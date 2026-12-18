@@ -209,7 +209,7 @@ def outline_geometry(data: list[Any]) -> OutlineGeometry:
         # Outer edge is the AABB: keep bounding_box mode and polygon=None so
         # the outer containment stays the historical AABB.  Internal cutouts
         # are still enforced as openings (issue #443).
-        openings = tuple(world_model._edge_cuts_openings(data))
+        openings = tuple(world_model._edge_cuts_openings(data)) if polygon.interiors else ()
         return OutlineGeometry(mode="bounding_box", bbox=bbox, polygon=None, openings=openings)
 
     openings = tuple(world_model._edge_cuts_openings(data))

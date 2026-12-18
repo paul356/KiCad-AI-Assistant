@@ -451,8 +451,12 @@ def test_mode_nonrectangular_board_uses_true_outline() -> None:
 
 
 def test_mode_panel_and_open_outlines_fall_back_to_bounding_box() -> None:
-    assert outline_geometry(_board(_outline_panel())).mode == "bounding_box"
-    assert outline_geometry(_board(_outline_open())).mode == "bounding_box"
+    panel = outline_geometry(_board(_outline_panel()))
+    assert panel.mode == "bounding_box"
+    assert panel.openings == ()
+    open_ = outline_geometry(_board(_outline_open()))
+    assert open_.mode == "bounding_box"
+    assert open_.openings == ()
 
 
 def test_mode_rectangular_board_with_cutout_stays_bounding_box_and_enforces_openings() -> None:
