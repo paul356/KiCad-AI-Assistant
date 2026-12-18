@@ -549,9 +549,11 @@ def register_pcb_placement_helper_tools(mcp: FastMCP) -> None:
         ``footprint_ref``; without it there is no side to compare, so parts on
         both sides block the same way they always have.
 
-        The board Edge.Cuts outline is used as the candidate search area
-        (soft boundary — footprints may still be placed outside the
-        outline intentionally; this tool simply confines the search).
+        The board Edge.Cuts outline is used as the candidate search area.
+        A rectangular board is confined to its AABB (legacy behaviour); a
+        single non-rectangular outline is enforced as its real polygon.
+        Candidates that intrude into a blocking keepout zone are excluded
+        (``footprints allowed`` keepouts still permit them).
 
         PCB coordinates: mm, +X right, **+Y down**.
 
@@ -582,6 +584,20 @@ def register_pcb_placement_helper_tools(mcp: FastMCP) -> None:
                 search_grid_mm: grid step used (always 1.27).
         """
         data = load_pcb(pcb_path)
+
+        # Shared hard-legality geometry: keepouts come from the router's
+        # parser, and a non-rectangular outline is enforced as a real polygon.
+        # On a rectangular board with no keepouts the extra filter is a no-op
+        # beyond the AABB scan bounds below.
+        from kcaa.placement.legality import (
+            CourtyardBox,
+            keepout_rules,
+            outline_geometry,
+            placement_clear,
+        )
+
+        geometry = outline_geometry(data)
+        keepouts = keepout_rules(data)
 
         # ------------------------------------------------------------------
         # Determine footprint courtyard offsets from its anchor
@@ -708,10 +724,19 @@ def register_pcb_placement_helper_tools(mcp: FastMCP) -> None:
                     "max_y": y + fp_off_max_y,
                 }
                 if not any(_bboxes_overlap(candidate_bbox, ib) for ib in inflated_bboxes):
-                    entry: dict[str, Any] = {"x": round(x, 4), "y": round(y, 4)}
-                    if prefer_cx is not None and prefer_cy is not None:
-                        entry["distance_mm"] = round(math.hypot(x - prefer_cx, y - prefer_cy), 4)
-                    valid.append(entry)
+                    box = CourtyardBox(
+                        min_x=candidate_bbox["min_x"],
+                        min_y=candidate_bbox["min_y"],
+                        max_x=candidate_bbox["max_x"],
+                        max_y=candidate_bbox["max_y"],
+                    )
+                    if placement_clear(box, ref_side, geometry, keepouts):
+                        entry: dict[str, Any] = {"x": round(x, 4), "y": round(y, 4)}
+                        if prefer_cx is not None and prefer_cy is not None:
+                            entry["distance_mm"] = round(
+                                math.hypot(x - prefer_cx, y - prefer_cy), 4
+                            )
+                        valid.append(entry)
                 y = round(y + _GRID_MM, 9)
             x = round(x + _GRID_MM, 9)
 

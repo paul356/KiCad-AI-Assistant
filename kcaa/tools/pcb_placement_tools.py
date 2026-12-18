@@ -18,6 +18,12 @@ import uuid
 from fastmcp import Context, FastMCP
 
 from kcaa.placement.analytic import apply_positions
+from kcaa.placement.legality import (
+    hard_gate,
+    measure_violations,
+    resolve_edge_clearance_mm,
+)
+from kcaa.placement.legalizer import PlacementLegalizationError
 from kcaa.placement.objective import (
     ObjectiveBaseline,
     ObjectiveResult,
@@ -78,6 +84,7 @@ class _PlacementJob:
     iterations: int
     dry_run: bool
     locked_refs: tuple[str, ...]
+    edge_clearance_mm: float | None = None
     cancel: CancelToken = field(default_factory=CancelToken)
     state: str = "queued"
     phase: str = "solve"
@@ -86,6 +93,7 @@ class _PlacementJob:
     result: dict[str, Any] | None = None
     error: str | None = None
     report_error: str | None = None
+    violations: list[dict[str, Any]] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
 
 
@@ -155,6 +163,7 @@ def _placement_status_payload(job: _PlacementJob) -> dict[str, Any]:
         payload["error"] = job.error or (
             "placement job failed" if job.state == "failed" else "board changed externally"
         )
+        payload["violations"] = list(job.violations)
     return payload
 
 
@@ -249,6 +258,31 @@ def _run_placement_job(job_id: str) -> None:
             progress=_progress,
         )
 
+        # Hard legality gate between the plan and the single write.  The
+        # legalizer already enforces the same rules; this is the job-level
+        # backstop, and it runs before ``apply_positions`` so a refused plan
+        # never reaches the board tree, the writer or the backup path.
+        clearance = resolve_edge_clearance_mm(job.pcb_path, job.edge_clearance_mm)
+        gate_violations = measure_violations(
+            data,
+            plan.positions,
+            edge_clearance_mm=clearance,
+            movable=plan.movable,
+        )
+        blocking = hard_gate(gate_violations, plan.movable)
+        if blocking:
+            details = "; ".join(
+                f"{violation.reference} {violation.rule} {violation.value:.6g}"
+                for violation in blocking
+            )
+            _set_placement_state(
+                job_id,
+                state="failed",
+                error=f"Hard legality gate failed: {details}",
+                violations=[violation.to_dict() for violation in blocking],
+            )
+            return
+
         check_cancel(cancel, "placement-legalize")
         apply_positions(data, plan.positions)
         after = objective.evaluate(data)
@@ -293,6 +327,13 @@ def _run_placement_job(job_id: str) -> None:
             if job is not None:
                 job.state = "conflict"
                 job.error = str(exc)
+    except PlacementLegalizationError as exc:
+        with _PLACEMENT_JOBS_LOCK:
+            job = _PLACEMENT_JOBS.get(job_id)
+            if job is not None:
+                job.state = "failed"
+                job.error = str(exc)
+                job.violations = list(exc.violations)
     except RouteCancelled:
         with _PLACEMENT_JOBS_LOCK:
             job = _PLACEMENT_JOBS.get(job_id)
@@ -847,6 +888,25 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                         "collisions": details,
                     }
 
+                proposed = {ref: (nx, ny) for ref, nx, ny, _rot in proposals}
+                clearance = resolve_edge_clearance_mm(pcb_path, None)
+                violations = measure_violations(
+                    data,
+                    proposed,
+                    edge_clearance_mm=clearance,
+                    movable=set(proposed),
+                )
+                blocking = hard_gate(violations, set(proposed))
+                if blocking:
+                    details = "; ".join(
+                        f"{violation.reference} {violation.rule} {violation.value:.6g}"
+                        for violation in blocking
+                    )
+                    return {
+                        "error": f"Hard legality gate failed: {details}",
+                        "violations": [violation.to_dict() for violation in blocking],
+                    }
+
                 for ref, nx, ny, rot in proposals:
                     set_fp_at(fps[ref], nx, ny, rot)
 
@@ -953,6 +1013,8 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         iterations: int = 100,
         locked_refs: list[str] | None = None,
         dry_run: bool = False,
+        *,
+        edge_clearance_mm: float | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Start a background analytic-placement job and return immediately.
@@ -969,8 +1031,17 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         followed by a deterministic legalizer that places footprints on a
         1.27 mm lattice anchored at each snapped target (a board-edge clamp can
         leave a position off the global grid), removes same-side courtyard
-        overlaps and keeps every placed courtyard inside the Edge.Cuts
-        bounding box.
+        overlaps, keeps every placed courtyard inside the true Edge.Cuts
+        outline (the AABB for rectangular, panel or open outlines) and out of
+        keepout zones and internal openings.
+
+        A hard legality gate runs again on the planned positions before the
+        board tree is modified.  If it reports any blocking violation
+        (courtyard overlap, outline, keepout or opening) for a movable
+        footprint, the job ends ``failed`` with a structured ``violations``
+        list: nothing is applied, nothing is written, no ``.bak`` is created,
+        and there is no force/override switch.  The ``edge_clearance``
+        finding is diagnostic only and never blocks.
 
         The score reported before and after is the shared placement objective
         from :mod:`kcaa.placement.objective` — the same implementation
@@ -1023,6 +1094,12 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                 errors of the other placement tools.
             dry_run: Compute and report the plan without writing the board.
                 Default False writes the new positions and creates a ``.bak``.
+            edge_clearance_mm: Optional tier-1 anchor-to-board-edge diagnostic
+                limit in mm.  Must be a non-negative finite number when given
+                (``bool`` is rejected) and is returned as an ``error``
+                otherwise.  ``None`` reads the board's project
+                ``min_copper_edge_clearance`` (KiCad default 0.5 mm).  This
+                value never blocks a placement.
             ctx: MCP context (unused).
 
         Returns:
@@ -1045,6 +1122,12 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         if not 1 <= iterations <= 500:
             return {"error": f"iterations must be between 1 and 500, got {iterations}"}
 
+        if edge_clearance_mm is not None:
+            try:
+                resolve_edge_clearance_mm(pcb_path, edge_clearance_mm)
+            except ValueError as exc:
+                return {"error": str(exc)}
+
         try:
             weights_used = ObjectiveWeights.from_mapping(weights)
         except ValueError as exc:
@@ -1064,6 +1147,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             iterations=iterations,
             dry_run=dry_run,
             locked_refs=tuple(sorted(set(locked_refs or ()))),
+            edge_clearance_mm=edge_clearance_mm,
         )
         with _PLACEMENT_JOBS_LOCK:
             _PLACEMENT_JOBS[job.job_id] = job

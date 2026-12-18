@@ -62,3 +62,47 @@ Ground truth for the expected coordinates was calibrated with `kicad-cli`
 `pcb export gerbers --layers F.CrtYd|B.CrtYd` for courtyard vertices.  See
 `docs/pcb-b-side-mirror-verification.md` for the measured values, the method,
 and the known divergences.
+
+## Hard legality gate fixtures (issue #432)
+
+| Fixture | Purpose |
+| --- | --- |
+| `board_nonrect_arc.kicad_pcb` | Single closed non-rectangular outline: a 40 x 30 mm board with a chamfered corner (`(40,20)` -> `(30,30)`) and an arc on the left edge (`start (0,30)`, `mid (-1,15)`, `end (0,0)`).  `R1` (2-pad 0402-style, courtyard `(-1,-1)`..`(1,1)`) has an AABB-inside but true-outline-outside target at `(34,25)`: the courtyard corner crosses the `x+y=60` chamfer. |
+| `board_keepout_L.kicad_pcb` | L-shaped 40 x 40 mm outline (`x<15` vertical arm, `y<15` horizontal arm).  Three movable resistors: `R1` (5,5), `R2` (10,5), `R3` (32,10).  Zone 1 is an `F.Cu` keepout with `footprints not_allowed` over `(15,3)`..`(30,12)`; zone 2 is the `footprints allowed` control over `(3,20)`..`(12,35)`. |
+
+`board_nonrect_arc` exercises true-outline containment and arc
+discretisation; `board_keepout_L` exercises keepout intrusion, the
+`footprints allowed` exception, `distribute_footprints` refusal and
+`find_free_pcb_area` filtering.  `board_mozc_dial.kicad_pcb` (no zones,
+rectangular) is the legacy-behaviour control.
+
+The keepout cross-validation test uses the router fixture
+`tests/unit/router/fixtures/zone_keepout_with_fill.kicad_pcb` directly, so
+placement and routing parse the same zone.
+
+## Golden baseline (`golden/`, issue #432)
+
+The golden files pin rectangular-board behaviour to `origin/develop` at
+`50ae5d1` ("test(placement): pin B-side mirror semantics against KiCad ground
+truth (A6) (#440)"):
+
+| File | Content |
+| --- | --- |
+| `board_mozc_dial.legalized.positions.json` | `plan_placement(board_mozc_dial, iterations=30)` reference -> `[x, y]` |
+| `board_mozc_dial.legalized.kicad_pcb` | bytes after `apply_positions` + `save_pcb` on a copy of the fixture |
+| `board_mozc_dial.score.json` | `score_placement` payloads without and with an `ObjectiveBaseline` |
+
+Generation (run from the repo root; `<scratch>` is outside the repo):
+
+```sh
+git worktree add --detach <scratch>/base-432 50ae5d1
+PYTHONPATH=<scratch>/base-432 KICAD_VERSION=10 .venv/bin/python <script>
+git worktree remove <scratch>/base-432
+```
+
+The script must assert that `kcaa.__file__` resolves inside `<scratch>/base-432`
+before importing anything from `kcaa`, then run the same
+`plan_placement`/`apply_positions`/`save_pcb` and `score_placement` calls the
+tests use.  `test_hard_legality_gate.py` re-runs them in the working tree and
+compares positions value-for-value and the saved board byte-for-byte; the
+score comparison excludes only the new `legality` key.
