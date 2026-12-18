@@ -177,7 +177,7 @@ Job run on the flipped board with default weights (`hpwl=1.0`, `density=0.3`,
 | `metrics_after.decap_proximity_mm` | 2.242 mm |
 | `objective_after` | 1.220209 |
 | Solver iterations | 18 of 100 |
-| Board file | byte-identical, 5395 bytes |
+| Board file | byte-identical, 5390 bytes |
 
 The before-metrics equal the KiCad truth: HPWL computed from the IPC-D-356 pad
 positions is 89.74836 mm and decap proximity is 7.940948 mm, which round to
