@@ -20,6 +20,7 @@ from fastmcp import Context, FastMCP
 from kcaa.placement.analytic import apply_positions
 from kcaa.placement.legality import (
     hard_gate,
+    legality_payload,
     measure_violations,
     outline_geometry,
     resolve_edge_clearance_mm,
@@ -278,13 +279,13 @@ def _run_placement_job(job_id: str) -> None:
         # observable effect on done results.
         _set_placement_state(
             job_id,
-            legality={
-                "gate_passed": not blocking,
-                "violations": [violation.to_dict() for violation in gate_violations],
-                "violation_count": len(gate_violations),
-                "edge_clearance_mm": clearance,
-                "outline_mode": outline_geometry(data).mode,
-            },
+            legality=legality_payload(
+                gate_violations,
+                # Job gate semantics: only movable findings block.
+                gate_passed=not blocking,
+                edge_clearance_mm=clearance,
+                outline_mode=outline_geometry(data).mode,
+            ),
         )
         if blocking:
             details = "; ".join(

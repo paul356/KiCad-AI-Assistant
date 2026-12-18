@@ -224,19 +224,24 @@ def keepout_rules(data: list[Any]) -> tuple[KeepoutRule, ...]:
     as ``not_allowed``.
     """
     rules: list[KeepoutRule] = []
+    zone_index = 0
     for node in data:
         if not (isinstance(node, list) and node and _sym(node[0]) == "zone"):
             continue
+        zone_index += 1
         obstacle = world_model._keepout_obstacle(node)
         if obstacle is None:
-            if (
-                world_model._get_sub(node, "keepout") is not None
-                and world_model._get_sub(node, "layers") is not None
-            ):
+            layers = world_model._get_sub(node, "layers")
+            if world_model._get_sub(node, "keepout") is not None and layers is not None:
+                layer_names = ",".join(_sym(value) for value in layers[1:])
+                net = world_model._get_sub(node, "net")
+                net_name = _sym(net[-1]) if isinstance(net, list) and len(net) >= 2 else ""
                 log.warning(
-                    "Ignoring multi-layer keepout zone (%s): the shared parser reads only "
-                    "a single (layer ...), so placement cannot enforce it",
-                    _sym(node[1]) if len(node) > 1 else "zone",
+                    "Ignoring multi-layer keepout zone #%d (net=%s, layers=%s): the shared "
+                    "parser reads only a single (layer ...), so placement cannot enforce it",
+                    zone_index,
+                    net_name or "?",
+                    layer_names or "?",
                 )
             continue
         keepout = world_model._get_sub(node, "keepout")
@@ -586,6 +591,28 @@ def hard_gate(
         for violation in violations
         if violation.rule in BLOCKING_RULES and violation.reference in movable
     ]
+
+
+def legality_payload(
+    violations: Collection[Violation],
+    *,
+    gate_passed: bool,
+    edge_clearance_mm: float,
+    outline_mode: str,
+) -> dict[str, Any]:
+    """Build the public legality payload shared by score and the placement job.
+
+    ``gate_passed`` is supplied by each caller: ``score_placement`` uses "no
+    blocking finding for any reference", while the job uses "no blocking
+    finding for a movable reference".  The other four fields are identical.
+    """
+    return {
+        "gate_passed": bool(gate_passed),
+        "violations": [violation.to_dict() for violation in violations],
+        "violation_count": len(violations),
+        "edge_clearance_mm": edge_clearance_mm,
+        "outline_mode": outline_mode,
+    }
 
 
 # ---------------------------------------------------------------------------

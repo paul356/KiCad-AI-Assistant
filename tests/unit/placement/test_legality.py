@@ -380,7 +380,13 @@ def test_multi_layer_keepout_warns(caplog) -> None:
     with caplog.at_level(logging.WARNING, logger="kcaa.placement.legality"):
         assert keepout_rules(board) == ()
 
-    assert any("multi-layer keepout" in record.message.lower() for record in caplog.records)
+    messages = [record.message for record in caplog.records]
+    assert len(messages) == 1
+    message = messages[0]
+    assert "multi-layer keepout" in message.lower()
+    assert "zone #1" in message
+    assert "layers=F.Cu,B.Cu" in message
+    assert "Symbol(" not in message
 
 
 def test_keepout_unknown_side_blocks_both() -> None:

@@ -20,6 +20,7 @@ import time
 import pytest
 
 from kcaa.placement.analytic import apply_positions
+import kcaa.placement.legality as legality_module
 from kcaa.placement.legality import (
     AREA_EPS_MM2,
     CourtyardBox,
@@ -34,6 +35,7 @@ from kcaa.placement.legality import (
 from kcaa.placement.legalizer import PlacementLegalizationError, legalize_placement
 from kcaa.router.world_model import build_world_model
 import kcaa.tools.pcb_placement_tools as placement_module
+import kcaa.tools.pcb_query_tools as query_module
 from kcaa.utils.pcb_footprint_utils import find_footprint, get_fp_at
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
@@ -125,14 +127,25 @@ def _footprint(data: list, reference: str) -> list:
     return find_footprint(data, reference)
 
 
-def _assert_terms_close(current: dict, expected: dict) -> None:
-    """Compare objective terms with a tight tolerance (cross-platform libm noise)."""
-    assert current.keys() == expected.keys()
-    for key, value in expected.items():
-        if isinstance(value, float):
-            assert current[key] == pytest.approx(value, rel=1e-9, abs=1e-12), key
-        else:
-            assert current[key] == value, key
+def _assert_golden_equal(current, expected, path: str = "golden") -> None:
+    """Compare golden JSON exactly except for float leaf values.
+
+    Floats get a tight tolerance for cross-platform libm noise (1 ulp);
+    structure, keys, strings, ints, bools and ``None`` stay exact.
+    """
+    if isinstance(expected, float):
+        assert isinstance(current, int | float) and not isinstance(current, bool), path
+        assert current == pytest.approx(expected, rel=1e-9, abs=1e-12), path
+    elif isinstance(expected, dict):
+        assert isinstance(current, dict) and current.keys() == expected.keys(), path
+        for key, value in expected.items():
+            _assert_golden_equal(current[key], value, f"{path}.{key}")
+    elif isinstance(expected, list):
+        assert isinstance(current, list) and len(current) == len(expected), path
+        for index, (current_item, expected_item) in enumerate(zip(current, expected)):
+            _assert_golden_equal(current_item, expected_item, f"{path}[{index}]")
+    else:
+        assert current == expected, path
 
 
 # ---------------------------------------------------------------------------
@@ -516,11 +529,7 @@ def test_score_keeps_legacy_keys_and_objective_unchanged(query_tools) -> None:
         assert set(current) - set(expected) == {"legality"}
         assert set(expected) - set(current) == set()
         for key, value in expected.items():
-            if key == "objective_terms":
-                # libm differences across platforms can perturb a ratio by 1 ulp.
-                _assert_terms_close(current[key], value)
-            else:
-                assert current[key] == value, key
+            _assert_golden_equal(current[key], value, key)
 
 
 def test_score_legality_payload_schema(query_tools) -> None:
@@ -555,13 +564,24 @@ def test_score_legality_does_not_change_objective(query_tools) -> None:
     )
 
     assert plain["objective"] is None
-    assert plain["objective_terms"] == {"hpwl": None, "density": None, "decap": None}
-    assert with_baseline["objective"] == golden["with_baseline"]["objective"]
-    # Tolerance only for float terms: cross-platform libm noise (1 ulp).
-    _assert_terms_close(
-        with_baseline["objective_terms"], golden["with_baseline"]["objective_terms"]
+    _assert_golden_equal(
+        plain["objective_terms"],
+        {"hpwl": None, "density": None, "decap": None},
+        "plain.objective_terms",
     )
-    assert with_baseline["objective_basis"] == golden["with_baseline"]["objective_basis"]
+    _assert_golden_equal(
+        with_baseline["objective"], golden["with_baseline"]["objective"], "objective"
+    )
+    _assert_golden_equal(
+        with_baseline["objective_terms"],
+        golden["with_baseline"]["objective_terms"],
+        "objective_terms",
+    )
+    _assert_golden_equal(
+        with_baseline["objective_basis"],
+        golden["with_baseline"]["objective_basis"],
+        "objective_basis",
+    )
 
 
 def test_score_threshold_resolution(query_tools, tmp_path: Path) -> None:
@@ -651,6 +671,27 @@ def test_job_locked_reference_stays_in_place(placement_tools, tmp_path: Path) ->
     saved = load_pcb(str(board))
     assert get_fp_at(find_footprint(saved, reference))[:2] == before
     assert status["result"]["locked_refs"] == [reference]
+
+
+def test_legality_payload_builder_is_shared(
+    placement_tools, query_tools, tmp_path: Path, monkeypatch
+) -> None:
+    """Score and the job both route through the one shared payload builder."""
+    assert placement_module.legality_payload is legality_module.legality_payload
+    assert query_module.legality_payload is legality_module.legality_payload
+
+    sentinel = {"sentinel": True}
+    monkeypatch.setattr(placement_module, "legality_payload", lambda *args, **kwargs: sentinel)
+    monkeypatch.setattr(query_module, "legality_payload", lambda *args, **kwargs: sentinel)
+
+    score = _run(query_tools["score_placement"](pcb_path=str(FIXTURE), ctx=None))
+    assert score["legality"] == sentinel
+
+    board = tmp_path / "board.kicad_pcb"
+    shutil.copy(FIXTURE, board)
+    job = _run_placement(placement_tools, board, iterations=5, dry_run=True)
+    assert job["state"] == "done", job
+    assert job["result"]["legality"] == sentinel
 
 
 def test_start_job_rejects_invalid_threshold(placement_tools) -> None:

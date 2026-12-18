@@ -138,6 +138,10 @@ placement with these guarantees:
    are reported in `outside_fixed` instead of being moved.  (Real edge
    connectors commonly overhang; the guarantee is "no footprint the legalizer
    moves leaves the outline".)
+
+   `outside_fixed` covers overhang of the **outer** outline only; a fixed
+   courtyard sitting over an internal opening is surfaced as
+   `opening_violation` in the legality diagnostics, not via `outside_fixed`.
 3. **No keepout or opening intrusion among the footprints it places.**  A
    courtyard may not intrude into a blocking keepout zone or into an internal
    Edge.Cuts opening (openings only in true-outline mode).  Keepout polygons

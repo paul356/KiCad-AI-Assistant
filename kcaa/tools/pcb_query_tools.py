@@ -17,6 +17,7 @@ from fastmcp import Context, FastMCP
 
 from kcaa.placement.legality import (
     BLOCKING_RULES,
+    legality_payload,
     measure_violations,
     outline_geometry,
     resolve_edge_clearance_mm,
@@ -1090,13 +1091,13 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             {},
             edge_clearance_mm=clearance,
         )
-        legality = {
-            "gate_passed": not any(violation.rule in BLOCKING_RULES for violation in violations),
-            "violations": [violation.to_dict() for violation in violations],
-            "violation_count": len(violations),
-            "edge_clearance_mm": clearance,
-            "outline_mode": geometry.mode,
-        }
+        legality = legality_payload(
+            violations,
+            # Score gate semantics: any reference can fail the gate.
+            gate_passed=not any(violation.rule in BLOCKING_RULES for violation in violations),
+            edge_clearance_mm=clearance,
+            outline_mode=geometry.mode,
+        )
 
         weights_used = ObjectiveWeights.from_mapping(weights)
         baseline_used: ObjectiveBaseline | None = None
