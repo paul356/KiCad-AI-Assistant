@@ -260,10 +260,20 @@ reported under the later reference in sort order.
 The outline, its openings and keepout polygons are parsed by
 `kcaa.router.world_model` — the same code the router uses.  An arc becomes 16
 chords between its start/mid/end points, with the sampled endpoints pinned to
-the exact input points; the chord lies inside the true arc, so the polygon is
-slightly conservative.  The sagitta error per segment is bounded by
+the exact input points; the sagitta error per segment is bounded by
 `r * (1 - cos(theta / 32))` for an arc of radius `r` and sweep `theta`; for a
-quarter arc of `r = 10 mm` that is about `0.019 mm`.
+quarter arc of `r = 10 mm` that is `0.012045 mm`.  The chord lies inside the
+true arc, so the direction of the error depends on which boundary it belongs
+to: on the **outer** edge the sampled board polygon is smaller than the real
+board, so containment over-reports (conservative); on an **internal opening**
+the sampled hole is smaller than the real hole, so opening intrusion is
+under-reported by the same sagitta.  `gr_circle`/`fp_circle` outlines are
+sampled into 32 chords instead of 16; their error is bounded by
+`r * (1 - cos(pi / 32))` (about `0.048 mm` at `r = 10 mm`).
+
+The outline rule uses the exterior ring only; internal cutouts are the
+`opening_violation` rule's business, so one physical intrusion is reported
+once (they are disjoint).
 
 ### Keepouts
 
@@ -304,11 +314,17 @@ therefore never refuses a placement.
 * Multi-layer `(layers "F.Cu" "B.Cu")` keepouts are not parsed by either side
   (`world_model._get_layer_str` reads only a single `(layer ...)`); this is a
   shared router/placement limitation and is not extended here.
-* Panel files and open outlines fall back to the AABB, matching the JSON
-  router's "no single outline" behaviour.
+* Panel files and open outlines fall back to the AABB.  This is **not** router
+  parity: `world_model._board_outline` returns the max-area face for a panel,
+  and the router confines copper to that face, while placement's AABB covers
+  every panel outline including the gaps between boards.  Placement is
+  therefore looser on panels (follow-up).
 * A rectangular board with internal cutouts stays on the legacy AABB path, so
   its openings are not enforced (byte-compatibility with the prior
-  legalizer).
+  legalizer).  Consequence: `score_placement` can report
+  `legality.gate_passed: true` with zero findings for a courtyard sitting
+  inside a rectangular board's cutout, and the legalizer can accept it.
+  Enforcing cutouts in `bounding_box` mode is a follow-up behaviour change.
 * Manual positioning (`set_footprint_position`, and the
   `find_nearest_free_position` helper it uses) is explicit user intent and is
   not subject to the hard gate; `distribute_footprints` is gated, while `align`,
@@ -338,7 +354,13 @@ When the hard gate refuses a placement:
 
 It measures every footprint at its current position (fixed footprints
 included).  `violation_count` counts every finding, diagnostics included;
-`gate_passed` is true only when no blocking rule fires for any reference.  This key, and the findings inside it, are **diagnostic only and
+`gate_passed` is true only when no blocking rule fires for any reference.
+
+The placement job computes the same object on the planned positions and
+stores it under `result["legality"]` on a done job (its `gate_passed` reflects
+the job's movable-only gate).  This is what makes the job's
+`edge_clearance_mm` argument observable: raising the limit adds
+`edge_clearance` findings to the diagnostic list without blocking.  This key, and the findings inside it, are **diagnostic only and
 never part of `J`**, `objective`, `objective_terms` or `objective_basis`; the
 existing report is unchanged.
 

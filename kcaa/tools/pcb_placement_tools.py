@@ -21,6 +21,7 @@ from kcaa.placement.analytic import apply_positions
 from kcaa.placement.legality import (
     hard_gate,
     measure_violations,
+    outline_geometry,
     resolve_edge_clearance_mm,
 )
 from kcaa.placement.legalizer import PlacementLegalizationError
@@ -94,6 +95,7 @@ class _PlacementJob:
     error: str | None = None
     report_error: str | None = None
     violations: list[dict[str, Any]] = field(default_factory=list)
+    legality: dict[str, Any] | None = None
     created_at: float = field(default_factory=time.time)
 
 
@@ -199,6 +201,7 @@ def _placement_payload(
         },
         "backup_path": backup_path,
         "pcb_path": job.pcb_path,
+        "legality": job.legality,
     }
 
 
@@ -270,6 +273,19 @@ def _run_placement_job(job_id: str) -> None:
             movable=plan.movable,
         )
         blocking = hard_gate(gate_violations, plan.movable)
+        # Surface the full diagnostic set (including non-blocking
+        # edge_clearance findings) on the job, so ``edge_clearance_mm`` has an
+        # observable effect on done results.
+        _set_placement_state(
+            job_id,
+            legality={
+                "gate_passed": not blocking,
+                "violations": [violation.to_dict() for violation in gate_violations],
+                "violation_count": len(gate_violations),
+                "edge_clearance_mm": clearance,
+                "outline_mode": outline_geometry(data).mode,
+            },
+        )
         if blocking:
             details = "; ".join(
                 f"{violation.reference} {violation.rule} {violation.value:.6g}"

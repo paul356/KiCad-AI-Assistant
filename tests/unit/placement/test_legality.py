@@ -7,6 +7,7 @@ edge-distance threshold).
 
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from kcaa.placement.legality import (
     outline_geometry,
     resolve_edge_clearance_mm,
 )
+from kcaa.placement.legalizer import _is_clear, _Item
 from kcaa.utils.pcb_sexp_utils import load_pcb
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
@@ -110,16 +112,21 @@ def _zone(
     polygon: list[tuple[float, float]],
     *,
     layer: str = "F.Cu",
+    layers: tuple[str, ...] | None = None,
     footprints: str | None = "not_allowed",
 ) -> str:
     flags = "".join(f"({name} not_allowed)" for name in ("tracks", "vias", "pads", "copperpour"))
     if footprints is not None:
         flags += f"(footprints {footprints})"
     points = " ".join(f"(xy {x!r} {y!r})" for x, y in polygon)
+    if layers is None:
+        layer_node = f'(layer "{layer}")'
+    else:
+        layer_node = "(layers " + " ".join(f'"{name}"' for name in layers) + ")"
     return f"""
     (zone
         (net 0 "")
-        (layer "{layer}")
+        {layer_node}
         (keepout
             {flags}
         )
@@ -253,6 +260,46 @@ def test_movable_side_is_the_reported_reference() -> None:
     )
 
 
+def test_scan_and_gate_agree_on_the_overlap_epsilon() -> None:
+    """The candidate scan uses the same AREA_EPS_MM2 as the reported rule."""
+    geometry = outline_geometry(_board(_outline_rect()))
+    keepouts = keepout_rules(_board(_outline_rect()))
+    item = _Item(
+        reference="R1",
+        x=0.0,
+        y=0.0,
+        rotation=0.0,
+        side="F",
+        offset=(0.0, 0.0, 0.0, 0.0),
+        has_geometry=True,
+        movable=True,
+    )
+    candidate = CourtyardBox(0.0, 0.0, 2.0, 2.0)
+    below = _Item(
+        reference="R2",
+        x=2.0 - 4e-10,
+        y=0.0,
+        rotation=0.0,
+        side="F",
+        offset=(0.0, 0.0, 2.0, 2.0),
+        has_geometry=True,
+        movable=True,
+    )
+    above = _Item(
+        reference="R2",
+        x=2.0 - 6e-10,
+        y=0.0,
+        rotation=0.0,
+        side="F",
+        offset=(0.0, 0.0, 2.0, 2.0),
+        has_geometry=True,
+        movable=True,
+    )
+
+    assert _is_clear(item, candidate, [below], geometry, keepouts)
+    assert not _is_clear(item, candidate, [above], geometry, keepouts)
+
+
 # ---------------------------------------------------------------------------
 # Outline containment
 # ---------------------------------------------------------------------------
@@ -320,6 +367,20 @@ def test_keepout_layer_matching() -> None:
     assert len(keepout_rules(_board(_outline_rect(), "", zone_inner))) == 1
     inner_front = _board(_outline_rect(), _fp("R1", 20, 7, layer="F.Cu"), zone_inner)
     assert _violations(inner_front, {}) == []
+
+
+def test_multi_layer_keepout_warns(caplog) -> None:
+    """A (layers ...) keepout is not enforced, but the limitation is observable."""
+    zone = _zone(
+        [(15, 3), (30, 3), (30, 12), (15, 12)],
+        layers=("F.Cu", "B.Cu"),
+    )
+    board = _board(_outline_rect(), _fp("R1", 20, 7), zone)
+
+    with caplog.at_level(logging.WARNING, logger="kcaa.placement.legality"):
+        assert keepout_rules(board) == ()
+
+    assert any("multi-layer keepout" in record.message.lower() for record in caplog.records)
 
 
 def test_keepout_unknown_side_blocks_both() -> None:
@@ -407,7 +468,27 @@ def test_true_outline_openings_are_reported() -> None:
     assert len(geometry.openings) == 1
 
     payloads = _violations(board, {})
-    assert "opening_violation" in _rules(payloads)
+    assert _rules(payloads) == ["opening_violation"]
+    assert payloads[0]["value"] == 4.0
+
+
+def test_true_outline_straddling_an_opening_reports_it_once() -> None:
+    """The outline rule uses the exterior only, so the opening is not double-reported."""
+    outline = """
+    (gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    (gr_line (start 40 0) (end 40 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    (gr_line (start 40 20) (end 30 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    (gr_line (start 30 30) (end 0 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    (gr_line (start 0 30) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    (gr_rect (start 10 10) (end 20 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+    """
+    # Courtyard (19,14)-(21,16) straddles the opening's x=20 edge: 2 mm² inside.
+    board = _board(outline, _fp("R1", 20, 15))
+
+    payloads = _violations(board, {})
+
+    assert _rules(payloads) == ["opening_violation"]
+    assert payloads[0]["value"] == 2.0
 
 
 # ---------------------------------------------------------------------------

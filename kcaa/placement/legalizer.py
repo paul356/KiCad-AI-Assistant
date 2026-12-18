@@ -58,6 +58,7 @@ from kcaa.placement.legality import (
     KeepoutRule,
     OutlineGeometry,
     courtyard_box_at,
+    courtyard_overlap_area,
     hard_gate,
     keepout_rules,
     measure_violations,
@@ -67,7 +68,6 @@ from kcaa.placement.legality import (
 )
 from kcaa.tools.pcb_placement_helpers import (
     _GRID_MM,
-    _bboxes_overlap,
     _get_footprint_sides,
     _sides_can_collide,
     find_collisions,
@@ -467,21 +467,24 @@ def _is_clear(
 ) -> bool:
     """True when *box* is clear of placed courtyards and blocking geometry.
 
-    Courtyard overlap keeps the historical ``_bboxes_overlap`` predicate
-    (touching edges are legal).  The outline/keepout/opening part is the
-    shared :func:`kcaa.placement.legality.placement_clear` predicate, so the
-    candidate scan and the reporting rules cannot drift apart.
+    Courtyard overlap uses the shared :func:`courtyard_overlap_area` (which
+    wraps ``_bboxes_overlap``) and the same ``AREA_EPS_MM2`` as the gate, so
+    touching/zero-area contact and sub-epsilon slivers are treated identically
+    by the scan and the reported rule.  The outline/keepout/opening part is
+    the shared :func:`kcaa.placement.legality.placement_clear` predicate.
     """
-    candidate = {"min_x": box.min_x, "min_y": box.min_y, "max_x": box.max_x, "max_y": box.max_y}
     for other in placed:
         if not other.has_geometry:
             continue  # no courtyard geometry
-        other_box = {
-            "min_x": other.x + other.offset[0],
-            "min_y": other.y + other.offset[1],
-            "max_x": other.x + other.offset[2],
-            "max_y": other.y + other.offset[3],
-        }
-        if _bboxes_overlap(candidate, other_box) and _sides_can_collide(item.side, other.side):
+        other_box = CourtyardBox(
+            min_x=other.x + other.offset[0],
+            min_y=other.y + other.offset[1],
+            max_x=other.x + other.offset[2],
+            max_y=other.y + other.offset[3],
+        )
+        if (
+            _sides_can_collide(item.side, other.side)
+            and courtyard_overlap_area(box, other_box) > AREA_EPS_MM2
+        ):
             return False
     return placement_clear(box, item.side, geometry, keepouts)

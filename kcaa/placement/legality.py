@@ -63,17 +63,22 @@ Outline modes
 
 Arc discretisation is inherited from the router: every arc is sampled into
 16 chords through the start/mid/end points, and the sampled endpoints are
-pinned to the exact input points.  The chord lies inside the true arc, so the
-polygon is slightly conservative (it can only under-estimate the board).  For
-an arc of radius ``r`` and sweep ``theta`` the sagitta error per segment is
-bounded by ``r * (1 - cos(theta / 32))`` (for an arc sampled into 16 chords).
-For a quarter arc of ``r = 10 mm`` that is about ``0.019 mm``.
+pinned to the exact input points.  The chord lies inside the true arc.  For
+the **outer** boundary that shrinks the board polygon, so containment
+over-reports (conservative); for an **internal opening** the same chords
+shrink the hole, so opening intrusion is under-reported by the same amount.
+For an arc of radius ``r`` and sweep ``theta`` the sagitta error per segment
+is bounded by ``r * (1 - cos(theta / 32))`` (16 chords).  A quarter arc of
+``r = 10 mm`` gives ``0.012045 mm``.  Circles are sampled into 32 chords, with
+error bounded by ``r * (1 - cos(pi / 32))`` (about ``0.048 mm`` at
+``r = 10 mm``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass, field
+import logging
 import math
 from typing import Any, NamedTuple
 
@@ -110,6 +115,8 @@ BLOCKING_RULES = frozenset(
 
 #: KiCad's default ``min_copper_edge_clearance`` in mm.
 DEFAULT_EDGE_CLEARANCE_MM = 0.5
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -222,6 +229,15 @@ def keepout_rules(data: list[Any]) -> tuple[KeepoutRule, ...]:
             continue
         obstacle = world_model._keepout_obstacle(node)
         if obstacle is None:
+            if (
+                world_model._get_sub(node, "keepout") is not None
+                and world_model._get_sub(node, "layers") is not None
+            ):
+                log.warning(
+                    "Ignoring multi-layer keepout zone (%s): the shared parser reads only "
+                    "a single (layer ...), so placement cannot enforce it",
+                    _sym(node[1]) if len(node) > 1 else "zone",
+                )
             continue
         keepout = world_model._get_sub(node, "keepout")
         flag = world_model._get_sub(keepout, "footprints") if keepout is not None else None
@@ -272,8 +288,14 @@ def courtyard_overlap_area(a: CourtyardBox, b: CourtyardBox) -> float:
 
 
 def _outline_shape(geometry: OutlineGeometry) -> Polygon:
+    """Board boundary used by the outline rule.
+
+    In ``true_outline`` mode this is the **exterior ring only**: internal
+    cutouts are reported by ``opening_violation`` instead, so one physical
+    intrusion is never counted as both an outline and an opening finding.
+    """
     if geometry.polygon is not None:
-        return geometry.polygon
+        return Polygon(geometry.polygon.exterior)
     b = geometry.bbox
     return _shapely_box(b["min_x"], b["min_y"], b["max_x"], b["max_y"])
 
@@ -383,7 +405,6 @@ class _Entry:
     box: CourtyardBox
     side: str | None
     pad_count: int
-    rotation: float
 
 
 def _footprint_entries(
@@ -411,7 +432,6 @@ def _footprint_entries(
                 box=box,
                 side=sides.get(reference),
                 pad_count=pad_count,
-                rotation=rotation,
             )
         )
     return entries

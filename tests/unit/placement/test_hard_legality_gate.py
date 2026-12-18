@@ -125,6 +125,16 @@ def _footprint(data: list, reference: str) -> list:
     return find_footprint(data, reference)
 
 
+def _assert_terms_close(current: dict, expected: dict) -> None:
+    """Compare objective terms with a tight tolerance (cross-platform libm noise)."""
+    assert current.keys() == expected.keys()
+    for key, value in expected.items():
+        if isinstance(value, float):
+            assert current[key] == pytest.approx(value, rel=1e-9, abs=1e-12), key
+        else:
+            assert current[key] == value, key
+
+
 # ---------------------------------------------------------------------------
 # True-outline containment
 # ---------------------------------------------------------------------------
@@ -506,7 +516,11 @@ def test_score_keeps_legacy_keys_and_objective_unchanged(query_tools) -> None:
         assert set(current) - set(expected) == {"legality"}
         assert set(expected) - set(current) == set()
         for key, value in expected.items():
-            assert current[key] == value, key
+            if key == "objective_terms":
+                # libm differences across platforms can perturb a ratio by 1 ulp.
+                _assert_terms_close(current[key], value)
+            else:
+                assert current[key] == value, key
 
 
 def test_score_legality_payload_schema(query_tools) -> None:
@@ -543,7 +557,10 @@ def test_score_legality_does_not_change_objective(query_tools) -> None:
     assert plain["objective"] is None
     assert plain["objective_terms"] == {"hpwl": None, "density": None, "decap": None}
     assert with_baseline["objective"] == golden["with_baseline"]["objective"]
-    assert with_baseline["objective_terms"] == golden["with_baseline"]["objective_terms"]
+    # Tolerance only for float terms: cross-platform libm noise (1 ulp).
+    _assert_terms_close(
+        with_baseline["objective_terms"], golden["with_baseline"]["objective_terms"]
+    )
     assert with_baseline["objective_basis"] == golden["with_baseline"]["objective_basis"]
 
 
@@ -572,6 +589,68 @@ def test_score_rejects_invalid_thresholds(query_tools) -> None:
                     pcb_path=str(FIXTURE), edge_clearance_mm=bad, ctx=None
                 )
             )
+
+
+def test_job_result_surfaces_edge_clearance_diagnostic(placement_tools, tmp_path: Path) -> None:
+    board = tmp_path / "board.kicad_pcb"
+    shutil.copy(FIXTURE, board)
+
+    loose = _run_placement(
+        placement_tools, board, iterations=5, dry_run=True, edge_clearance_mm=50.0
+    )
+    tight = _run_placement(
+        placement_tools, board, iterations=5, dry_run=True, edge_clearance_mm=0.0
+    )
+
+    assert loose["state"] == "done", loose
+    assert tight["state"] == "done", tight
+    loose_legality = loose["result"]["legality"]
+    tight_legality = tight["result"]["legality"]
+    for legality in (loose_legality, tight_legality):
+        assert set(legality) == {
+            "gate_passed",
+            "violations",
+            "violation_count",
+            "edge_clearance_mm",
+            "outline_mode",
+        }
+        assert legality["outline_mode"] == "bounding_box"
+        assert legality["gate_passed"] is True
+    assert loose_legality["edge_clearance_mm"] == 50.0
+    assert tight_legality["edge_clearance_mm"] == 0.0
+    loose_edges = [
+        entry for entry in loose_legality["violations"] if entry["rule"] == "edge_clearance"
+    ]
+    tight_edges = [
+        entry for entry in tight_legality["violations"] if entry["rule"] == "edge_clearance"
+    ]
+    assert loose_edges
+    assert len(loose_edges) > len(tight_edges)
+    assert loose_legality["violation_count"] > tight_legality["violation_count"]
+
+
+def test_job_locked_reference_stays_in_place(placement_tools, tmp_path: Path) -> None:
+    """A1 at job level: a locked movable part is byte-identical after the job."""
+    board = tmp_path / "board.kicad_pcb"
+    shutil.copy(FIXTURE, board)
+    golden = json.loads(
+        (GOLDEN_DIR / "board_mozc_dial.legalized.positions.json").read_text(encoding="utf-8")
+    )
+    original = load_pcb(str(FIXTURE))
+    from kcaa.placement.analytic import _build_cells
+
+    movable = [cell.reference for cell in _build_cells(original) if cell.movable]
+    reference = next(
+        ref for ref in movable if golden[ref] != list(get_fp_at(find_footprint(original, ref))[:2])
+    )
+    before = get_fp_at(find_footprint(original, reference))[:2]
+
+    status = _run_placement(placement_tools, board, iterations=ITERATIONS, locked_refs=[reference])
+
+    assert status["state"] == "done", status
+    saved = load_pcb(str(board))
+    assert get_fp_at(find_footprint(saved, reference))[:2] == before
+    assert status["result"]["locked_refs"] == [reference]
 
 
 def test_start_job_rejects_invalid_threshold(placement_tools) -> None:
