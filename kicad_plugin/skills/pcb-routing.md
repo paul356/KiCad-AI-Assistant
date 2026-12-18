@@ -2,7 +2,7 @@
 name: pcb-routing
 priority: 95
 description: "PCB pad-to-pad and differential-pair routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_diff_pair, length measurement and length/skew tuning, impedance (Z0/Zdiff) lookup and width/gap solving, failure retry"
-tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance]
+tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer]
 ---
 # PCB routing workflow
 Connect pads belonging to the same net with DRC-clean tracks.
@@ -120,7 +120,9 @@ islands) restores the exact pre-call bytes and reports
 
 Two read-only tools answer the stackup questions that decide the widths and
 gaps this workflow writes.  Neither one writes the board, a netclass or a
-rule: a solved dimension is a recommendation for the author.
+rule: a solved dimension is a recommendation for the author.  The stackup
+those readers use is corrected only by the separate ``set_stackup_layer``
+write tool (below).
 
 1. **Forward** — ``pcb_get_impedance(pcb_path, layer, net=...,
    differential=...)`` reports ``z0_ohm`` (one trace) and, for
@@ -139,6 +141,38 @@ rule: a solved dimension is a recommendation for the author.
    reachable.  ``netclass_expressible`` compares the current class fields
    with the solved values — apply a change by editing the netclass, never by
    expecting these tools to write it.
+
+### Correcting the stackup (closed loop)
+
+When measured board-house data differs from the design stackup, correct it
+and let the same readers confirm the result:
+
+1. **Read** — inspect ``stackup`` in ``pcb_get_length_report`` (or call
+   ``read_stackup`` / ``parse_stackup``): thickness, per-copper-layer
+   ``er``, and ``thickness_source``.
+2. **Write** — ``set_stackup_layer(pcb_path, layer_name,
+   thickness_mm=..., epsilon_r=...)``.  One existing layer per call, at
+   least one field required.  Only that record's ``(thickness ...)`` /
+   ``(epsilon_r ...)`` values change; every other byte is preserved and a
+   real change is written atomically with a ``.bak`` backup.  The no-op check
+   is byte-level: only when the resulting file bytes are identical does the
+   call report ``changed: false``, write nothing and leave the file and any
+   existing ``.bak`` untouched; a numerically equal value in a different
+   lexical form still rewrites and reports ``changed: true``.
+   A missing sub-field is inserted inside that one record.  The layer must
+   already exist exactly once: the tool never adds, removes or reorders
+   layers, refuses a duplicate name as ambiguous, and refuses a board with
+   no ``(stackup ...)`` block (define it in KiCad first).  ``thickness_mm >
+   0`` is validated; ``epsilon_r >= 1`` is validated and accepted only on a
+   dielectric record (core/prepreg), never on copper.  Any failure leaves the
+   board byte-identical.
+3. **Confirm** — re-call ``pcb_get_impedance`` (Z0/Zdiff change with
+   ``er``/substrate thickness) and ``pcb_get_length_report`` (per-layer
+   ``delay_ps = 3.3356 * length_mm * sqrt(eps_r_eff)``).  Both read
+   ``parse_stackup`` fresh on each call.  Editing a dielectric thickness
+   also changes the DERIVED board thickness (the sum of stackup copper and
+   dielectric thicknesses); ``(general (thickness ...))`` is not touched and
+   remains only the fallback when the stackup declares no thickness.
 
 ## How routing works (algorithm switch)
 ``pcb_route_pad_to_pad`` takes an ``algorithm`` argument; a single route

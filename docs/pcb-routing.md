@@ -289,9 +289,12 @@ the call contains at least one ps item the envelope adds
 
 `pcb_get_impedance` answers "what impedance is this trace?", and
 `pcb_solve_impedance` answers "what width (or gap) hits this target?".  Both
-are **read-only**: they read the board, its declared stackup and the
-project's net classes, and never write the board, a netclass or a design
-rule.  A solved dimension is a recommendation for the author.
+are **read-only** with respect to the board, its net classes and its design
+rules: they read the board's declared stackup and never write it.  The
+stackup itself is changed only by the separate `set_stackup_layer` write tool
+(see [Correcting the stackup](#correcting-the-stackup-closed-loop)), and these
+read tools immediately reflect that correction on their next call.  A solved
+dimension is a recommendation for the author.
 
 ```python
 await pcb_get_impedance(pcb_path="/path/to/board.kicad_pcb",
@@ -402,6 +405,67 @@ author can see whether the class already encodes the answer.  A
 unreachable or invalid solve has no dimension and reports empty
 `solved_values`.  The response always carries the note `rules are
 author-controlled; this tool never writes rules`.
+
+## Correcting the stackup (closed loop)
+
+When the board house returns measured dielectric thickness or `er` that
+differ from the design stackup, `set_stackup_layer` edits an existing layer
+so the read-only models use the corrected numbers:
+
+```python
+await set_stackup_layer(pcb_path="/path/to/board.kicad_pcb",
+                        layer_name="dielectric 1",
+                        thickness_mm=1.42, epsilon_r=4.35)
+```
+
+One layer per call; at least one of `thickness_mm` / `epsilon_r` is required.
+Those two fields are the whole editable surface this round: `loss_tangent`,
+`material`, layer type, layer count and stack order are out of scope, and
+the tool never adds, removes or reorders layers.  The layer must already
+exist in the board's `(setup (stackup ...))` block; a board without one is
+refused with an error telling the user to define the stackup in KiCad first,
+and no stackup block is fabricated.
+
+The write is format-preserving and atomic: only the target record's
+`(thickness ...)` and/or `(epsilon_r ...)` value is rewritten (a missing
+sub-field is inserted inside that one record), every other byte of the file
+is preserved, and a real change is replaced through the shared atomic-write
+path with a `.bak` backup.  The no-op check is byte-level: an edit is a
+no-op only when the resulting file bytes are identical (`new_text == text`),
+in which case `changed: false`, nothing is written, and the file and any
+existing `.bak` are left untouched.  A numerically equal value in a different
+lexical form (for example existing `(epsilon_r 4.20)` versus a requested
+`4.2`) still rewrites the value and reports `changed: true`.  Validation
+finishes before anything is written: `thickness_mm` must be > 0, `epsilon_r`
+must be >= 1 and is accepted only on a dielectric record (core/prepreg), the
+layer must exist exactly once (a duplicate name is refused as ambiguous),
+and at least one field must be supplied.  Any failure returns
+`{"error": "..."}` and leaves the board byte-identical.  On success the
+result carries `pcb_path`, `backup_path` (`None` on a no-op), `layer_name`,
+`changed`, the resulting `thickness_mm` / `epsilon_r`, and the derived
+`board_thickness_mm` with its `thickness_source`.
+
+**Board-thickness semantics.**  The tool edits ONLY the target
+`(layer ...)` record's `(thickness ...)` and/or `(epsilon_r ...)`
+sub-values.  It does NOT modify `(general (thickness ...))`.  The reported
+board thickness stays DERIVED by `parse_stackup` as the sum of the
+copper+dielectric layer thicknesses (`thickness_source="stackup"`);
+`(general (thickness))` is only the fallback when the stackup declares no
+thickness.  Editing a dielectric thickness therefore changes the derived
+board thickness and the impedance/length results automatically.
+
+Closed-loop workflow:
+
+1. **Read** — inspect the `stackup` block of `pcb_get_length_report` (or
+   call `read_stackup` / `parse_stackup`) to see the declared thickness and
+   per-copper-layer `er`.
+2. **Correct** — call `set_stackup_layer` with the board house's measured
+   values.
+3. **Confirm** — re-read `pcb_get_impedance` (`Z0`/`Zdiff` after the
+   `er`/thickness change) and `pcb_get_length_report` (per-layer
+   `delay_ps = 3.3356 * length_mm * sqrt(eps_r_eff)`).  Both readers call
+   `parse_stackup` on the next invocation, so no separate "apply" step
+   exists.
 
 ## Differential-pair routing
 
