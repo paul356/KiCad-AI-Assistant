@@ -29,6 +29,7 @@ from kcaa.placement.legality import (
     keepout_intrusion_area,
     keepout_rules,
     measure_violations,
+    opening_intrusion_area,
     outline_excess_area,
     outline_geometry,
 )
@@ -53,6 +54,38 @@ ROUTER_KEEPOUT_FIXTURE = (
 )
 ITERATIONS = 30
 TERMINAL = frozenset({"done", "cancelled", "failed", "conflict"})
+
+#: Minimal rectangular board with an internal 10x10 mm cutout at (10,10)-(20,20).
+_CUTOUT_BOARD = """(kicad_pcb (version 20260206) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 40 0) (end 40 40) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 40 40) (end 0 40) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 0 40) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_rect (start 10 10) (end 20 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (footprint "Fixture:R_0402"
+    (layer "F.Cu")
+    (at {x!r} {y!r} 0)
+    (property "Reference" "R1")
+    (pad "1" smd rect (at -0.5 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask"))
+    (pad "2" smd rect (at 0.5 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask"))
+    (fp_rect
+      (start -1 -1)
+      (end 1 1)
+      (stroke (width 0.05) (type solid))
+      (fill no)
+      (layer "F.CrtYd")
+    )
+  )
+)
+"""
+
+
+def _write_cutout_board(tmp_path: Path, *, x: float = 15.0, y: float = 15.0) -> Path:
+    """Write the rectangular-with-cutout board with R1 at ``(x, y)``."""
+    board = tmp_path / "cutout.kicad_pcb"
+    board.write_text(_CUTOUT_BOARD.format(x=x, y=y), encoding="utf-8")
+    return board
 
 
 class _MockMCP:
@@ -259,6 +292,102 @@ def test_legalizer_raises_with_violations_when_target_is_outside() -> None:
         entry["rule"] in {"outline_violation", "keepout_violation", "opening_violation"}
         for entry in raised.value.violations
     )
+
+
+# ---------------------------------------------------------------------------
+# Rectangular boards with internal cutouts (issue #443)
+# ---------------------------------------------------------------------------
+
+
+def _cutout_plan() -> object:
+    """Plan that puts R1's courtyard (14,14)-(16,16) inside the cutout."""
+    return type(
+        "Plan",
+        (),
+        {
+            "positions": {"R1": (15.0, 15.0)},
+            "movable": frozenset({"R1"}),
+            "legalization": type(
+                "Legalization",
+                (),
+                {"moved": 0, "max_displacement_mm": 0.0, "outside_fixed": ()},
+            )(),
+            "analytic": type(
+                "Analytic",
+                (),
+                {"iterations": 0, "smooth_objective_initial": 0.0, "smooth_objective": 0.0},
+            )(),
+        },
+    )()
+
+
+def test_legalizer_moves_target_out_of_a_rectangular_cutout(tmp_path: Path) -> None:
+    """The candidate scan rejects the cutout and picks a clear position."""
+    board = _write_cutout_board(tmp_path)
+    data = load_pcb(str(board))
+    geometry = outline_geometry(data)
+    assert geometry.mode == "bounding_box"
+    assert len(geometry.openings) == 1
+
+    node = _footprint(data, "R1")
+    assert opening_intrusion_area(courtyard_box_at(node, 15.0, 15.0, 0.0), geometry) == (
+        pytest.approx(4.0)
+    )
+
+    result = legalize_placement(data, {"R1": (15.0, 15.0)}, {"R1"})
+
+    x, y = result.positions["R1"]
+    assert (x, y) != (15.0, 15.0)
+    box = courtyard_box_at(node, x, y, get_fp_at(node)[2])
+    assert opening_intrusion_area(box, geometry) <= AREA_EPS_MM2
+    assert outline_excess_area(box, geometry) <= AREA_EPS_MM2
+
+
+def test_job_gate_refuses_a_courtyard_inside_a_rectangular_cutout(
+    placement_tools, tmp_path: Path, monkeypatch
+) -> None:
+    """The job-level backstop refuses a plan reaching a rectangular cutout."""
+    board = _write_cutout_board(tmp_path)
+    before_bytes = board.read_bytes()
+    before_hash = _sha256(board)
+    before_mtime = board.stat().st_mtime_ns
+    monkeypatch.setattr(placement_module, "plan_placement", lambda *args, **kwargs: _cutout_plan())
+
+    status = _run_placement(placement_tools, board, iterations=5)
+
+    assert status["state"] == "failed", status
+    assert status["error"].startswith("Hard legality gate failed:")
+    assert status["violations"]
+    assert {entry["rule"] for entry in status["violations"]} == {"opening_violation"}
+    opening = status["violations"][0]
+    assert set(opening) >= {"reference", "rule", "value", "limit", "location"}
+    assert opening["reference"] == "R1"
+    assert opening["value"] == 4.0
+    assert board.read_bytes() == before_bytes
+    assert _sha256(board) == before_hash
+    assert board.stat().st_mtime_ns == before_mtime
+    assert _backups(board) == []
+
+
+def test_rectangular_cutout_finding_is_identical_in_score_and_job(
+    placement_tools, query_tools, tmp_path: Path, monkeypatch
+) -> None:
+    """Score and the job gate report the same cutout finding for one position."""
+    board = _write_cutout_board(tmp_path)
+
+    score = _run(query_tools["score_placement"](pcb_path=str(board), ctx=None))
+    score_findings = [
+        entry for entry in score["legality"]["violations"] if entry["rule"] == "opening_violation"
+    ]
+    assert len(score_findings) == 1
+    assert score["legality"]["gate_passed"] is False
+
+    monkeypatch.setattr(placement_module, "plan_placement", lambda *args, **kwargs: _cutout_plan())
+    status = _run_placement(placement_tools, board, iterations=5)
+    job_findings = [entry for entry in status["violations"] if entry["rule"] == "opening_violation"]
+
+    assert status["state"] == "failed", status
+    assert job_findings == score_findings
 
 
 # ---------------------------------------------------------------------------

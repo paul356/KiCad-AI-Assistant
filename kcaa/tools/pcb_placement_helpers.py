@@ -586,9 +586,10 @@ def register_pcb_placement_helper_tools(mcp: FastMCP) -> None:
         data = load_pcb(pcb_path)
 
         # Shared hard-legality geometry: keepouts come from the router's
-        # parser, and a non-rectangular outline is enforced as a real polygon.
-        # On a rectangular board with no keepouts the extra filter is a no-op
-        # beyond the AABB scan bounds below.
+        # parser, a non-rectangular outline is enforced as a real polygon and
+        # internal cutouts are filtered on rectangular boards too.  On a
+        # rectangular board with no keepouts or cutouts the extra filter is a
+        # no-op beyond the AABB scan bounds below.
         from kcaa.placement.legality import (
             CourtyardBox,
             keepout_rules,

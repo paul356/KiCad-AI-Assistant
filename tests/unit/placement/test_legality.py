@@ -435,8 +435,12 @@ def test_edge_clearance_ignores_non_tier1() -> None:
 
 
 def test_mode_rectangular_board_uses_bounding_box() -> None:
-    assert outline_geometry(_board(_outline_rect())).mode == "bounding_box"
-    assert outline_geometry(load_pcb(str(MOZC_FIXTURE))).mode == "bounding_box"
+    geometry = outline_geometry(_board(_outline_rect()))
+    assert geometry.mode == "bounding_box"
+    assert geometry.openings == ()
+    fixture = outline_geometry(load_pcb(str(MOZC_FIXTURE)))
+    assert fixture.mode == "bounding_box"
+    assert fixture.openings == ()
 
 
 def test_mode_nonrectangular_board_uses_true_outline() -> None:
@@ -447,15 +451,58 @@ def test_mode_nonrectangular_board_uses_true_outline() -> None:
 
 
 def test_mode_panel_and_open_outlines_fall_back_to_bounding_box() -> None:
-    assert outline_geometry(_board(_outline_panel())).mode == "bounding_box"
-    assert outline_geometry(_board(_outline_open())).mode == "bounding_box"
+    panel = outline_geometry(_board(_outline_panel()))
+    assert panel.mode == "bounding_box"
+    assert panel.openings == ()
+    open_ = outline_geometry(_board(_outline_open()))
+    assert open_.mode == "bounding_box"
+    assert open_.openings == ()
 
 
-def test_mode_rectangular_board_with_cutout_stays_bounding_box() -> None:
-    """A rectangular board with an internal cutout keeps the legacy AABB path."""
+def test_mode_rectangular_board_with_cutout_stays_bounding_box_and_enforces_openings() -> None:
+    """A rectangular board keeps the AABB outer edge but now enforces cutouts."""
     geometry = outline_geometry(_board(_outline_holey_rect()))
     assert geometry.mode == "bounding_box"
+    assert geometry.polygon is None
+    assert len(geometry.openings) == 1
+
+
+def test_rectangular_cutout_intrusion_reports_opening_violation() -> None:
+    """A courtyard inside a rectangular board's cutout is a blocking finding."""
+    board = _board(_outline_holey_rect(), _fp("R1", 15, 15))
+    geometry = outline_geometry(board)
+    assert geometry.mode == "bounding_box"
+    assert len(geometry.openings) == 1
+
+    payloads = _violations(board, {})
+
+    assert _rules(payloads) == ["opening_violation"]
+    assert payloads[0]["reference"] == "R1"
+    assert payloads[0]["value"] == 4.0
+    assert payloads[0]["limit"] == 0.0
+    assert payloads[0]["location"] == {"x": 15.0, "y": 15.0}
+
+
+def test_rectangular_board_without_cutout_reports_no_openings() -> None:
+    """A rectangular board with no cutout stays on the legacy no-opening path."""
+    board = _board(_outline_rect(), _fp("R1", 10, 10))
+    geometry = outline_geometry(board)
+    assert geometry.mode == "bounding_box"
     assert geometry.openings == ()
+    assert _violations(board, {}) == []
+
+
+def test_rectangular_cutout_touching_edge_is_legal_but_straddling_reports() -> None:
+    """Boundary contact follows the ``opening_violation`` area convention."""
+    touching = _board(_outline_holey_rect(), _fp("R1", 21, 15))
+    assert _violations(touching, {}) == []
+
+    # Courtyard (19,14)-(21,16) straddles the cutout's x=20 edge: 2 mm² inside.
+    straddling = _board(_outline_holey_rect(), _fp("R1", 20, 15))
+    payloads = _violations(straddling, {})
+
+    assert _rules(payloads) == ["opening_violation"]
+    assert payloads[0]["value"] == 2.0
 
 
 def test_true_outline_openings_are_reported() -> None:
