@@ -1,5 +1,10 @@
 # DRC IPC Integration & FreeRouting Constraint Design
 
+> **Status: superseded.** The IPC dialog trigger described here was replaced by headless
+> `kicad-cli pcb drc` (issue #437): `run_drc_check` now returns structured violations without
+> a GUI or IPC connection. This document is preserved as historical design context; its
+> description of the implementation no longer applies.
+
 > **Status: ✅ Implemented — Phase 1 rule tools, 0.3 tests, 3.1 (backup snapshots), 3.3 (docs).**
 > **Not implemented: 0.1/0.2 DRC result readback (only the dialog trigger exists),
 > 2.1 wiring, 2.2, 2.3 (checkbox missing), 3.2 (violation history).**

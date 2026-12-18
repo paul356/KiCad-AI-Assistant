@@ -1,8 +1,7 @@
 """Electrical Rules Check (ERC) tools for the KiCad MCP server.
 
 Runs KiCad's schematic ERC headlessly via ``kicad-cli sch erc`` and returns
-the violations as structured data the assistant can read and act on (unlike
-the PCB DRC tool, which only opens a dialog over the IPC API). Requires
+the violations as structured data the assistant can read and act on. Requires
 ``kicad-cli`` located by ``find_kicad_cli()`` (configured install root, PATH,
 or platform defaults); it does not use the KiCad IPC socket.
 """
