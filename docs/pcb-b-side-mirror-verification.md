@@ -209,7 +209,7 @@ KICAD_VERSION=10 uv run python -m pytest tests/unit/placement/test_b_side_mirror
 
 The unrounded objective values behind these are 92.75 and 7.94119 mm for the
 front board and 89.75 and 7.94119 mm for the flipped board; the KiCad
-export-derived values are 92.7484 and 7.940948 mm respectively.  The score
+export-derived values are 92.7481 and 7.940948 mm respectively.  The score
 tool rounds to 2 decimals, so the report shows 92.75 / 89.75 and 7.94.
 
 The score tool and the job use the same objective implementation, so the job's
@@ -280,7 +280,7 @@ KICAD_VERSION=10 uv run python -m pytest tests/unit/placement/test_b_side_mirror
 
 ## 11. False alarms during probing
 
-Six initial failures were probe defects.  Each is recorded here with the
+Five initial failures were probe defects.  Each is recorded here with the
 corrected evidence, because the same traps can invalidate future ground-truth
 work.
 
@@ -343,7 +343,7 @@ KICAD_VERSION=10 uv run python -m pytest tests/unit/placement/test_b_side_mirror
 ```
 
 Generate a flipped copy with the public tool (relative paths, from the
-repository root):
+repository root; save the snippet as `flip_copy.py`):
 
 ```python
 import asyncio
@@ -376,6 +376,12 @@ for reference in ("J1", "R2", "R3"):
             )
         )
     )
+```
+
+Run it with the same environment prefix as the other reproduction commands:
+
+```sh
+KICAD_VERSION=10 uv run python flip_copy.py
 ```
 
 Export the ground truth:
