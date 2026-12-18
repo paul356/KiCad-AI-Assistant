@@ -144,8 +144,9 @@ placement with these guarantees:
    `opening_violation` in the legality diagnostics, not via `outside_fixed`.
 3. **No keepout or opening intrusion among the footprints it places.**  A
    courtyard may not intrude into a blocking keepout zone or into an internal
-   Edge.Cuts opening (openings only in true-outline mode).  Keepout polygons
-   come from the router's parser; see the rule table below.
+   Edge.Cuts opening, on non-rectangular outlines and on rectangular boards
+   with cutouts.  Keepout polygons come from the router's parser; see the
+   rule table below.
 4. **Fixed and locked footprints do not move.**  Locked footprints, tier-1/2
    anchors and geometry-less footprints keep their exact position and
    rotation.  A target for a fixed reference is rejected rather than ignored.
@@ -256,7 +257,7 @@ reported under the later reference in sort order.
 | outline | mode | containment | openings |
 | --- | --- | --- | --- |
 | single closed rectangular face | `bounding_box` | Edge.Cuts AABB | not enforced |
-| rectangular face with internal cutout | `bounding_box` | Edge.Cuts AABB | not enforced (legacy behaviour) |
+| rectangular face with internal cutout | `bounding_box` | Edge.Cuts AABB | enforced |
 | single closed non-rectangular face | `true_outline` | real polygon | enforced |
 | panel (several disjoint faces) | `bounding_box` | Edge.Cuts AABB | not enforced |
 | open or absent outline | `bounding_box` | Edge.Cuts AABB (footprint fallback) | not enforced |
@@ -323,12 +324,13 @@ therefore never refuses a placement.
   and the router confines copper to that face, while placement's AABB covers
   every panel outline including the gaps between boards.  Placement is
   therefore looser on panels (follow-up).
-* A rectangular board with internal cutouts stays on the legacy AABB path, so
-  its openings are not enforced (byte-compatibility with the prior
-  legalizer).  Consequence: `score_placement` can report
-  `legality.gate_passed: true` with zero findings for a courtyard sitting
-  inside a rectangular board's cutout, and the legalizer can accept it.
-  Enforcing cutouts in `bounding_box` mode is a follow-up behaviour change.
+* Internal cutouts on a rectangular board are enforced as openings in
+  `bounding_box` mode (issue #443): `score_placement` reports
+  `opening_violation` and the legalizer rejects candidates inside the cutout.
+  The outer containment stays the historical AABB, so a rectangular board
+  without cutouts is byte-identical to the prior behaviour.  Enforcing panel
+  and open-outline geometry beyond the AABB remains a follow-up behaviour
+  change.
 * Manual positioning (`set_footprint_position`, and the
   `find_nearest_free_position` helper it uses) is explicit user intent and is
   not subject to the hard gate; `distribute_footprints` is gated, while `align`,

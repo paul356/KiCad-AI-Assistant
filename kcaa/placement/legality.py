@@ -32,7 +32,10 @@ Rules
 ``opening_violation``
     A courtyard intrudes into an internal Edge.Cuts opening (a closed loop
     inside the outer outline).  Openings match every copper layer.  Openings
-    are only considered in ``true_outline`` mode.
+    are considered in every mode that has a closed outer outline: a
+    non-rectangular ``true_outline`` board and a rectangular ``bounding_box``
+    board both enforce them.  Panel and open outlines still fall back to the
+    AABB without opening enforcement.
 ``edge_clearance``
     Distance from a tier-1 anchor courtyard (connectors, mounting holes,
     test points, single-pad parts) to the board edge is below the configured
@@ -54,9 +57,10 @@ Outline modes
 
 ``bounding_box``
     Used for a rectangular outline (including a rectangular board with an
-    internal cutout, whose openings are therefore not enforced), for a panel
-    with several disjoint faces, and for an open/absent outline.  This keeps
-    the historical AABB behaviour byte-identical for rectangular boards.
+    internal cutout, whose openings are still enforced), for a panel with
+    several disjoint faces, and for an open/absent outline.  Containment
+    stays the historical AABB; a rectangular board without cutouts is
+    byte-identical to the previous behaviour.
 ``true_outline``
     Used for a single closed, non-rectangular Edge.Cuts face.  Containment
     and openings are evaluated against the real polygon.
@@ -202,9 +206,11 @@ def outline_geometry(data: list[Any]) -> OutlineGeometry:
 
     bbox_box = _shapely_box(bbox["min_x"], bbox["min_y"], bbox["max_x"], bbox["max_y"])
     if shell.symmetric_difference(bbox_box).area <= AREA_EPS_MM2:
-        # The outer edge is the AABB.  Internal cutouts do not change that:
-        # a rectangular board with openings stays on the legacy AABB path.
-        return OutlineGeometry(mode="bounding_box", bbox=bbox, polygon=None, openings=())
+        # Outer edge is the AABB: keep bounding_box mode and polygon=None so
+        # the outer containment stays the historical AABB.  Internal cutouts
+        # are still enforced as openings (issue #443).
+        openings = tuple(world_model._edge_cuts_openings(data))
+        return OutlineGeometry(mode="bounding_box", bbox=bbox, polygon=None, openings=openings)
 
     openings = tuple(world_model._edge_cuts_openings(data))
     return OutlineGeometry(
@@ -355,14 +361,15 @@ def placement_clear(
     Courtyard/courtyard overlap is not part of this predicate; the caller
     combines it with its own placed-footprint set.  ``bounding_box`` mode
     skips the outline check (the caller clamps to the same AABB by
-    construction) and has no openings, so on a rectangular board with no
-    keepouts this predicate is a no-op.
+    construction) but still enforces internal openings, so a rectangular
+    board with a cutout rejects candidates inside it.  On a rectangular
+    board with no cutouts and no keepouts this predicate is a no-op.
     """
     if geometry.mode == "true_outline":
         if outline_excess_area(box, geometry) > AREA_EPS_MM2:
             return False
-        if opening_intrusion_area(box, geometry) > AREA_EPS_MM2:
-            return False
+    if opening_intrusion_area(box, geometry) > AREA_EPS_MM2:
+        return False
     if keepout_intrusion_area(box, side, rules) > AREA_EPS_MM2:
         return False
     return True
@@ -535,7 +542,7 @@ def measure_violations(
                 )
             )
 
-        # 4. Internal opening intrusion (true-outline mode only).
+        # 4. Internal opening intrusion (true-outline and rectangular modes).
         for opening in geometry.openings:
             intersection = polygon.intersection(opening)
             if intersection.area <= AREA_EPS_MM2:

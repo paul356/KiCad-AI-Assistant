@@ -9,7 +9,8 @@ turns them into a legal board placement with four guarantees:
    polygon for a non-rectangular single outline, the Edge.Cuts bounding box
    for a rectangular, panel or open outline (the historical behaviour);
 3. no courtyard the legalizer places intrudes into a blocking keepout zone
-   or an internal Edge.Cuts opening (the latter in true-outline mode);
+   or an internal Edge.Cuts opening (openings are enforced on non-rectangular
+   outlines and on rectangular boards with cutouts);
 4. locked footprints and every footprint the solver was not allowed to move
    keep their exact original position.
 
