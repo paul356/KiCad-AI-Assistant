@@ -100,8 +100,11 @@ Severity: `"error"` (default), `"warning"`, `"ignore"`, or `"exclusion"`.
 
 ## 8. Run DRC
 Call **run_drc_check(project_path)** to run the check headlessly. Read the returned
-`violations` (each has `type`, `severity`, `description`, and `items` with mm
-coordinates), fix the issues, then call the tool again until it reports no errors.
+`violations` (each has `type`, `severity`, `description`, `pos` — the marker location
+as `{x, y}` in `coordinate_units`, or `None` — and `items` with descriptions, UUIDs,
+and `x`/`y` when the report provides item positions; `pos` is the fallback location
+when `items` is empty), fix the issues, then call the tool again until it reports no
+errors.
 
 Optional parameters: `severity` (`"default"`, `"all"`, `"error"`, `"warning"`),
 `schematic_parity` (compare against the schematic), `all_track_errors`, and

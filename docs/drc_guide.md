@@ -53,8 +53,12 @@ report metadata (`kicad_version`, `source`, `coordinate_units`), and the
 - `category` — which report bucket it came from: `violations`,
   `unconnected_items`, or `schematic_parity`
 - `layer` — board layer, when the rule applies to one
-- `items` — the involved objects, each with `description`, `x`, `y` (mm), and
-  `uuid`
+- `pos` — the marker location as a raw `{x, y}` object in `coordinate_units`
+  (mm), or `None` when the report omits it; it is the fallback location when
+  `items` is empty
+- `items` — the involved objects, each with `description`, `uuid`, and `x`/`y`
+  in `coordinate_units` (mm) when the report provides item positions (`None`
+  otherwise)
 
 Excluded violations are counted separately and do not inflate `error_count` or
 `warning_count`. Use the item coordinates and UUIDs to locate each issue on the
