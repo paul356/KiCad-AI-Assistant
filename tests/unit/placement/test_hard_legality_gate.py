@@ -128,10 +128,13 @@ def _footprint(data: list, reference: str) -> list:
 
 
 def _assert_golden_equal(current, expected, path: str = "golden") -> None:
-    """Compare golden JSON exactly except for float leaf values.
+    """Compare golden JSON with tolerant floats and exact non-float leaves.
 
-    Floats get a tight tolerance for cross-platform libm noise (1 ulp);
-    structure, keys, strings, ints, bools and ``None`` stay exact.
+    Float leaves accept an int or float ``current`` within
+    ``pytest.approx(rel=1e-9, abs=1e-12)`` (cross-platform libm noise, 1 ulp).
+    Every other leaf requires the same concrete type and exact equality, so
+    ``True`` cannot stand in for ``1`` (or vice versa) and ``4.0`` cannot
+    stand in for an int ``4``.  Dict keys and list lengths are exact.
     """
     if isinstance(expected, float):
         assert isinstance(current, int | float) and not isinstance(current, bool), path
@@ -145,7 +148,27 @@ def _assert_golden_equal(current, expected, path: str = "golden") -> None:
         for index, (current_item, expected_item) in enumerate(zip(current, expected)):
             _assert_golden_equal(current_item, expected_item, f"{path}[{index}]")
     else:
+        assert type(current) is type(expected), (
+            f"{path}: type {type(current).__name__} != {type(expected).__name__}"
+        )
         assert current == expected, path
+
+
+def test_assert_golden_equal_enforces_non_float_types() -> None:
+    """Non-float leaves are exact and type-strict; float leaves stay tolerant."""
+    # Identical non-float leaves are accepted.
+    for value in (1, True, False, "x", None):
+        _assert_golden_equal(value, value)
+
+    # A float golden leaf may be matched by an int or float within tolerance.
+    _assert_golden_equal(1, 1.0)
+    _assert_golden_equal(1.0, 1.0)
+    _assert_golden_equal(math.nextafter(1.0, math.inf), 1.0)
+
+    # A non-float golden leaf must match the same concrete type.
+    for current, expected in ((1, True), (True, 1), (4.0, 4), (1.0, 1)):
+        with pytest.raises(AssertionError):
+            _assert_golden_equal(current, expected)
 
 
 # ---------------------------------------------------------------------------
