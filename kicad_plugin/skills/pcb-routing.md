@@ -154,11 +154,14 @@ and let the same readers confirm the result:
    thickness_mm=..., epsilon_r=...)``.  One existing layer per call, at
    least one field required.  Only that record's ``(thickness ...)`` /
    ``(epsilon_r ...)`` values change; every other byte is preserved and a
-   ``.bak`` backup is written atomically.  A missing sub-field is inserted
-   inside that one record.  The layer must already exist: the tool never
-   adds, removes or reorders layers, and a board with no ``(stackup ...)``
-   block is refused (define it in KiCad first).  ``thickness_mm > 0`` and
-   ``epsilon_r >= 1`` are validated before writing; any failure leaves the
+   real change is written atomically with a ``.bak`` backup (setting a value
+   the record already declares is ``changed: false``, no backup rotation).
+   A missing sub-field is inserted inside that one record.  The layer must
+   already exist exactly once: the tool never adds, removes or reorders
+   layers, refuses a duplicate name as ambiguous, and refuses a board with
+   no ``(stackup ...)`` block (define it in KiCad first).  ``thickness_mm >
+   0`` is validated; ``epsilon_r >= 1`` is validated and accepted only on a
+   dielectric record (core/prepreg), never on copper.  Any failure leaves the
    board byte-identical.
 3. **Confirm** — re-call ``pcb_get_impedance`` (Z0/Zdiff change with
    ``er``/substrate thickness) and ``pcb_get_length_report`` (per-layer
