@@ -1,33 +1,38 @@
 """Deterministic legalization of continuous placements.
 
 The analytic solver returns overlapping continuous positions.  This module
-turns them into a legal board placement with three guarantees:
+turns them into a legal board placement with four guarantees:
 
 1. no courtyard the legalizer places overlaps a fixed courtyard or another
    placed courtyard on the same board side (fixed-fixed pairs are input);
-2. every courtyard stays inside the board's Edge.Cuts bounding box;
-3. locked footprints and every footprint the solver was not allowed to move
+2. every courtyard stays inside the board outline — the true Edge.Cuts
+   polygon for a non-rectangular single outline, the Edge.Cuts bounding box
+   for a rectangular, panel or open outline (the historical behaviour);
+3. no courtyard the legalizer places intrudes into a blocking keepout zone
+   or an internal Edge.Cuts opening (the latter in true-outline mode);
+4. locked footprints and every footprint the solver was not allowed to move
    keep their exact original position.
 
 The geometry helpers are the shared ones: courtyard boxes come from
-:func:`kcaa.utils.pcb_board_utils.get_fp_courtyard_bbox`, board bounds from
-:func:`kcaa.tools.pcb_placement_helpers._get_board_bounds_or_fallback`, and the
-**authoritative** courtyard verdict from
-:func:`kcaa.tools.pcb_placement_helpers.find_collisions`.  Every completed
-placement is re-checked with ``find_collisions`` and a disagreement raises
-instead of returning an overlapping board.
+:func:`kcaa.utils.pcb_board_utils.get_fp_courtyard_bbox`, board geometry from
+:mod:`kcaa.placement.legality` (which itself reuses the router's
+:mod:`kcaa.router.world_model` parsing), and the **authoritative** courtyard
+verdict from :func:`kcaa.tools.pcb_placement_helpers.find_collisions`.  Every
+completed placement is re-checked with ``find_collisions`` and with the hard
+legality gate in :func:`kcaa.placement.legality.hard_gate`; a disagreement
+raises instead of returning an illegal board.
 
 Candidate scanning uses a private :func:`_is_clear` filter built from the same
-``_bboxes_overlap`` / ``_sides_can_collide`` primitives.  It exists because
+``_bboxes_overlap`` / ``_sides_can_collide`` primitives plus the shared
+:func:`kcaa.placement.legality.placement_clear` predicate.  It exists because
 ``find_collisions`` re-derives every static courtyard bbox per call: on the
 112-footprint benchmark it costs about 5.2 ms per candidate, and the search
 evaluates ~400 candidates (about 2 s), versus ~0.14 s for the whole
 legalization.  The differential tests in
 ``tests/unit/placement/test_legalizer_differential.py`` pin case-matrix
 agreement with ``find_collisions``, including opposite-side and unknown-side
-footprints.  Containment is checked against the outline's bounding box; for a
-rectangular Edge.Cuts outline (the common case) that is exactly the outline
-interior.
+footprints.  On a rectangular board with no keepouts the added checks are
+no-ops, so candidate order and results are unchanged.
 
 The legalizer places components in decreasing courtyard size, then by current
 anchor position, then by reference.  Positions come from a 1.27 mm lattice
@@ -36,7 +41,8 @@ edge can be off the global 1.27 mm grid.  For each component it scans lattice
 points by increasing distance from its analytic target and keeps the first
 that is inside the board and clear of every already-placed courtyard on the
 same side.  If no such position exists the legalizer raises
-:class:`PlacementLegalizationError` instead of emitting an overlapping board.
+:class:`PlacementLegalizationError` (carrying the structured violations that
+explain the refusal) instead of emitting an illegal board.
 """
 
 from __future__ import annotations
@@ -46,21 +52,41 @@ from dataclasses import dataclass
 import math
 from typing import Any
 
+from kcaa.placement.legality import (
+    AREA_EPS_MM2,
+    CourtyardBox,
+    KeepoutRule,
+    OutlineGeometry,
+    courtyard_box_at,
+    courtyard_overlap_area,
+    hard_gate,
+    keepout_rules,
+    measure_violations,
+    outline_excess_area,
+    outline_geometry,
+    placement_clear,
+)
 from kcaa.tools.pcb_placement_helpers import (
     _GRID_MM,
-    _bboxes_overlap,
-    _get_board_bounds_or_fallback,
     _get_footprint_sides,
     _sides_can_collide,
     find_collisions,
 )
-from kcaa.utils.pcb_board_utils import get_fp_courtyard_bbox
 from kcaa.utils.pcb_footprint_utils import get_fp_at, get_fp_locked, get_fp_property
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 
 class PlacementLegalizationError(RuntimeError):
-    """Raised when no overlap-free position exists inside the board outline."""
+    """Raised when no legal position exists inside the board outline.
+
+    ``violations`` carries the structured legality findings behind the
+    refusal (empty when no specific finding applies), so callers can report
+    them without re-deriving the rules.
+    """
+
+    def __init__(self, message: str, violations: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(message)
+        self.violations: list[dict[str, Any]] = list(violations or [])
 
 
 @dataclass(frozen=True)
@@ -151,12 +177,20 @@ def legalize_placement(
     if unknown_locks:
         raise ValueError(f"locked_refs names unknown footprint(s): {', '.join(unknown_locks)}")
 
-    bounds = _get_board_bounds_or_fallback(data)
+    geometry = outline_geometry(data)
+    keepouts = keepout_rules(data)
+    bounds = geometry.bbox
     placed: list[_Item] = []
     positions: dict[str, tuple[float, float]] = {}
     moved = 0
     max_displacement = 0.0
     outside_fixed: list[str] = []
+
+    def _snapshot(override: str | None = None) -> dict[str, tuple[float, float]]:
+        snapshot = {item.reference: (item.x, item.y) for item in items}
+        if override is not None:
+            snapshot[override] = positions[override]
+        return snapshot
 
     for item in items:
         item.movable = item.movable and item.reference in movable and item.reference not in locks
@@ -167,7 +201,7 @@ def legalize_placement(
         if not item.movable:
             positions[item.reference] = (item.x, item.y)
             placed.append(item)
-            if item.has_geometry and _outside(item, bounds):
+            if item.has_geometry and _outside(item, geometry):
                 outside_fixed.append(item.reference)
 
     order = sorted(
@@ -182,11 +216,16 @@ def legalize_placement(
         low_y = bounds["min_y"] - item.offset[1]
         high_y = bounds["max_y"] - item.offset[3]
         if low_x > high_x or low_y > high_y:
+            positions[item.reference] = (target_x, target_y)
+            violations = _violations_for_placement(
+                data, _snapshot(item.reference), targets, item.reference
+            )
             raise PlacementLegalizationError(
-                f"Footprint {item.reference!r} is larger than the board outline"
+                f"Footprint {item.reference!r} is larger than the board outline",
+                violations=violations,
             )
 
-        new_x, new_y = _nearest_free(
+        new_position = _nearest_free(
             item=item,
             target_x=target_x,
             target_y=target_y,
@@ -196,7 +235,23 @@ def legalize_placement(
             high_y=high_y,
             placed=placed,
             grid_mm=grid_mm,
+            geometry=geometry,
+            keepouts=keepouts,
         )
+        if new_position is None:
+            positions[item.reference] = (
+                _clamp(target_x, low_x, high_x),
+                _clamp(target_y, low_y, high_y),
+            )
+            violations = _violations_for_placement(
+                data, _snapshot(item.reference), targets, item.reference
+            )
+            raise PlacementLegalizationError(
+                f"No overlap-free position inside the board outline for footprint "
+                f"{item.reference!r}",
+                violations=violations,
+            )
+        new_x, new_y = new_position
         displacement = math.hypot(new_x - item.x, new_y - item.y)
         if displacement > 1e-9:
             moved += 1
@@ -224,12 +279,53 @@ def legalize_placement(
                 f"legalized placement fails the shared courtyard collision check: {details}"
             )
 
+        # Hard legality gate: the authoritative structured-rule check on the
+        # final positions.  Fixed-fixed findings are the designer's input;
+        # only findings attributed to a movable reference block.
+        gate_violations = measure_violations(
+            data,
+            positions,
+            edge_clearance_mm=0.0,
+            movable=targets,
+        )
+        blocking = hard_gate(gate_violations, targets)
+        if blocking:
+            details = "; ".join(
+                f"{violation.reference} {violation.rule} {violation.value:.6g}"
+                for violation in blocking
+            )
+            raise PlacementLegalizationError(
+                f"legalized placement fails the hard legality gate: {details}",
+                violations=[violation.to_dict() for violation in blocking],
+            )
+
     return LegalizationResult(
         positions=positions,
         moved=moved,
         max_displacement_mm=max_displacement,
         outside_fixed=tuple(outside_fixed),
     )
+
+
+def _violations_for_placement(
+    data: list[Any],
+    snapshot: dict[str, tuple[float, float]],
+    targets: dict[str, tuple[float, float]],
+    reference: str,
+) -> list[dict[str, Any]]:
+    """Structured findings that explain a failed placement of *reference*."""
+    violations = measure_violations(
+        data,
+        snapshot,
+        edge_clearance_mm=0.0,
+        movable=targets,
+    )
+    matched = [
+        violation
+        for violation in violations
+        if violation.reference == reference or violation.extra.get("other_reference") == reference
+    ]
+    return [violation.to_dict() for violation in matched]
 
 
 def _read_items(data: list[Any]) -> list[_Item]:
@@ -241,8 +337,8 @@ def _read_items(data: list[Any]) -> list[_Item]:
             continue
         reference = get_fp_property(node, "Reference") or ""
         x, y, rotation = get_fp_at(node)
-        bbox = get_fp_courtyard_bbox(node, 0.0, 0.0, rotation)
-        if bbox is None:
+        box = courtyard_box_at(node, 0.0, 0.0, rotation)
+        if box is None:
             # No geometry to bound or overlap-check: keep it fixed and out of
             # the legalizer's movable set.
             items.append(
@@ -265,7 +361,7 @@ def _read_items(data: list[Any]) -> list[_Item]:
                 y=y,
                 rotation=rotation,
                 side=sides.get(reference),
-                offset=(bbox["min_x"], bbox["min_y"], bbox["max_x"], bbox["max_y"]),
+                offset=(box.min_x, box.min_y, box.max_x, box.max_y),
                 has_geometry=True,
                 movable=not get_fp_locked(node),
             )
@@ -284,33 +380,43 @@ def _nearest_free(
     high_y: float,
     placed: list[_Item],
     grid_mm: float,
-) -> tuple[float, float]:
+    geometry: OutlineGeometry,
+    keepouts: tuple[KeepoutRule, ...],
+) -> tuple[float, float] | None:
     """Return the lattice position closest to the target that is clear and inside.
 
     The lattice is anchored at the snapped, board-clamped target, so a clamped
-    edge position need not be a multiple of the global 1.27 mm grid.
+    edge position need not be a multiple of the global 1.27 mm grid.  Returns
+    ``None`` when no candidate passes the shared legality predicate.
     """
     snap_x = _clamp(_snap(target_x, grid_mm), low_x, high_x)
     snap_y = _clamp(_snap(target_y, grid_mm), low_y, high_y)
 
     candidates = _grid_candidates(snap_x, snap_y, low_x, high_x, low_y, high_y, grid_mm)
     for x, y in candidates:
-        bbox = (
-            x + item.offset[0],
-            y + item.offset[1],
-            x + item.offset[2],
-            y + item.offset[3],
+        box = CourtyardBox(
+            min_x=x + item.offset[0],
+            min_y=y + item.offset[1],
+            max_x=x + item.offset[2],
+            max_y=y + item.offset[3],
         )
-        if _is_clear(item, bbox, placed):
+        if _is_clear(item, box, placed, geometry, keepouts):
             return x, y
 
-    raise PlacementLegalizationError(
-        f"No overlap-free position inside the board outline for footprint {item.reference!r}"
-    )
+    return None
 
 
-def _outside(item: _Item, bounds: dict[str, float]) -> bool:
-    """True when the item's courtyard is not fully inside the board bounding box."""
+def _outside(item: _Item, geometry: OutlineGeometry) -> bool:
+    """True when the item's courtyard is not fully inside the board outline."""
+    if geometry.mode == "true_outline":
+        box = CourtyardBox(
+            min_x=item.x + item.offset[0],
+            min_y=item.y + item.offset[1],
+            max_x=item.x + item.offset[2],
+            max_y=item.y + item.offset[3],
+        )
+        return outline_excess_area(box, geometry) > AREA_EPS_MM2
+    bounds = geometry.bbox
     return (
         item.x + item.offset[0] < bounds["min_x"] - 1e-6
         or item.y + item.offset[1] < bounds["min_y"] - 1e-6
@@ -352,18 +458,33 @@ def _grid_candidates(
     return candidates
 
 
-def _is_clear(item: _Item, bbox: tuple[float, float, float, float], placed: list[_Item]) -> bool:
-    """True when *bbox* overlaps no already-placed courtyard on the same side."""
-    box = {"min_x": bbox[0], "min_y": bbox[1], "max_x": bbox[2], "max_y": bbox[3]}
+def _is_clear(
+    item: _Item,
+    box: CourtyardBox,
+    placed: list[_Item],
+    geometry: OutlineGeometry,
+    keepouts: tuple[KeepoutRule, ...],
+) -> bool:
+    """True when *box* is clear of placed courtyards and blocking geometry.
+
+    Courtyard overlap uses the shared :func:`courtyard_overlap_area` (which
+    wraps ``_bboxes_overlap``) and the same ``AREA_EPS_MM2`` as the gate, so
+    touching/zero-area contact and sub-epsilon slivers are treated identically
+    by the scan and the reported rule.  The outline/keepout/opening part is
+    the shared :func:`kcaa.placement.legality.placement_clear` predicate.
+    """
     for other in placed:
         if not other.has_geometry:
             continue  # no courtyard geometry
-        other_box = {
-            "min_x": other.x + other.offset[0],
-            "min_y": other.y + other.offset[1],
-            "max_x": other.x + other.offset[2],
-            "max_y": other.y + other.offset[3],
-        }
-        if _bboxes_overlap(box, other_box) and _sides_can_collide(item.side, other.side):
+        other_box = CourtyardBox(
+            min_x=other.x + other.offset[0],
+            min_y=other.y + other.offset[1],
+            max_x=other.x + other.offset[2],
+            max_y=other.y + other.offset[3],
+        )
+        if (
+            _sides_can_collide(item.side, other.side)
+            and courtyard_overlap_area(box, other_box) > AREA_EPS_MM2
+        ):
             return False
-    return True
+    return placement_clear(box, item.side, geometry, keepouts)

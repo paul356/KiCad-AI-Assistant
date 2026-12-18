@@ -41,7 +41,10 @@ tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip
 - **align_footprints(pcb_path, references, axis, coordinate)** — align all
   listed footprints to the same X or Y.  ``coordinate=null`` uses the mean.
 - **distribute_footprints(pcb_path, references, axis)** — evenly space ≥3
-  footprints along X or Y; outermost positions are fixed.
+  footprints along X or Y; outermost positions are fixed.  A proposed layout
+  that fails the hard legality gate (courtyard overlap, true-outline
+  containment, keepout or opening intrusion) is refused with structured
+  ``violations`` and nothing is written.
 - **move_footprints_by_delta(pcb_path, references, dx, dy)** — shift a group
   by the same offset without changing their relative positions.
 

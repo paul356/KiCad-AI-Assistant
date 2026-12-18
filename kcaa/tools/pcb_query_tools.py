@@ -15,6 +15,13 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
+from kcaa.placement.legality import (
+    BLOCKING_RULES,
+    legality_payload,
+    measure_violations,
+    outline_geometry,
+    resolve_edge_clearance_mm,
+)
 from kcaa.placement.objective import (
     ObjectiveBaseline,
     ObjectiveWeights,
@@ -983,6 +990,8 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         pcb_path: str,
         baseline: dict[str, float | None] | None = None,
         weights: dict[str, float] | None = None,
+        *,
+        edge_clearance_mm: float | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Score the current PCB component placement quality.
@@ -1003,6 +1012,12 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
           - **worst_contributors**: Top-5 footprints whose connections
             contribute most to HPWL — the best candidates to reposition first.
             Diagnostic only; not part of the objective.
+          - **legality**: Structured hard-legality findings for every
+            footprint at its current position: same-side courtyard overlap,
+            outline containment, keepout intrusion, internal openings and
+            tier-1 anchor edge clearance.  Diagnostic only — it is **never**
+            part of ``J``.  ``gate_passed`` is false when any blocking rule
+            (everything except ``edge_clearance``) fires for any footprint.
 
         The reported metrics come from :mod:`kcaa.placement.objective` — the
         same unrounded values the placement optimizer consumes.
@@ -1042,6 +1057,10 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             weights: Optional objective weights keyed ``hpwl``/``density``/
                 ``decap``.  Defaults to 1.0/0.3/0.2.  Negative or all-zero
                 weights are rejected.
+            edge_clearance_mm: Optional tier-1 anchor-to-edge diagnostic
+                limit.  Must be a non-negative finite number when given
+                (``bool`` is rejected).  ``None`` reads the board's project
+                ``min_copper_edge_clearance`` (KiCad default 0.5 mm).
             ctx: MCP context (unused).
 
         Returns:
@@ -1053,15 +1072,32 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
 
         Raises:
             ValueError: *weights* or *baseline* has an unknown key or a
-                non-numeric value, a weight is negative, or all weights are
-                zero.
+                non-numeric value, a weight is negative, all weights are
+                zero, or *edge_clearance_mm* is not a non-negative finite
+                number.
         """
+        clearance = resolve_edge_clearance_mm(pcb_path, edge_clearance_mm)
         data = load_pcb(pcb_path)
 
         hpwl_value = hpwl_mm(data)
         density = peak_density(data)
         decap_value = decap_proximity_mm(data)
         contributors = worst_contributors(data)
+
+        # Diagnostic only: these findings never enter J or objective_basis.
+        geometry = outline_geometry(data)
+        violations = measure_violations(
+            data,
+            {},
+            edge_clearance_mm=clearance,
+        )
+        legality = legality_payload(
+            violations,
+            # Score gate semantics: any reference can fail the gate.
+            gate_passed=not any(violation.rule in BLOCKING_RULES for violation in violations),
+            edge_clearance_mm=clearance,
+            outline_mode=geometry.mode,
+        )
 
         weights_used = ObjectiveWeights.from_mapping(weights)
         baseline_used: ObjectiveBaseline | None = None
@@ -1107,6 +1143,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                 "effective_weight_sum": effective_weight_sum,
                 "baseline_supplied": baseline is not None,
             },
+            "legality": legality,
         }
 
     @mcp.tool()

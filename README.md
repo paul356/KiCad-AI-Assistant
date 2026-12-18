@@ -373,7 +373,7 @@ kcaa
 | `list_tracks` | List track segments and arcs grouped into traces, optionally filtered by net and layer |
 | `list_vias` | List through-hole vias with position, size, drill, layers and net, optionally filtered by net |
 | `get_ratsnest` | Get unrouted ratsnest connections |
-| `score_placement` | Score the current PCB placement quality |
+| `score_placement` | Score the current PCB placement quality and report structured legality diagnostics (diagnostic only, never part of `J`) |
 | `suggest_placement_order` | Get recommended footprint placement order |
 
 ### PCB Editing
@@ -423,8 +423,8 @@ kcaa
 | `align_footprints` | Align footprints to the same axis |
 | `distribute_footprints` | Distribute footprints evenly along an axis |
 | `move_footprints_by_delta` | Translate footprints by (dx, dy) |
-| `start_placement_job` | Start a background analytic-placement job (global solve + overlap/outline legalization); reports the shared placement objective before and after |
-| `find_free_pcb_area` | Find an area free of existing footprints |
+| `start_placement_job` | Start a background analytic-placement job (global solve + hard legality gate: true-outline containment, keepouts and openings); a gate failure writes nothing and reports structured violations; reports the shared placement objective before and after |
+| `find_free_pcb_area` | Find an area free of existing footprints, keepouts and outside the true board outline |
 | `get_placement_job_status` | Poll a background analytic-placement job |
 | `cancel_placement_job` | Request cancellation of an analytic-placement job |
 

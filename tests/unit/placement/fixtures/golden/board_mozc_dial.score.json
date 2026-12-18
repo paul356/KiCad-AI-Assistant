@@ -1,0 +1,107 @@
+{
+  "baseline": {
+    "decap_proximity_mm": 10.442437498440619,
+    "hpwl_mm": 4476.678400000001,
+    "peak_density": 4.0
+  },
+  "with_baseline": {
+    "congestion": {
+      "grid_size_mm": 5.0,
+      "hotspot_x": 55.5,
+      "hotspot_y": 55.5,
+      "peak_density": 4
+    },
+    "decap_proximity_mm": 10.44,
+    "hpwl_mm": 4476.68,
+    "objective": 1.5,
+    "objective_basis": {
+      "baseline": {
+        "decap_proximity_mm": 10.442437498440619,
+        "hpwl_mm": 4476.678400000001,
+        "peak_density": 4.0
+      },
+      "baseline_supplied": true,
+      "effective_weight_sum": 1.5,
+      "weights": {
+        "decap": 0.2,
+        "density": 0.3,
+        "hpwl": 1.0
+      }
+    },
+    "objective_terms": {
+      "decap": 1.0,
+      "density": 1.0,
+      "hpwl": 1.0
+    },
+    "worst_contributors": [
+      {
+        "avg_displacement_mm": 50.19,
+        "reference": "C114"
+      },
+      {
+        "avg_displacement_mm": 49.56,
+        "reference": "C113"
+      },
+      {
+        "avg_displacement_mm": 45.72,
+        "reference": "C105"
+      },
+      {
+        "avg_displacement_mm": 43.99,
+        "reference": "C121"
+      },
+      {
+        "avg_displacement_mm": 43.25,
+        "reference": "C119"
+      }
+    ]
+  },
+  "without_baseline": {
+    "congestion": {
+      "grid_size_mm": 5.0,
+      "hotspot_x": 55.5,
+      "hotspot_y": 55.5,
+      "peak_density": 4
+    },
+    "decap_proximity_mm": 10.44,
+    "hpwl_mm": 4476.68,
+    "objective": null,
+    "objective_basis": {
+      "baseline": null,
+      "baseline_supplied": false,
+      "effective_weight_sum": null,
+      "weights": {
+        "decap": 0.2,
+        "density": 0.3,
+        "hpwl": 1.0
+      }
+    },
+    "objective_terms": {
+      "decap": null,
+      "density": null,
+      "hpwl": null
+    },
+    "worst_contributors": [
+      {
+        "avg_displacement_mm": 50.19,
+        "reference": "C114"
+      },
+      {
+        "avg_displacement_mm": 49.56,
+        "reference": "C113"
+      },
+      {
+        "avg_displacement_mm": 45.72,
+        "reference": "C105"
+      },
+      {
+        "avg_displacement_mm": 43.99,
+        "reference": "C121"
+      },
+      {
+        "avg_displacement_mm": 43.25,
+        "reference": "C119"
+      }
+    ]
+  }
+}

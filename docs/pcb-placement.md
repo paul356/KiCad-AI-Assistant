@@ -8,6 +8,7 @@ legalizer:
 | Objective | `kcaa/placement/objective.py` | the single implementation of HPWL, peak density, decap proximity and the scalar `J` |
 | Global solve | `kcaa/placement/analytic.py` | continuous ePlace-family placement (smooth surrogate) |
 | Legalization | `kcaa/placement/legalizer.py` | 1.27 mm lattice (edge clamps may be off-grid), courtyard non-overlap, outline containment |
+| Hard gate | `kcaa/placement/legality.py` | the shared legality rules and structured violation metrics (true outline, keepouts, openings, edge clearance) |
 | Orchestration | `kcaa/placement/planner.py` | solve + legalize in one call |
 
 `score_placement` reports the metrics and `J` from the objective module; the
@@ -120,22 +121,32 @@ placement with these guarantees:
    placed (movable) courtyard is checked against every fixed courtyard and
    against the other placed courtyards; pre-existing fixed-fixed overlaps
    remain the designer's input and are not "fixed" by moving anchors.
-   Courtyards are the AABB of the
-   courtyard-layer graphics (`get_fp_courtyard_bbox`), falling back to all
-   footprint graphics for footprints without courtyard layers.  Overlap uses
-   `_bboxes_overlap`, where touching edges count as overlap.  Footprints on
+   Courtyards are the AABB of the courtyard-layer graphics
+   (`get_fp_courtyard_bbox`), falling back to all footprint graphics for
+   footprints without courtyard layers.  Overlap uses `_bboxes_overlap`,
+   where touching edges are **legal** (zero overlap area).  Footprints on
    opposite sides (`F.Cu` vs `B.Cu`) may share XY area; an unknown side
    conservatively collides with both.  The **authoritative** verdict for the
    completed placement is `kcaa.tools.pcb_placement_helpers.find_collisions`:
    `legalize_placement` passes every placed footprint through it and raises
    `PlacementLegalizationError` if it reports any conflict.
-2. **Containment of every placed footprint.**  The legalizer places movable
-   footprints so their courtyard stays inside the Edge.Cuts bounding box.
-   Fixed footprints are constraints: they keep their exact position, and any
-   that already overhangs the outline are reported in `outside_fixed` instead
-   of being moved.  (Real edge connectors commonly overhang; the guarantee is
-   "no footprint the legalizer moves leaves the outline".)
-3. **Fixed and locked footprints do not move.**  Locked footprints, tier-1/2
+2. **Containment of every placed footprint.**  On a non-rectangular single
+   Edge.Cuts outline the courtyard must lie inside the **true polygon**; on a
+   rectangular, panel or open outline the historical Edge.Cuts bounding box
+   is used (see the mode table below).  Fixed footprints are constraints:
+   they keep their exact position, and any that already overhangs the outline
+   are reported in `outside_fixed` instead of being moved.  (Real edge
+   connectors commonly overhang; the guarantee is "no footprint the legalizer
+   moves leaves the outline".)
+
+   `outside_fixed` covers overhang of the **outer** outline only; a fixed
+   courtyard sitting over an internal opening is surfaced as
+   `opening_violation` in the legality diagnostics, not via `outside_fixed`.
+3. **No keepout or opening intrusion among the footprints it places.**  A
+   courtyard may not intrude into a blocking keepout zone or into an internal
+   Edge.Cuts opening (openings only in true-outline mode).  Keepout polygons
+   come from the router's parser; see the rule table below.
+4. **Fixed and locked footprints do not move.**  Locked footprints, tier-1/2
    anchors and geometry-less footprints keep their exact position and
    rotation.  A target for a fixed reference is rejected rather than ignored.
 
@@ -145,8 +156,16 @@ position nearest its analytic target: a 1.27 mm lattice anchored at the
 footprint's snapped target.  A position clamped into the board edge can be off
 the global 1.27 mm grid, because the clamp bounds are derived from the outline
 and the courtyard offsets.  If no legal position exists,
-`PlacementLegalizationError` is raised instead of writing an overlapping
-board.
+`PlacementLegalizationError` is raised instead of writing an illegal board;
+the exception carries the structured `violations` that explain the refusal.
+The completed placement is re-measured with the same rules and raises with
+`legalized placement fails the hard legality gate` if a movable footprint
+still violates one.
+
+On a rectangular board with no keepouts every added check is a no-op, so
+candidate order, positions and the serialized bytes are unchanged from
+`origin/develop@50ae5d1` (pinned by the golden files in
+`tests/unit/placement/fixtures/golden/`).
 
 ### What is shared and what is re-implemented
 
@@ -161,7 +180,11 @@ verification, which costs about 27 ms).
 The scan therefore uses a private `_is_clear` filter composed from the same
 two primitives as `find_collisions` — `_bboxes_overlap` and
 `_sides_can_collide` — with the side read from the same
-`_get_footprint_sides` map.  `tests/unit/placement/test_legalizer_differential.py`
+`_get_footprint_sides` map, plus the shared
+`kcaa.placement.legality.placement_clear` predicate for outline, keepout and
+opening containment.  There is **one** implementation of each rule:
+`measure_violations` reports exactly what the scan enforces.
+`tests/unit/placement/test_legalizer_differential.py`
 pins case-matrix agreement with `find_collisions` on the benchmark and on
 constructed opposite-side and unknown-side cases, and a monkeypatch test pins
 that the authoritative check is wired in.
@@ -170,9 +193,9 @@ The free-position search is likewise private (`_nearest_free`) and differs
 from `kcaa.tools.pcb_placement_helpers.find_nearest_free_position` in three
 deliberate ways:
 
-* it is board-bounded — candidates must keep the courtyard inside the
-  Edge.Cuts bounding box, while `find_nearest_free_position` knows no outline
-  and can return an out-of-board anchor (pinned by
+* it is board-bounded — candidates must keep the courtyard inside the board
+  outline (AABB or true polygon), while `find_nearest_free_position` knows no
+  outline and can return an out-of-board anchor (pinned by
   `test_legalizer_containment_is_stricter_than_nearest_free_helper`);
 * it excludes every not-yet-placed movable footprint, whereas the helper
   excludes only the footprint being moved (the legalizer has a mutable placed
@@ -186,12 +209,164 @@ deliberate ways:
 (`set_footprint_position`), where a 20 mm local search is the intended
 behaviour.
 
-Limits: containment is checked against the outline's bounding box, not a
-non-rectangular polygon; courtyard geometry without usable line/rect/arc/
-circle items cannot be bounded and stays fixed; the model does not enforce
-copper clearance, keepouts or DRC rules.  The detailed-improvement stage
-(single-component relocation, pairwise swap and 90-degree rotation accepted
-only when the exact `J` improves) is **not implemented**.
+Limits: courtyard geometry without usable line/rect/arc/circle items cannot be
+bounded and stays fixed; the model does not enforce copper clearance or the
+rest of DRC (only courtyard/keepout/outline geometry).  The
+detailed-improvement stage (single-component relocation, pairwise swap and
+90-degree rotation accepted only when the exact `J` improves) is **not
+implemented**.
+
+## Hard legality gate
+
+`kcaa/placement/legality.py` is the single authority for the hard-gate rules
+and for the structured metrics reported by `score_placement` and the
+placement job.  Each finding is
+
+```python
+{"reference": str, "rule": str, "value": float,
+ "limit": float, "location": {"x": float, "y": float}, **extra}
+```
+
+`value`/`limit` and the location coordinates are rounded to six decimals only
+at this report boundary; all internal geometry is unrounded.
+
+| rule | value | limit | location | blocking? |
+| --- | --- | --- | --- | --- |
+| `courtyard_overlap` | same-side intersection area (mm²) | 0 | intersection centroid; `extra.other_reference` | yes |
+| `outline_violation` | area outside the outline (mm²) | 0 | centroid of the outside region; `extra.max_distance_mm` is the largest courtyard-corner distance to the outline | yes |
+| `keepout_violation` | intrusion area (mm²) | 0 | intersection centroid; `extra.keepout_layer` | yes |
+| `opening_violation` | intrusion area (mm²) | 0 | intersection centroid | yes |
+| `edge_clearance` | courtyard-to-edge distance (mm) | configured threshold | nearest point on the board edge; `extra.classification = "tier1_anchor"` | **diagnostic only** |
+
+`BLOCKING_RULES` is the four-rule set above; `hard_gate(violations,
+movable_refs)` keeps blocking findings attributed to a movable reference.
+For a movable/fixed overlap pair the finding is reported under the movable
+reference (so the gate sees it); for two footprints of the same kind it is
+reported under the later reference in sort order.
+
+### Boundary conventions
+
+* touching courtyards and other zero-area contact are legal;
+* an overlap/outline/keepout/opening area of at most `1e-9` mm² is legal
+  (`AREA_EPS_MM2`);
+* an edge distance exactly equal to the threshold is legal.
+
+### Outline modes and arc discretisation
+
+| outline | mode | containment | openings |
+| --- | --- | --- | --- |
+| single closed rectangular face | `bounding_box` | Edge.Cuts AABB | not enforced |
+| rectangular face with internal cutout | `bounding_box` | Edge.Cuts AABB | not enforced (legacy behaviour) |
+| single closed non-rectangular face | `true_outline` | real polygon | enforced |
+| panel (several disjoint faces) | `bounding_box` | Edge.Cuts AABB | not enforced |
+| open or absent outline | `bounding_box` | Edge.Cuts AABB (footprint fallback) | not enforced |
+
+The outline, its openings and keepout polygons are parsed by
+`kcaa.router.world_model` — the same code the router uses.  An arc becomes 16
+chords between its start/mid/end points, with the sampled endpoints pinned to
+the exact input points; the sagitta error per segment is bounded by
+`r * (1 - cos(theta / 32))` for an arc of radius `r` and sweep `theta`; for a
+quarter arc of `r = 10 mm` that is `0.012045 mm`.  The chord lies inside the
+true arc, so the direction of the error depends on which boundary it belongs
+to: on the **outer** edge the sampled board polygon is smaller than the real
+board, so containment over-reports (conservative); on an **internal opening**
+the sampled hole is smaller than the real hole, so opening intrusion is
+under-reported by the same sagitta.  `gr_circle`/`fp_circle` outlines are
+sampled into 32 chords instead of 16; their error is bounded by
+`r * (1 - cos(pi / 32))` (about `0.048 mm` at `r = 10 mm`).
+
+The outline rule uses the exterior ring only; internal cutouts are the
+`opening_violation` rule's business, so one physical intrusion is reported
+once (they are disjoint).
+
+### Keepouts
+
+A zone with a `(keepout ...)` child becomes an obstacle exactly as in the
+router (`world_model._keepout_obstacle`): its first `(layer ...)` and its
+first `(polygon ...)`.  Placement-specific flag handling:
+
+* `(footprints allowed)` permits placement inside the zone;
+* `(footprints not_allowed)` **or a missing flag** blocks placement
+  (conservative — a track-only keepout still stops footprints);
+* `F.Cu` matches F-side footprints and `B.Cu` matches B-side footprints; an
+  inner-copper keepout does not block surface placement;
+* an unknown footprint side conservatively matches both `F.Cu` and `B.Cu`;
+* openings match every copper layer.
+
+A regular copper-pour zone (no `keepout` child) is never an obstacle, exactly
+as in the router.
+
+### Edge clearance threshold
+
+The `edge_clearance` limit is resolved in this order:
+
+1. the explicit `edge_clearance_mm` argument of `score_placement` /
+   `start_placement_job` (must be a finite, non-negative real number; `bool`
+   is rejected);
+2. `design_rules["copper_edge_clearance"]` from the board's project file
+   (`get_effective_design_rules_from_file`, KiCad key
+   `min_copper_edge_clearance`);
+3. `0.5 mm`, KiCad's default `min_copper_edge_clearance`.
+
+`edge_clearance` is deliberately diagnostic: tier-1 anchors (connectors,
+mounting holes, test points, single-pad parts) are held fixed by design and
+the placer does not move them; absolute qualification belongs to Phase B.  It
+therefore never refuses a placement.
+
+### Known limitations
+
+* Multi-layer `(layers "F.Cu" "B.Cu")` keepouts are not parsed by either side
+  (`world_model._get_layer_str` reads only a single `(layer ...)`); this is a
+  shared router/placement limitation and is not extended here.
+* Panel files and open outlines fall back to the AABB.  This is **not** router
+  parity: `world_model._board_outline` returns the max-area face for a panel,
+  and the router confines copper to that face, while placement's AABB covers
+  every panel outline including the gaps between boards.  Placement is
+  therefore looser on panels (follow-up).
+* A rectangular board with internal cutouts stays on the legacy AABB path, so
+  its openings are not enforced (byte-compatibility with the prior
+  legalizer).  Consequence: `score_placement` can report
+  `legality.gate_passed: true` with zero findings for a courtyard sitting
+  inside a rectangular board's cutout, and the legalizer can accept it.
+  Enforcing cutouts in `bounding_box` mode is a follow-up behaviour change.
+* Manual positioning (`set_footprint_position`, and the
+  `find_nearest_free_position` helper it uses) is explicit user intent and is
+  not subject to the hard gate; `distribute_footprints` is gated, while `align`,
+  `move_footprints_by_delta` and `flip` retain their collision guard.
+
+### Failure semantics
+
+When the hard gate refuses a placement:
+
+* `legalize_placement` raises `PlacementLegalizationError` with `violations`;
+* the placement job ends `failed` with a structured `violations` list **before**
+  `apply_positions`, so the board tree is untouched, nothing is written and no
+  `.bak` is created (the same holds for `dry_run`);
+* `distribute_footprints` returns
+  `{"error": "Hard legality gate failed: ...", "violations": [...]}` without
+  writing;
+* there is no force flag and no silent relaxation.
+
+### Diagnostics in `score_placement`
+
+`score_placement(..., edge_clearance_mm=None)` adds a `legality` key:
+
+```python
+{"gate_passed": bool, "violations": [...], "violation_count": int,
+ "edge_clearance_mm": float, "outline_mode": "bounding_box" | "true_outline"}
+```
+
+It measures every footprint at its current position (fixed footprints
+included).  `violation_count` counts every finding, diagnostics included;
+`gate_passed` is true only when no blocking rule fires for any reference.
+
+The placement job computes the same object on the planned positions and
+stores it under `result["legality"]` on a done job (its `gate_passed` reflects
+the job's movable-only gate).  This is what makes the job's
+`edge_clearance_mm` argument observable: raising the limit adds
+`edge_clearance` findings to the diagnostic list without blocking.  This key, and the findings inside it, are **diagnostic only and
+never part of `J`**, `objective`, `objective_terms` or `objective_basis`; the
+existing report is unchanged.
 
 ## Lock semantics
 

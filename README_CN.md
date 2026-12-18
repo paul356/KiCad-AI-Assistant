@@ -367,7 +367,7 @@ kcaa
 | `list_tracks` | 列出走线段和圆弧，按连通性归并为走线，可按网络和层过滤 |
 | `list_vias` | 列出过孔的位置、外径、孔径、层和网络，可按网络过滤 |
 | `get_ratsnest` | 获取未布线飞线（ratsnest） |
-| `score_placement` | 评估当前 PCB 摆放质量 |
+| `score_placement` | 评估当前 PCB 摆放质量，并报告结构化合法性诊断（仅诊断，不计入 `J`） |
 | `suggest_placement_order` | 获取推荐的封装放置顺序 |
 
 ### PCB 编辑
@@ -417,8 +417,8 @@ kcaa
 | `align_footprints` | 将封装对齐到同一坐标轴 |
 | `distribute_footprints` | 沿坐标轴等间距分布封装 |
 | `move_footprints_by_delta` | 将封装整体平移 (dx, dy) |
-| `start_placement_job` | 启动后台解析摆放任务（全局求解 + 重叠/板框合法化），报告摆放前后的同一目标函数值 |
-| `find_free_pcb_area` | 搜索板上不与已有封装重叠的空闲区域 |
+| `start_placement_job` | 启动后台解析摆放任务（全局求解 + 硬合法性闸：真实板框内含、keepout 与开孔）；闸失败时不写盘并返回结构化违规；报告摆放前后的同一目标函数值 |
+| `find_free_pcb_area` | 搜索板上不与已有封装重叠、不侵入 keepout 且位于真实板框内的空闲区域 |
 | `get_placement_job_status` | 查询后台解析摆放任务状态 |
 | `cancel_placement_job` | 请求取消后台解析摆放任务 |
 
