@@ -130,6 +130,14 @@ DEFAULT_NETCLASS_WEIGHTS: dict[str, float] = {
     "default": 1.0,
 }
 
+#: Objective-weight mapping keys for per-category overrides.
+_NETCLASS_WEIGHT_KEYS: tuple[str, ...] = (
+    "netclass_power",
+    "netclass_high_speed",
+    "netclass_differential",
+    "netclass_default",
+)
+
 #: Netclass-name substrings that mark a high-speed class.  Matched on the
 #: upper-cased class name.
 _HIGH_SPEED_HINTS: tuple[str, ...] = (
@@ -290,30 +298,23 @@ class ObjectiveWeights:
         """Build weights from a mapping keyed by the field names.
 
         Missing keys keep their default.  Unknown keys are rejected so a typo
-        cannot silently leave the default in force.  The four ``netclass_*``
-        keys are all-or-nothing per key: omit a key to keep ``None``; passing
-        ``None`` *as a value* is rejected (it would otherwise be impossible to
-        tell "no override" from a caller mistake).
+        cannot silently leave the default in force.  For the four
+        ``netclass_*`` keys, a ``None`` value means "no override" and is
+        equivalent to omitting the key; any other key's ``None`` is rejected.
 
         Raises:
             ValueError: Unknown key, non-numeric value, or invalid weights.
         """
         if weights is None:
             return cls()
-        known = {
-            "hpwl",
-            "density",
-            "decap",
-            "netclass_power",
-            "netclass_high_speed",
-            "netclass_differential",
-            "netclass_default",
-        }
+        known = {"hpwl", "density", "decap", *_NETCLASS_WEIGHT_KEYS}
         unknown = sorted(set(weights) - known)
         if unknown:
             raise ValueError(f"Unknown objective weight key(s): {', '.join(unknown)}")
         values: dict[str, float] = {}
         for key, value in weights.items():
+            if value is None and key in _NETCLASS_WEIGHT_KEYS:
+                continue
             try:
                 values[key] = float(value)
             except (TypeError, ValueError):
@@ -766,6 +767,9 @@ def netclass_weight_report(
     name-only pairs, whose ``weight`` is the equalized weight (all ``1.0`` when
     no netclass data exists).  ``net_weights``
     holds the post-equalization truth for every input net, sorted by net name.
+    ``classes[*].weight`` is the class-level **pre-equalization** resolved
+    weight; ``unassigned[*].weight``, ``pairs[*].weight`` and ``net_weights``
+    carry the **post-equalization** weight actually applied.
     ``weight_source`` is ``"override"``, ``"explicit"`` or ``"convention"``.
     """
     net_names = list(net_names)
@@ -814,7 +818,7 @@ def netclass_weight_report(
         first = nets[0]
         report["unassigned"] = {
             "category": "default",
-            "weight": resolved[first],
+            "weight": equalized[first],
             "weight_source": sources[first],
             "nets": nets,
         }
