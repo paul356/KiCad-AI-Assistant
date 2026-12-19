@@ -518,6 +518,218 @@ class TestRefillZonesVersionGate:
 
 
 # ---------------------------------------------------------------------------
+# persist_refill (issue #455): explicit headless board write
+# ---------------------------------------------------------------------------
+
+
+class TestPersistRefill:
+    """persist_refill implies refill and writes the board; default stays read-only."""
+
+    @staticmethod
+    def _run(
+        tools,
+        board,
+        *,
+        version="10.0.8",
+        persist_refill,
+        refill_zones=False,
+        captured=None,
+        fake=None,
+    ):
+        if fake is None:
+            fake = _fake_cli(SAMPLE_DRC_REPORT, captured=captured)
+        with (
+            patch("kcaa.tools.drc_tools.get_kicad_version", return_value=version),
+            patch("kcaa.tools.drc_tools.run_kicad_command_async", new=fake),
+        ):
+            return asyncio.run(
+                tools["run_drc_check"](
+                    project_path=str(board),
+                    refill_zones=refill_zones,
+                    persist_refill=persist_refill,
+                )
+            )
+
+    def test_persist_refill_argv_kicad10(self, tools, board):
+        captured: dict = {}
+        result = self._run(tools, board, persist_refill=True, captured=captured)
+
+        argv = captured["command"]
+        assert argv[-2:] == ["--refill-zones", "--save-board"]
+        assert "--exit-code-violations" not in argv
+        assert result["success"] is True
+        assert result["board_written"] is True
+        assert result["refill_applied"] is True
+        assert result["pcb_file"] == str(board)
+
+    def test_persist_refill_with_explicit_refill_zones(self, tools, board):
+        captured: dict = {}
+        result = self._run(
+            tools,
+            board,
+            persist_refill=True,
+            refill_zones=True,
+            captured=captured,
+        )
+
+        argv = captured["command"]
+        assert argv.count("--refill-zones") == 1
+        assert "--refill-zones" in argv
+        assert "--save-board" in argv
+        assert argv.index("--refill-zones") < argv.index("--save-board")
+        assert result["success"] is True
+        assert result["board_written"] is True
+        assert result["refill_applied"] is True
+
+    def test_persist_refill_kicad9_rejected(self, tools, board):
+        captured: dict = {}
+        result = self._run(
+            tools,
+            board,
+            version="9.0.6",
+            persist_refill=True,
+            captured=captured,
+        )
+
+        assert result["success"] is False
+        assert "persist_refill" in result["error"]
+        assert "KiCad 10" in result["error"]
+        assert "9.0.6" in result["error"]
+        assert result["board_written"] is False
+        assert result["refill_applied"] is False
+        # The gate must return before any argv is built or CLI launched.
+        assert captured == {}
+
+    def test_persist_refill_unknown_version_rejected(self, tools, board):
+        captured: dict = {}
+        result = self._run(
+            tools,
+            board,
+            version=None,
+            persist_refill=True,
+            captured=captured,
+        )
+
+        assert result["success"] is False
+        assert "persist_refill" in result["error"]
+        assert "KiCad 10" in result["error"]
+        assert "unknown" in result["error"]
+        assert result["board_written"] is False
+        assert result["refill_applied"] is False
+        assert captured == {}
+
+    def test_persist_refill_cli_failure(self, tools, board):
+        result = self._run(
+            tools,
+            board,
+            persist_refill=True,
+            fake=_fake_cli(SAMPLE_DRC_REPORT, returncode=2, stderr="boom"),
+        )
+
+        assert result["success"] is False
+        assert "exit 2" in result["error"]
+        assert result["board_written"] is False
+        assert result["refill_applied"] is False
+
+    def test_persist_refill_missing_report(self, tools, board):
+        async def _fake_missing_report(command, input_files=None, output_files=None, timeout=None):
+            Path(output_files[0]).unlink()
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        result = self._run(tools, board, persist_refill=True, fake=_fake_missing_report)
+
+        assert result["success"] is False
+        assert "Failed to read DRC report" in result["error"]
+        assert result["board_written"] is False
+        assert result["refill_applied"] is False
+
+    def test_default_path_new_fields_false(self, tools, board):
+        # The default path must not even probe the KiCad version.
+        with (
+            patch(
+                "kcaa.tools.drc_tools.get_kicad_version",
+                side_effect=AssertionError("default path must not probe the version"),
+            ),
+            patch("kcaa.tools.drc_tools.run_kicad_command_async", new=_fake_cli(SAMPLE_DRC_REPORT)),
+        ):
+            result = asyncio.run(tools["run_drc_check"](project_path=str(board)))
+
+        assert result["success"] is True
+        assert result["board_written"] is False
+        assert result["refill_applied"] is False
+
+    def test_refill_only_fields(self, tools, board):
+        captured: dict = {}
+        result = self._run(
+            tools,
+            board,
+            refill_zones=True,
+            persist_refill=False,
+            captured=captured,
+        )
+
+        assert result["success"] is True
+        assert result["refill_applied"] is True
+        assert result["board_written"] is False
+        assert "--refill-zones" in captured["command"]
+        assert "--save-board" not in captured["command"]
+
+    def test_persist_refill_writes_board_bytes(self, tools, board):
+        """Byte-level negative control.
+
+        The fake runner mirrors upstream JobExportDrc: it touches the board
+        only when both --refill-zones and --save-board are present. The fixture
+        carries no zone, so a sentinel append simulates the refilled fill;
+        real KiCad 10 write-back still needs manual verification.
+        """
+        sentinel = b"\n; persist_refill sentinel\n"
+        captured: dict = {}
+
+        async def _fake_persisting(command, input_files=None, output_files=None, timeout=None):
+            captured["command"] = command
+            if "--refill-zones" in command and "--save-board" in command:
+                target_board = Path(input_files[0])
+                target_board.write_bytes(target_board.read_bytes() + sentinel)
+            Path(output_files[0]).write_text(json.dumps(SAMPLE_DRC_REPORT), encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        before = board.read_bytes()
+        result = self._run(
+            tools, board, persist_refill=True, captured=captured, fake=_fake_persisting
+        )
+        after = board.read_bytes()
+
+        assert result["success"] is True
+        assert result["board_written"] is True
+        assert after != before
+        assert sentinel in after
+
+        # Control: the default read-only path leaves the bytes untouched.
+        default_result = self._run(
+            tools, board, persist_refill=False, captured=captured, fake=_fake_persisting
+        )
+        assert default_result["success"] is True
+        assert default_result["board_written"] is False
+        assert board.read_bytes() == after
+        assert "--save-board" not in captured["command"]
+
+    def test_persist_refill_gate_before_tempfile(self, tools, board):
+        with (
+            patch("kcaa.tools.drc_tools.get_kicad_version", return_value="9.0.6"),
+            patch("kcaa.tools.drc_tools.create_temp_file") as create_temp,
+            patch("kcaa.tools.drc_tools.run_kicad_command_async") as run_cli,
+        ):
+            result = asyncio.run(
+                tools["run_drc_check"](project_path=str(board), persist_refill=True)
+            )
+
+        assert result["success"] is False
+        assert "persist_refill" in result["error"]
+        create_temp.assert_not_called()
+        run_cli.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # Live integration (only when kicad-cli is installed)
 # ---------------------------------------------------------------------------
 
@@ -611,3 +823,28 @@ class TestRunDrcLive:
 
         assert result["success"] is True, result
         assert board.read_bytes() == before
+
+    def test_real_drc_with_persist_refill(self, tools, live_project_state):
+        """Real KiCad 10 write-back (skipped without kicad-cli 10+).
+
+        The fixture board carries no copper zone, so this only pins the real
+        CLI path and the reported flags; actual fill changes still need manual
+        verification on a board with zones.
+        """
+        if (_kicad_major_version() or 0) < 10:
+            pytest.skip("--refill-zones/--save-board require KiCad 10+")
+
+        board = live_project_state
+        result = asyncio.run(tools["run_drc_check"](project_path=str(board), persist_refill=True))
+
+        assert result["success"] is True, result
+        assert result["board_written"] is True
+        assert result["refill_applied"] is True
+
+        # A subsequent default call stays read-only and still succeeds.
+        after = board.read_bytes()
+        read_only = asyncio.run(tools["run_drc_check"](project_path=str(board)))
+        assert read_only["success"] is True, read_only
+        assert read_only["board_written"] is False
+        assert read_only["refill_applied"] is False
+        assert board.read_bytes() == after
