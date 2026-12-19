@@ -497,8 +497,18 @@ def tool_call_is_dry_run(policy: ToolPolicy | None, args: dict[str, Any]) -> boo
     and could skip the pre-call snapshot for a real write.  Only an absent
     argument (the tool's own ``dry_run=True`` default) or exactly ``True``
     counts as a dry run; every other value is treated as a real write.
+
+    ``write_arg`` is the inverse polarity, for tools whose own default is a
+    dry run: an absent argument or exactly ``False`` counts as a dry run;
+    every other value (including a lax ``"false"`` string) is a real write.
     """
-    if policy is None or not policy.dry_run_arg:
+    if policy is None:
+        return False
+    if policy.write_arg:
+        if policy.write_arg not in args:
+            return True
+        return args[policy.write_arg] is False
+    if not policy.dry_run_arg:
         return False
     if policy.dry_run_arg not in args:
         return True
