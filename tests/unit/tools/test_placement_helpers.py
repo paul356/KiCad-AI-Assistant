@@ -696,6 +696,52 @@ class TestPlaceSymbolRelative:
         assert abs(round(y_pos / 1.27) * 1.27 - y_pos) < 1e-6
 
 
+_HPWL_BOARD = """(kicad_pcb
+    (version 20260206)
+    (generator "pcbnew")
+    (generator_version "10.0")
+    (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+    (footprint "Test:U1"
+        (layer "F.Cu")
+        (at 10 10)
+        (property "Reference" "U1" (at 0 0 0) (layer "F.SilkS"))
+        (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "A"))
+        (pad "2" smd rect (at 2 0) (size 0.5 0.5) (layers "F.Cu") (net "B"))
+        (pad "3" smd rect (at 4 0) (size 0.5 0.5) (layers "F.Cu") (net "ONLY"))
+    )
+    (footprint "Test:U2"
+        (layer "F.Cu")
+        (at 30 20)
+        (property "Reference" "U2" (at 0 0 0) (layer "F.SilkS"))
+        (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "A"))
+        (pad "2" smd rect (at 2 0) (size 0.5 0.5) (layers "F.Cu") (net "B"))
+    )
+)
+"""
+
+
+def test_per_net_hpwl_is_encounter_ordered_and_skips_single_pad_nets(tmp_path: Path) -> None:
+    """Each net is one bbox; single-pad nets are absent from the dict."""
+    from kcaa.tools.pcb_placement_helpers import per_net_hpwl
+    from kcaa.utils.pcb_sexp_utils import load_pcb
+
+    path = tmp_path / "board.kicad_pcb"
+    path.write_text(_HPWL_BOARD, encoding="utf-8")
+
+    assert per_net_hpwl(load_pcb(str(path))) == {"A": 30.0, "B": 30.0}
+
+
+def test_board_net_names_includes_single_pad_and_sorts(tmp_path: Path) -> None:
+    """The report surface covers every pad net, sorted and unique."""
+    from kcaa.tools.pcb_placement_helpers import board_net_names
+    from kcaa.utils.pcb_sexp_utils import load_pcb
+
+    path = tmp_path / "board.kicad_pcb"
+    path.write_text(_HPWL_BOARD, encoding="utf-8")
+
+    assert board_net_names(load_pcb(str(path))) == ["A", "B", "ONLY"]
+
+
 def test_system_prompt_mentions_skill_catalog_and_core_rules():
     from kicad_plugin.llm_client import build_system_prompt
 
