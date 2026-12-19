@@ -1141,9 +1141,11 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                 ``netclass_power``/``netclass_high_speed``/
                 ``netclass_differential``/``netclass_default``.  Term defaults
                 are 1.0/0.3/0.2; omitted ``netclass_*`` keys keep the
-                convention 2.0/3.0/2.0/1.0.  Negative or all-zero term weights
-                are rejected.  ``density``, ``decap`` and the per-net weights
-                shape the analytic surrogate.
+                convention 2.0/3.0/2.0/1.0, and a null value for a
+                ``netclass_*`` key means "no override" (same as omitting it).
+                Null for a term key is rejected.  Negative or all-zero term
+                weights are rejected.  ``density``, ``decap`` and the per-net
+                weights shape the analytic surrogate.
             iterations: Nesterov iteration budget (1-500); 100 by default.
             locked_refs: References to pin in addition to the KiCad flag.  They
                 still contribute to the objective but are not variables.  An

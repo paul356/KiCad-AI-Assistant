@@ -24,8 +24,10 @@ J = w_hpwl    * HPWL_weighted / HPWL_0
   + w_decap   * decap         / decap_0
 ```
 
-All three metrics are lower-is-better and are measured on the unrounded
-values:
+All three metrics are lower-is-better.  Internally — and therefore everywhere
+they feed `J` — they are measured on unrounded values.  `score_placement`
+rounds only at the reporting boundary (metrics to two decimals, normalized
+terms and `J` to six, matching the existing conventions).
 
 * **HPWL_weighted** — `Σ_net w(netclass(net)) * hpwl(net)`, where `hpwl(net)`
   is the pad bounding-box half-perimeter from the single shared kernel
@@ -48,8 +50,13 @@ values:
 optimization (`ObjectiveBaseline.from_board`).  `HPWL_0` must use the same
 netclass mapping as the optimized evaluation (`from_board(data, net_weights)`,
 or `score_placement`'s `hpwl_weighted_mm` fed back as `baseline.hpwl_mm`);
-mixing weighted and unweighted values makes `J` meaningless.  Default term
-weights are `hpwl = 1.0`, `density = 0.3`, `decap = 0.2`.
+mixing weighted and unweighted values makes `J` meaningless.  Feeding the
+**reported** (2-decimal) `hpwl_weighted_mm` back as `HPWL_0` introduces at most
+0.005 mm of rounding: on an unmoved board the HPWL term is about 1.0000002, a
+negligible deviation that matches the long-standing `hpwl_mm` convention.
+Consumers that need exact per-bit caliber should keep the unrounded value
+(`ObjectiveBaseline.from_board` / `hpwl_weighted_mm`) instead of the report.
+Default term weights are `hpwl = 1.0`, `density = 0.3`, `decap = 0.2`.
 
 Normalization rules:
 
@@ -100,7 +107,9 @@ argument:
  "netclass_differential": 2.5, "netclass_default": 1.0}
 ```
 
-Omitting a key (or `null` in the dataclass) keeps that category's convention.
+Omitting a key — or passing `null` for a `netclass_*` key — keeps that
+category on the convention/explicit path (no override).  `null` for a term
+key (`hpwl`/`density`/`decap`) is rejected.
 
 ### Classification rules (reproducible, netclass-name only)
 
@@ -161,6 +170,12 @@ shared net-encounter order).  This includes boards whose nets use the
 `_P`/`_N` name convention: name-only pairs are not netclass evidence and do
 not alter the category or the weight.
 
+A board with no `.kicad_pro` therefore has every net at weight 1.0 and the
+netclass weighting is **inert** — classification reads netclass names only and
+never guesses from net names (approved design), which is also why the golden
+bytes are unchanged.  Do not expect power/ground nets to be amplified
+automatically on such a board.
+
 `score_placement` returns both:
 
 * `hpwl_mm` — unweighted diagnostic (unchanged), rounded to 2 decimals;
@@ -181,8 +196,10 @@ not alter the category or the weight.
 `classes` is sorted by netclass name and lists only classes that own nets;
 `unassigned` appears only when a net has no class; `pairs` appears only for
 confirmed differential pairs.  `weight_source` is `override`, `explicit` or
-`convention`.  `classes[*].weight` is the pre-equalization class weight,
-while `net_weights` is the post-equalization truth for every net.
+`convention`.  `classes[*].weight` is the class-level **pre-equalization**
+resolved weight; `unassigned[*].weight`, `pairs[*].weight` and `net_weights`
+carry the **post-equalization** weight actually applied.  `weight_source`
+still names where the pre-equalization weight came from.
 `start_placement_job` puts the same report under `result["netclass_hpwl"]`.
 
 ## Smoothing scheme

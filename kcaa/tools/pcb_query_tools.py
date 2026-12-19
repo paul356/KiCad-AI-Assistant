@@ -1093,7 +1093,9 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                 ``netclass_power``/``netclass_high_speed``/
                 ``netclass_differential``/``netclass_default``.  Term defaults
                 are 1.0/0.3/0.2; omitting a ``netclass_*`` key leaves that
-                category on its convention (2.0/3.0/2.0/1.0).  Negative or
+                category on its convention (2.0/3.0/2.0/1.0).  A null value
+                for a ``netclass_*`` key means "no override" (same as
+                omitting it); null for a term key is rejected.  Negative or
                 all-zero term weights are rejected.  See
                 ``docs/pcb-placement.md`` for the conventions and rationale.
             edge_clearance_mm: Optional tier-1 anchor-to-edge diagnostic
