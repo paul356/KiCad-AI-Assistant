@@ -993,7 +993,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
     async def score_placement(
         pcb_path: str,
         baseline: dict[str, float | None] | None = None,
-        weights: dict[str, float] | None = None,
+        weights: dict[str, float | None] | None = None,
         *,
         edge_clearance_mm: float | None = None,
         ctx: Context | None = None,

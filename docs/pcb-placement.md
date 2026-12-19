@@ -26,8 +26,7 @@ J = w_hpwl    * HPWL_weighted / HPWL_0
 
 All three metrics are lower-is-better.  Internally — and therefore everywhere
 they feed `J` — they are measured on unrounded values.  `score_placement`
-rounds only at the reporting boundary (metrics to two decimals, normalized
-terms and `J` to six, matching the existing conventions).
+rounds only at the reporting boundary.
 
 * **HPWL_weighted** — `Σ_net w(netclass(net)) * hpwl(net)`, where `hpwl(net)`
   is the pad bounding-box half-perimeter from the single shared kernel
@@ -172,8 +171,8 @@ not alter the category or the weight.
 
 A board with no `.kicad_pro` therefore has every net at weight 1.0 and the
 netclass weighting is **inert** — classification reads netclass names only and
-never guesses from net names (approved design), which is also why the golden
-bytes are unchanged.  Do not expect power/ground nets to be amplified
+never guesses from net names (approved design), which is also why the pinned
+golden values are unchanged.  Do not expect power/ground nets to be amplified
 automatically on such a board.
 
 `score_placement` returns both:
@@ -197,9 +196,12 @@ automatically on such a board.
 `unassigned` appears only when a net has no class; `pairs` appears only for
 confirmed differential pairs.  `weight_source` is `override`, `explicit` or
 `convention`.  `classes[*].weight` is the class-level **pre-equalization**
-resolved weight; `unassigned[*].weight`, `pairs[*].weight` and `net_weights`
-carry the **post-equalization** weight actually applied.  `weight_source`
-still names where the pre-equalization weight came from.
+resolved weight; `pairs[*].weight` and `net_weights` carry the
+**post-equalization** weight actually applied.  `unassigned.weight` is one
+representative scalar for the whole unassigned group (the alphabetically first
+unassigned net); it cannot express divergent post-equalization weights across
+that group — `net_weights` is the authoritative per-net view.  `weight_source`
+still names where the representative/pre-equalization weight came from.
 `start_placement_job` puts the same report under `result["netclass_hpwl"]`.
 
 ## Smoothing scheme

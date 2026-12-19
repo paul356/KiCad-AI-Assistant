@@ -277,12 +277,7 @@ class ObjectiveWeights:
                 raise ValueError(f"Objective weight {name!r} must be finite, got {value!r}")
             if value < 0.0:
                 raise ValueError(f"Objective weight {name!r} must be >= 0, got {value!r}")
-        for name in (
-            "netclass_power",
-            "netclass_high_speed",
-            "netclass_differential",
-            "netclass_default",
-        ):
+        for name in _NETCLASS_WEIGHT_KEYS:
             value = getattr(self, name)
             if value is None:
                 continue
@@ -294,7 +289,7 @@ class ObjectiveWeights:
             raise ValueError("At least one objective weight must be positive")
 
     @classmethod
-    def from_mapping(cls, weights: Mapping[str, float] | None) -> ObjectiveWeights:
+    def from_mapping(cls, weights: Mapping[str, float | None] | None) -> ObjectiveWeights:
         """Build weights from a mapping keyed by the field names.
 
         Missing keys keep their default.  Unknown keys are rejected so a typo
@@ -768,8 +763,12 @@ def netclass_weight_report(
     no netclass data exists).  ``net_weights``
     holds the post-equalization truth for every input net, sorted by net name.
     ``classes[*].weight`` is the class-level **pre-equalization** resolved
-    weight; ``unassigned[*].weight``, ``pairs[*].weight`` and ``net_weights``
-    carry the **post-equalization** weight actually applied.
+    weight.  ``pairs[*].weight`` and ``net_weights`` carry the
+    **post-equalization** weight actually applied.  ``unassigned["weight"]``
+    is one representative scalar for the whole unassigned group (the
+    alphabetically first unassigned net): it cannot express divergent
+    post-equalization weights within that group, so ``net_weights`` is the
+    authoritative per-net view.
     ``weight_source`` is ``"override"``, ``"explicit"`` or ``"convention"``.
     """
     net_names = list(net_names)

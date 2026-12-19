@@ -287,6 +287,63 @@ def test_job_applies_netclass_overrides_to_the_optimizer(placement_tools, tmp_pa
     assert report["net_weights"]["SIG"] == 1.0
 
 
+def test_start_placement_job_accepts_null_override_at_mcp_boundary(tmp_path: Path) -> None:
+    """The job tool's generated schema and call path admit null overrides."""
+    from fastmcp import FastMCP
+
+    from kcaa.tools.pcb_placement_tools import register_pcb_placement_tools
+
+    board = _write_weighted_job_case(tmp_path, "job")
+
+    async def scenario() -> dict:
+        mcp = FastMCP("job-boundary")
+        register_pcb_placement_tools(mcp)
+        tools = {tool.name: tool for tool in await mcp.list_tools()}
+        schema = tools["start_placement_job"].parameters
+        assert schema["properties"]["weights"]["anyOf"][0]["additionalProperties"] == {
+            "anyOf": [{"type": "number"}, {"type": "null"}],
+        }
+
+        started = await mcp.call_tool(
+            "start_placement_job",
+            {
+                "pcb_path": str(board),
+                "weights": {"netclass_power": None},
+                "iterations": 1,
+                "dry_run": True,
+            },
+        )
+        assert started.structured_content is not None
+        job_id = started.structured_content["job_id"]
+
+        deadline = time.monotonic() + 60.0
+        payload: dict = {}
+        while time.monotonic() < deadline:
+            result = await mcp.call_tool("get_placement_job_status", {"job_id": job_id})
+            assert result.structured_content is not None
+            payload = result.structured_content
+            if payload.get("state") in TERMINAL:
+                break
+            await asyncio.sleep(0.01)
+
+        rejected = await mcp.call_tool(
+            "start_placement_job",
+            {"pcb_path": str(board), "weights": {"hpwl": None}},
+        )
+        assert rejected.structured_content is not None
+        assert "must be a number" in rejected.structured_content["error"]
+        return payload
+
+    status = asyncio.run(scenario())
+
+    assert status["state"] == "done", status
+    report = status["result"]["netclass_hpwl"]
+    power = {entry["netclass"]: entry for entry in report["classes"]}["POWER"]
+    assert power["weight"] == 2.0
+    assert power["weight_source"] == "convention"
+    assert report["net_weights"]["PWR_3V3"] == 2.0
+
+
 def test_placement_tool_and_score_tool_agree(placement_tools, score_tool, board_path: Path) -> None:
     """The placer's after-report and the score tool report the same J and terms."""
     before_data = load_pcb(str(board_path))

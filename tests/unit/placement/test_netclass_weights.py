@@ -307,6 +307,52 @@ def test_score_applies_netclass_override_with_project(tmp_path: Path, score_plac
     assert reported["objective_basis"]["netclass_hpwl"] == reported["netclass_hpwl"]
 
 
+def test_score_placement_accepts_null_override_at_mcp_boundary(tmp_path: Path) -> None:
+    """The real FastMCP boundary admits null netclass overrides.
+
+    A direct coroutine call bypasses pydantic's inputSchema, which is how the
+    original ``dict[str, float]`` annotation hid the bug.  This registers the
+    production module on a real server and calls it with a null value.
+    """
+    from fastmcp import FastMCP
+    from fastmcp.exceptions import ToolError
+
+    from kcaa.tools.pcb_query_tools import register_pcb_query_tools
+
+    path = _write_case(tmp_path / "board", project=_canonical_project())
+
+    async def scenario() -> dict[str, Any]:
+        mcp = FastMCP("score-boundary")
+        register_pcb_query_tools(mcp)
+        tools = {tool.name: tool for tool in await mcp.list_tools()}
+        schema = tools["score_placement"].parameters
+        null_schema = {
+            "anyOf": [{"type": "number"}, {"type": "null"}],
+        }
+        assert schema["properties"]["weights"]["anyOf"][0]["additionalProperties"] == (null_schema)
+
+        result = await mcp.call_tool(
+            "score_placement",
+            {"pcb_path": path, "weights": {"netclass_power": None}},
+        )
+        assert result.structured_content is not None
+        with pytest.raises(ToolError, match="must be a number"):
+            await mcp.call_tool(
+                "score_placement",
+                {"pcb_path": path, "weights": {"hpwl": None}},
+            )
+        return result.structured_content
+
+    scored = asyncio.run(scenario())
+
+    assert scored["hpwl_mm"] == 150.0
+    # null override -> convention 2.0 for power, so the weighted total is 270.
+    assert scored["hpwl_weighted_mm"] == 270.0
+    power = {entry["netclass"]: entry for entry in scored["netclass_hpwl"]["classes"]}["Power"]
+    assert power["weight"] == 2.0
+    assert power["weight_source"] == "convention"
+
+
 # ---------------------------------------------------------------------------
 # T2 -- differential pairs
 # ---------------------------------------------------------------------------
