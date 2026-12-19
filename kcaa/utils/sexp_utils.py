@@ -46,7 +46,7 @@ STRING_ESCAPES: Mapping[str, str] = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\"
 
 # Whitespace accepted around tokens by the flat symbol-library scanner: the
 # four ASCII whitespace characters, and nothing else.
-_TOKEN_WHITESPACE = " \t\r\n"
+_TOKEN_WHITESPACE = " \t\r\n"  # nosec B105 -- KiCad S-expression token whitespace, not a password
 # Bare atoms read by :func:`read_token` stop at whitespace, parentheses and a
 # quote.  Square brackets are ordinary atom characters there.
 _TOKEN_STOPS = _TOKEN_WHITESPACE + '()"'
