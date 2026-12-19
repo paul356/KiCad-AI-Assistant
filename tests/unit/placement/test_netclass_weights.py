@@ -277,6 +277,36 @@ def test_power_class_vs_all_default_weighted_hpwl_and_j(tmp_path: Path, score_pl
     assert reported_plain["objective"] == 1.0
 
 
+def test_score_applies_netclass_override_with_project(tmp_path: Path, score_placement) -> None:
+    """End-to-end: a project board plus `netclass_power=5.0` drives the report.
+
+    PWR_3V3 and GND are power classes (30 mm each), SIG_A is default (30 mm)
+    and the differential pair contributes 60 + 60: 30 + 150 + 60 + 60 + 150 =
+    450 mm.  With the convention (2.0) the total would be 270, so this pins the
+    tool's override plumbing (M11 guard), not just the pure function.
+    """
+    path = _write_case(tmp_path / "board", project=_canonical_project())
+
+    reported = asyncio.run(score_placement(path, weights={"netclass_power": 5.0}))
+
+    assert reported["hpwl_mm"] == 150.0
+    assert reported["hpwl_weighted_mm"] == 450.0
+    by_name = {entry["netclass"]: entry for entry in reported["netclass_hpwl"]["classes"]}
+    assert by_name["Power"] == {
+        "netclass": "Power",
+        "category": "power",
+        "weight": 5.0,
+        "weight_source": "override",
+        "nets": ["PWR_3V3"],
+    }
+    assert by_name["GND"]["weight"] == 5.0
+    assert by_name["GND"]["weight_source"] == "override"
+    assert by_name["USB_DIFF"]["weight"] == 2.0
+    assert by_name["USB_DIFF"]["weight_source"] == "convention"
+    assert reported["objective"] is None
+    assert reported["objective_basis"]["netclass_hpwl"] == reported["netclass_hpwl"]
+
+
 # ---------------------------------------------------------------------------
 # T2 -- differential pairs
 # ---------------------------------------------------------------------------
@@ -328,10 +358,17 @@ def test_pair_equalization_uses_lexicographically_smaller_net(
     # `USB_P`/`USB_N` do not classify as differential by name, so the
     # differential category here is driven by netclass pair evidence.
     report = netclass_report_for_board(path, board_net_names(data))
-    assert {entry["netclass"]: entry["category"] for entry in report["classes"]} == {
+    classes = {entry["netclass"]: entry for entry in report["classes"]}
+    assert {name: entry["category"] for name, entry in classes.items()} == {
         "USB_N": "differential",
         "USB_P": "differential",
     }
+    # `classes[*].weight` is the pre-equalization class weight (M8 guard).
+    assert classes["USB_P"]["weight"] == p_weight
+    assert classes["USB_N"]["weight"] == n_weight
+    # `net_weights` is the post-equalization truth applied to both nets.
+    assert report["net_weights"]["USB_D_P"] == expected
+    assert report["net_weights"]["USB_D_N"] == expected
 
 
 def test_single_diff_class_confirms_pair_without_name_suffix(tmp_path: Path) -> None:
@@ -662,7 +699,7 @@ def test_high_speed_override_and_default_weight(tmp_path: Path) -> None:
 
 
 def test_invalid_netclass_weights_are_rejected() -> None:
-    """Negative/non-finite/non-numeric/None/unknown values keep the old errors."""
+    """Negative/non-finite/non-numeric/unknown values keep the old errors."""
     with pytest.raises(ValueError, match="netclass_power.*must be >= 0"):
         ObjectiveWeights(netclass_power=-1.0)
     for bad in (float("nan"), float("inf")):
@@ -670,8 +707,10 @@ def test_invalid_netclass_weights_are_rejected() -> None:
             ObjectiveWeights(netclass_power=bad)
     with pytest.raises(ValueError, match="must be a number"):
         ObjectiveWeights.from_mapping({"netclass_power": "fast"})
+    # A null term weight is still rejected; null is only "unset" for the
+    # netclass_* overrides.
     with pytest.raises(ValueError, match="must be a number"):
-        ObjectiveWeights.from_mapping({"netclass_power": None})
+        ObjectiveWeights.from_mapping({"hpwl": None})
     with pytest.raises(ValueError, match="Unknown objective weight key"):
         ObjectiveWeights.from_mapping({"netclass_speed": 1.0})
     # The all-zero check still looks at hpwl/density/decap only, so zero
@@ -684,6 +723,43 @@ def test_invalid_netclass_weights_are_rejected() -> None:
     )
     with pytest.raises(ValueError, match="At least one objective weight"):
         ObjectiveWeights(hpwl=0.0, density=0.0, decap=0.0, netclass_default=2.0)
+
+
+def test_null_netclass_override_is_same_as_omitting(tmp_path: Path) -> None:
+    """``{"netclass_power": None}`` is "no override", not an error."""
+    path = _write_case(tmp_path / "board", project=_canonical_project())
+    data = load_pcb(path)
+    names = board_net_names(data)
+
+    null_weights = ObjectiveWeights.from_mapping({"netclass_power": None})
+    assert null_weights.netclass_power is None
+    assert null_weights.as_dict()["netclass_power"] is None
+    assert net_weights_for_board(path, names, null_weights) == net_weights_for_board(path, names)
+
+    report = netclass_report_for_board(path, names, null_weights)
+    by_name = {entry["netclass"]: entry for entry in report["classes"]}
+    assert by_name["Power"]["weight"] == 2.0
+    assert by_name["Power"]["weight_source"] == "convention"
+    assert by_name["GND"]["weight"] == 2.0
+    assert by_name["GND"]["weight_source"] == "convention"
+
+
+def test_unassigned_report_uses_equalized_weight() -> None:
+    """``unassigned.weight`` reports the weight actually applied (post-eq)."""
+    report = netclass_weight_report(
+        ["AAA_P", "AAA_N", "SIG"],
+        {"AAA_N": "PAIR_N"},
+        {"PAIR_N": {"hpwl_weight": 7.0}},
+    )
+
+    assert report["unassigned"] == {
+        "category": "default",
+        "weight": 7.0,
+        "weight_source": "convention",
+        "nets": ["AAA_P", "SIG"],
+    }
+    assert report["net_weights"]["AAA_P"] == 7.0
+    assert report["net_weights"]["AAA_N"] == 7.0
 
 
 def test_as_dict_round_trips_all_seven_keys() -> None:

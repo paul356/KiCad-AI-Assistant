@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import threading
@@ -21,7 +22,10 @@ from kcaa.placement.objective import (
     ObjectiveBaseline,
     ObjectiveWeights,
     PlacementObjective,
+    hpwl_weighted_mm,
+    net_weights_for_board,
 )
+from kcaa.tools.pcb_placement_helpers import board_net_names
 import kcaa.tools.pcb_placement_tools as placement_module
 from kcaa.utils.pcb_footprint_utils import get_fp_at, get_fp_property
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
@@ -37,6 +41,53 @@ EMPTY_FIXTURE = (
 ITERATIONS = 30
 DEFAULT_WEIGHTS = {"hpwl": 1.0, "density": 0.3, "decap": 0.2}
 TERMINAL = frozenset({"done", "cancelled", "failed", "conflict"})
+
+#: Two footprints with a genuine PWR/SIG trade-off: U1's PWR pad is at
+#: (10, 20) and its SIG pad 10 mm to the right, while R1's two pads are only
+#: 2 mm apart.  The weighted optimum puts R1 in the PWR row; the unweighted
+#: optimum balances both nets in the middle.  R1's courtyard is offset in Y,
+#: so neither target collides with U1.
+_WEIGHTED_JOB_BOARD = """(kicad_pcb
+    (version 20260206)
+    (generator "pcbnew")
+    (generator_version "10.0")
+    (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+    (gr_rect (start 0 0) (end 40 40)
+        (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))
+    (footprint "Test:U1"
+        (layer "F.Cu")
+        (at 10 20)
+        (property "Reference" "U1" (at 0 0 0) (layer "F.SilkS"))
+        (fp_rect (start -1 -1) (end 1 1)
+            (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+        (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "PWR_3V3"))
+        (pad "2" smd rect (at 10 0) (size 0.5 0.5) (layers "F.Cu") (net "SIG"))
+    )
+    (footprint "Test:R1"
+        (layer "F.Cu")
+        (at 20 10)
+        (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS"))
+        (fp_rect (start -1 -1) (end 1 1)
+            (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+        (pad "1" smd rect (at 0 3) (size 0.5 0.5) (layers "F.Cu") (net "PWR_3V3"))
+        (pad "2" smd rect (at 2 3) (size 0.5 0.5) (layers "F.Cu") (net "SIG"))
+    )
+)
+"""
+
+_WEIGHTED_JOB_PRO = {
+    "net_settings": {
+        "classes": [{"name": "POWER"}],
+        "nets": [{"name": "PWR_3V3", "netclass": "POWER"}],
+    }
+}
+
+
+def _write_weighted_job_case(directory: Path, stem: str) -> Path:
+    board = directory / f"{stem}.kicad_pcb"
+    board.write_text(_WEIGHTED_JOB_BOARD, encoding="utf-8")
+    (directory / f"{stem}.kicad_pro").write_text(json.dumps(_WEIGHTED_JOB_PRO), encoding="utf-8")
+    return board
 
 
 class _MockMCP:
@@ -190,6 +241,50 @@ def test_job_reports_weighted_hpwl_and_netclass_report(placement_tools, board_pa
     assert report["classes"] == []
     assert report["unassigned"]["weight"] == 1.0
     assert all(weight == 1.0 for weight in report["net_weights"].values())
+
+
+def test_job_applies_netclass_overrides_to_the_optimizer(placement_tools, tmp_path: Path) -> None:
+    """The job's analytic solve must consume the project-derived net weights.
+
+    Two identical project boards are optimized with ``netclass_power=5`` and
+    ``netclass_power=1``.  Evaluating both final boards under the *same*
+    override shows that the 5x run ends closer to the weighted optimum; if the
+    planner drops ``net_weights`` (M10), both runs are the unweighted solve and
+    the two values become identical.
+    """
+    board_a = _write_weighted_job_case(tmp_path, "a")
+    board_b = _write_weighted_job_case(tmp_path, "b")
+    weights_a = {
+        "hpwl": 1.0,
+        "density": 0.0,
+        "decap": 0.0,
+        "netclass_power": 5.0,
+    }
+    weights_b = {**weights_a, "netclass_power": 1.0}
+
+    _, status_a = _run_placement(placement_tools, board_a, iterations=100, weights=weights_a)
+    _, status_b = _run_placement(placement_tools, board_b, iterations=100, weights=weights_b)
+    assert status_a["state"] == "done", status_a
+    assert status_b["state"] == "done", status_b
+
+    data_a = load_pcb(str(board_a))
+    data_b = load_pcb(str(board_b))
+    objective_a = ObjectiveWeights.from_mapping(weights_a)
+    net_weights_a = net_weights_for_board(str(board_a), board_net_names(data_a), objective_a)
+    weighted_on_a = hpwl_weighted_mm(data_a, net_weights_a)
+    weighted_on_b = hpwl_weighted_mm(data_b, net_weights_a)
+
+    assert weighted_on_a < weighted_on_b - 5.0
+
+    result_a = status_a["result"]
+    assert result_a["metrics_after"]["hpwl_weighted_mm"] == round(weighted_on_a, 3)
+    report = result_a["netclass_hpwl"]
+    power = {entry["netclass"]: entry for entry in report["classes"]}["POWER"]
+    assert power["category"] == "power"
+    assert power["weight"] == 5.0
+    assert power["weight_source"] == "override"
+    assert report["net_weights"]["PWR_3V3"] == 5.0
+    assert report["net_weights"]["SIG"] == 1.0
 
 
 def test_placement_tool_and_score_tool_agree(placement_tools, score_tool, board_path: Path) -> None:
