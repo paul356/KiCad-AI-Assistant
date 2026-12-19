@@ -29,8 +29,12 @@ values:
 
 * **HPWL** — sum over nets of the pad bounding-box half-perimeter
   (`kcaa.tools.pcb_placement_helpers._compute_hpwl`).
-* **peak** — the largest number of courtyard-box centres in one 5 mm cell
-  (`DENSITY_GRID_MM`), with the hotspot reported in board coordinates.
+* **peak** — the largest courtyard **area fraction** in one 5 mm cell
+  (`DENSITY_GRID_MM`): `Σ(courtyard area ∩ cell) / cell area`, dimensionless
+  (above 1 only where courtyards overlap), with the hotspot reported in board
+  coordinates.  `score_placement` also reports the diagnostic `mean_density`
+  (mean fraction over all grid cells) and `peak_component_count` (the legacy
+  courtyard-centre count); neither enters `J`.
 * **decap** — mean distance from each decoupling capacitor's supply pad to the
   nearest same-net IC power pad.  ICs are `U`/`IC` footprints or footprints
   with more than eight pads; decaps are `C` footprints with at most two pads.
@@ -77,13 +81,15 @@ compared.
   (`LSE_GAMMA_MM`).  The gradient is the softmax difference between the
   `+x`/`-x` (and `+y`/`-y`) terms; fixed footprints still appear in the sums
   but receive no gradient.
-* **Density** — footprint courtyards deposit one "part" of mass each over a
-  2 mm bin grid (`DENSITY_BIN_MM`).  The excess over the uniform target is
-  treated as charge, and the potential is solved with a DCT (FFT) Poisson
-  solve on the Neumann grid.  The gradient is the electric field integrated
-  over each courtyard box, so crowded parts are pushed toward low potential.
-  The bin field models part *counts*, matching the scored metric's
-  centre-count definition more closely than an area model would.
+* **Density** — footprint courtyards deposit unit **areal** mass over their
+  box, so the occupancy accumulates covered courtyard area and the 2 mm bin
+  field (`DENSITY_BIN_MM`) is the same dimensionless area fraction the scored
+  peak uses, at finer resolution (both go through the single
+  `objective.accumulate_courtyard_area` kernel).  The excess over the uniform
+  target is treated as charge, and the potential is solved with a DCT (FFT)
+  Poisson solve on the Neumann grid.  The gradient is the electric field
+  integrated over each courtyard box, so crowded parts are pushed toward low
+  potential.
 * **Decap** — a spring toward the paired IC power pad, using the same
   `decap_pairs` pad identification as the scored metric.  The IC pad is
   fixed, so the gradient is the unit vector from the capacitor pad to it.
@@ -98,8 +104,8 @@ compared.
 The optimizer minimizes `F`, **not** `J`.  The exact `J` is never used as a
 gradient target:
 
-* the density potential is a smooth 2 mm bin field, while `J` counts courtyard
-  centres per 5 mm cell;
+* the density potential is a smooth 2 mm bin field, while `J` uses the peak
+  courtyard area fraction on the fixed 5 mm reporting grid;
 * wirelength is smoothed, so the reported HPWL can rise while `J` falls
   (density/decap gains can outweigh a small wirelength loss);
 * legalization then moves footprints onto the target-anchored lattice, which can change all

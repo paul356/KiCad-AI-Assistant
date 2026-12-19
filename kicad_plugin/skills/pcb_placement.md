@@ -51,7 +51,9 @@ parts; keep the manual tools above for targeted adjustments afterwards.
    same classification, so this call previews what it will keep pinned.
 2. **Take the baseline before optimizing** — call **score_placement(pcb_path)**
    on the untouched board and keep ``hpwl_mm``, ``congestion.peak_density``
-   (peak component count per 5 mm grid cell) and ``decap_proximity_mm``
+   (peak courtyard **area fraction** of a 5 mm grid cell, 0–1; the legacy
+   component count is the diagnostic ``congestion.peak_component_count``) and
+   ``decap_proximity_mm``
    (``null`` when no decoupling capacitors are detected).  Rebuild the
    ``baseline`` argument from these keys (``hpwl_mm``, ``peak_density``,
    ``decap_proximity_mm``) for every later score call.  A baseline taken

@@ -84,8 +84,11 @@ def test_analytic_placer_lowers_shared_objective(capsys) -> None:
     # the optimizer starts at the floor and `after.peak < before.peak` and
     # `after.density_term < before.density_term` can never hold.  This is a
     # caliber correction (the old count peak could fall 4 -> ...), not a
-    # regression.  The strict density contract is guarded by
+    # regression.  Mean is also invariant here: the total clipped courtyard
+    # area divided by the grid area does not change when movable parts move.
+    # The strict density contract is guarded by
     # test_density_benchmark_nonsaturated.py, which has no fixed parts.
     assert after.density_term is not None
     assert after.density_term <= before.density_term + 1e-12
     assert after.peak_density <= before.peak_density + 1e-12
+    assert after.mean_density <= before.mean_density + 1e-12

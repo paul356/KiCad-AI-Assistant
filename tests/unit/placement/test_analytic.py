@@ -63,11 +63,18 @@ def test_smooth_objective_and_decap_term_decrease(plan) -> None:
 def test_density_energy_decreases_when_it_is_the_only_field_term(board: list) -> None:
     """The electrostatic surrogate still descends on its own density energy.
 
-    With the default weights the decap spring can win the trade on this dense
-    real board: capacitors move into IC neighbourhoods, raising the courtyard
-    area fraction slightly, while the smooth objective falls.  ``F`` does not
-    promise every component falls.  With the decap weight at zero the density
-    field is the only non-wirelength term and must decrease.
+    Decision B (issue #433 ruling), measured on ``board_mozc_dial`` with the
+    default weights: the density energy rises slightly,
+    ``U0 = 6837.2422 -> U = 6853.7235`` (+0.241%), while the smooth objective
+    falls ``F = 1.5 -> 1.2971``.  Cause: the decap spring trades a tiny
+    density rise for a much larger decap gain (mean decap-to-IC distance
+    10.4424 -> 0.1456 mm before legalization).  ``F`` is a weighted sum, so one
+    component may rise slightly when another dominates; that is expected, not
+    a masked regression.
+
+    With the decap weight at zero the same density path descends
+    ``U 6837.2422 -> 5642.9189`` (-17.4%), which is what this test pins: the
+    density machinery is healthy when it is the only non-wirelength term.
     """
     result = solve_analytic_placement(
         board,
@@ -76,6 +83,63 @@ def test_density_energy_decreases_when_it_is_the_only_field_term(board: list) ->
     )
 
     assert result.density_energy < result.density_energy_initial
+
+
+def test_density_gradient_matches_finite_differences_on_a_non_square_courtyard() -> None:
+    """The electrostatic gradient is the derivative of the reported energy.
+
+    The solver normalizes its step by ``max|grad|``, so a uniform scale error
+    cancels in the descent path and cannot be caught by a descent test.  This
+    central-difference check pins the absolute scale and the per-axis factor:
+    with unit areal mass ``dU/dx`` is ``(phi_r - phi_l) * height``, not the
+    pre-#433 unit-total-mass form ``(phi_r - phi_l) / width``.
+
+    The movable courtyard is deliberately non-square (2.0 x 4.0 mm) and its
+    edges sit on the 2 mm bin grid, so the edge-midpoint quadrature is exact
+    to a few parts in 10^4.  A revert to the old ``/width``, ``/height`` form
+    (a factor of the box area, 8x here) or a uniform 0.01 scale would miss
+    these values by orders of magnitude.
+    """
+    board = sexpdata.loads(
+        "(kicad_pcb\n"
+        '  (version 20260206) (generator "pcbnew") (generator_version "10.0")\n'
+        '  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))\n'
+        '  (gr_rect (start 0 0) (end 20 20)\n'
+        '    (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))\n'
+        '  (footprint "Test:R1" (layer "F.Cu") (at 10 11)\n'
+        '    (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS"))\n'
+        '    (fp_rect (start -1 -2) (end 1 2)\n'
+        '      (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd")))\n'
+        '  (footprint "Test:R2" (layer "F.Cu") (at 16 14)\n'
+        '    (property "Reference" "R2" (at 0 0 0) (layer "F.SilkS"))\n'
+        '    (fp_rect (start -2 -2) (end 2 2)\n'
+        '      (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd")))\n'
+        ")"
+    )
+    problem = _Problem(
+        _build_cells(board),
+        _get_board_bounds_or_fallback(board),
+        decap_pairs(board),
+    )
+    assert problem.cells[0].bbox_off == (-1.0, -2.0, 1.0, 2.0)
+
+    pos = problem.x0.copy()
+    _, grad = problem.density(pos, with_gradient=True)
+    assert grad[0, 0] != 0.0
+    assert grad[0, 1] != 0.0
+
+    epsilon = 1e-6
+    for axis in (0, 1):
+        plus = pos.copy()
+        plus[0, axis] += epsilon
+        minus = pos.copy()
+        minus[0, axis] -= epsilon
+        energy_plus, _ = problem.density(plus, with_gradient=False)
+        energy_minus, _ = problem.density(minus, with_gradient=False)
+        finite_difference = (energy_plus - energy_minus) / (2.0 * epsilon)
+        # rel=1e-3 leaves a 5x margin over the measured quadrature error
+        # (2.1e-4 on x, 6e-10 on y) while catching scale/axis mutants.
+        assert finite_difference == pytest.approx(grad[0, axis], rel=1e-3, abs=1e-9)
 
 
 def test_solve_is_deterministic(board: list) -> None:

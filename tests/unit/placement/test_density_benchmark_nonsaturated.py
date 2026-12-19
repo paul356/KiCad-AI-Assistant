@@ -5,8 +5,11 @@
 saturated at 1.0 by fixed footprints that each fully cover a 5 mm cell, so it
 cannot assert a strict density decrease.  This synthetic board has no fixed
 footprints and no decaps, so the density term is the only face of ``J`` and
-the electrostatic repulsion must strictly lower the peak.  If the density
-gradient's sign or scale breaks, this test fails -- that is its purpose.
+the electrostatic repulsion must strictly lower the peak.  This test catches a
+zeroed or sign-flipped gradient (the solver normalizes step length, so a
+uniform *scale* error cancels in the descent path); absolute scale and the
+per-axis factors are pinned by the finite-difference test in
+``test_analytic.py``.
 
 The fixtures are built as S-expression trees, like the other synthetic
 placement fixtures.  Each movable footprint carries two coincident pads on a
@@ -112,12 +115,18 @@ def test_non_saturated_peak_strictly_decreases() -> None:
     footprints, so the fixed-only peak is 0 and nothing pins the floor; a
     spread-out placement can put one courtyard per cell (3.24 / 25).
 
+    Diagnostics on the same board: the 12.96 mm^2 of courtyard over the
+    4 x 25 = 100 mm^2 grid gives ``mean_density = 0.1296`` before and after
+    (moving parts does not change the total), and ``peak_component_count``
+    falls 4 -> 2 as the cluster splits into two cells.
+
     With no exact wirelength and no decaps, ``J = 0.3 * peak / peak_0``:
     lowering the peak strictly lowers ``J``.  The assertions demand a
     *material* decrease, not merely strict inequality: the legalizer's snap can
     shave a few 1e-16 off the peak on its own, so an ulp-sized drop would let a
-    broken density gradient pass.  A zeroed, sign-flipped or mis-scaled
-    gradient cannot get below 0.75 * peak_0 here.
+    broken density gradient pass.  A zeroed or sign-flipped gradient cannot get
+    below 0.75 * peak_0 here; the gradient's absolute scale and axis factors
+    are pinned by the finite-difference test.
     """
     board = _board()
     derived_before_peak = _covered_fraction_in_origin_cell()
@@ -133,6 +142,9 @@ def test_non_saturated_peak_strictly_decreases() -> None:
     before = objective.evaluate(board)
     assert before.density_term == pytest.approx(1.0, abs=1e-12)
     assert before.j == pytest.approx(0.3, abs=1e-12)
+    # 12.96 mm^2 over the 4 x 25 mm^2 grid; four centres share the origin cell.
+    assert before.mean_density == pytest.approx(12.96 / 100.0, abs=1e-12)
+    assert before.peak_component_count == 4
 
     plan = plan_placement(board, iterations=ITERATIONS)
     # No fixed footprint: every part is movable, so nothing holds peak at 1.0.
@@ -147,5 +159,11 @@ def test_non_saturated_peak_strictly_decreases() -> None:
     assert after.peak_density < before.peak_density * 0.75
     assert after.density_term is not None
     assert after.density_term < 0.75
+    # Mean is invariant: moving parts does not change the total covered area.
+    assert after.mean_density == pytest.approx(12.96 / 100.0, abs=1e-12)
+    assert after.mean_density == pytest.approx(before.mean_density, abs=1e-12)
+    # Legacy centre-bucket diagnostic: the cluster split into two cells.
+    assert after.peak_component_count == 2
+    assert after.peak_component_count < before.peak_component_count
     assert after.j is not None
     assert after.j < before.j

@@ -81,6 +81,16 @@ The keepout cross-validation test uses the router fixture
 `tests/unit/router/fixtures/zone_keepout_with_fill.kicad_pcb` directly, so
 placement and routing parse the same zone.
 
+## Programmatically generated fixtures
+
+These boards are built in-test as S-expression strings; no `*.kicad_pcb` file
+exists on disk.  They use fixed constants only — **no RNG, so no seed is
+needed** — and every run produces byte-identical input.
+
+| Test | Board | Purpose |
+| --- | --- | --- |
+| `test_density_benchmark_nonsaturated.py` | 20 x 5 mm rectangle (four 5 mm cells, origin (0,0)).  Four movable tier-4 footprints `R1`..`R4`, each with a 1.8 x 1.8 mm courtyard, clustered in cell (0,0) at anchors (1.1,1.1), (3.9,1.1), (1.1,3.9), (3.9,3.9): covered area 4 x 3.24 = 12.96 mm^2, peak fraction 12.96/25 = 0.5184, mean 12.96/100 = 0.1296.  Each footprint carries two coincident pads on a private net, which keeps the solver's initial log-sum-exp wirelength non-zero while exact HPWL is 0 and its gradient vanishes; the density term is therefore the only face of `J`. | Strict, non-saturated density descent (measured peak 0.5184 -> 0.2592, `peak_component_count` 4 -> 2, `J` 0.3 -> 0.15).  `board_mozc_dial` is saturated at peak 1.0 by fixed full-cell footprints, so this board guards the strict density contract there. |
+
 ## Golden baseline (`golden/`, issues #432 and #433)
 
 The golden files pin rectangular-board solver output for the current
