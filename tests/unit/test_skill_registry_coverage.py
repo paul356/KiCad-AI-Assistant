@@ -11,9 +11,11 @@ The contract runs in both directions:
 The auto-inject mapping is author-declared and may drift; these tests pin the
 declared names to the actual registry so a misspelled, renamed or silently
 unadvertised tool is caught at authoring time (fix the frontmatter, never the
-test).  An exemption is deliberate, tracked debt: it needs a non-empty
-reason, must still name a live registry tool, must not already be declared by
-a skill, and the auto-placement tools exposed in #438 are never exempt.
+test).  An exemption is deliberate, tracked debt: it carries a category from
+``_ALLOWED_EXEMPT_CATEGORIES`` (``mcp_only`` / ``internal`` / ``deferred``)
+plus a concrete, verifiable reason, must still name a live registry tool,
+must not already be declared by a skill, and the auto-placement tools
+exposed in #438 are never exempt.
 
 The registry is read dynamically (never a hard-coded count), so tools added
 by later changes fail the reverse direction until a skill declares them or an
@@ -45,60 +47,222 @@ _AUTO_PLACEMENT_TOOLS = frozenset(
     }
 )
 
-#: Registry tools deliberately left out of the skill frontmatter for now.
-#: Every entry needs a concrete reason; a tool that gets declared must leave
-#: this table in the same change.
-_EXEMPT_TOOLS: dict[str, str] = {
-    # Skill-catalogue meta tools (5): manage the skill directory itself.
-    "add_skill": "Skill-catalogue meta tool (creates a skill file); exposed through the system prompt, not a board task workflow.",
-    "append_to_skill": "Skill-catalogue meta tool (appends to a skill body); exposed through the system prompt, not a board task workflow.",
-    "delete_skill": "Skill-catalogue meta tool (soft-deletes a skill file); exposed through the system prompt, not a board task workflow.",
-    "get_skill": "Skill-catalogue meta tool (loads a skill body on demand); exposed through the system prompt, not a board task workflow.",
-    "list_skills": "Skill-catalogue meta tool (lists available skills); exposed through the system prompt, not a board task workflow.",
-    # KiCad application / IPC operation and diagnostics (3).
-    "check_kicad_ipc_connection": "KiCad application/IPC diagnostic (probes whether the kipy socket is open); operational MCP-side check with no task-workflow guidance.",
-    "reload_kicad": "KiCad application/IPC operation (reloads documents in the running GUI); operational, no task-workflow guidance.",
-    "save_document": "KiCad application/IPC operation (saves the open PCB in the running GUI); operational, no task-workflow guidance.",
-    # Project / version management (4).
-    "get_project_structure": "Pending a dedicated exposure (project/version management); #438 covers placement and impedance only.",
-    "list_project_versions": "Pending a dedicated exposure (project/version management: saved archives); #438 covers placement and impedance only.",
-    "save_project_version": "Pending a dedicated exposure (project/version management: archive creation); #438 covers placement and impedance only.",
-    "restore_project_version": "Pending a dedicated exposure (project/version management: snapshot restore); #438 covers placement and impedance only.",
-    # ERC (1).
-    "run_erc": "Pending a dedicated exposure (ERC); no ERC skill ships yet.",
-    # Remaining 32 tools, by domain.
-    "add_no_connect": "Pending a dedicated exposure (schematic wiring: no-connect flags); #438 covers placement and impedance only.",
-    "remove_no_connect": "Pending a dedicated exposure (schematic wiring: no-connect flags); #438 covers placement and impedance only.",
-    "list_no_connects": "Pending a dedicated exposure (schematic wiring: no-connect flags); #438 covers placement and impedance only.",
-    "delete_junctions_from_schematic": "Pending a dedicated exposure (schematic wiring: junction cleanup); #438 covers placement and impedance only.",
-    "prune_orphan_junctions": "Pending a dedicated exposure (schematic wiring: orphan junction cleanup); #438 covers placement and impedance only.",
-    "find_component_connections": "Pending a dedicated exposure (schematic wiring: component connectivity); #438 covers placement and impedance only.",
-    "remove_symbol_from_schematic": "Pending a dedicated exposure (schematic wiring: symbol removal); #438 covers placement and impedance only.",
-    "update_pcb_from_schematic": "Pending a dedicated exposure (netlist sync: Update PCB from Schematic); #438 covers placement and impedance only.",
-    "add_symbols_to_library": "Pending a dedicated exposure (symbol authoring/library: copy from schematic cache); #438 covers placement and impedance only.",
-    "create_symbol": "Pending a dedicated exposure (symbol authoring/library: new symbol definition); #438 covers placement and impedance only.",
-    "create_symbol_library": "Pending a dedicated exposure (symbol authoring/library: library creation); #438 covers placement and impedance only.",
-    "delete_symbol_library": "Pending a dedicated exposure (symbol authoring/library: empty library deletion); #438 covers placement and impedance only.",
-    "find_symbols_not_in_libraries": "Pending a dedicated exposure (symbol authoring/library: missing symbols); #438 covers placement and impedance only.",
-    "remove_symbols_from_library": "Pending a dedicated exposure (symbol authoring/library: definition removal); #438 covers placement and impedance only.",
-    "update_schematic_symbol_from_library": "Pending a dedicated exposure (symbol authoring/library: refresh cached definition); #438 covers placement and impedance only.",
-    "get_symbol_text": "Pending a dedicated exposure (symbol authoring/library: text-field geometry read); #438 covers placement and impedance only.",
-    "set_symbol_text": "Pending a dedicated exposure (symbol authoring/library: text-field geometry write); #438 covers placement and impedance only.",
-    "assign_symbols_to_group": "Pending a dedicated exposure (schematic symbol groups: assignment); #438 covers placement and impedance only.",
-    "get_symbol_group": "Pending a dedicated exposure (schematic symbol groups: inspection); #438 covers placement and impedance only.",
-    "list_symbol_groups": "Pending a dedicated exposure (schematic symbol groups: listing); #438 covers placement and impedance only.",
-    "move_symbol_group": "Pending a dedicated exposure (schematic symbol groups: rigid translation); #438 covers placement and impedance only.",
-    "place_symbol_group": "Pending a dedicated exposure (schematic symbol groups: grid layout); #438 covers placement and impedance only.",
-    "rotate_symbol_group": "Pending a dedicated exposure (schematic symbol groups: rigid rotation); #438 covers placement and impedance only.",
-    "score_symbol_group": "Pending a dedicated exposure (schematic symbol groups: quality score); #438 covers placement and impedance only.",
-    "get_footprint_group": "Pending a dedicated exposure (footprint groups: inspection); #438 covers placement and impedance only.",
-    "list_footprint_groups": "Pending a dedicated exposure (footprint groups: listing); #438 covers placement and impedance only.",
-    "move_footprint_group": "Pending a dedicated exposure (footprint groups: rigid translation); #438 covers placement and impedance only.",
-    "rotate_footprint_group": "Pending a dedicated exposure (footprint groups: rigid rotation); #438 covers placement and impedance only.",
-    "delete_footprint_library": "Pending a dedicated exposure (footprint library: empty library deletion); #438 covers placement and impedance only.",
-    "remove_footprints_from_library": "Pending a dedicated exposure (footprint library: footprint removal); #438 covers placement and impedance only.",
-    "list_tracks": "Pending a dedicated exposure (PCB query/edit: track listing); #438 covers placement and impedance only.",
-    "pcb_delete_tracks": "Pending a dedicated exposure (PCB query/edit: track deletion); #438 covers placement and impedance only.",
+#: Allowed exemption categories (中文对照):
+#:   mcp_only — 仅 MCP 侧使用: harness/panel-driven; the system prompt forbids
+#:              the model from calling it on its own.
+#:   internal — 内部工具: skill-system bootstrap, not part of a design workflow.
+#:   deferred — 待后续单暴露: pending a dedicated exposure.
+_ALLOWED_EXEMPT_CATEGORIES = frozenset({"mcp_only", "internal", "deferred"})
+
+#: Reasons that say nothing about why a tool is exempt.
+_PLACEHOLDER_REASONS = frozenset(
+    {
+        "todo",
+        "tbd",
+        "fixme",
+        "n/a",
+        "na",
+        "none",
+        "-",
+        "--",
+        "...",
+        "placeholder",
+        "reason",
+        "pending",
+    }
+)
+
+#: A reason must be a sentence a reviewer can verify, not a label.
+_MIN_REASON_LEN = 20
+
+#: Registry tools deliberately left out of the skill frontmatter for now,
+#: mapped to ``(category, reason)``.  Every entry needs a category from
+#: ``_ALLOWED_EXEMPT_CATEGORIES`` and a concrete reason; a tool that gets
+#: declared must leave this table in the same change.
+_EXEMPT_TOOLS: dict[str, tuple[str, str]] = {
+    # internal (5): skill-system bootstrap tools.
+    "add_skill": (
+        "internal",
+        "Skill-catalogue meta tool (creates a skill file); exposed through the system prompt, not a board task workflow.",
+    ),
+    "append_to_skill": (
+        "internal",
+        "Skill-catalogue meta tool (appends to a skill body); exposed through the system prompt, not a board task workflow.",
+    ),
+    "delete_skill": (
+        "internal",
+        "Skill-catalogue meta tool (soft-deletes a skill file); exposed through the system prompt, not a board task workflow.",
+    ),
+    "get_skill": (
+        "internal",
+        "Skill-catalogue meta tool (loads a skill body on demand); exposed through the system prompt, not a board task workflow.",
+    ),
+    "list_skills": (
+        "internal",
+        "Skill-catalogue meta tool (lists available skills); exposed through the system prompt, not a board task workflow.",
+    ),
+    # mcp_only (5): panel/harness-driven operations the model must not call.
+    "check_kicad_ipc_connection": (
+        "mcp_only",
+        "KiCad application/IPC diagnostic (probes whether the kipy socket is open); the system prompt says 'Unless asked, never call check_kicad_ipc_connection'.",
+    ),
+    "reload_kicad": (
+        "mcp_only",
+        "KiCad application/IPC operation (reloads documents in the running GUI); the system prompt says 'Unless asked, never call reload_kicad'.",
+    ),
+    "save_document": (
+        "mcp_only",
+        "KiCad application/IPC operation (saves the open PCB in the running GUI); the system prompt says 'Unless asked, never call save_document'.",
+    ),
+    "update_pcb_from_schematic": (
+        "mcp_only",
+        "MCP-side only: registered as ipc_action and triggers the GUI 'Update PCB from Schematic' dialog; sync footprints with explicit tools (add_footprints_to_pcb) instead.",
+    ),
+    "save_project_version": (
+        "mcp_only",
+        "MCP-side only: the system prompt says 'Unless asked, never call save_project_version'; version snapshots are panel-driven.",
+    ),
+    # deferred (35): pending a dedicated exposure.
+    "get_project_structure": (
+        "deferred",
+        "Pending a dedicated exposure (project/version management); #438 covers placement and impedance only.",
+    ),
+    "list_project_versions": (
+        "deferred",
+        "Pending a dedicated exposure (project/version management: saved archives); #438 covers placement and impedance only.",
+    ),
+    "restore_project_version": (
+        "deferred",
+        "Pending a dedicated exposure (project/version management: snapshot restore); #438 covers placement and impedance only.",
+    ),
+    "run_erc": (
+        "deferred",
+        "Pending a dedicated exposure (ERC); no ERC skill ships yet.",
+    ),
+    "add_no_connect": (
+        "deferred",
+        "Pending a dedicated exposure (schematic wiring: no-connect flags); #438 covers placement and impedance only.",
+    ),
+    "remove_no_connect": (
+        "deferred",
+        "Pending a dedicated exposure (schematic wiring: no-connect flags); #438 covers placement and impedance only.",
+    ),
+    "list_no_connects": (
+        "deferred",
+        "Pending a dedicated exposure (schematic wiring: no-connect flags); #438 covers placement and impedance only.",
+    ),
+    "delete_junctions_from_schematic": (
+        "deferred",
+        "Pending a dedicated exposure (schematic wiring: junction cleanup); #438 covers placement and impedance only.",
+    ),
+    "prune_orphan_junctions": (
+        "deferred",
+        "Pending a dedicated exposure (schematic wiring: orphan junction cleanup); #438 covers placement and impedance only.",
+    ),
+    "find_component_connections": (
+        "deferred",
+        "Pending a dedicated exposure (schematic wiring: component connectivity); #438 covers placement and impedance only.",
+    ),
+    "remove_symbol_from_schematic": (
+        "deferred",
+        "Pending a dedicated exposure (schematic wiring: symbol removal); #438 covers placement and impedance only.",
+    ),
+    "add_symbols_to_library": (
+        "deferred",
+        "Pending a dedicated exposure (symbol authoring/library: copy from schematic cache); #438 covers placement and impedance only.",
+    ),
+    "create_symbol": (
+        "deferred",
+        "Pending a dedicated exposure (symbol authoring/library: new symbol definition); #438 covers placement and impedance only.",
+    ),
+    "create_symbol_library": (
+        "deferred",
+        "Pending a dedicated exposure (symbol authoring/library: library creation); #438 covers placement and impedance only.",
+    ),
+    "delete_symbol_library": (
+        "deferred",
+        "Pending a dedicated exposure (symbol authoring/library: empty library deletion); #438 covers placement and impedance only.",
+    ),
+    "find_symbols_not_in_libraries": (
+        "deferred",
+        "Pending a dedicated exposure (symbol authoring/library: missing symbols); #438 covers placement and impedance only.",
+    ),
+    "remove_symbols_from_library": (
+        "deferred",
+        "Pending a dedicated exposure (symbol authoring/library: definition removal); #438 covers placement and impedance only.",
+    ),
+    "update_schematic_symbol_from_library": (
+        "deferred",
+        "Pending a dedicated exposure (symbol authoring/library: refresh cached definition); #438 covers placement and impedance only.",
+    ),
+    "get_symbol_text": (
+        "deferred",
+        "Pending a dedicated exposure (symbol authoring/library: text-field geometry read); #438 covers placement and impedance only.",
+    ),
+    "set_symbol_text": (
+        "deferred",
+        "Pending a dedicated exposure (symbol authoring/library: text-field geometry write); #438 covers placement and impedance only.",
+    ),
+    "assign_symbols_to_group": (
+        "deferred",
+        "Pending a dedicated exposure (schematic symbol groups: assignment); #438 covers placement and impedance only.",
+    ),
+    "get_symbol_group": (
+        "deferred",
+        "Pending a dedicated exposure (schematic symbol groups: inspection); #438 covers placement and impedance only.",
+    ),
+    "list_symbol_groups": (
+        "deferred",
+        "Pending a dedicated exposure (schematic symbol groups: listing); #438 covers placement and impedance only.",
+    ),
+    "move_symbol_group": (
+        "deferred",
+        "Pending a dedicated exposure (schematic symbol groups: rigid translation); #438 covers placement and impedance only.",
+    ),
+    "place_symbol_group": (
+        "deferred",
+        "Pending a dedicated exposure (schematic symbol groups: grid layout); #438 covers placement and impedance only.",
+    ),
+    "rotate_symbol_group": (
+        "deferred",
+        "Pending a dedicated exposure (schematic symbol groups: rigid rotation); #438 covers placement and impedance only.",
+    ),
+    "score_symbol_group": (
+        "deferred",
+        "Pending a dedicated exposure (schematic symbol groups: quality score); #438 covers placement and impedance only.",
+    ),
+    "get_footprint_group": (
+        "deferred",
+        "Pending a dedicated exposure (footprint groups: inspection); #438 covers placement and impedance only.",
+    ),
+    "list_footprint_groups": (
+        "deferred",
+        "Pending a dedicated exposure (footprint groups: listing); #438 covers placement and impedance only.",
+    ),
+    "move_footprint_group": (
+        "deferred",
+        "Pending a dedicated exposure (footprint groups: rigid translation); #438 covers placement and impedance only.",
+    ),
+    "rotate_footprint_group": (
+        "deferred",
+        "Pending a dedicated exposure (footprint groups: rigid rotation); #438 covers placement and impedance only.",
+    ),
+    "delete_footprint_library": (
+        "deferred",
+        "Pending a dedicated exposure (footprint library: empty library deletion); #438 covers placement and impedance only.",
+    ),
+    "remove_footprints_from_library": (
+        "deferred",
+        "Pending a dedicated exposure (footprint library: footprint removal); #438 covers placement and impedance only.",
+    ),
+    "list_tracks": (
+        "deferred",
+        "Pending a dedicated exposure (PCB query/edit: track listing); #438 covers placement and impedance only.",
+    ),
+    "pcb_delete_tracks": (
+        "deferred",
+        "Pending a dedicated exposure (PCB query/edit: track deletion); #438 covers placement and impedance only.",
+    ),
 }
 
 
@@ -125,7 +289,7 @@ def _declared_tools(skills_dir: Path) -> dict[str, set[str]]:
 def _coverage_gaps(
     skills_dir: Path,
     registry_names: set[str],
-    exemptions: dict[str, str] | None = None,
+    exemptions: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return ``(undeclared, ghosts)`` for ``skills_dir``.
 
@@ -184,10 +348,32 @@ def test_every_registry_tool_is_declared_or_exempt():
 def test_exemptions_are_hygienic():
     registry = _plugin_tool_names()
     declared = set(_declared_tools(_SKILLS_DIR))
-    no_reason = sorted(name for name, reason in _EXEMPT_TOOLS.items() if not reason.strip())
+    no_reason = sorted(
+        name for name, (_category, reason) in _EXEMPT_TOOLS.items() if not reason.strip()
+    )
+    bad_category = sorted(
+        f"{name}: {category}"
+        for name, (category, _reason) in _EXEMPT_TOOLS.items()
+        if category not in _ALLOWED_EXEMPT_CATEGORIES
+    )
+    placeholder = sorted(
+        name
+        for name, (_category, reason) in _EXEMPT_TOOLS.items()
+        if reason.strip().lower() in _PLACEHOLDER_REASONS
+    )
+    too_short = sorted(
+        name
+        for name, (_category, reason) in _EXEMPT_TOOLS.items()
+        if len(reason.strip()) < _MIN_REASON_LEN
+    )
     stale = sorted(set(_EXEMPT_TOOLS) - registry)
     already_declared = sorted(set(_EXEMPT_TOOLS) & declared)
     assert not no_reason, f"exemptions without a reason: {no_reason}"
+    assert not bad_category, f"exemptions with an unknown category: {bad_category}"
+    assert not placeholder, f"exemptions with a placeholder reason: {placeholder}"
+    assert not too_short, (
+        f"exemptions whose reason is under {_MIN_REASON_LEN} characters: {too_short}"
+    )
     assert not stale, f"exemptions naming tools absent from the registry: {stale}"
     assert not already_declared, (
         f"exemptions for tools a skill already declares: {already_declared}"
