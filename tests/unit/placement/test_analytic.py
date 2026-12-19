@@ -104,15 +104,15 @@ def test_density_gradient_matches_finite_differences_on_a_non_square_courtyard()
         "(kicad_pcb\n"
         '  (version 20260206) (generator "pcbnew") (generator_version "10.0")\n'
         '  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))\n'
-        '  (gr_rect (start 0 0) (end 20 20)\n'
+        "  (gr_rect (start 0 0) (end 20 20)\n"
         '    (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))\n'
         '  (footprint "Test:R1" (layer "F.Cu") (at 10 11)\n'
         '    (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS"))\n'
-        '    (fp_rect (start -1 -2) (end 1 2)\n'
+        "    (fp_rect (start -1 -2) (end 1 2)\n"
         '      (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd")))\n'
         '  (footprint "Test:R2" (layer "F.Cu") (at 16 14)\n'
         '    (property "Reference" "R2" (at 0 0 0) (layer "F.SilkS"))\n'
-        '    (fp_rect (start -2 -2) (end 2 2)\n'
+        "    (fp_rect (start -2 -2) (end 2 2)\n"
         '      (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd")))\n'
         ")"
     )
