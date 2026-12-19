@@ -350,9 +350,18 @@ def test_score_placement_without_baseline_reports_legacy_keys(score_placement) -
     ]
     assert result["objective_basis"] == {
         "baseline": None,
-        "weights": {"hpwl": 1.0, "density": 0.3, "decap": 0.2},
+        "weights": {
+            "hpwl": 1.0,
+            "density": 0.3,
+            "decap": 0.2,
+            "netclass_power": None,
+            "netclass_high_speed": None,
+            "netclass_differential": None,
+            "netclass_default": None,
+        },
         "effective_weight_sum": None,
         "baseline_supplied": False,
+        "netclass_hpwl": result["netclass_hpwl"],
     }
 
 
@@ -371,9 +380,18 @@ def test_score_objective_equals_placement_objective(tmp_path: Path, score_placem
     assert reported["objective"] == round(expected.j, 6) == 0.66
     assert reported["objective_basis"] == {
         "baseline": baseline,
-        "weights": weights,
+        "weights": {
+            "hpwl": 1.0,
+            "density": 0.3,
+            "decap": 0.2,
+            "netclass_power": None,
+            "netclass_high_speed": None,
+            "netclass_differential": None,
+            "netclass_default": None,
+        },
         "effective_weight_sum": expected.effective_weight_sum,
         "baseline_supplied": True,
+        "netclass_hpwl": reported["netclass_hpwl"],
     }
 
 

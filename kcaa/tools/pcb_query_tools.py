@@ -28,6 +28,9 @@ from kcaa.placement.objective import (
     PlacementObjective,
     decap_proximity_mm,
     hpwl_mm,
+    hpwl_weighted_mm,
+    net_weights_for_board,
+    netclass_report_for_board,
     peak_density,
     worst_contributors,
 )
@@ -35,6 +38,7 @@ from kcaa.router.length import pour_connected_pads
 from kcaa.tools.pcb_placement_helpers import (
     _TIER_NAMES,
     _classify_footprint,
+    board_net_names,
 )
 from kcaa.utils.pcb_board_utils import get_fp_courtyard_bbox, get_fp_edge_cuts_items
 from kcaa.utils.pcb_footprint_utils import (
@@ -1002,7 +1006,16 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         Metrics:
           - **hpwl_mm**: Total Half-Perimeter Wirelength.  Sum of per-net
             bounding-box half-perimeters across all nets.  Estimates the
-            minimum copper length needed to route the board.
+            minimum copper length needed to route the board.  This stays the
+            **unweighted** diagnostic; the objective uses
+            ``hpwl_weighted_mm``.
+          - **hpwl_weighted_mm**: ``Σ_net w(netclass(net)) * hpwl(net)``
+            (issue #434).  Weights come from the project netclasses: power /
+            ground 2.0, high-speed 3.0, differential 2.0, everything else 1.0.
+            Both nets of a confirmed differential pair share the weight of the
+            lexicographically smaller net name.  ``netclass_hpwl`` explains
+            every weight and its source.  On a board whose nets all weigh 1.0
+            this equals ``hpwl_mm`` exactly.
           - **congestion**: Courtyard area-fraction density on the fixed
             5 mm reporting grid (``grid_size_mm``, anchored at the board
             bounds minimum; not configurable).  ``peak_density`` is the peak
@@ -1036,16 +1049,17 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
 
         Objective (``objective`` key)::
 
-            J = w_hpwl    * hpwl_mm    / HPWL_0
-              + w_density * peak_density / peak_0
+            J = w_hpwl    * hpwl_weighted_mm / HPWL_0
+              + w_density * peak_density     / peak_0
               + w_decap   * decap_proximity_mm / decap_0
 
-        ``peak_density`` in this formula is the courtyard area fraction
-        described above (not a count).  The reference values (``HPWL_0``,
-        ``peak_0``, ``decap_0``) must be captured *before* optimization and
-        supplied via *baseline* — typically ``ObjectiveBaseline.from_board``
-        on the pre-optimization board.  A count-era ``peak_0`` is semantically
-        stale under the area-fraction caliber.
+        ``HPWL_0`` must be the **weighted** baseline (the
+        ``hpwl_weighted_mm`` of the untouched board); on an all-default board
+        it equals ``hpwl_mm``.  The reference values (``HPWL_0``, ``peak_0``,
+        ``decap_0``) must be captured *before* optimization and supplied via
+        *baseline* — typically ``ObjectiveBaseline.from_board(data,
+        net_weights)`` on the pre-optimization board.  A count-era ``peak_0``
+        is semantically stale under the area-fraction caliber.
         Without a baseline ``objective`` is ``None``: deriving one from the
         current board would make J a constant equal to the weight sum.  It is
         also ``None`` when no term contributes at all (every metric/baseline
@@ -1057,9 +1071,10 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         baseline is ``None`` or non-positive.  ``objective_terms`` exposes the
         three normalized components (``hpwl``, ``density``, ``decap``): each is
         ``metric / baseline`` or ``None`` when the term was omitted.
-        ``objective_basis`` echoes the baseline, the weights, and
+        ``objective_basis`` echoes the baseline, the weights,
         ``effective_weight_sum`` — the sum of the weights that actually
-        contributed — so a caller can reproduce J exactly.  It always reports
+        contributed — and ``netclass_hpwl`` (the same report as the top-level
+        key), so a caller can reproduce J exactly.  It always reports
         the weights and whether a basis was supplied, even when ``objective``
         is ``None``.  Without a baseline no normalized component exists, so all
         three ``objective_terms`` values are ``None``.
@@ -1068,12 +1083,19 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             pcb_path: Absolute path to the .kicad_pcb file.
             baseline: Optional reference metrics keyed
                 ``hpwl_mm``/``peak_density``/``decap_proximity_mm``; values may
-                be ``None``.  ``peak_density`` is a courtyard area fraction
-                (issue #433), so a count-era value is stale.  When omitted,
-                ``objective`` is ``None``.
+                be ``None``.  When netclass weighting is active, ``hpwl_mm``
+                must carry the weighted value (use ``hpwl_weighted_mm`` from
+                the untouched board).  ``peak_density`` is a courtyard area
+                fraction (issue #433), so a count-era value is stale.  When
+                omitted, ``objective`` is ``None``.
             weights: Optional objective weights keyed ``hpwl``/``density``/
-                ``decap``.  Defaults to 1.0/0.3/0.2.  Negative or all-zero
-                weights are rejected.
+                ``decap``, plus optional per-category per-net HPWL overrides
+                ``netclass_power``/``netclass_high_speed``/
+                ``netclass_differential``/``netclass_default``.  Term defaults
+                are 1.0/0.3/0.2; omitting a ``netclass_*`` key leaves that
+                category on its convention (2.0/3.0/2.0/1.0).  Negative or
+                all-zero term weights are rejected.  See
+                ``docs/pcb-placement.md`` for the conventions and rationale.
             edge_clearance_mm: Optional tier-1 anchor-to-edge diagnostic
                 limit.  Must be a non-negative finite number when given
                 (``bool`` is rejected).  ``None`` reads the board's project
@@ -1082,9 +1104,11 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
 
         Returns:
             dict with the legacy report keys (hpwl_mm, congestion,
-            decap_proximity_mm, worst_contributors) plus ``objective`` (J
-            rounded to 6 decimals, or ``None``), ``objective_terms`` (the
-            three unrounded normalized components, ``None`` when omitted) and
+            decap_proximity_mm, worst_contributors), the unweighted diagnostic
+            ``hpwl_mm`` plus ``hpwl_weighted_mm``, ``netclass_hpwl`` (the
+            per-class/per-net weight audit), ``objective`` (J rounded to 6
+            decimals, or ``None``), ``objective_terms`` (the three unrounded
+            normalized components, ``None`` when omitted) and
             ``objective_basis``.
 
         Raises:
@@ -1117,6 +1141,10 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         )
 
         weights_used = ObjectiveWeights.from_mapping(weights)
+        net_names = board_net_names(data)
+        net_weights = net_weights_for_board(pcb_path, net_names, weights_used)
+        netclass_hpwl = netclass_report_for_board(pcb_path, net_names, weights_used)
+        weighted_hpwl_value = hpwl_weighted_mm(data, net_weights)
         baseline_used: ObjectiveBaseline | None = None
         objective: float | None = None
         objective_terms: dict[str, float | None] = {
@@ -1127,7 +1155,9 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         effective_weight_sum: float | None = None
         if baseline is not None:
             baseline_used = ObjectiveBaseline.from_mapping(baseline)
-            evaluated = PlacementObjective(weights_used, baseline_used).evaluate(data)
+            evaluated = PlacementObjective(
+                weights_used, baseline_used, net_weights=net_weights
+            ).evaluate(data)
             objective = None if evaluated.j is None else round(evaluated.j, 6)
             objective_terms = {
                 "hpwl": evaluated.hpwl_term,
@@ -1138,6 +1168,8 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
 
         return {
             "hpwl_mm": round(hpwl_value, 2),
+            "hpwl_weighted_mm": round(weighted_hpwl_value, 2),
+            "netclass_hpwl": netclass_hpwl,
             "congestion": {
                 "peak_density": round(density.peak, 6),
                 "mean_density": round(density.mean, 6),
@@ -1161,6 +1193,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                 "weights": weights_used.as_dict(),
                 "effective_weight_sum": effective_weight_sum,
                 "baseline_supplied": baseline is not None,
+                "netclass_hpwl": netclass_hpwl,
             },
             "legality": legality,
         }

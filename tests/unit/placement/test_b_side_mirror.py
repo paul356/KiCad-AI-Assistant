@@ -386,6 +386,8 @@ def test_dry_run_job_reports_kicad_truth_and_leaves_board_bytes(
     assert result["dry_run"] is True
     assert result["metrics_before"] == {
         "hpwl_mm": 89.75,
+        # All-default netclasses: the weighted caliber equals the diagnostic.
+        "hpwl_weighted_mm": 89.75,
         # Area-fraction caliber (issue #433); the old count was 1.
         "peak_density": 0.86,
         "mean_density": 0.076875,
@@ -395,6 +397,7 @@ def test_dry_run_job_reports_kicad_truth_and_leaves_board_bytes(
     assert result["objective_before"] == 1.5
     assert result["metrics_after"] == {
         "hpwl_mm": 76.68,
+        "hpwl_weighted_mm": 76.68,
         "peak_density": 0.8,
         "mean_density": 0.076875,
         "peak_component_count": 1,

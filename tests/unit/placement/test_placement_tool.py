@@ -158,12 +158,38 @@ def test_tool_reports_shared_objective(placement_tools, board_path: Path) -> Non
     }
     assert result["metrics_after"] == {
         "hpwl_mm": _round_metric(after.hpwl_mm),
+        "hpwl_weighted_mm": _round_metric(after.hpwl_weighted_mm),
         "peak_density": round(after.peak_density, 6),
         "mean_density": round(after.mean_density, 6),
         "peak_component_count": after.peak_component_count,
         "decap_proximity_mm": _round_metric(after.decap_proximity_mm),
     }
     assert result["effective_weight_sum"] == after.effective_weight_sum
+
+
+def test_job_reports_weighted_hpwl_and_netclass_report(placement_tools, board_path: Path) -> None:
+    """Done-job payload carries both HPWL calibers and the weight audit.
+
+    ``board_path`` copies a fixture with no readable project, so every net
+    weighs 1.0 and the two values must be identical at the reported precision.
+    """
+    _, status = _run_placement(placement_tools, board_path, iterations=5, dry_run=True)
+
+    assert status["state"] == "done", status
+    result = status["result"]
+    for metrics in (result["metrics_before"], result["metrics_after"]):
+        assert "hpwl_weighted_mm" in metrics
+        assert metrics["hpwl_weighted_mm"] == metrics["hpwl_mm"]
+    report = result["netclass_hpwl"]
+    assert report["category_weights"] == {
+        "power": 2.0,
+        "high_speed": 3.0,
+        "differential": 2.0,
+        "default": 1.0,
+    }
+    assert report["classes"] == []
+    assert report["unassigned"]["weight"] == 1.0
+    assert all(weight == 1.0 for weight in report["net_weights"].values())
 
 
 def test_placement_tool_and_score_tool_agree(placement_tools, score_tool, board_path: Path) -> None:
