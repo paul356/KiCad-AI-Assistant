@@ -17,6 +17,31 @@ absent decap metric means the board has no decaps or no IC power pads.  The
 reported ``effective_weight_sum`` always reflects the terms that actually
 contributed, so a caller can reproduce ``J`` from the report alone.
 
+Density caliber
+---------------
+The density term measures courtyard **area fraction** on a fixed 5 mm
+reporting grid anchored at the board bounds minimum::
+
+    density(cell) = sum_fp area(courtyard_bbox(fp) intersect cell) / cell_area
+
+The fraction is dimensionless, so one large part can weigh more than several
+small ones -- package size matters.  A value above 1.0 means courtyards
+overlap, i.e. the placement is illegal; it is never clamped so the overlap
+stays visible.  ``mean`` averages the fraction over **all** ``nx * ny`` cells
+(equivalently: total clipped courtyard area / total grid area), not over the
+occupied cells only.  ``peak`` is the largest cell fraction and the hotspot
+is that cell's centre.  Ties are broken by the lexicographically smallest
+``(ix, iy)`` cell index.  Courtyard area outside the grid is clipped and not
+counted, and the grid is ``max(1, ceil(board_extent / 5 mm))`` cells per axis,
+so it may extend past the board outline.  The 5 mm edge is fixed, not
+configurable: it is the reporting grid, while the analytic optimizer measures
+the same field on its own finer bin grid
+(:data:`kcaa.placement.analytic.DENSITY_BIN_MM`).
+
+:func:`accumulate_courtyard_area` is the single "courtyard area intersect
+cell" implementation in the codebase; the analytic solver accumulates its
+electrostatic occupancy through the same function.
+
 All inputs are parsed PCB S-expression trees.  The module is deterministic: no
 randomness, no clock, no global state.
 """
@@ -24,11 +49,13 @@ randomness, no clock, no global state.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, MutableSequence
 from dataclasses import dataclass
 import math
 import re
 from typing import Any
+
+import numpy as np
 
 from kcaa.tools.pcb_placement_helpers import (
     _compute_hpwl,
@@ -39,7 +66,8 @@ from kcaa.tools.pcb_placement_helpers import (
 from kcaa.utils.pcb_footprint_utils import get_fp_at, get_fp_property
 from kcaa.utils.sexp_utils import sym_str as _sym
 
-#: Density grid cell edge in mm.  Reported verbatim by ``score_placement``.
+#: Fixed density reporting-grid cell edge in mm.  Anchored at the board
+#: bounds minimum; reported verbatim by ``score_placement``.  Not configurable.
 DENSITY_GRID_MM: float = 5.0
 
 #: Nets that carry a supply rail to decoupling capacitors.
@@ -67,16 +95,25 @@ _DECAP_MAX_PAD_COUNT: int = 2
 
 @dataclass(frozen=True)
 class DensityResult:
-    """Peak footprint density and the centre of its grid cell.
+    """Courtyard-area density on the fixed :data:`DENSITY_GRID_MM` grid.
 
     Attributes:
-        peak: Number of footprint centres in the most crowded cell.
-        hotspot_x: World X of that cell's centre in mm (unrounded).
-        hotspot_y: World Y of that cell's centre in mm (unrounded).
-        grid_size_mm: Cell edge length in mm.
+        peak: Peak courtyard area fraction of a grid cell, dimensionless.
+            ``area(courtyard_bbox ∩ cell) / cell_area`` summed over footprints;
+            above 1.0 only when courtyards overlap.  Unrounded.
+        mean: Mean area fraction over **all** ``nx * ny`` grid cells
+            (total clipped courtyard area / total grid area).  Unrounded.
+        peak_component_count: Legacy diagnostic -- the number of courtyard-bbox
+            centres in the most crowded cell.  Counts, not area: a 0402 and a
+            BGA each contribute 1.
+        hotspot_x: World X of the area-peak cell's centre in mm (unrounded).
+        hotspot_y: World Y of the area-peak cell's centre in mm (unrounded).
+        grid_size_mm: Fixed cell edge length in mm.
     """
 
-    peak: int
+    peak: float
+    mean: float
+    peak_component_count: int
     hotspot_x: float
     hotspot_y: float
     grid_size_mm: float = DENSITY_GRID_MM
@@ -177,6 +214,10 @@ class ObjectiveBaseline:
     recorded.  A zero or negative reference likewise omits the term because the
     normalization would be undefined.
 
+    ``peak_density`` is a courtyard **area fraction** (issue #433), not a
+    component count.  A caller-supplied count-era value (e.g. ``4``) is
+    semantically stale and cannot be compared with the current metric.
+
     Use :meth:`from_board` to capture the current board state, or
     :meth:`from_mapping` to accept a caller-supplied basis.
     """
@@ -200,7 +241,8 @@ class ObjectiveBaseline:
 
         Missing keys are treated as ``None`` (the term is omitted).  Unknown
         keys are rejected so a typo cannot silently omit a term the caller
-        intended to supply.
+        intended to supply.  ``peak_density`` must be a courtyard area
+        fraction (the current caliber); a count-era number is stale.
 
         Raises:
             ValueError: Unknown key or a non-numeric value.
@@ -243,7 +285,10 @@ class ObjectiveResult:
 
     Attributes:
         hpwl_mm: Current HPWL in mm.
-        peak_density: Current peak footprint density (footprints per cell).
+        peak_density: Current peak courtyard area fraction of a 5 mm cell.
+        mean_density: Mean courtyard area fraction over all grid cells.
+        peak_component_count: Legacy diagnostic -- courtyard centres in the
+            most crowded cell.
         decap_proximity_mm: Current decap proximity in mm, or ``None`` when the
             board has no decaps or no IC power pads.
         hpwl_term: ``hpwl_mm / baseline.hpwl_mm``, or ``None`` when omitted.
@@ -259,7 +304,9 @@ class ObjectiveResult:
     """
 
     hpwl_mm: float
-    peak_density: int
+    peak_density: float
+    mean_density: float
+    peak_component_count: int
     decap_proximity_mm: float | None
     hpwl_term: float | None
     density_term: float | None
@@ -287,7 +334,7 @@ class PlacementObjective:
         decap_value = decap_proximity_mm(data)
 
         hpwl_term = _normalize(hpwl_value, self.baseline.hpwl_mm)
-        density_term = _normalize(float(density.peak), self.baseline.peak_density)
+        density_term = _normalize(density.peak, self.baseline.peak_density)
         decap_term = _normalize(decap_value, self.baseline.decap_proximity_mm)
 
         j_value = 0.0
@@ -306,6 +353,8 @@ class PlacementObjective:
         return ObjectiveResult(
             hpwl_mm=hpwl_value,
             peak_density=density.peak,
+            mean_density=density.mean,
+            peak_component_count=density.peak_component_count,
             decap_proximity_mm=decap_value,
             hpwl_term=hpwl_term,
             density_term=density_term,
@@ -338,37 +387,156 @@ def hpwl_mm(data: list[Any]) -> float:
     return _compute_hpwl(data)
 
 
-def peak_density(data: list[Any]) -> DensityResult:
-    """Peak footprint density on a :data:`DENSITY_GRID_MM` grid, unrounded.
+def accumulate_courtyard_area(
+    occupancy: MutableSequence[MutableSequence[float]] | np.ndarray,
+    box: tuple[float, float, float, float],
+    origin_x: float,
+    origin_y: float,
+    cell_w: float,
+    cell_h: float,
+) -> None:
+    """Add the box's overlap area with every grid cell it touches.
 
-    Each footprint contributes once, at the centre of its courtyard bounding
-    box.  Cell indices are offset by the board origin so the hotspot is
-    reported in board coordinates.  A board with no courtyard geometry yields
-    ``peak == 0`` and a ``(0.0, 0.0)`` hotspot.
+    This is the single courtyard-area overlap implementation in the codebase:
+    the 5 mm reporting grid below and the analytic solver's electrostatic bin
+    grid both accumulate through it.
+
+    Args:
+        occupancy: Row-major ``[ny][nx]`` accumulator in mm².  A NumPy array or
+            any mutable sequence of mutable float rows; modified in place.
+        box: World-coordinate box ``(min_x, min_y, max_x, max_y)`` in mm.
+        origin_x: World X of the grid's left edge.
+        origin_y: World Y of the grid's top edge.
+        cell_w: Cell width in mm.
+        cell_h: Cell height in mm.
+
+    The accumulator's bounds clip the box: only the part of *box* that lies
+    inside the grid is added.  A degenerate or inverted box adds nothing.
+
+    Raises:
+        ValueError: *cell_w* or *cell_h* is non-positive.
+    """
+    if cell_w <= 0.0 or cell_h <= 0.0:
+        raise ValueError(f"Grid cell size must be positive, got {cell_w!r} x {cell_h!r}")
+    ny = len(occupancy)
+    if ny == 0:
+        return
+    nx = len(occupancy[0])
+    if nx == 0:
+        return
+    min_x, min_y, max_x, max_y = box
+    if max_x <= min_x or max_y <= min_y:
+        return
+
+    i0 = max(0, int(math.floor((min_x - origin_x) / cell_w)))
+    i1 = min(nx - 1, int(math.ceil((max_x - origin_x) / cell_w)) - 1)
+    j0 = max(0, int(math.floor((min_y - origin_y) / cell_h)))
+    j1 = min(ny - 1, int(math.ceil((max_y - origin_y) / cell_h)) - 1)
+    for j in range(j0, j1 + 1):
+        top = origin_y + j * cell_h
+        overlap_y = min(max_y, top + cell_h) - max(min_y, top)
+        if overlap_y <= 0.0:
+            continue
+        for i in range(i0, i1 + 1):
+            left = origin_x + i * cell_w
+            overlap_x = min(max_x, left + cell_w) - max(min_x, left)
+            if overlap_x > 0.0:
+                occupancy[j][i] += overlap_x * overlap_y
+
+
+def peak_density(data: list[Any]) -> DensityResult:
+    """Courtyard area-fraction density on the fixed :data:`DENSITY_GRID_MM` grid.
+
+    Each footprint contributes ``area(courtyard_bbox ∩ cell)`` to every cell
+    its bounding box touches (see :func:`accumulate_courtyard_area`); dividing
+    by the cell area gives a dimensionless fraction, so package size matters
+    and a 0402 no longer weighs as much as a BGA.  The grid is anchored at the
+    board bounds minimum with ``max(1, ceil(extent / 5 mm))`` cells per axis;
+    courtyard parts outside it are clipped (the fixture's two overhanging
+    connectors make this observable).
+
+    ``mean`` is the average over all ``nx * ny`` cells, ``peak`` is the largest
+    cell fraction, and the hotspot is that cell's centre (ties resolved to the
+    lexicographically smallest ``(ix, iy)``).  ``peak_component_count`` keeps
+    the legacy count caliber as a diagnostic.
+
+    A board with no courtyard geometry yields ``peak == 0.0``, ``mean == 0.0``,
+    ``peak_component_count == 0`` and a ``(0.0, 0.0)`` hotspot.  The same
+    hotspot applies when geometry exists but every courtyard is clipped out
+    of the grid (no cell has positive coverage).
     """
     if DENSITY_GRID_MM <= 0.0:
         raise ValueError(f"DENSITY_GRID_MM must be positive, got {DENSITY_GRID_MM!r}")
 
     bounds = _get_board_bounds_or_fallback(data)
-    cell_counts: dict[tuple[int, int], int] = defaultdict(int)
+    bboxes = _get_all_footprint_bboxes(data)
+    if not bboxes:
+        return DensityResult(
+            peak=0.0,
+            mean=0.0,
+            peak_component_count=0,
+            hotspot_x=0.0,
+            hotspot_y=0.0,
+        )
 
-    for fp_bbox in _get_all_footprint_bboxes(data):
+    origin_x = bounds["min_x"]
+    origin_y = bounds["min_y"]
+    width = bounds["max_x"] - origin_x
+    height = bounds["max_y"] - origin_y
+    nx = max(1, int(math.ceil(width / DENSITY_GRID_MM)))
+    ny = max(1, int(math.ceil(height / DENSITY_GRID_MM)))
+    grid = [[0.0] * nx for _ in range(ny)]
+
+    # Legacy count diagnostic: courtyard-bbox centres per cell, exactly the
+    # pre-#433 definition.  It is not clipped to the grid, so it reproduces
+    # the old peak value bit-for-bit on any board.
+    cell_counts: dict[tuple[int, int], int] = defaultdict(int)
+    for fp_bbox in bboxes:
+        accumulate_courtyard_area(
+            grid,
+            (fp_bbox["min_x"], fp_bbox["min_y"], fp_bbox["max_x"], fp_bbox["max_y"]),
+            origin_x,
+            origin_y,
+            DENSITY_GRID_MM,
+            DENSITY_GRID_MM,
+        )
         cx = (fp_bbox["min_x"] + fp_bbox["max_x"]) / 2
         cy = (fp_bbox["min_y"] + fp_bbox["max_y"]) / 2
         cell = (
-            int((cx - bounds["min_x"]) / DENSITY_GRID_MM),
-            int((cy - bounds["min_y"]) / DENSITY_GRID_MM),
+            int((cx - origin_x) / DENSITY_GRID_MM),
+            int((cy - origin_y) / DENSITY_GRID_MM),
         )
         cell_counts[cell] += 1
 
-    if not cell_counts:
-        return DensityResult(peak=0, hotspot_x=0.0, hotspot_y=0.0)
+    cell_area = DENSITY_GRID_MM * DENSITY_GRID_MM
+    peak = 0.0
+    peak_ix = 0
+    peak_iy = 0
+    total = 0.0
+    # Column-major scan (ix outer, iy inner) visits cells in lexicographic
+    # (ix, iy) order, so ``>`` keeps the lexicographically smallest maximum.
+    for ix in range(nx):
+        for iy in range(ny):
+            fraction = grid[iy][ix] / cell_area
+            total += fraction
+            if fraction > peak:
+                peak = fraction
+                peak_ix = ix
+                peak_iy = iy
 
-    peak_cell = max(cell_counts, key=lambda k: cell_counts[k])
+    if peak > 0.0:
+        hotspot_x = origin_x + (peak_ix + 0.5) * DENSITY_GRID_MM
+        hotspot_y = origin_y + (peak_iy + 0.5) * DENSITY_GRID_MM
+    else:
+        hotspot_x = 0.0
+        hotspot_y = 0.0
+
     return DensityResult(
-        peak=cell_counts[peak_cell],
-        hotspot_x=bounds["min_x"] + (peak_cell[0] + 0.5) * DENSITY_GRID_MM,
-        hotspot_y=bounds["min_y"] + (peak_cell[1] + 0.5) * DENSITY_GRID_MM,
+        peak=peak,
+        mean=total / (nx * ny),
+        peak_component_count=max(cell_counts.values()),
+        hotspot_x=hotspot_x,
+        hotspot_y=hotspot_y,
     )
 
 

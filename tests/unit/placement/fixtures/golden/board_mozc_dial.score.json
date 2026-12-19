@@ -2,14 +2,16 @@
   "baseline": {
     "decap_proximity_mm": 10.442437498440619,
     "hpwl_mm": 4476.678400000001,
-    "peak_density": 4.0
+    "peak_density": 1.0
   },
   "with_baseline": {
     "congestion": {
       "grid_size_mm": 5.0,
-      "hotspot_x": 55.5,
-      "hotspot_y": 55.5,
-      "peak_density": 4
+      "hotspot_x": 50.5,
+      "hotspot_y": 60.5,
+      "mean_density": 0.3179,
+      "peak_component_count": 4,
+      "peak_density": 1.0
     },
     "decap_proximity_mm": 10.44,
     "hpwl_mm": 4476.68,
@@ -18,7 +20,7 @@
       "baseline": {
         "decap_proximity_mm": 10.442437498440619,
         "hpwl_mm": 4476.678400000001,
-        "peak_density": 4.0
+        "peak_density": 1.0
       },
       "baseline_supplied": true,
       "effective_weight_sum": 1.5,
@@ -59,9 +61,11 @@
   "without_baseline": {
     "congestion": {
       "grid_size_mm": 5.0,
-      "hotspot_x": 55.5,
-      "hotspot_y": 55.5,
-      "peak_density": 4
+      "hotspot_x": 50.5,
+      "hotspot_y": 60.5,
+      "mean_density": 0.3179,
+      "peak_component_count": 4,
+      "peak_density": 1.0
     },
     "decap_proximity_mm": 10.44,
     "hpwl_mm": 4476.68,
