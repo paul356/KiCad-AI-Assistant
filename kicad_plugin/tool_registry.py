@@ -43,6 +43,10 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "extract_schematic_netlist": ToolPolicy(kind="query"),
     "find_component_connections": ToolPolicy(kind="query"),
     # Project tools
+    # create_project creates a brand-new file set: there is nothing to
+    # snapshot and no open document to mark dirty, so it is a bare
+    # file_mutation like create_symbol/create_symbol_library below.
+    "create_project": ToolPolicy(kind="file_mutation"),
     "get_project_structure": ToolPolicy(kind="query", path_arg="project_path"),
     "list_projects": ToolPolicy(kind="query"),
     "open_project": ToolPolicy(kind="ipc_action", path_arg="project_path"),

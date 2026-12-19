@@ -252,6 +252,7 @@ kcaa
 | `list_projects` | 查找并列出所有 KiCad 项目 |
 | `get_project_structure` | 获取项目结构和文件列表 |
 | `open_project` | 在 KiCad 中打开项目 |
+| `create_project` | 在指定目录创建最小 KiCad 工程骨架（工程文件、空原理图、空双层板） |
 
 ### 符号库
 

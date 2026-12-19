@@ -747,6 +747,27 @@ Everything else is kept. The rule is deliberately conservative because KiCad can
 
 ---
 
+### 3.7 Project Tools
+
+#### `create_project(project_dir, name, *, board_layers=2, create_lib_tables=False, overwrite=False)`
+
+**Purpose:** Creates a minimal KiCad 10 project skeleton so a design can start from an empty directory without the GUI: `<name>.kicad_pro` (meta record, default design-rule minimums, `Default` net class 0.2 mm clearance / 0.25 mm track width), `<name>.kicad_sch` (empty root sheet with a fresh UUID, empty `lib_symbols`, `sheet_instances` page 1) and `<name>.kicad_pcb` (empty two-copper-layer board, F.Cu/B.Cu plus the standard user layers, no footprints or tracks). Every file is replaced atomically.
+
+**Key parameters:**
+- `project_dir` (`str`) — destination directory; created when missing and validated against the path trust roots.
+- `name` (`str`) — file stem; must be a single path component (no `/`, `\` or NUL; not the special names `.` or `..`).
+- `board_layers` (`int`) — only `2` is accepted; other copper stacks are tracked in issue #457 (`set_board_layer_count`).
+- `create_lib_tables` (`bool`) — also write empty project `sym-lib-table` / `fp-lib-table`.
+- `overwrite` (`bool`) — copy each existing target to `<file>.bak` before writing.
+
+**Policy:** bare `file_mutation` — no framework auto-snapshot and no dirty marking, because the tool creates a brand-new file set (nothing to snapshot, no open document to reload). The per-file `.bak` copies taken under `overwrite=True` are its safety mechanism, matching the `create_symbol` / `create_symbol_library` precedent.
+
+**Idempotency / conflict:** when every target already exists *as a file* and `overwrite=False`, nothing is written and the files are reported under `skipped` (identical bytes, no `.bak`). A partially present skeleton returns `{"success": false, "error": ..., "existing": [...]}` without writing anything. A target path that exists as a directory (or any non-file) is refused the same way before anything is written, with or without `overwrite`.
+
+**Success response:** `{"success": true, "project_path": "...", "files": {"project", "schematic", "board"}, "created": [...], "skipped": [...]}` — `backups` is added when `overwrite=True`.
+
+---
+
 ## 4. Deferred Capabilities
 
 | Capability | Reason deferred | Target milestone |

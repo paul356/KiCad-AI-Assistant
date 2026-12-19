@@ -258,6 +258,7 @@ kcaa
 | `list_projects` | Find and list all KiCad projects |
 | `get_project_structure` | Get the structure and files of a KiCad project |
 | `open_project` | Open a KiCad project in KiCad |
+| `create_project` | Create a minimal KiCad project skeleton (project, empty schematic, empty two-layer board) in a directory |
 
 ### Symbol Library
 

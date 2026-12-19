@@ -3,9 +3,10 @@
 Pins which tools each server profile exposes: the plugin profile
 (``KICAD_MCP_PROFILE=plugin``, used by the KiCad plugin) must include the
 ``get_project_structure`` query tool the LLM uses to plan cross-file
-operations, while the full-profile management tools (``list_projects`` /
-``open_project``) stay out of it. Tools are the only MCP primitive either
-profile advertises; prompts, resources and resource templates are gone.
+operations and the ``create_project`` skeleton writer, while the
+full-profile management tools (``list_projects`` / ``open_project``) stay
+out of it. Tools are the only MCP primitive either profile advertises;
+prompts, resources and resource templates are gone.
 """
 
 import asyncio
@@ -29,10 +30,11 @@ def _clear_profile_env(monkeypatch):
     monkeypatch.delenv("KICAD_MCP_PROFILE", raising=False)
 
 
-def test_plugin_profile_exposes_project_structure_only():
+def test_plugin_profile_exposes_project_creation_and_structure():
     server = create_server("plugin")
     names = {tool.name for tool in asyncio.run(server.list_tools())}
     assert "get_project_structure" in names
+    assert "create_project" in names
     assert "list_projects" not in names
     assert "open_project" not in names
     assert asyncio.run(server.list_prompts()) == []
@@ -69,7 +71,7 @@ def test_readme_milestone_one_count_matches_its_bullets():
 
 def test_full_profile_registers_all_project_tools():
     names = _tool_names("full")
-    for tool in ("get_project_structure", "list_projects", "open_project"):
+    for tool in ("get_project_structure", "list_projects", "open_project", "create_project"):
         assert tool in names
 
 
