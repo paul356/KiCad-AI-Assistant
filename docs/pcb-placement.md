@@ -5,7 +5,7 @@ legalizer:
 
 | Stage | Module | Role |
 | --- | --- | --- |
-| Objective | `kcaa/placement/objective.py` | the single implementation of HPWL, peak density, decap proximity and the scalar `J` |
+| Objective | `kcaa/placement/objective.py` | the single implementation of (netclass-weighted) HPWL, peak density, decap proximity and the scalar `J` |
 | Global solve | `kcaa/placement/analytic.py` | continuous ePlace-family placement (smooth surrogate) |
 | Legalization | `kcaa/placement/legalizer.py` | 1.27 mm lattice (edge clamps may be off-grid), courtyard non-overlap, outline containment |
 | Hard gate | `kcaa/placement/legality.py` | the shared legality rules and structured violation metrics (true outline, keepouts, openings, edge clearance) |
@@ -19,16 +19,20 @@ Neither path has a private copy of a metric.
 ## The objective
 
 ```text
-J = w_hpwl    * HPWL      / HPWL_0
-  + w_density * peak      / peak_0
-  + w_decap   * decap     / decap_0
+J = w_hpwl    * HPWL_weighted / HPWL_0
+  + w_density * peak          / peak_0
+  + w_decap   * decap         / decap_0
 ```
 
 All three metrics are lower-is-better and are measured on the unrounded
 values:
 
-* **HPWL** — sum over nets of the pad bounding-box half-perimeter
-  (`kcaa.tools.pcb_placement_helpers._compute_hpwl`).
+* **HPWL_weighted** — `Σ_net w(netclass(net)) * hpwl(net)`, where `hpwl(net)`
+  is the pad bounding-box half-perimeter from the single shared kernel
+  (`kcaa.tools.pcb_placement_helpers.per_net_hpwl`) and `w` comes from the
+  project netclasses (see “Netclass HPWL weights” below).  `score_placement`
+  also reports the unweighted `hpwl_mm` as a diagnostic; on a board whose nets
+  all weigh 1.0 the two values are identical.
 * **peak** — the largest courtyard **area fraction** in one 5 mm cell
   (`DENSITY_GRID_MM`): `Σ(courtyard area ∩ cell) / cell area`, dimensionless
   (above 1 only where courtyards overlap), with the hotspot reported in board
@@ -41,8 +45,11 @@ values:
   Ground-return nets are excluded when choosing the decap's supply pad.
 
 `HPWL_0`, `peak_0` and `decap_0` are references captured **before**
-optimization (`ObjectiveBaseline.from_board`).  Default weights are
-`hpwl = 1.0`, `density = 0.3`, `decap = 0.2`.
+optimization (`ObjectiveBaseline.from_board`).  `HPWL_0` must use the same
+netclass mapping as the optimized evaluation (`from_board(data, net_weights)`,
+or `score_placement`'s `hpwl_weighted_mm` fed back as `baseline.hpwl_mm`);
+mixing weighted and unweighted values makes `J` meaningless.  Default term
+weights are `hpwl = 1.0`, `density = 0.3`, `decap = 0.2`.
 
 Normalization rules:
 
@@ -63,6 +70,108 @@ Normalization rules:
 * `J` and the normalized terms are computed unrounded; reports round to six
   decimals (metrics to two or three).
 
+## Netclass HPWL weights (issue #434)
+
+The HPWL term is weighted per net::
+
+    HPWL_weighted = Σ_net w(netclass(net)) * hpwl(net)
+
+The reader and classifier are pure functions in
+`kcaa.placement.objective`; they reuse the existing project-file resolution
+(`find_project_file` → `load_net_settings` → `resolve_net_classes`) and the
+existing differential-pair detection (`pair_infos`) — there is no second
+netclass reader in the placement code.
+
+### Default weights and rationale
+
+| Category | Default | Why |
+| --- | --- | --- |
+| `power` | 2.0 | Supply/ground nets should stay short and wide to limit impedance and IR drop, but they are usually plane/star connections with many alternative paths, so they rank below timing-critical nets. |
+| `high_speed` | 3.0 | Length directly affects timing, skew and loss; highest priority at the placement stage. |
+| `differential` | 2.0 | The two nets must route as one matched pair, so the placement should keep them compact and symmetric; same tier as power. |
+| `default` | 1.0 | Preserves the historical unweighted caliber: a board whose nets are all default scores exactly as before. |
+
+These are engineering starting points, not measurements.  Every one can be
+overridden through `score_placement`/`start_placement_job`'s `weights`
+argument:
+
+```json
+{"netclass_power": 5.0, "netclass_high_speed": 4.0,
+ "netclass_differential": 2.5, "netclass_default": 1.0}
+```
+
+Omitting a key (or `null` in the dataclass) keeps that category's convention.
+
+### Classification rules (reproducible, netclass-name only)
+
+The category is derived from the **netclass name**, never from a net-name
+guess.  The upper-cased name is tested in this order; the first match wins:
+
+1. **differential** — contains `DIFF` or `PAIR`.
+2. **high_speed** — contains one of `HIGH_SPEED`, `HIGHSPEED`, `HIGH-SPEED`,
+   `DDR`, `PCIE`, `USB3`, `LVDS`, `SERDES`, `MIPI`, `HDMI`, `CLOCK`; or a
+   token (split on non-alphanumerics) equals `HS` or `CLK`.  Token matching
+   keeps `HSC` out.
+3. **power** — contains one of `POWER`, `PWR`, `GND`, `GROUND`, `SUPPLY`,
+   `RAIL`, `VCC`, `VDD`, `VSS`, `VEE`, `VBAT`; or matches a voltage-rail
+   name such as `3V3`, `5V`, `12V`, `1V8`, `3.3V` (the boundary groups keep
+   `5VIA` out).
+4. **default** — everything else, including unassigned nets and an empty
+   class name.
+
+**Confirmed differential pairs override the class-name category.**  When
+`pair_infos` reports a non-`null` partner (from the `_P`/`_N` name convention,
+two `<base>_P`/`<base>_N` netclasses, or one `DIFF`/`PAIR` class holding
+exactly two nets), both nets are classified `differential`.
+
+### Weight priority and pair equalization
+
+Per net, highest priority first:
+
+1. **override** — the matching `netclass_*` field on `ObjectiveWeights`.
+2. **explicit** — an `hpwl_weight` field on the net's netclass entry in
+   `.kicad_pro`.  The current KiCad schema does not emit this field; it is
+   read for forward compatibility and consumed read-only.  A value that is
+   not a finite, non-negative number (`bool` included) is ignored and falls
+   back to the convention — a malformed file never fails scoring.
+3. **convention** — the default in the table above.
+
+The two nets of a confirmed pair are then **equalized**: both receive the
+weight resolved for the lexicographically smaller net name.  This is
+deterministic and independent of input order, and it keeps a pair matched even
+when the two nets sit in different netclasses with different explicit values.
+
+### Backward compatibility and reporting
+
+When there is no readable `.kicad_pro`, no `net_settings`, or every net lands
+on `default`, the weighted sum is bit-for-bit identical to the unweighted
+`hpwl_mm` (multiplication by `1.0` is exact; the accumulation order is the
+shared net-encounter order).
+
+`score_placement` returns both:
+
+* `hpwl_mm` — unweighted diagnostic (unchanged), rounded to 2 decimals;
+* `hpwl_weighted_mm` — weighted value used by `J`, rounded to 2 decimals;
+* `netclass_hpwl` — the audit report, also echoed inside `objective_basis`:
+
+```python
+{
+  "category_weights": {"power": 2.0, "high_speed": 3.0,
+                       "differential": 2.0, "default": 1.0},
+  "classes": [{"netclass", "category", "weight", "weight_source", "nets"}],
+  "unassigned": {"category": "default", "weight", "weight_source", "nets"},
+  "pairs": [{"pair", "nets": [a, b], "weight"}],
+  "net_weights": {net: weight},
+}
+```
+
+`classes` is sorted by netclass name and lists only classes that own nets;
+`unassigned` appears only when a net has no class; `pairs` appears only for
+confirmed differential pairs.  `weight_source` is `override`, `explicit` or
+`convention`.  `classes[*].weight` is the pre-equalization class weight,
+while `net_weights` is the post-equalization truth for every net.
+`start_placement_job` puts the same report under `result["netclass_hpwl"]`.
+
 ## Smoothing scheme
 
 HPWL contains `min`/`max` and is not differentiable, so the solver minimizes a
@@ -73,14 +182,17 @@ F(x) = WL_lse(x) / WL_lse(x0) + w_density * U(x) / U(x0) + w_decap * D(x) / D(x0
 ```
 
 `w_hpwl` does not appear in `F`: the wirelength term is normalized by its own
-initial value with unit coefficient.  Only `density` and `decap` shape the
-surrogate; the `hpwl` weight still weights the exact `J` that is reported and
-compared.
+initial value with unit coefficient.  The **per-net netclass weights do** enter
+`F` (issue #434): each net's log-sum-exp term and gradient are scaled by its
+weight, so the surrogate and `J` agree on which nets matter.  The scalar
+`hpwl` weight still only weights the exact `J` that is reported and compared.
+`density` and `decap` shape the surrogate as before.
 
-* **Wirelength** — log-sum-exp in each axis with `gamma = 0.5 mm`
-  (`LSE_GAMMA_MM`).  The gradient is the softmax difference between the
-  `+x`/`-x` (and `+y`/`-y`) terms; fixed footprints still appear in the sums
-  but receive no gradient.
+* **Wirelength** — weighted log-sum-exp in each axis with `gamma = 0.5 mm`
+  (`LSE_GAMMA_MM`).  Each net's term carries its netclass HPWL weight.  The
+  gradient is the weighted softmax difference between the `+x`/`-x` (and
+  `+y`/`-y`) terms; fixed footprints still appear in the sums but receive no
+  gradient.
 * **Density** — footprint courtyards deposit unit **areal** mass over their
   box, so the occupancy accumulates covered courtyard area and the 2 mm bin
   field (`DENSITY_BIN_MM`) is the same dimensionless area fraction the scored
@@ -383,6 +495,17 @@ the job's movable-only gate).  This is what makes the job's
 `edge_clearance` findings to the diagnostic list without blocking.  This key, and the findings inside it, are **diagnostic only and
 never part of `J`**, `objective`, `objective_terms` or `objective_basis`; the
 existing report is unchanged.
+
+### Netclass HPWL diagnostics in `score_placement`
+
+`score_placement` reports `hpwl_mm` (unweighted), `hpwl_weighted_mm` (the
+value `J` normalizes) and `netclass_hpwl` (the per-class/per-net audit
+described above).  `objective_basis.netclass_hpwl` is the same object, so a
+caller holding only the basis can still explain every multiplier.  Neither key
+is part of the legality diagnostic, and both are always reported, even when
+`objective` is `None` for lack of a baseline.  A baseline must carry the
+weighted value: feed `hpwl_weighted_mm` back as `baseline.hpwl_mm`; on an
+all-default board it equals `hpwl_mm`.
 
 ## Lock semantics
 

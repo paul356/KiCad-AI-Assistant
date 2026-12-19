@@ -50,18 +50,23 @@ parts; keep the manual tools above for targeted adjustments afterwards.
    capacitors, inductors, diodes) are the movable ones.  The job uses the
    same classification, so this call previews what it will keep pinned.
 2. **Take the baseline before optimizing** — call **score_placement(pcb_path)**
-   on the untouched board and keep ``hpwl_mm``, ``congestion.peak_density``
+   on the untouched board and keep ``hpwl_weighted_mm`` (the netclass-weighted
+   value ``J`` uses; on an all-Default board it equals ``hpwl_mm``),
+   ``congestion.peak_density``
    (peak courtyard **area fraction** of a 5 mm grid cell, 0–1; the legacy
    component count is the diagnostic ``congestion.peak_component_count``) and
    ``decap_proximity_mm``
    (``null`` when no decoupling capacitors are detected).  Rebuild the
-   ``baseline`` argument from these keys (``hpwl_mm``, ``peak_density``,
-   ``decap_proximity_mm``) for every later score call.  A baseline taken
+   ``baseline`` argument from these keys (feed the weighted HPWL as
+   ``hpwl_mm``, plus ``peak_density`` and ``decap_proximity_mm``) for every
+   later score call.  A baseline taken
    after the optimization makes J meaningless (see invariants).
 3. **Dry run first** — **start_placement_job(pcb_path, dry_run=True, ...)**
    returns a ``job_id`` in well under a second and runs the solve on a
    worker thread: solve → legalize → (skipped) write.  ``weights``
-   (``hpwl``/``density``/``decap``, default 1.0/0.3/0.2), ``iterations``
+   (``hpwl``/``density``/``decap``, default 1.0/0.3/0.2, plus optional
+   ``netclass_power``/``netclass_high_speed``/``netclass_differential``/
+   ``netclass_default`` per-net HPWL overrides), ``iterations``
    (1-500, default 100) and ``locked_refs`` are the other knobs.  The
    default is ``dry_run=False``, which **writes the board**.
 4. **Poll** — **get_placement_job_status(job_id)** reports ``state``
@@ -94,8 +99,13 @@ parts; keep the manual tools above for targeted adjustments afterwards.
 - **J is a relative compass, not an absolute pass criterion.**  There is no
   universal "good" J value; the job does not refuse a result that does not
   improve; J is only compared before/after against the same baseline.
-- ``J = w_hpwl * HPWL / HPWL_0 + w_density * peak_density / peak_0 +
-  w_decap * decap_proximity / decap_0``.  A term whose metric or baseline is
+- ``J = w_hpwl * HPWL_weighted / HPWL_0 + w_density * peak_density / peak_0 +
+  w_decap * decap_proximity / decap_0``.  ``HPWL_weighted`` is
+  ``Σ w(netclass) * hpwl(net)``; the default weights are power/ground 2.0,
+  high-speed 3.0, differential 2.0, default 1.0, and ``HPWL_0`` must be the
+  weighted baseline (``hpwl_weighted_mm``; equal to ``hpwl_mm`` on an
+  all-Default board).  ``netclass_hpwl`` in the report explains every weight
+  and its source.  A term whose metric or baseline is
   unavailable is omitted and reported as ``null``, never as ``0.0``;
   ``effective_weight_sum`` names the sum of the weights that actually
   contributed.  When no term contributes, ``objective`` is ``None`` and
