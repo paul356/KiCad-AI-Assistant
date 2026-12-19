@@ -119,10 +119,20 @@ guess.  The upper-cased name is tested in this order; the first match wins:
 4. **default** — everything else, including unassigned nets and an empty
    class name.
 
-**Confirmed differential pairs override the class-name category.**  When
-`pair_infos` reports a non-`null` partner (from the `_P`/`_N` name convention,
-two `<base>_P`/`<base>_N` netclasses, or one `DIFF`/`PAIR` class holding
-exactly two nets), both nets are classified `differential`.
+**Confirmed differential pairs override the class-name category only when
+there is netclass evidence.**  When `pair_infos` reports a non-`null` partner
+and its `pair_source` is `"netclass"` or `"name+netclass"` — two
+`<base>_P`/`<base>_N` netclasses, one `DIFF`/`PAIR` class holding exactly two
+nets, or either of those cross-confirmed by the `_P`/`_N` name convention —
+both nets are classified `differential`.
+
+A pair confirmed by the **net-name convention alone** (`pair_source ==
+"name"`, no netclass marking) does **not** change the category.  Each net is
+classified from its class name, and unassigned nets stay `default`.  This is
+what makes "no special netclass" a universal backward-compatibility
+guarantee: a board with `_P`/`_N` names but no project/netclass data scores
+exactly as it did before, bit for bit.  Such a name-only pair still appears in
+the `pairs` report block, but its equalized weight is `1.0`.
 
 ### Weight priority and pair equalization
 
@@ -136,17 +146,20 @@ Per net, highest priority first:
    back to the convention — a malformed file never fails scoring.
 3. **convention** — the default in the table above.
 
-The two nets of a confirmed pair are then **equalized**: both receive the
-weight resolved for the lexicographically smaller net name.  This is
+The two nets of **every** confirmed pair are then **equalized**: both receive
+the weight resolved for the lexicographically smaller net name.  This is
 deterministic and independent of input order, and it keeps a pair matched even
 when the two nets sit in different netclasses with different explicit values.
+With no netclass data every weight is `1.0`, so equalization is a no-op.
 
 ### Backward compatibility and reporting
 
 When there is no readable `.kicad_pro`, no `net_settings`, or every net lands
 on `default`, the weighted sum is bit-for-bit identical to the unweighted
 `hpwl_mm` (multiplication by `1.0` is exact; the accumulation order is the
-shared net-encounter order).
+shared net-encounter order).  This includes boards whose nets use the
+`_P`/`_N` name convention: name-only pairs are not netclass evidence and do
+not alter the category or the weight.
 
 `score_placement` returns both:
 

@@ -579,7 +579,12 @@ def classify_netclass(class_name: str | None) -> str:
     4. ``default`` -- everything else, including ``None`` and the empty string.
 
     Confirmed differential pairs are additionally forced to ``differential``
-    by :func:`_net_resolution`, regardless of their class name.
+    by :func:`_net_resolution` when the pair has **netclass evidence**
+    (``pair_source`` is ``"netclass"`` or ``"name+netclass"``).  A pair
+    confirmed by the ``_P``/``_N`` net-name convention alone does **not**
+    change the category: with no netclass data the nets stay on their class
+    name (unassigned -> ``default``), which keeps an all-default board
+    bit-for-bit unweighted.
     """
     if not class_name:
         return "default"
@@ -660,14 +665,16 @@ def _net_resolution(
     """
     net_names = list(net_names)
     infos = pair_infos(net_names, dict(net_to_class), {k: dict(v) for k, v in classes.items()})
-    categories = {
-        net: (
-            "differential"
-            if infos.get(net, {}).get("pair") is not None
-            else classify_netclass(net_to_class.get(net))
+    categories: dict[str, str] = {}
+    for net in net_names:
+        info = infos.get(net, {})
+        has_class_pair_evidence = info.get("pair") is not None and info.get("pair_source") in {
+            "netclass",
+            "name+netclass",
+        }
+        categories[net] = (
+            "differential" if has_class_pair_evidence else classify_netclass(net_to_class.get(net))
         )
-        for net in net_names
-    }
     overrides = _netclass_overrides(weights)
     resolved: dict[str, float] = {}
     sources: dict[str, str] = {}
@@ -716,9 +723,13 @@ def resolve_net_hpwl_weights(
        emit; invalid values fall back silently.
     3. **convention** -- :data:`DEFAULT_NETCLASS_WEIGHTS` for the category.
 
-    Categories come from :func:`classify_netclass` on the **netclass name**,
-    with confirmed differential pairs (``pair_infos``) forced to
-    ``differential``.  The two nets of a confirmed pair are then equalized to
+    Categories come from :func:`classify_netclass` on the **netclass name**.
+    A confirmed differential pair is forced to ``differential`` only when the
+    pair has netclass evidence (``pair_infos`` reports ``pair_source``
+    ``"netclass"`` or ``"name+netclass"``).  A pair confirmed by the
+    ``_P``/``_N`` name convention alone is still equalized below but keeps the
+    category implied by its class name, so a board with no netclass data stays
+    on default weight.  The two nets of every confirmed pair are equalized to
     the weight of the lexicographically smaller net name.
 
     Unassigned nets (absent from *net_to_class*) use the ``default`` category.
@@ -751,7 +762,9 @@ def netclass_weight_report(
 
     ``classes`` is sorted by netclass name and lists only classes that own at
     least one net; ``unassigned`` appears only when a net has no class;
-    ``pairs`` appears only for confirmed differential pairs.  ``net_weights``
+    ``pairs`` appears only for confirmed differential pairs -- including
+    name-only pairs, whose ``weight`` is the equalized weight (all ``1.0`` when
+    no netclass data exists).  ``net_weights``
     holds the post-equalization truth for every input net, sorted by net name.
     ``weight_source`` is ``"override"``, ``"explicit"`` or ``"convention"``.
     """

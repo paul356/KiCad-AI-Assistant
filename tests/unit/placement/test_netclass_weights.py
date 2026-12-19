@@ -69,18 +69,6 @@ CANONICAL_PADS: tuple[tuple[str, float, float], ...] = (
     ("GND", 2.0, 2.0),
 )
 
-#: Same geometry and roles with net names that are **not** a `_P`/`_N` pair.
-#: ``pair_infos`` confirms pairs from net names even without a project, so a
-#: canonical board is never "all default"; this layout is, and therefore pins
-#: the 150 mm unweighted caliber.
-NO_PAIR_PADS: tuple[tuple[str, float, float], ...] = (
-    ("SIG_A", 0.0, 0.0),
-    ("PWR_3V3", 2.0, 0.0),
-    ("USB_DP", 0.0, 2.0),
-    ("USB_DM", 1.0, 2.0),
-    ("GND", 2.0, 2.0),
-)
-
 _BOARD_HEAD = """(kicad_pcb
     (version 20260206)
     (generator "pcbnew")
@@ -227,12 +215,12 @@ def score_placement():
 def test_power_class_vs_all_default_weighted_hpwl_and_j(tmp_path: Path, score_placement) -> None:
     """Weighted HPWL is 270 vs 150; J is 1.8 vs 1.0 against an HPWL_0 of 150.
 
-    The all-default variant uses :data:`NO_PAIR_PADS`: `_P`/`_N` names are a
-    confirmed pair even without a project file, so the canonical board is not
-    an "all default" board.
+    The all-default copy uses the canonical `_P`/`_N` net names: without any
+    netclass evidence the name-only pair does not change the category, so both
+    nets stay on default weight.
     """
     weighted_path = _write_case(tmp_path / "weighted", project=_canonical_project())
-    plain_path = _write_case(tmp_path / "plain", board_text=_board_text(NO_PAIR_PADS, NO_PAIR_PADS))
+    plain_path = _write_case(tmp_path / "plain")
 
     weighted_data = load_pcb(weighted_path)
     weighted_weights = net_weights_for_board(weighted_path, board_net_names(weighted_data))
@@ -336,6 +324,14 @@ def test_pair_equalization_uses_lexicographically_smaller_net(
     # PWR/GND are unassigned in this project and stay at 1.0:
     # 30 (SIG_A) + 30 (PWR_3V3) + 30 (GND) + expected * 30 * 2.
     assert hpwl_weighted_mm(data, weights) == 90 + expected * 60
+
+    # `USB_P`/`USB_N` do not classify as differential by name, so the
+    # differential category here is driven by netclass pair evidence.
+    report = netclass_report_for_board(path, board_net_names(data))
+    assert {entry["netclass"]: entry["category"] for entry in report["classes"]} == {
+        "USB_N": "differential",
+        "USB_P": "differential",
+    }
 
 
 def test_single_diff_class_confirms_pair_without_name_suffix(tmp_path: Path) -> None:
@@ -540,8 +536,12 @@ def test_analytic_wirelength_surrogate_is_weighted(analytic_data: list) -> None:
 
 
 def test_all_default_weighted_equals_unweighted_exactly(tmp_path: Path) -> None:
-    """No project / empty settings / explicit Default all stay bit-identical."""
-    plain_board = _board_text(NO_PAIR_PADS, NO_PAIR_PADS)
+    """No project / empty settings / explicit Default all stay bit-identical.
+
+    The canonical board carries `USB_D_P`/`USB_D_N`: the pair is confirmed by
+    name, but with no netclass evidence it must not change either weight.
+    """
+    plain_board = _board_text()
     no_project = _write_case(tmp_path / "no_project", board_text=plain_board)
     empty_settings = _write_case(
         tmp_path / "empty", board_text=plain_board, project={"net_settings": {}}
@@ -554,8 +554,8 @@ def test_all_default_weighted_equals_unweighted_exactly(tmp_path: Path) -> None:
             nets=[
                 {"name": "SIG_A", "netclass": "Default"},
                 {"name": "PWR_3V3", "netclass": "Default"},
-                {"name": "USB_DP", "netclass": "Default"},
-                {"name": "USB_DM", "netclass": "Default"},
+                {"name": "USB_D_P", "netclass": "Default"},
+                {"name": "USB_D_N", "netclass": "Default"},
                 {"name": "GND", "netclass": "Default"},
             ],
         ),
@@ -568,6 +568,35 @@ def test_all_default_weighted_equals_unweighted_exactly(tmp_path: Path) -> None:
         assert hpwl_weighted_mm(data, weights) == hpwl_mm(data) == 150.0
         assert hpwl_weighted_mm(data) == hpwl_mm(data)
         assert ObjectiveBaseline.from_board(data).hpwl_mm == hpwl_mm(data)
+
+
+def test_name_only_pair_without_project_stays_unweighted(tmp_path: Path) -> None:
+    """A `_P`/`_N` pair with no netclass evidence must not change weights.
+
+    This is the universal acceptance-4 guard: name-based pair confirmation
+    alone is not netclass evidence, so every net stays on default weight and
+    the weighted value equals the unweighted value bit-for-bit.  The report
+    still lists the pair (equalization is a no-op at 1.0).
+    """
+    path = _write_case(tmp_path / "board")
+    data = load_pcb(path)
+    names = board_net_names(data)
+
+    assert resolve_net_hpwl_weights(names, {}, {}) == dict.fromkeys(names, 1.0)
+    weights = net_weights_for_board(path, names)
+    assert weights == dict.fromkeys(names, 1.0)
+    assert hpwl_weighted_mm(data, weights) == hpwl_mm(data) == 150.0
+
+    report = netclass_report_for_board(path, names)
+    assert report["classes"] == []
+    assert report["unassigned"] == {
+        "category": "default",
+        "weight": 1.0,
+        "weight_source": "convention",
+        "nets": names,
+    }
+    assert report["net_weights"] == dict.fromkeys(names, 1.0)
+    assert report["pairs"] == [{"pair": "USB_D", "nets": ["USB_D_N", "USB_D_P"], "weight": 1.0}]
 
 
 def test_real_fixture_hpwl_value_is_unchanged() -> None:
