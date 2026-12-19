@@ -226,9 +226,10 @@ def read_token(
     """Read one token (quoted string or bare atom) at or after *index*.
 
     Leading ``" \\t\\r\\n"`` is skipped.  A quoted string is returned decoded
-    (quotes excluded) via :func:`decode_string`; a bare atom runs until
-    whitespace or one of ``()"`` (square brackets are ordinary atom
-    characters).  A stray paren consumes itself and returns ``None`` so
+    (quotes excluded) via :func:`decode_string`; a bare atom runs until ASCII
+    whitespace (space, ``\\t``, ``\\r``, ``\\n``) or one of ``()"`` (square
+    brackets are ordinary atom characters, and non-ASCII whitespace stays
+    inside the atom).  A stray paren consumes itself and returns ``None`` so
     callers cannot loop forever; an unterminated string returns ``None`` with
     the span collapsed to *end*.
 

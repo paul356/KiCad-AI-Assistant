@@ -176,7 +176,8 @@ def test_symbol_bare_atoms_keep_a_unicode_space():
 
 def test_bare_atom_unicode_space_policy_differs_per_caller():
     text = "a\u00a0b"
-    # Symbol side: NBSP is an ordinary atom character (ASCII stops only).
-    assert scan_bare_atom(text, 0, stops=' \t\r\n()"', whitespace=False) == 3
+    # Symbol side: read_token uses ASCII stops, so NBSP stays inside the atom.
+    value, _, _, next_index = read_token(text, 0)
+    assert (value, next_index) == ("a\u00a0b", 3)
     # stackup side: Unicode whitespace terminates the atom.
     assert scan_bare_atom(text, 0, stops="()[]") == 1
