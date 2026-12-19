@@ -316,6 +316,7 @@ def test_score_placement_accepts_null_override_at_mcp_boundary(tmp_path: Path) -
     """
     from fastmcp import FastMCP
     from fastmcp.exceptions import ToolError
+    from mcp.server.fastmcp import FastMCP as SdkFastMCP
 
     from kcaa.tools.pcb_query_tools import register_pcb_query_tools
 
@@ -330,6 +331,21 @@ def test_score_placement_accepts_null_override_at_mcp_boundary(tmp_path: Path) -
             "anyOf": [{"type": "number"}, {"type": "null"}],
         }
         assert schema["properties"]["weights"]["anyOf"][0]["additionalProperties"] == (null_schema)
+
+        # The bundled SDK server is the other real FastMCP boundary.
+        sdk = SdkFastMCP("score-boundary-sdk")
+        register_pcb_query_tools(sdk)
+        sdk_tools = {tool.name: tool for tool in await sdk.list_tools()}
+        sdk_schema = sdk_tools["score_placement"].inputSchema
+        assert sdk_schema["properties"]["weights"]["anyOf"][0]["additionalProperties"] == (
+            null_schema
+        )
+        sdk_content, sdk_structured = await sdk.call_tool(
+            "score_placement",
+            {"pcb_path": path, "weights": {"netclass_power": None}},
+        )
+        assert sdk_content
+        assert sdk_structured["hpwl_weighted_mm"] == 270.0
 
         result = await mcp.call_tool(
             "score_placement",

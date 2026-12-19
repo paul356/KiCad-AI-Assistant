@@ -290,6 +290,7 @@ def test_job_applies_netclass_overrides_to_the_optimizer(placement_tools, tmp_pa
 def test_start_placement_job_accepts_null_override_at_mcp_boundary(tmp_path: Path) -> None:
     """The job tool's generated schema and call path admit null overrides."""
     from fastmcp import FastMCP
+    from mcp.server.fastmcp import FastMCP as SdkFastMCP
 
     from kcaa.tools.pcb_placement_tools import register_pcb_placement_tools
 
@@ -332,6 +333,34 @@ def test_start_placement_job_accepts_null_override_at_mcp_boundary(tmp_path: Pat
         )
         assert rejected.structured_content is not None
         assert "must be a number" in rejected.structured_content["error"]
+
+        # The bundled SDK server is the other real FastMCP boundary.
+        sdk = SdkFastMCP("job-boundary-sdk")
+        register_pcb_placement_tools(sdk)
+        sdk_tools = {tool.name: tool for tool in await sdk.list_tools()}
+        sdk_schema = sdk_tools["start_placement_job"].inputSchema
+        assert sdk_schema["properties"]["weights"]["anyOf"][0]["additionalProperties"] == {
+            "anyOf": [{"type": "number"}, {"type": "null"}],
+        }
+        sdk_started = await sdk.call_tool(
+            "start_placement_job",
+            {
+                "pcb_path": str(board),
+                "weights": {"netclass_power": None},
+                "iterations": 1,
+                "dry_run": True,
+            },
+        )
+        sdk_job_id = sdk_started[1]["job_id"]
+        sdk_deadline = time.monotonic() + 60.0
+        sdk_payload: dict = {}
+        while time.monotonic() < sdk_deadline:
+            sdk_result = await sdk.call_tool("get_placement_job_status", {"job_id": sdk_job_id})
+            sdk_payload = sdk_result[1]
+            if sdk_payload.get("state") in TERMINAL:
+                break
+            await asyncio.sleep(0.01)
+        assert sdk_payload["state"] == "done", sdk_payload
         return payload
 
     status = asyncio.run(scenario())
