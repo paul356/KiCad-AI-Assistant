@@ -877,7 +877,11 @@ def test_score_keeps_legacy_keys_and_objective_unchanged(query_tools) -> None:
         (plain, golden["without_baseline"]),
         (with_baseline, golden["with_baseline"]),
     ):
-        assert set(current) - set(expected) == {"legality"}
+        assert set(current) - set(expected) == {
+            "legality",
+            "hpwl_weighted_mm",
+            "netclass_hpwl",
+        }
         assert set(expected) - set(current) == set()
         for key, value in expected.items():
             _assert_golden_equal(current[key], value, key)

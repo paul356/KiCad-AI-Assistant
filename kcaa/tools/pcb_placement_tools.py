@@ -31,9 +31,15 @@ from kcaa.placement.objective import (
     ObjectiveResult,
     ObjectiveWeights,
     PlacementObjective,
+    net_weights_for_board,
+    netclass_report_for_board,
 )
 from kcaa.placement.planner import PlacementPlan, plan_placement
-from kcaa.tools.pcb_placement_helpers import find_collisions, find_nearest_free_position
+from kcaa.tools.pcb_placement_helpers import (
+    board_net_names,
+    find_collisions,
+    find_nearest_free_position,
+)
 from kcaa.tools.pcb_routing_tools import _board_identity
 from kcaa.utils.board_locks import route_lock_for
 from kcaa.utils.cancellation import CancelToken, RouteCancelled, check_cancel
@@ -63,12 +69,15 @@ def _objective_terms(result: ObjectiveResult) -> dict[str, float | None]:
 def _objective_metrics(result: ObjectiveResult) -> dict[str, float | int | None]:
     """Return the raw objective metrics for reporting.
 
-    ``peak_density``/``mean_density`` are courtyard area fractions (issue
-    #433), rounded only here; ``peak_component_count`` is the legacy count
-    diagnostic.
+    ``hpwl_mm`` is the unweighted diagnostic; ``hpwl_weighted_mm`` is the
+    netclass-weighted value the objective normalizes (issue #434).  They are
+    equal on an all-default board.  ``peak_density``/``mean_density`` are
+    courtyard area fractions (issue #433), rounded only here;
+    ``peak_component_count`` is the legacy count diagnostic.
     """
     return {
         "hpwl_mm": round(result.hpwl_mm, 3),
+        "hpwl_weighted_mm": round(result.hpwl_weighted_mm, 3),
         "peak_density": round(result.peak_density, 6),
         "mean_density": round(result.mean_density, 6),
         "peak_component_count": result.peak_component_count,
@@ -183,6 +192,7 @@ def _placement_payload(
     before: ObjectiveResult,
     after: ObjectiveResult,
     backup_path: str | None,
+    data: list[Any],
 ) -> dict[str, Any]:
     """Build the done-job result: the exact shared objective before and after."""
     improved = before.j is not None and after.j is not None and after.j < before.j
@@ -196,6 +206,9 @@ def _placement_payload(
         "terms_after": _objective_terms(after),
         "metrics_before": _objective_metrics(before),
         "metrics_after": _objective_metrics(after),
+        "netclass_hpwl": netclass_report_for_board(
+            job.pcb_path, board_net_names(data), job.weights
+        ),
         "effective_weight_sum": after.effective_weight_sum,
         "locked_refs": list(job.locked_refs),
         "placement": {
@@ -253,8 +266,9 @@ def _run_placement_job(job_id: str) -> None:
                 f"Board {job.pcb_path!r} changed while the placement job was reading it; "
                 "nothing written. Re-dispatch the job against the current board."
             )
-        baseline = ObjectiveBaseline.from_board(data)
-        objective = PlacementObjective(job.weights, baseline)
+        net_weights = net_weights_for_board(job.pcb_path, board_net_names(data), job.weights)
+        baseline = ObjectiveBaseline.from_board(data, net_weights)
+        objective = PlacementObjective(job.weights, baseline, net_weights=net_weights)
         before = objective.evaluate(data)
 
         def _progress(completed: int) -> None:
@@ -267,6 +281,7 @@ def _run_placement_job(job_id: str) -> None:
             locked_refs=job.locked_refs,
             cancel=cancel,
             progress=_progress,
+            net_weights=net_weights,
         )
 
         # Hard legality gate between the plan and the single write.  The
@@ -330,7 +345,7 @@ def _run_placement_job(job_id: str) -> None:
         report_error: str | None = None
         result: dict[str, Any] | None = None
         try:
-            result = _placement_payload(job, plan, before, after, backup_path)
+            result = _placement_payload(job, plan, before, after, backup_path, data)
         except Exception as exc:
             log.exception(
                 "placement job %s committed the board but failed to build its report", job_id
@@ -1033,7 +1048,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
     @mcp.tool()
     async def start_placement_job(
         pcb_path: str,
-        weights: dict[str, float] | None = None,
+        weights: dict[str, float | None] | None = None,
         iterations: int = 100,
         locked_refs: list[str] | None = None,
         dry_run: bool = False,
@@ -1072,14 +1087,23 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         from :mod:`kcaa.placement.objective` — the same implementation
         ``score_placement`` reports::
 
-            J = w_hpwl * HPWL / HPWL_0
+            J = w_hpwl * HPWL_weighted / HPWL_0
               + w_density * peak_density / peak_0
               + w_decap * decap_proximity / decap_0
+
+        ``HPWL_weighted`` is the netclass-weighted wirelength (issue #434:
+        power/ground 2.0, high-speed 3.0, differential 2.0, default 1.0, with
+        confirmed pairs equalized to the lexicographically smaller net name).
+        The baseline ``HPWL_0`` is captured with the same mapping, so a
+        report's ``result["netclass_hpwl"]`` explains both.  On an all-default
+        board the weighted and unweighted values are identical.
 
         ``peak_density`` and the reported ``mean_density`` are courtyard
         **area fractions** on the fixed 5 mm reporting grid (issue #433, not
         component counts); ``peak_component_count`` keeps the legacy count
-        diagnostic.  ``metrics_before``/``metrics_after`` carry all three.
+        diagnostic.  ``metrics_before``/``metrics_after`` carry all metrics,
+        including the unweighted ``hpwl_mm`` diagnostic and the weighted
+        ``hpwl_weighted_mm`` used by ``J``.
         The reference values are captured from the board as it is *before* the
         job, so ``objective_before`` is the baseline (the sum of the
         contributing weights) and ``objective_after`` is measured against it.
@@ -1113,9 +1137,15 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
             weights: Optional objective weights keyed ``hpwl``/``density``/
-                ``decap``.  Defaults to 1.0/0.3/0.2.  Negative or all-zero
-                weights are rejected.  ``density`` and ``decap`` also shape the
-                analytic surrogate.
+                ``decap``, plus optional per-category per-net HPWL overrides
+                ``netclass_power``/``netclass_high_speed``/
+                ``netclass_differential``/``netclass_default``.  Term defaults
+                are 1.0/0.3/0.2; omitted ``netclass_*`` keys keep the
+                convention 2.0/3.0/2.0/1.0, and a null value for a
+                ``netclass_*`` key means "no override" (same as omitting it).
+                Null for a term key is rejected.  Negative or all-zero term
+                weights are rejected.  ``density``, ``decap`` and the per-net
+                weights shape the analytic surrogate.
             iterations: Nesterov iteration budget (1-500); 100 by default.
             locked_refs: References to pin in addition to the KiCad flag.  They
                 still contribute to the objective but are not variables.  An
@@ -1136,7 +1166,8 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             ``dry_run``, ``pcb_path``, ``locked_refs`` and ``weights``.  The
             done job's result (under ``result`` in
             ``get_placement_job_status``) carries ``objective_before``/
-            ``objective_after``, both normalized term sets, metrics,
+            ``objective_after``, both normalized term sets, metrics (including
+            ``hpwl_weighted_mm`` and ``netclass_hpwl``),
             ``effective_weight_sum``, ``placement`` diagnostics and
             ``backup_path``.  A done job normally carries ``result``; if report
             construction failed after the board was committed it carries

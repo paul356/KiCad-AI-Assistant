@@ -9,7 +9,16 @@ the inputs to ``J``.
 
 Scalar objective::
 
-    J = w_h * HPWL / HPWL_0 + w_c * peak / peak_0 + w_d * decap / decap_0
+    J = w_h * HPWL_weighted / HPWL_0 + w_c * peak / peak_0 + w_d * decap / decap_0
+
+``HPWL_weighted`` is ``Σ_net w(netclass(net)) * hpwl(net)`` (issue #434):
+the same per-net half-perimeter kernel as :func:`hpwl_mm`, multiplied by a
+per-net weight derived from the project's netclasses.  With every net on its
+default weight the value is bit-for-bit identical to :func:`hpwl_mm`, so a
+board without a readable project file keeps the historical caliber.  The
+weight conventions, classification rules, explicit ``hpwl_weight`` override
+and differential-pair equalization are documented in ``docs/pcb-placement.md``
+and in :func:`resolve_net_hpwl_weights`.
 
 A term is omitted (not zeroed) when its current value or its baseline is
 ``None`` or non-positive: dividing by a zero baseline is undefined, and an
@@ -62,8 +71,16 @@ from kcaa.tools.pcb_placement_helpers import (
     _get_all_footprint_bboxes,
     _get_board_bounds_or_fallback,
     _get_fp_pads_world,
+    per_net_hpwl,
+)
+from kcaa.utils.net_pairs import (
+    load_net_settings,
+    pair_infos,
+    resolve_net_classes,
+    split_pair_suffix,
 )
 from kcaa.utils.pcb_footprint_utils import get_fp_at, get_fp_property
+from kcaa.utils.project_resolution import find_project_file
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 #: Fixed density reporting-grid cell edge in mm.  Anchored at the board
@@ -91,6 +108,76 @@ _IC_MIN_PAD_COUNT: int = 8
 
 #: A decoupling capacitor is a two-pad (or single-pad) capacitor.
 _DECAP_MAX_PAD_COUNT: int = 2
+
+#: Default HPWL weight per netclass category (issue #434).  These are
+#: engineering starting points, not measurements, and every one of them can be
+#: overridden by ``ObjectiveWeights.netclass_*`` or by an explicit
+#: ``hpwl_weight`` field on the netclass in the project file.
+#:
+#: * ``power`` = 2.0 -- supply and ground nets should stay short and wide to
+#:   limit impedance and IR drop, but they are usually plane/star connections
+#:   with more alternative paths, so they rank below timing-critical nets.
+#: * ``high_speed`` = 3.0 -- length directly affects timing, skew and loss;
+#:   this is the highest priority at the placement stage.
+#: * ``differential`` = 2.0 -- the two nets must route as one matched pair, so
+#:   the placement should keep them compact and symmetric; same tier as power.
+#: * ``default`` = 1.0 -- preserves the historical unweighted caliber, so a
+#:   board whose nets are all default scores exactly as it did before.
+DEFAULT_NETCLASS_WEIGHTS: dict[str, float] = {
+    "power": 2.0,
+    "high_speed": 3.0,
+    "differential": 2.0,
+    "default": 1.0,
+}
+
+#: Objective-weight mapping keys for per-category overrides.
+_NETCLASS_WEIGHT_KEYS: tuple[str, ...] = (
+    "netclass_power",
+    "netclass_high_speed",
+    "netclass_differential",
+    "netclass_default",
+)
+
+#: Netclass-name substrings that mark a high-speed class.  Matched on the
+#: upper-cased class name.
+_HIGH_SPEED_HINTS: tuple[str, ...] = (
+    "HIGH_SPEED",
+    "HIGHSPEED",
+    "HIGH-SPEED",
+    "DDR",
+    "PCIE",
+    "USB3",
+    "LVDS",
+    "SERDES",
+    "MIPI",
+    "HDMI",
+    "CLOCK",
+)
+
+#: Netclass-name substrings that mark a power/ground class.
+_POWER_HINTS: tuple[str, ...] = (
+    "POWER",
+    "PWR",
+    "GND",
+    "GROUND",
+    "SUPPLY",
+    "RAIL",
+    "VCC",
+    "VDD",
+    "VSS",
+    "VEE",
+    "VBAT",
+)
+
+#: Single-letter/token high-speed markers.  Token-wise matching keeps ``HSC``
+#: (a class name, not an ``HS`` marker) out of the high-speed category.
+_HIGH_SPEED_TOKENS: frozenset[str] = frozenset({"HS", "CLK"})
+_CLASS_TOKEN_RE = re.compile(r"[^A-Z0-9]+")
+
+#: Voltage-rail names such as ``3V3``, ``5V``, ``12V``, ``1V8`` and ``3.3V``.
+#: The boundary groups keep ``5VIA`` from matching.  Case-insensitive input is
+#: already upper-cased by :func:`classify_netclass`.
+_VOLTAGE_CLASS_RE = re.compile(r"(?:^|[^A-Z0-9])[0-9]+(?:\.[0-9]+)?V[0-9]*(?:$|[^A-Z0-9])")
 
 
 @dataclass(frozen=True)
@@ -155,14 +242,33 @@ class ObjectiveWeights:
         hpwl: Weight of the HPWL term.
         density: Weight of the peak-density term.
         decap: Weight of the decap-proximity term.
+        netclass_power: Per-net HPWL weight for ``power`` netclasses, or
+            ``None`` to use the explicit ``hpwl_weight`` (if present) or
+            :data:`DEFAULT_NETCLASS_WEIGHTS`.
+        netclass_high_speed: Per-net HPWL weight for ``high_speed`` classes,
+            or ``None`` for the default fallback.
+        netclass_differential: Per-net HPWL weight for ``differential``
+            classes, or ``None`` for the default fallback.
+        netclass_default: Per-net HPWL weight for every other class and for
+            nets the project assigns to no class, or ``None`` for the default
+            fallback.
+
+    The four ``netclass_*`` fields override the category convention only when
+    they are not ``None``; they do not affect the all-zero check, which still
+    looks at ``hpwl``/``density``/``decap`` only.
 
     Raises:
-        ValueError: A weight is negative or non-finite, or all weights are zero.
+        ValueError: A weight is negative or non-finite, or all term weights are
+            zero.
     """
 
     hpwl: float = 1.0
     density: float = 0.3
     decap: float = 0.2
+    netclass_power: float | None = None
+    netclass_high_speed: float | None = None
+    netclass_differential: float | None = None
+    netclass_default: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("hpwl", "density", "decap"):
@@ -171,27 +277,39 @@ class ObjectiveWeights:
                 raise ValueError(f"Objective weight {name!r} must be finite, got {value!r}")
             if value < 0.0:
                 raise ValueError(f"Objective weight {name!r} must be >= 0, got {value!r}")
+        for name in _NETCLASS_WEIGHT_KEYS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not math.isfinite(value):
+                raise ValueError(f"Objective weight {name!r} must be finite, got {value!r}")
+            if value < 0.0:
+                raise ValueError(f"Objective weight {name!r} must be >= 0, got {value!r}")
         if self.hpwl == 0.0 and self.density == 0.0 and self.decap == 0.0:
             raise ValueError("At least one objective weight must be positive")
 
     @classmethod
-    def from_mapping(cls, weights: Mapping[str, float] | None) -> ObjectiveWeights:
-        """Build weights from a ``{"hpwl": ..., "density": ..., "decap": ...}`` mapping.
+    def from_mapping(cls, weights: Mapping[str, float | None] | None) -> ObjectiveWeights:
+        """Build weights from a mapping keyed by the field names.
 
         Missing keys keep their default.  Unknown keys are rejected so a typo
-        cannot silently leave the default in force.
+        cannot silently leave the default in force.  For the four
+        ``netclass_*`` keys, a ``None`` value means "no override" and is
+        equivalent to omitting the key; any other key's ``None`` is rejected.
 
         Raises:
             ValueError: Unknown key, non-numeric value, or invalid weights.
         """
         if weights is None:
             return cls()
-        known = {"hpwl", "density", "decap"}
+        known = {"hpwl", "density", "decap", *_NETCLASS_WEIGHT_KEYS}
         unknown = sorted(set(weights) - known)
         if unknown:
             raise ValueError(f"Unknown objective weight key(s): {', '.join(unknown)}")
         values: dict[str, float] = {}
         for key, value in weights.items():
+            if value is None and key in _NETCLASS_WEIGHT_KEYS:
+                continue
             try:
                 values[key] = float(value)
             except (TypeError, ValueError):
@@ -200,9 +318,17 @@ class ObjectiveWeights:
                 ) from None
         return cls(**values)
 
-    def as_dict(self) -> dict[str, float]:
-        """Return the weights as a plain dict."""
-        return {"hpwl": self.hpwl, "density": self.density, "decap": self.decap}
+    def as_dict(self) -> dict[str, float | None]:
+        """Return the weights as a plain dict (``None`` overrides preserved)."""
+        return {
+            "hpwl": self.hpwl,
+            "density": self.density,
+            "decap": self.decap,
+            "netclass_power": self.netclass_power,
+            "netclass_high_speed": self.netclass_high_speed,
+            "netclass_differential": self.netclass_differential,
+            "netclass_default": self.netclass_default,
+        }
 
 
 @dataclass(frozen=True)
@@ -227,10 +353,22 @@ class ObjectiveBaseline:
     decap_proximity_mm: float | None
 
     @classmethod
-    def from_board(cls, data: list[Any]) -> ObjectiveBaseline:
-        """Capture the three metrics of *data* as the baseline."""
+    def from_board(
+        cls,
+        data: list[Any],
+        net_weights: Mapping[str, float] | None = None,
+    ) -> ObjectiveBaseline:
+        """Capture the three metrics of *data* as the baseline.
+
+        When *net_weights* is supplied, ``hpwl_mm`` is the **weighted** value
+        (``hpwl_weighted_mm``) so the baseline and the optimizer speak the
+        same caliber.  :class:`PlacementObjective` must then be evaluated with
+        the same mapping; a weighted metric against an unweighted baseline
+        makes ``J`` meaningless.  ``None`` keeps the historical unweighted
+        value, which is identical to a board whose nets all weigh 1.0.
+        """
         return cls(
-            hpwl_mm=hpwl_mm(data),
+            hpwl_mm=hpwl_weighted_mm(data, net_weights),
             peak_density=float(peak_density(data).peak),
             decap_proximity_mm=decap_proximity_mm(data),
         )
@@ -242,7 +380,10 @@ class ObjectiveBaseline:
         Missing keys are treated as ``None`` (the term is omitted).  Unknown
         keys are rejected so a typo cannot silently omit a term the caller
         intended to supply.  ``peak_density`` must be a courtyard area
-        fraction (the current caliber); a count-era number is stale.
+        fraction (the current caliber); a count-era number is stale.  When
+        netclass weighting is active, the ``hpwl_mm`` key must carry the
+        weighted value (``score_placement``'s ``hpwl_weighted_mm``); with every
+        net on its default weight the two values are identical.
 
         Raises:
             ValueError: Unknown key or a non-numeric value.
@@ -284,14 +425,17 @@ class ObjectiveResult:
     """Unrounded metrics, normalized terms and the scalar objective.
 
     Attributes:
-        hpwl_mm: Current HPWL in mm.
+        hpwl_mm: Current unweighted HPWL in mm (diagnostic).
+        hpwl_weighted_mm: Current netclass-weighted HPWL in mm, the value the
+            HPWL term actually normalizes.
         peak_density: Current peak courtyard area fraction of a 5 mm cell.
         mean_density: Mean courtyard area fraction over all grid cells.
         peak_component_count: Legacy diagnostic -- courtyard centres in the
             most crowded cell.
         decap_proximity_mm: Current decap proximity in mm, or ``None`` when the
             board has no decaps or no IC power pads.
-        hpwl_term: ``hpwl_mm / baseline.hpwl_mm``, or ``None`` when omitted.
+        hpwl_term: ``hpwl_weighted_mm / baseline.hpwl_mm``, or ``None`` when
+            omitted.
         density_term: ``peak_density / baseline.peak_density``, or ``None``.
         decap_term: ``decap_proximity_mm / baseline.decap_proximity_mm``, or
             ``None``.
@@ -304,6 +448,7 @@ class ObjectiveResult:
     """
 
     hpwl_mm: float
+    hpwl_weighted_mm: float
     peak_density: float
     mean_density: float
     peak_component_count: int
@@ -322,18 +467,25 @@ class PlacementObjective:
     Args:
         weights: Term weights.
         baseline: Reference values captured before optimization.
+        net_weights: Optional per-net HPWL multipliers (see
+            :func:`resolve_net_hpwl_weights`).  ``None`` means every net weighs
+            1.0, preserving the historical unweighted caliber.  The baseline's
+            ``hpwl_mm`` must be captured with the *same* mapping (see
+            :meth:`ObjectiveBaseline.from_board`).
     """
 
     weights: ObjectiveWeights
     baseline: ObjectiveBaseline
+    net_weights: Mapping[str, float] | None = None
 
     def evaluate(self, data: list[Any]) -> ObjectiveResult:
         """Compute the metrics of *data* and evaluate ``J`` against the baseline."""
         hpwl_value = hpwl_mm(data)
+        hpwl_weighted_value = hpwl_weighted_mm(data, self.net_weights)
         density = peak_density(data)
         decap_value = decap_proximity_mm(data)
 
-        hpwl_term = _normalize(hpwl_value, self.baseline.hpwl_mm)
+        hpwl_term = _normalize(hpwl_weighted_value, self.baseline.hpwl_mm)
         density_term = _normalize(density.peak, self.baseline.peak_density)
         decap_term = _normalize(decap_value, self.baseline.decap_proximity_mm)
 
@@ -352,6 +504,7 @@ class PlacementObjective:
 
         return ObjectiveResult(
             hpwl_mm=hpwl_value,
+            hpwl_weighted_mm=hpwl_weighted_value,
             peak_density=density.peak,
             mean_density=density.mean,
             peak_component_count=density.peak_component_count,
@@ -385,6 +538,364 @@ def hpwl_mm(data: list[Any]) -> float:
     one HPWL definition in the codebase.
     """
     return _compute_hpwl(data)
+
+
+def hpwl_weighted_mm(
+    data: list[Any],
+    net_weights: Mapping[str, float] | None = None,
+) -> float:
+    """Netclass-weighted half-perimeter wirelength in mm, unrounded.
+
+    Sums ``per_net_hpwl(data)[net] * weight`` in the shared net-encounter
+    order.  A net missing from *net_weights* weighs 1.0.  With ``None`` or an
+    all-1.0 mapping the result is bit-for-bit identical to :func:`hpwl_mm`:
+    multiplication by 1.0 is exact and the addition order is unchanged.
+
+    This is the only weighted-HPWL implementation; the analytic solver and the
+    placement job consume it instead of re-deriving bounding boxes.
+    """
+    total = 0.0
+    for net, value in per_net_hpwl(data).items():
+        weight = 1.0 if net_weights is None else net_weights.get(net, 1.0)
+        total += value * weight
+    return total
+
+
+def classify_netclass(class_name: str | None) -> str:
+    """Map a netclass name to one of the four HPWL categories.
+
+    The decision is reproducible from the netclass name alone -- never from a
+    net name -- and applies the first matching rule below:
+
+    1. ``differential`` -- the upper-cased name contains ``DIFF`` or ``PAIR``.
+    2. ``high_speed`` -- it contains one of :data:`_HIGH_SPEED_HINTS`, or a
+       token (split on non-alphanumerics) is ``HS`` or ``CLK``.
+    3. ``power`` -- it contains one of :data:`_POWER_HINTS`, or matches the
+       voltage-rail pattern (``3V3``, ``5V``, ``12V``, ``1V8``, ``3.3V``).
+    4. ``default`` -- everything else, including ``None`` and the empty string.
+
+    Confirmed differential pairs are additionally forced to ``differential``
+    by :func:`_net_resolution` when the pair has **netclass evidence**
+    (``pair_source`` is ``"netclass"`` or ``"name+netclass"``).  A pair
+    confirmed by the ``_P``/``_N`` net-name convention alone does **not**
+    change the category: with no netclass data the nets stay on their class
+    name (unassigned -> ``default``), which keeps an all-default board
+    bit-for-bit unweighted.
+    """
+    if not class_name:
+        return "default"
+    name = class_name.upper()
+    if "DIFF" in name or "PAIR" in name:
+        return "differential"
+    tokens = {token for token in _CLASS_TOKEN_RE.split(name) if token}
+    if any(hint in name for hint in _HIGH_SPEED_HINTS) or (tokens & _HIGH_SPEED_TOKENS):
+        return "high_speed"
+    if any(hint in name for hint in _POWER_HINTS) or _VOLTAGE_CLASS_RE.search(name):
+        return "power"
+    return "default"
+
+
+def _netclass_overrides(weights: ObjectiveWeights | None) -> dict[str, float | None]:
+    """Return the four per-category overrides (``None`` = no override)."""
+    if weights is None:
+        return dict.fromkeys(DEFAULT_NETCLASS_WEIGHTS)
+    return {
+        "power": weights.netclass_power,
+        "high_speed": weights.netclass_high_speed,
+        "differential": weights.netclass_differential,
+        "default": weights.netclass_default,
+    }
+
+
+def _explicit_class_weight(fields: Mapping[str, Any]) -> float | None:
+    """Read a forward-compatible ``hpwl_weight`` from a netclass dict.
+
+    The current KiCad schema has no such field; when a project file carries one
+    it is consumed read-only.  Anything that is not a finite, non-negative
+    number (``bool`` included) is ignored so a malformed value silently falls
+    back to the category convention instead of failing the whole score.
+    """
+    value = fields.get("hpwl_weight")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0.0:
+        return None
+    return float(value)
+
+
+def _resolve_one_weight(
+    net: str,
+    category: str,
+    net_to_class: Mapping[str, str],
+    classes: Mapping[str, Mapping[str, Any]],
+    overrides: Mapping[str, float | None],
+) -> tuple[float, str]:
+    """Resolve one net's weight and its source (override > explicit > convention)."""
+    override = overrides.get(category)
+    if override is not None:
+        return float(override), "override"
+    netclass = net_to_class.get(net)
+    if netclass is not None:
+        explicit = _explicit_class_weight(classes.get(netclass, {}))
+        if explicit is not None:
+            return explicit, "explicit"
+    return DEFAULT_NETCLASS_WEIGHTS[category], "convention"
+
+
+def _net_resolution(
+    net_names: list[str],
+    net_to_class: Mapping[str, str],
+    classes: Mapping[str, Mapping[str, Any]],
+    weights: ObjectiveWeights | None,
+) -> tuple[
+    dict[str, str],
+    dict[str, float],
+    dict[str, str],
+    dict[str, dict[str, Any]],
+]:
+    """Shared per-net resolution used by both the weights and the report.
+
+    Returns ``(categories, unresolved_weights, sources, pair_infos)``.  The
+    weights are *before* differential-pair equalization; callers apply that
+    final step with :func:`_equalize_pair_weights`.
+    """
+    net_names = list(net_names)
+    infos = pair_infos(net_names, dict(net_to_class), {k: dict(v) for k, v in classes.items()})
+    categories: dict[str, str] = {}
+    for net in net_names:
+        info = infos.get(net, {})
+        has_class_pair_evidence = info.get("pair") is not None and info.get("pair_source") in {
+            "netclass",
+            "name+netclass",
+        }
+        categories[net] = (
+            "differential" if has_class_pair_evidence else classify_netclass(net_to_class.get(net))
+        )
+    overrides = _netclass_overrides(weights)
+    resolved: dict[str, float] = {}
+    sources: dict[str, str] = {}
+    for net in net_names:
+        weight, source = _resolve_one_weight(net, categories[net], net_to_class, classes, overrides)
+        resolved[net] = weight
+        sources[net] = source
+    return categories, resolved, sources, infos
+
+
+def _equalize_pair_weights(
+    net_names: list[str],
+    resolved: Mapping[str, float],
+    infos: Mapping[str, Mapping[str, Any]],
+) -> dict[str, float]:
+    """Give both nets of a confirmed differential pair the same weight.
+
+    The canonical weight is the resolved weight of the lexicographically
+    smaller net name, so the choice is deterministic and independent of input
+    order.
+    """
+    equalized = {net: resolved[net] for net in net_names}
+    for net in net_names:
+        partner = infos.get(net, {}).get("pair")
+        if partner is None or partner not in resolved:
+            continue
+        equalized[net] = resolved[min(net, partner)]
+    return equalized
+
+
+def resolve_net_hpwl_weights(
+    net_names: list[str],
+    net_to_class: Mapping[str, str],
+    classes: Mapping[str, Mapping[str, Any]],
+    weights: ObjectiveWeights | None = None,
+) -> dict[str, float]:
+    """Resolve the HPWL weight of every net in *net_names*.
+
+    Per-net priority, highest first:
+
+    1. **override** -- the ``netclass_*`` field of *weights* for the net's
+       category, when not ``None``.
+    2. **explicit** -- the net's netclass ``hpwl_weight`` field when it is a
+       finite non-negative number (``bool`` rejected).  This is a
+       forward-compatible read of a field the current KiCad schema does not
+       emit; invalid values fall back silently.
+    3. **convention** -- :data:`DEFAULT_NETCLASS_WEIGHTS` for the category.
+
+    Categories come from :func:`classify_netclass` on the **netclass name**.
+    A confirmed differential pair is forced to ``differential`` only when the
+    pair has netclass evidence (``pair_infos`` reports ``pair_source``
+    ``"netclass"`` or ``"name+netclass"``).  A pair confirmed by the
+    ``_P``/``_N`` name convention alone is still equalized below but keeps the
+    category implied by its class name, so a board with no netclass data stays
+    on default weight.  The two nets of every confirmed pair are equalized to
+    the weight of the lexicographically smaller net name.
+
+    Unassigned nets (absent from *net_to_class*) use the ``default`` category.
+    The returned mapping contains every input net, including single-pad nets.
+    """
+    net_names = list(net_names)
+    _, resolved, _, infos = _net_resolution(net_names, net_to_class, classes, weights)
+    return _equalize_pair_weights(net_names, resolved, infos)
+
+
+def netclass_weight_report(
+    net_names: list[str],
+    net_to_class: Mapping[str, str],
+    classes: Mapping[str, Mapping[str, Any]],
+    weights: ObjectiveWeights | None = None,
+) -> dict[str, Any]:
+    """Build an auditable per-netclass weight report.
+
+    The shape is::
+
+        {
+          "category_weights": {"power": ..., "high_speed": ...,
+                               "differential": ..., "default": ...},
+          "classes": [{"netclass", "category", "weight", "weight_source",
+                       "nets"}],
+          "unassigned": {"category", "weight", "weight_source", "nets"},
+          "pairs": [{"pair", "nets", "weight"}],
+          "net_weights": {net: weight},
+        }
+
+    ``classes`` is sorted by netclass name and lists only classes that own at
+    least one net; ``unassigned`` appears only when a net has no class;
+    ``pairs`` appears only for confirmed differential pairs -- including
+    name-only pairs, whose ``weight`` is the equalized weight (all ``1.0`` when
+    no netclass data exists).  ``net_weights``
+    holds the post-equalization truth for every input net, sorted by net name.
+    ``classes[*].weight`` is the class-level **pre-equalization** resolved
+    weight.  ``pairs[*].weight`` and ``net_weights`` carry the
+    **post-equalization** weight actually applied.  ``unassigned["weight"]``
+    is one representative scalar for the whole unassigned group (the
+    alphabetically first unassigned net): it cannot express divergent
+    post-equalization weights within that group, so ``net_weights`` is the
+    authoritative per-net view.
+    ``weight_source`` is ``"override"``, ``"explicit"`` or ``"convention"``.
+    """
+    net_names = list(net_names)
+    categories, resolved, sources, infos = _net_resolution(
+        net_names, net_to_class, classes, weights
+    )
+    equalized = _equalize_pair_weights(net_names, resolved, infos)
+    overrides = _netclass_overrides(weights)
+
+    by_class: dict[str, list[str]] = {}
+    unassigned: list[str] = []
+    for net in net_names:
+        netclass = net_to_class.get(net)
+        if netclass is None:
+            unassigned.append(net)
+        else:
+            by_class.setdefault(netclass, []).append(net)
+
+    class_entries: list[dict[str, Any]] = []
+    for netclass in sorted(by_class):
+        nets = sorted(by_class[netclass])
+        first = nets[0]
+        class_entries.append(
+            {
+                "netclass": netclass,
+                "category": categories[first],
+                "weight": resolved[first],
+                "weight_source": sources[first],
+                "nets": nets,
+            }
+        )
+
+    report: dict[str, Any] = {
+        "category_weights": {
+            category: (
+                float(overrides[category])
+                if overrides[category] is not None
+                else DEFAULT_NETCLASS_WEIGHTS[category]
+            )
+            for category in DEFAULT_NETCLASS_WEIGHTS
+        },
+        "classes": class_entries,
+    }
+    if unassigned:
+        nets = sorted(unassigned)
+        first = nets[0]
+        report["unassigned"] = {
+            "category": "default",
+            "weight": equalized[first],
+            "weight_source": sources[first],
+            "nets": nets,
+        }
+
+    pair_entries: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for net in sorted(net_names):
+        partner = infos.get(net, {}).get("pair")
+        if partner is None:
+            continue
+        key = tuple(sorted((net, partner)))
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        net_split = split_pair_suffix(net)
+        partner_split = split_pair_suffix(partner)
+        if net_split is not None and partner_split is not None and net_split[0] == partner_split[0]:
+            base = net_split[0]
+        else:
+            base = min(net, partner)
+        pair_entries.append(
+            {
+                "pair": base,
+                "nets": sorted((net, partner)),
+                "weight": equalized[net],
+            }
+        )
+    if pair_entries:
+        report["pairs"] = sorted(pair_entries, key=lambda entry: (entry["pair"], entry["nets"]))
+
+    report["net_weights"] = {net: equalized[net] for net in sorted(net_names)}
+    return report
+
+
+def _board_netclasses(
+    pcb_path: str,
+    net_names: list[str],
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    """Read the project's netclasses for *pcb_path*, read-only.
+
+    Missing/unreadable project files and missing ``net_settings`` yield empty
+    mappings, which makes every net default and keeps the historical caliber.
+    This is the same resolution the query tools use: explicit ``nets`` entries
+    first, then the first matching ``netclass_patterns`` glob.
+    """
+    pro_path = find_project_file(pcb_path)
+    if pro_path is None:
+        return {}, {}
+    net_settings = load_net_settings(pro_path)
+    if net_settings is None:
+        return {}, {}
+    net_to_class = resolve_net_classes(net_settings, net_names)
+    classes = {
+        entry["name"]: entry
+        for entry in net_settings.get("classes", [])
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    }
+    return net_to_class, classes
+
+
+def net_weights_for_board(
+    pcb_path: str,
+    net_names: list[str],
+    weights: ObjectiveWeights | None = None,
+) -> dict[str, float]:
+    """Resolve every net's HPWL weight from the board's project netclasses."""
+    net_to_class, classes = _board_netclasses(pcb_path, net_names)
+    return resolve_net_hpwl_weights(net_names, net_to_class, classes, weights)
+
+
+def netclass_report_for_board(
+    pcb_path: str,
+    net_names: list[str],
+    weights: ObjectiveWeights | None = None,
+) -> dict[str, Any]:
+    """Build the auditable netclass weight report from the project file."""
+    net_to_class, classes = _board_netclasses(pcb_path, net_names)
+    return netclass_weight_report(net_names, net_to_class, classes, weights)
 
 
 def accumulate_courtyard_area(

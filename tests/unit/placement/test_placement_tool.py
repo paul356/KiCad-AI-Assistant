@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import threading
@@ -21,7 +22,10 @@ from kcaa.placement.objective import (
     ObjectiveBaseline,
     ObjectiveWeights,
     PlacementObjective,
+    hpwl_weighted_mm,
+    net_weights_for_board,
 )
+from kcaa.tools.pcb_placement_helpers import board_net_names
 import kcaa.tools.pcb_placement_tools as placement_module
 from kcaa.utils.pcb_footprint_utils import get_fp_at, get_fp_property
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
@@ -37,6 +41,74 @@ EMPTY_FIXTURE = (
 ITERATIONS = 30
 DEFAULT_WEIGHTS = {"hpwl": 1.0, "density": 0.3, "decap": 0.2}
 TERMINAL = frozenset({"done", "cancelled", "failed", "conflict"})
+
+#: Two footprints with a genuine PWR/SIG trade-off: U1's PWR pad is at
+#: (10, 20) and its SIG pad 10 mm to the right, while R1's two pads are only
+#: 2 mm apart.  The weighted optimum puts R1 in the PWR row; the unweighted
+#: optimum balances both nets in the middle.  R1's courtyard is offset in Y,
+#: so neither target collides with U1.
+_WEIGHTED_JOB_BOARD = """(kicad_pcb
+    (version 20260206)
+    (generator "pcbnew")
+    (generator_version "10.0")
+    (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+    (gr_rect (start 0 0) (end 40 40)
+        (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))
+    (footprint "Test:U1"
+        (layer "F.Cu")
+        (at 10 20)
+        (property "Reference" "U1" (at 0 0 0) (layer "F.SilkS"))
+        (fp_rect (start -1 -1) (end 1 1)
+            (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+        (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "PWR_3V3"))
+        (pad "2" smd rect (at 10 0) (size 0.5 0.5) (layers "F.Cu") (net "SIG"))
+    )
+    (footprint "Test:R1"
+        (layer "F.Cu")
+        (at 20 10)
+        (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS"))
+        (fp_rect (start -1 -1) (end 1 1)
+            (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+        (pad "1" smd rect (at 0 3) (size 0.5 0.5) (layers "F.Cu") (net "PWR_3V3"))
+        (pad "2" smd rect (at 2 3) (size 0.5 0.5) (layers "F.Cu") (net "SIG"))
+    )
+)
+"""
+
+_WEIGHTED_JOB_PRO = {
+    "net_settings": {
+        "classes": [{"name": "POWER"}],
+        "nets": [{"name": "PWR_3V3", "netclass": "POWER"}],
+    }
+}
+
+
+def _write_weighted_job_case(directory: Path, stem: str) -> Path:
+    board = directory / f"{stem}.kicad_pcb"
+    board.write_text(_WEIGHTED_JOB_BOARD, encoding="utf-8")
+    (directory / f"{stem}.kicad_pro").write_text(json.dumps(_WEIGHTED_JOB_PRO), encoding="utf-8")
+    return board
+
+
+def _assert_null_override_schema(weights_schema: dict) -> None:
+    """Assert the weights schema admits null per value and as a whole.
+
+    Order-independent: union members are selected by shape, not by index, so
+    a null-first emission cannot fail spuriously.  A number-only
+    ``additionalProperties`` still fails.
+    """
+    members = weights_schema.get("anyOf", [weights_schema])
+    object_members = [
+        member
+        for member in members
+        if isinstance(member, dict) and "additionalProperties" in member
+    ]
+    assert len(object_members) == 1, weights_schema
+    additional = object_members[0]["additionalProperties"]
+    assert isinstance(additional, dict), weights_schema
+    assert {"type": "number"} in additional.get("anyOf", []), weights_schema
+    assert {"type": "null"} in additional.get("anyOf", []), weights_schema
+    assert {"type": "null"} in members, weights_schema
 
 
 class _MockMCP:
@@ -158,12 +230,164 @@ def test_tool_reports_shared_objective(placement_tools, board_path: Path) -> Non
     }
     assert result["metrics_after"] == {
         "hpwl_mm": _round_metric(after.hpwl_mm),
+        "hpwl_weighted_mm": _round_metric(after.hpwl_weighted_mm),
         "peak_density": round(after.peak_density, 6),
         "mean_density": round(after.mean_density, 6),
         "peak_component_count": after.peak_component_count,
         "decap_proximity_mm": _round_metric(after.decap_proximity_mm),
     }
     assert result["effective_weight_sum"] == after.effective_weight_sum
+
+
+def test_job_reports_weighted_hpwl_and_netclass_report(placement_tools, board_path: Path) -> None:
+    """Done-job payload carries both HPWL calibers and the weight audit.
+
+    ``board_path`` copies a fixture with no readable project, so every net
+    weighs 1.0 and the two values must be identical at the reported precision.
+    """
+    _, status = _run_placement(placement_tools, board_path, iterations=5, dry_run=True)
+
+    assert status["state"] == "done", status
+    result = status["result"]
+    for metrics in (result["metrics_before"], result["metrics_after"]):
+        assert "hpwl_weighted_mm" in metrics
+        assert metrics["hpwl_weighted_mm"] == metrics["hpwl_mm"]
+    report = result["netclass_hpwl"]
+    assert report["category_weights"] == {
+        "power": 2.0,
+        "high_speed": 3.0,
+        "differential": 2.0,
+        "default": 1.0,
+    }
+    assert report["classes"] == []
+    assert report["unassigned"]["weight"] == 1.0
+    assert all(weight == 1.0 for weight in report["net_weights"].values())
+
+
+def test_job_applies_netclass_overrides_to_the_optimizer(placement_tools, tmp_path: Path) -> None:
+    """The job's analytic solve must consume the project-derived net weights.
+
+    Two identical project boards are optimized with ``netclass_power=5`` and
+    ``netclass_power=1``.  Evaluating both final boards under the *same*
+    override shows that the 5x run ends closer to the weighted optimum; if the
+    planner drops ``net_weights`` (M10), both runs are the unweighted solve and
+    the two values become identical.
+    """
+    board_a = _write_weighted_job_case(tmp_path, "a")
+    board_b = _write_weighted_job_case(tmp_path, "b")
+    weights_a = {
+        "hpwl": 1.0,
+        "density": 0.0,
+        "decap": 0.0,
+        "netclass_power": 5.0,
+    }
+    weights_b = {**weights_a, "netclass_power": 1.0}
+
+    _, status_a = _run_placement(placement_tools, board_a, iterations=100, weights=weights_a)
+    _, status_b = _run_placement(placement_tools, board_b, iterations=100, weights=weights_b)
+    assert status_a["state"] == "done", status_a
+    assert status_b["state"] == "done", status_b
+
+    data_a = load_pcb(str(board_a))
+    data_b = load_pcb(str(board_b))
+    objective_a = ObjectiveWeights.from_mapping(weights_a)
+    net_weights_a = net_weights_for_board(str(board_a), board_net_names(data_a), objective_a)
+    weighted_on_a = hpwl_weighted_mm(data_a, net_weights_a)
+    weighted_on_b = hpwl_weighted_mm(data_b, net_weights_a)
+
+    assert weighted_on_a < weighted_on_b - 5.0
+
+    result_a = status_a["result"]
+    assert result_a["metrics_after"]["hpwl_weighted_mm"] == round(weighted_on_a, 3)
+    report = result_a["netclass_hpwl"]
+    power = {entry["netclass"]: entry for entry in report["classes"]}["POWER"]
+    assert power["category"] == "power"
+    assert power["weight"] == 5.0
+    assert power["weight_source"] == "override"
+    assert report["net_weights"]["PWR_3V3"] == 5.0
+    assert report["net_weights"]["SIG"] == 1.0
+
+
+def test_start_placement_job_accepts_null_override_at_mcp_boundary(tmp_path: Path) -> None:
+    """The job tool's generated schema and call path admit null overrides."""
+    from fastmcp import FastMCP
+    from mcp.server.fastmcp import FastMCP as SdkFastMCP
+
+    from kcaa.tools.pcb_placement_tools import register_pcb_placement_tools
+
+    board = _write_weighted_job_case(tmp_path, "job")
+
+    async def scenario() -> dict:
+        mcp = FastMCP("job-boundary")
+        register_pcb_placement_tools(mcp)
+        tools = {tool.name: tool for tool in await mcp.list_tools()}
+        schema = tools["start_placement_job"].parameters
+        _assert_null_override_schema(schema["properties"]["weights"])
+
+        started = await mcp.call_tool(
+            "start_placement_job",
+            {
+                "pcb_path": str(board),
+                "weights": {"netclass_power": None},
+                "iterations": 1,
+                "dry_run": True,
+            },
+        )
+        assert started.structured_content is not None
+        job_id = started.structured_content["job_id"]
+
+        deadline = time.monotonic() + 60.0
+        payload: dict = {}
+        while time.monotonic() < deadline:
+            result = await mcp.call_tool("get_placement_job_status", {"job_id": job_id})
+            assert result.structured_content is not None
+            payload = result.structured_content
+            if payload.get("state") in TERMINAL:
+                break
+            await asyncio.sleep(0.01)
+
+        rejected = await mcp.call_tool(
+            "start_placement_job",
+            {"pcb_path": str(board), "weights": {"hpwl": None}},
+        )
+        assert rejected.structured_content is not None
+        assert "must be a number" in rejected.structured_content["error"]
+
+        # The bundled SDK server is the other real FastMCP boundary.
+        sdk = SdkFastMCP("job-boundary-sdk")
+        register_pcb_placement_tools(sdk)
+        sdk_tools = {tool.name: tool for tool in await sdk.list_tools()}
+        sdk_schema = sdk_tools["start_placement_job"].inputSchema
+        _assert_null_override_schema(sdk_schema["properties"]["weights"])
+        sdk_started = await sdk.call_tool(
+            "start_placement_job",
+            {
+                "pcb_path": str(board),
+                "weights": {"netclass_power": None},
+                "iterations": 1,
+                "dry_run": True,
+            },
+        )
+        sdk_job_id = sdk_started[1]["job_id"]
+        sdk_deadline = time.monotonic() + 60.0
+        sdk_payload: dict = {}
+        while time.monotonic() < sdk_deadline:
+            sdk_result = await sdk.call_tool("get_placement_job_status", {"job_id": sdk_job_id})
+            sdk_payload = sdk_result[1]
+            if sdk_payload.get("state") in TERMINAL:
+                break
+            await asyncio.sleep(0.01)
+        assert sdk_payload["state"] == "done", sdk_payload
+        return payload
+
+    status = asyncio.run(scenario())
+
+    assert status["state"] == "done", status
+    report = status["result"]["netclass_hpwl"]
+    power = {entry["netclass"]: entry for entry in report["classes"]}["POWER"]
+    assert power["weight"] == 2.0
+    assert power["weight_source"] == "convention"
+    assert report["net_weights"]["PWR_3V3"] == 2.0
 
 
 def test_placement_tool_and_score_tool_agree(placement_tools, score_tool, board_path: Path) -> None:

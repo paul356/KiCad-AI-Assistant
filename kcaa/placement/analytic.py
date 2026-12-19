@@ -7,7 +7,12 @@ legalization.  It minimizes a *smooth surrogate*::
 
 * ``WL_lse`` is a log-sum-exp approximation of the exact half-perimeter
   wirelength.  HPWL is non-smooth (min/max), so it cannot drive a gradient
-  descent directly; the surrogate is used **for the gradient only**.
+  descent directly; the surrogate is used **for the gradient only**.  Each
+  net's term is multiplied by its netclass HPWL weight (issue #434), the same
+  mapping the exact objective consumes, so the surrogate and ``J`` agree on
+  which nets matter.  The scalar ``weights.hpwl`` still does not appear in
+  ``F`` (the wirelength term is normalized by its own weighted initial value
+  with unit coefficient); only the per-net multipliers do.
 * ``U`` is the electrostatic density energy: footprint courtyards are spread
   over a fine bin grid, the bin density in excess of the uniform target is
   treated as charge, and the potential is obtained with an FFT (DCT) Poisson
@@ -69,7 +74,8 @@ any board write.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
+import copy
 from dataclasses import dataclass
 import math
 from typing import Any
@@ -82,6 +88,7 @@ from kcaa.placement.objective import (
     ObjectiveWeights,
     accumulate_courtyard_area,
     decap_pairs,
+    hpwl_weighted_mm,
 )
 from kcaa.tools.pcb_placement_helpers import (
     _classify_footprint,
@@ -158,6 +165,10 @@ class AnalyticResult:
         iterations: Iterations actually executed.
         smooth_wirelength: Final log-sum-exp wirelength in mm.
         smooth_wirelength_initial: Initial log-sum-exp wirelength in mm.
+        hpwl_weighted_initial: Exact netclass-weighted HPWL of the input
+            board in mm (the shared kernel, unrounded).
+        hpwl_weighted: Exact netclass-weighted HPWL of the solved positions
+            in mm (the shared kernel on a placed copy, unrounded).
         density_energy: Final electrostatic energy.
         density_energy_initial: Initial electrostatic energy.
         smooth_objective: Final value of ``F``.
@@ -171,6 +182,8 @@ class AnalyticResult:
     iterations: int
     smooth_wirelength: float
     smooth_wirelength_initial: float
+    hpwl_weighted_initial: float
+    hpwl_weighted: float
     density_energy: float
     density_energy_initial: float
     smooth_objective: float
@@ -200,6 +213,7 @@ def solve_analytic_placement(
     locked_refs: Collection[str] = (),
     cancel: CancelToken | None = None,
     progress: Callable[[int], None] | None = None,
+    net_weights: Mapping[str, float] | None = None,
 ) -> AnalyticResult:
     """Solve continuous placement for *data* without mutating it.
 
@@ -218,6 +232,10 @@ def solve_analytic_placement(
             iteration boundary.
         progress: Optional callback receiving the number of completed
             iterations after each accepted step.
+        net_weights: Optional per-net HPWL multipliers (issue #434).  They
+            scale each net's log-sum-exp term and gradient, so they do enter
+            the smooth surrogate (unlike ``weights.hpwl``).  ``None`` means
+            every net weighs 1.0.
 
     Returns:
         The continuous placement and diagnostics.
@@ -235,7 +253,7 @@ def solve_analytic_placement(
         return _empty_result()
 
     bounds = _get_board_bounds_or_fallback(data)
-    problem = _Problem(cells, bounds, decap_pairs(data))
+    problem = _Problem(cells, bounds, decap_pairs(data), net_weights)
 
     movable_cells = [c for c in cells if c.movable]
     pos = problem.x0.copy()
@@ -253,6 +271,8 @@ def solve_analytic_placement(
             0,
             wirelength0,
             energy0,
+            data=data,
+            net_weights=net_weights,
             smooth_initial=smooth_initial,
         )
 
@@ -342,6 +362,8 @@ def solve_analytic_placement(
         executed,
         wirelength0,
         energy0,
+        data=data,
+        net_weights=net_weights,
         smooth_initial=smooth_initial,
         smooth=value,
         wirelength=wl_value,
@@ -356,6 +378,8 @@ def _empty_result() -> AnalyticResult:
         iterations=0,
         smooth_wirelength=0.0,
         smooth_wirelength_initial=0.0,
+        hpwl_weighted_initial=0.0,
+        hpwl_weighted=0.0,
         density_energy=0.0,
         density_energy_initial=0.0,
         smooth_objective=0.0,
@@ -372,6 +396,8 @@ def _result_from(
     wirelength0: float,
     energy0: float,
     *,
+    data: list[Any],
+    net_weights: Mapping[str, float] | None,
     smooth_initial: float,
     smooth: float | None = None,
     wirelength: float | None = None,
@@ -382,14 +408,21 @@ def _result_from(
         energy, _ = problem.density(pos, with_gradient=False)
         smooth = wirelength / wirelength0 if wirelength0 else 0.0
     decap_distance, _ = problem.decap(pos)
+    positions = {
+        c.reference: (float(pos[i, 0]), float(pos[i, 1])) for i, c in enumerate(problem.cells)
+    }
+    # Exact weighted HPWL: initial on the input tree, final on a placed copy.
+    # ``apply_positions`` mutates, so the input tree is never touched.
+    placed = copy.deepcopy(data)
+    apply_positions(placed, positions)
     return AnalyticResult(
-        positions={
-            c.reference: (float(pos[i, 0]), float(pos[i, 1])) for i, c in enumerate(problem.cells)
-        },
+        positions=positions,
         movable=frozenset(c.reference for c in problem.cells if c.movable),
         iterations=iterations,
         smooth_wirelength=float(wirelength if wirelength is not None else 0.0),
         smooth_wirelength_initial=float(wirelength0),
+        hpwl_weighted_initial=hpwl_weighted_mm(data, net_weights),
+        hpwl_weighted=hpwl_weighted_mm(placed, net_weights),
         density_energy=float(energy if energy is not None else 0.0),
         density_energy_initial=float(energy0),
         smooth_objective=float(smooth),
@@ -460,6 +493,7 @@ class _Problem:
         cells: list[FootprintCell],
         bounds: dict[str, float],
         decap_pairs_found: list[DecapPair],
+        net_weights: Mapping[str, float] | None = None,
     ) -> None:
         self.cells = cells
         self.bounds = bounds
@@ -505,11 +539,15 @@ class _Problem:
         self.pad_dx = np.array([dx for pads in net_pads.values() for _, dx, _ in pads], dtype=float)
         self.pad_dy = np.array([dy for pads in net_pads.values() for _, _, dy in pads], dtype=float)
         self.net_slices: list[tuple[int, int]] = []
+        # One weight per entry of ``net_slices``, in the same insertion order.
+        # Missing nets and a ``None`` mapping weigh 1.0.
+        self.net_weights: list[float] = []
         offset = 0
-        for pads in net_pads.values():
+        for net, pads in net_pads.items():
             count = len(pads)
             if count >= 2:
                 self.net_slices.append((offset, offset + count))
+                self.net_weights.append(1.0 if net_weights is None else net_weights.get(net, 1.0))
             offset += count
 
         # Decap proximity pairs: the capacitor pad follows the capacitor's
@@ -568,11 +606,11 @@ class _Problem:
         return projected
 
     def wirelength(self, pos: np.ndarray) -> tuple[float, np.ndarray]:
-        """Log-sum-exp wirelength and its gradient with respect to anchors."""
+        """Weighted log-sum-exp wirelength and its gradient with respect to anchors."""
         gamma = LSE_GAMMA_MM
         grad = np.zeros_like(pos)
         total = 0.0
-        for start, stop in self.net_slices:
+        for (start, stop), net_weight in zip(self.net_slices, self.net_weights):
             cells = self.pad_cell[start:stop]
             xs = pos[cells, 0] + self.pad_dx[start:stop]
             ys = pos[cells, 1] + self.pad_dy[start:stop]
@@ -581,15 +619,19 @@ class _Problem:
             wx_neg = np.exp((-xs - (-xs).max()) / gamma)
             wy_pos = np.exp((ys - ys.max()) / gamma)
             wy_neg = np.exp((-ys - (-ys).max()) / gamma)
-            total += gamma * (
-                math.log(wx_pos.sum())
-                + math.log(wx_neg.sum())
-                + math.log(wy_pos.sum())
-                + math.log(wy_neg.sum())
-            ) + float(xs.max() + (-xs).max() + ys.max() + (-ys).max())
+            total += net_weight * (
+                gamma
+                * (
+                    math.log(wx_pos.sum())
+                    + math.log(wx_neg.sum())
+                    + math.log(wy_pos.sum())
+                    + math.log(wy_neg.sum())
+                )
+                + float(xs.max() + (-xs).max() + ys.max() + (-ys).max())
+            )
 
-            gx = wx_pos / wx_pos.sum() - wx_neg / wx_neg.sum()
-            gy = wy_pos / wy_pos.sum() - wy_neg / wy_neg.sum()
+            gx = net_weight * (wx_pos / wx_pos.sum() - wx_neg / wx_neg.sum())
+            gy = net_weight * (wy_pos / wy_pos.sum() - wy_neg / wy_neg.sum())
             np.add.at(grad[:, 0], cells, gx)
             np.add.at(grad[:, 1], cells, gy)
         grad[~self.movable_mask] = 0.0
