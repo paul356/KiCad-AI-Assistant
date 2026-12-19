@@ -116,8 +116,9 @@ parts; keep the manual tools above for targeted adjustments afterwards.
 
 **find_free_pcb_area(pcb_path, footprint_ref?)** scans the board on a
 1.27 mm (50 mil) grid and returns non-overlapping candidate anchor
-positions for one footprint (``candidates`` with ``x``/``y``/``rank``,
-plus ``board_bounds``, ``footprint_size`` and ``search_grid_mm``).  Only
+positions for one footprint (``candidates`` with ``x``/``y``/``rank`` (and
+``distance_mm`` when ``prefer_near_ref`` is set), plus ``board_bounds``,
+``footprint_size`` and ``search_grid_mm``).  Only
 footprints on the same side block candidates (an F.Cu footprint may sit
 directly over a B.Cu one); without ``footprint_ref`` there is no side to
 compare, so parts on both sides block.
