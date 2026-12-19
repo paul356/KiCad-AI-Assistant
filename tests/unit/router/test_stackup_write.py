@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from kcaa.router.length import parse_stackup, read_stackup
-from kcaa.router.stackup_write import set_stackup_layer
+from kcaa.router.stackup_write import _parse_document, set_stackup_layer
 from tests.unit.router.test_length import _STACKUP, _write_board
 
 _PAD = ("A", "1", 0.0, 0.0, "N1", "F.Cu")
@@ -324,3 +324,47 @@ def test_noop_edit_skips_the_write_and_backup_rotation(tmp_path):
     assert result["backup_path"] is None
     assert _read_bytes(path) == before
     assert Path(path + ".bak").read_bytes() == b"sentinel"
+
+
+# ---------------------------------------------------------------------------
+# Parser contract: exact error text/offsets and bare-atom whitespace policy
+# ---------------------------------------------------------------------------
+
+
+def test_parse_document_reports_unterminated_string_offset():
+    with pytest.raises(ValueError) as excinfo:
+        _parse_document('(a "b)')
+
+    assert str(excinfo.value) == "unterminated string at offset 3"
+
+
+@pytest.mark.parametrize("bad", ["]", "["])
+def test_parse_document_reports_unexpected_character_offset(bad):
+    with pytest.raises(ValueError) as excinfo:
+        _parse_document(f"(a {bad})")
+
+    assert str(excinfo.value) == f"unexpected character {bad!r} at offset 3"
+
+
+def test_parse_document_rejects_trailing_content():
+    with pytest.raises(ValueError) as excinfo:
+        _parse_document("(a) junk")
+
+    assert str(excinfo.value) == "trailing content after the top-level list"
+
+
+def test_set_stackup_layer_surfaces_the_parser_error_text(tmp_path):
+    path = _board(tmp_path, name="trailing_content")
+    Path(path).write_bytes(_read_bytes(path) + b" (extra)\n")
+
+    result = set_stackup_layer(path, _DIELECTRIC, thickness_mm=1.0)
+
+    assert result["error"] == "Cannot parse PCB text: trailing content after the top-level list"
+    assert not Path(path + ".bak").exists()
+
+
+def test_unicode_space_separates_stackup_bare_atoms():
+    """stackup scans bare atoms with Unicode whitespace, unlike the symbol path."""
+    root = _parse_document("(a\u00a0b c)")
+
+    assert [item.text for item in root.items] == ["a", "b", "c"]

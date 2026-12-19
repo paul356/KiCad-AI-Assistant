@@ -166,3 +166,17 @@ def test_read_token_respects_the_end_bound():
     """A quoted token that starts inside the bound cannot read past it."""
     text = '  "name" ignored'
     assert read_token(text, 0, end=7) == (None, 2, 7, 7)
+
+
+def test_symbol_bare_atoms_keep_a_unicode_space():
+    """Symbol path: only ASCII stops end an atom, so an NBSP stays inside."""
+    value, start, end, next_index = read_token("a\u00a0b rest", 0)
+    assert (value, start, end, next_index) == ("a\u00a0b", 0, 3, 3)
+
+
+def test_bare_atom_unicode_space_policy_differs_per_caller():
+    text = "a\u00a0b"
+    # Symbol side: NBSP is an ordinary atom character (ASCII stops only).
+    assert scan_bare_atom(text, 0, stops=' \t\r\n()"', whitespace=False) == 3
+    # stackup side: Unicode whitespace terminates the atom.
+    assert scan_bare_atom(text, 0, stops="()[]") == 1
