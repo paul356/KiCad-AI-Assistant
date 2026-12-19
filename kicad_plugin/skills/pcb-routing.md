@@ -1,7 +1,7 @@
 ---
 name: pcb-routing
 priority: 95
-description: "PCB pad-to-pad and differential-pair routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_diff_pair, length measurement and length/skew tuning, impedance (Z0/Zdiff) lookup and width/gap solving, failure retry"
+description: "PCB pad-to-pad and differential-pair routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_diff_pair, length measurement and length/skew tuning, impedance (Z0/Zdiff) lookup and width/gap solving, netclass write-back, failure retry"
 tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer]
 ---
 # PCB routing workflow
@@ -139,8 +139,76 @@ write tool (below).
    ``reason: "unreachable"`` means the target is outside what the allowed
    dimensions can produce; ``reachable_ohm`` shows the span that was
    reachable.  ``netclass_expressible`` compares the current class fields
-   with the solved values — apply a change by editing the netclass, never by
-   expecting these tools to write it.
+   with the solved values — write the answer back through the netclass
+   tools (below), never by expecting these two to write anything.
+
+### Writing the answer back (impedance → netclass → reroute)
+
+A solved width or gap reaches copper only through the project file's net
+classes; these two impedance tools stay read-only.
+
+1. **Read the current state** — ``pcb_get_impedance`` reports ``z0_ohm`` and
+   ``zdiff_ohm``, the model's ``validity`` range, ``in_range`` and
+   ``warnings``.  Check whether the board already matches the target before
+   changing anything.
+2. **Solve** — ``pcb_solve_impedance`` returns the width (``mode="z0"``) or,
+   for ``mode="zdiff"``, the gap at the resolved width by default
+   (``solve_for="width"`` holds the gap and solves the width).
+3. **Gate on the result before writing** — check ``validity``,
+   ``in_range``, ``success`` and ``reason``:
+   - ``reason="unreachable"`` (with ``reachable_ohm``) — the target is
+     outside what in-range dimensions can produce.  Do **not** write any
+     dimension; there is no solution inside the model's fit range.  Report
+     the unreachable target with ``reachable_ohm`` (the scanned reachable
+     span) as evidence, then adjust ``target_ohm`` or correct the stackup
+     against the board house's real data and re-solve — see *Correcting the
+     stackup (closed loop)* below.
+   - ``reason="invalid_constraints"`` — the inputs are contradictory or
+     physically impossible; fix the inputs first.
+   - ``reason="tolerance_not_met"`` — the answer carries the achieved
+     dimension with ``achieved_ohm`` and ``residual_ohm`` (dimensions sit on
+     a 1e-6 mm grid).  Treat it as the best reachable value *with a
+     residual* and state that residual explicitly.
+   - A value outside the fit range is never extrapolated silently: it comes
+     back with ``in_range: false`` and a named warning.
+4. **Write the netclass** — before ``set_net_class_rules`` or
+   ``assign_nets_to_class`` runs, present the solved dimension and the
+   class's current values to the user and get explicit confirmation; both
+   tools write the ``.kicad_pro`` (each change leaves a ``.bak``) and the
+   author owns the rule values.  ``set_net_class_rules(project_path,
+   class_name, updates)`` writes ``track_width``, ``diff_pair_width`` and
+   ``diff_pair_gap`` (millimetres; the full legal field set is in its
+   docstring).  Read ``get_effective_design_rules`` first to see the current
+   values.
+   A missing class is auto-created from Default (``created: true``) with the
+   updates applied on top.  Both netclass tools are declared by the drc-rules
+   skill.
+5. **Assign the nets** — ``assign_nets_to_class(project_path, class_name,
+   nets)`` moves each net into the class by exact-match pattern; a net
+   previously in another class has its old pattern removed.
+6. **Reroute or retune the affected nets** — ``pcb_route_pad_to_pad``,
+   ``pcb_route_diff_pair``, ``pcb_tune_length`` and
+   ``pcb_tune_diff_pair_skew`` resolve width/gap from the netclass for new
+   copper.  Tracks already written keep their stored width, so a netclass
+   change does not reshape existing routing.
+7. **Verify** — re-run ``pcb_get_length_report`` (and ``pcb_get_impedance``
+   if the stackup or class changed) to confirm length, delay and the new
+   dimensions.
+
+Invariants of this chain:
+
+- ``gap`` is **edge-to-edge**, never centre-to-centre.
+- ``via_gap`` is a **lower bound, never a cap** — a station below the
+  geometric minimum is widened, never squeezed.
+- The impedance models are closed-form (Hammerstad-Jensen microstrip,
+  embedded microstrip, IPC-2141A stripline), **not a field solver**; treat
+  them as design guidance.
+- Embedded differential pairs are **not modelled** and are refused — do not
+  route a pair on a covered outer layer and expect a Zdiff answer.
+- Out-of-range results are never extrapolated silently.
+- The impedance tools never write rules (the response always carries the
+  note "rules are author-controlled; this tool never writes rules"); every
+  write goes through the netclass tools.
 
 ### Correcting the stackup (closed loop)
 
