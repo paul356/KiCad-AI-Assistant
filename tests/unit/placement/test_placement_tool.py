@@ -90,6 +90,27 @@ def _write_weighted_job_case(directory: Path, stem: str) -> Path:
     return board
 
 
+def _assert_null_override_schema(weights_schema: dict) -> None:
+    """Assert the weights schema admits null per value and as a whole.
+
+    Order-independent: union members are selected by shape, not by index, so
+    a null-first emission cannot fail spuriously.  A number-only
+    ``additionalProperties`` still fails.
+    """
+    members = weights_schema.get("anyOf", [weights_schema])
+    object_members = [
+        member
+        for member in members
+        if isinstance(member, dict) and "additionalProperties" in member
+    ]
+    assert len(object_members) == 1, weights_schema
+    additional = object_members[0]["additionalProperties"]
+    assert isinstance(additional, dict), weights_schema
+    assert {"type": "number"} in additional.get("anyOf", []), weights_schema
+    assert {"type": "null"} in additional.get("anyOf", []), weights_schema
+    assert {"type": "null"} in members, weights_schema
+
+
 class _MockMCP:
     """Minimal FastMCP stand-in that captures ``@mcp.tool()`` functions."""
 
@@ -301,9 +322,7 @@ def test_start_placement_job_accepts_null_override_at_mcp_boundary(tmp_path: Pat
         register_pcb_placement_tools(mcp)
         tools = {tool.name: tool for tool in await mcp.list_tools()}
         schema = tools["start_placement_job"].parameters
-        assert schema["properties"]["weights"]["anyOf"][0]["additionalProperties"] == {
-            "anyOf": [{"type": "number"}, {"type": "null"}],
-        }
+        _assert_null_override_schema(schema["properties"]["weights"])
 
         started = await mcp.call_tool(
             "start_placement_job",
@@ -339,9 +358,7 @@ def test_start_placement_job_accepts_null_override_at_mcp_boundary(tmp_path: Pat
         register_pcb_placement_tools(sdk)
         sdk_tools = {tool.name: tool for tool in await sdk.list_tools()}
         sdk_schema = sdk_tools["start_placement_job"].inputSchema
-        assert sdk_schema["properties"]["weights"]["anyOf"][0]["additionalProperties"] == {
-            "anyOf": [{"type": "number"}, {"type": "null"}],
-        }
+        _assert_null_override_schema(sdk_schema["properties"]["weights"])
         sdk_started = await sdk.call_tool(
             "start_placement_job",
             {

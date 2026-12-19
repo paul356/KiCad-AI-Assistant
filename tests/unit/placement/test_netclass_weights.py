@@ -185,6 +185,27 @@ def _parse(board: str) -> list:
     return sexpdata.loads(board)
 
 
+def _assert_null_override_schema(weights_schema: dict) -> None:
+    """Assert the weights schema admits null per value and as a whole.
+
+    Order-independent: the union members are searched by shape, not indexed,
+    so a pydantic/FastMCP change that emits ``null`` first cannot fail this
+    spuriously.  A number-only ``additionalProperties`` still fails.
+    """
+    members = weights_schema.get("anyOf", [weights_schema])
+    object_members = [
+        member
+        for member in members
+        if isinstance(member, dict) and "additionalProperties" in member
+    ]
+    assert len(object_members) == 1, weights_schema
+    additional = object_members[0]["additionalProperties"]
+    assert isinstance(additional, dict), weights_schema
+    assert {"type": "number"} in additional.get("anyOf", []), weights_schema
+    assert {"type": "null"} in additional.get("anyOf", []), weights_schema
+    assert {"type": "null"} in members, weights_schema
+
+
 @pytest.fixture(scope="module")
 def score_placement():
     """The score tool coroutine, captured without a running MCP server."""
@@ -327,19 +348,14 @@ def test_score_placement_accepts_null_override_at_mcp_boundary(tmp_path: Path) -
         register_pcb_query_tools(mcp)
         tools = {tool.name: tool for tool in await mcp.list_tools()}
         schema = tools["score_placement"].parameters
-        null_schema = {
-            "anyOf": [{"type": "number"}, {"type": "null"}],
-        }
-        assert schema["properties"]["weights"]["anyOf"][0]["additionalProperties"] == (null_schema)
+        _assert_null_override_schema(schema["properties"]["weights"])
 
         # The bundled SDK server is the other real FastMCP boundary.
         sdk = SdkFastMCP("score-boundary-sdk")
         register_pcb_query_tools(sdk)
         sdk_tools = {tool.name: tool for tool in await sdk.list_tools()}
         sdk_schema = sdk_tools["score_placement"].inputSchema
-        assert sdk_schema["properties"]["weights"]["anyOf"][0]["additionalProperties"] == (
-            null_schema
-        )
+        _assert_null_override_schema(sdk_schema["properties"]["weights"])
         sdk_content, sdk_structured = await sdk.call_tool(
             "score_placement",
             {"pcb_path": path, "weights": {"netclass_power": None}},
