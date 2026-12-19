@@ -23,6 +23,7 @@ import sexpdata
 
 from kcaa.utils.atomic_io import atomic_write_text, detect_newline, normalize_newlines
 from kcaa.utils.config import ServerConfig
+from kcaa.utils.sexp_utils import balanced_close, read_token
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
@@ -376,38 +377,6 @@ class SymbolNotFoundError(ValueError):
     """Raised when removing a symbol that is not a top-level symbol in a library."""
 
 
-def _balanced_close(text: str, start: int) -> int:
-    """Return the index just past the closing paren of the s-expr starting at *start*.
-
-    Quote-aware: parentheses inside quoted strings do not count.  Returns -1
-    when the text is unbalanced.
-    """
-    depth = 0
-    in_str = False
-    i = start
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_str:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return i + 1
-        i += 1
-    return -1
-
-
 def _outer_root_span(text: str) -> tuple[int, int] | None:
     """Return the span of the outermost balanced s-expression, or None.
 
@@ -424,8 +393,8 @@ def _outer_root_span(text: str) -> tuple[int, int] | None:
             i = n if nl == -1 else nl + 1
             continue
         if ch == "(":
-            close = _balanced_close(text, i)
-            return (i, close) if close != -1 else None
+            close = balanced_close(text, i)
+            return (i, close) if close is not None else None
         i += 1
     return None
 
@@ -451,8 +420,8 @@ def _root_children_spans(text: str) -> list[tuple[int, int]]:
             i = root_close if nl == -1 or nl >= root_close else nl + 1
             continue
         if ch == "(":
-            close = _balanced_close(text, i)
-            if close == -1 or close > root_close:
+            close = balanced_close(text, i)
+            if close is None or close > root_close:
                 return []
             spans.append((i, close))
             i = close
@@ -549,66 +518,12 @@ def remove_symbol_from_library_file(file_path: str, symbol_name: str) -> str:
 _MAX_PIN_NUMBER_LENGTH = 32
 _MAX_PINS_PER_REQUEST = 256
 _MAX_AVAILABLE_PIN_NUMBERS = 10
-_STRING_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
-
-
-def _decode_sexp_string(raw: str) -> str:
-    """Decode the escape sequences KiCad uses inside a quoted string."""
-    out: list[str] = []
-    index = 0
-    while index < len(raw):
-        char = raw[index]
-        if char == "\\" and index + 1 < len(raw):
-            out.append(_STRING_ESCAPES.get(raw[index + 1], raw[index + 1]))
-            index += 2
-            continue
-        out.append(char)
-        index += 1
-    return "".join(out)
-
-
-def _skip_whitespace(text: str, index: int, end: int) -> int:
-    """Advance *index* past whitespace, never past *end*."""
-    while index < end and text[index] in " \t\r\n":
-        index += 1
-    return index
-
-
-def _read_token(text: str, index: int, end: int) -> tuple[str | None, int, int, int]:
-    """Read one s-expression token (quoted string or bare atom).
-
-    :returns: ``(value, token_start, token_end, next_index)``.  *value* is
-        None when no token starts at *index*; the spans cover the token
-        including its quotes so callers can splice a replacement in place.
-    """
-    index = _skip_whitespace(text, index, end)
-    if index >= end:
-        return None, index, index, index
-    if text[index] == '"':
-        start = index
-        index += 1
-        content_start = index
-        while index < end:
-            if text[index] == "\\":
-                index += 2
-                continue
-            if text[index] == '"':
-                return _decode_sexp_string(text[content_start:index]), start, index + 1, index + 1
-            index += 1
-        return None, start, end, end
-    start = index
-    while index < end and text[index] not in ' \t\r\n()"':
-        index += 1
-    if index == start:
-        # A paren: consume it so callers cannot loop forever on it.
-        return None, start, start, index + 1
-    return text[start:index], start, index, index
 
 
 def _node_head(text: str, start: int, end: int) -> tuple[str | None, str | None]:
     """Return ``(keyword, second_token)`` for the node whose ``(`` is at *start*."""
-    keyword, _, _, after_keyword = _read_token(text, start + 1, end)
-    name, _, _, _ = _read_token(text, after_keyword, end)
+    keyword, _, _, after_keyword = read_token(text, start + 1, end=end)
+    name, _, _, _ = read_token(text, after_keyword, end=end)
     return keyword, name
 
 
@@ -623,10 +538,10 @@ def _child_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
             newline = text.find("\n", index)
             index = limit if newline == -1 or newline >= limit else newline + 1
         elif char == '"':
-            _, _, _, index = _read_token(text, index, limit)
+            _, _, _, index = read_token(text, index, end=limit)
         elif char == "(":
-            close = _balanced_close(text, index)
-            if close == -1 or close > end:
+            close = balanced_close(text, index)
+            if close is None or close > end:
                 return []
             spans.append((index, close))
             index = close
@@ -652,8 +567,8 @@ def _child_token(
         child_keyword, _ = _node_head(text, child_start, child_end)
         if child_keyword != keyword:
             continue
-        _, _, _, after_keyword = _read_token(text, child_start + 1, child_end)
-        value, token_start, token_end, _ = _read_token(text, after_keyword, child_end)
+        _, _, _, after_keyword = read_token(text, child_start + 1, end=child_end)
+        value, token_start, token_end, _ = read_token(text, after_keyword, end=child_end)
         if value is None:
             return None, None
         return value, (token_start, token_end)
