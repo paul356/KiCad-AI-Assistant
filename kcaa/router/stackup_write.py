@@ -24,6 +24,11 @@ import sexpdata
 
 from kcaa.router.length import parse_stackup
 from kcaa.utils.atomic_io import atomic_write_text
+from kcaa.utils.sexp_utils import scan_bare_atom, scan_string, skip_whitespace
+
+# The scanner skips a leading byte-order mark so the BOM of a KiCad file is
+# preserved rather than treated as content.
+_BOM = "\ufeff"
 
 # ``sexpdata``'s parse failures are plain ``Exception`` subclasses without a
 # common parent, so they must be named explicitly to honour the structured
@@ -55,24 +60,16 @@ class _Node:
     items: tuple[_Node | _Atom, ...]
 
 
-def _skip_space(text: str, pos: int) -> int:
-    """Skip whitespace and a leading BOM while scanning *text*."""
-    length = len(text)
-    while pos < length and (text[pos].isspace() or text[pos] == "\ufeff"):
-        pos += 1
-    return pos
-
-
 def _parse_list(text: str, pos: int) -> tuple[_Node, int]:
     """Parse one list starting at *pos*, returning the node and the next offset."""
-    pos = _skip_space(text, pos)
+    pos = skip_whitespace(text, pos, extra=_BOM)
     if pos >= len(text) or text[pos] != "(":
         raise ValueError(f"expected '(' at offset {pos}")
     start = pos
     pos += 1
     items: list[_Node | _Atom] = []
     while True:
-        pos = _skip_space(text, pos)
+        pos = skip_whitespace(text, pos, extra=_BOM)
         if pos >= len(text):
             raise ValueError(f"unterminated list starting at offset {start}")
         char = text[pos]
@@ -84,24 +81,16 @@ def _parse_list(text: str, pos: int) -> tuple[_Node, int]:
             continue
         atom_start = pos
         if char == '"':
-            pos += 1
-            while pos < len(text):
-                if text[pos] == "\\":
-                    pos += 2
-                    continue
-                if text[pos] == '"':
-                    pos += 1
-                    break
-                pos += 1
-            else:
+            close = scan_string(text, pos)
+            if close is None:
                 raise ValueError(f"unterminated string at offset {atom_start}")
+            pos = close
         else:
             # A bare atom cannot contain square brackets: rejecting them here
             # keeps the locator in agreement with sexpdata, which treats
             # ``[``/``]`` as structural and would otherwise raise a plain
             # Exception after the scanner had accepted the atom.
-            while pos < len(text) and not text[pos].isspace() and text[pos] not in "()[]":
-                pos += 1
+            pos = scan_bare_atom(text, pos, stops="()[]")
             if pos == atom_start:
                 raise ValueError(f"unexpected character {char!r} at offset {pos}")
         items.append(_Atom(atom_start, pos, text[atom_start:pos]))
@@ -110,7 +99,7 @@ def _parse_list(text: str, pos: int) -> tuple[_Node, int]:
 def _parse_document(text: str) -> _Node:
     """Parse the single top-level list and reject trailing content."""
     root, end = _parse_list(text, 0)
-    if _skip_space(text, end) != len(text):
+    if skip_whitespace(text, end, extra=_BOM) != len(text):
         raise ValueError("trailing content after the top-level list")
     return root
 
