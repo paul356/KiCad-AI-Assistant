@@ -315,6 +315,50 @@ def _get_fp_pads_world(fp_node: list[Any]) -> list[dict[str, Any]]:
     return pads
 
 
+def per_net_hpwl(data: list[Any]) -> dict[str, float]:
+    """Half-perimeter wirelength for each net, in net-encounter order.
+
+    Nets are bucketed by the first pad that mentions them while walking
+    footprints and pads in tree order.  Empty net names are skipped, and a net
+    with fewer than two pads is omitted (its bounding box is undefined).  The
+    returned insertion order is therefore the order :func:`_compute_hpwl`
+    accumulates, which keeps the unweighted total bit-for-bit stable.
+    """
+    net_pads: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for item in data:
+        if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
+            continue
+        for pad in _get_fp_pads_world(item):
+            if pad["net"]:
+                net_pads[pad["net"]].append((pad["x"], pad["y"]))
+
+    result: dict[str, float] = {}
+    for net, positions in net_pads.items():
+        if len(positions) < 2:
+            continue
+        xs = [p[0] for p in positions]
+        ys = [p[1] for p in positions]
+        result[net] = (max(xs) - min(xs)) + (max(ys) - min(ys))
+    return result
+
+
+def board_net_names(data: list[Any]) -> list[str]:
+    """Return every non-empty pad net name on the board, sorted and unique.
+
+    Uses the same footprint/pad traversal as :func:`per_net_hpwl` but keeps
+    single-pad nets too, because the netclass report must cover every net a
+    placement could weight, not only the ones with a measurable bounding box.
+    """
+    names: set[str] = set()
+    for item in data:
+        if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
+            continue
+        for pad in _get_fp_pads_world(item):
+            if pad["net"]:
+                names.add(pad["net"])
+    return sorted(names)
+
+
 def _compute_hpwl(data: list[Any]) -> float:
     """Compute total Half-Perimeter Wirelength (HPWL) for the board.
 
@@ -328,21 +372,9 @@ def _compute_hpwl(data: list[Any]) -> float:
     Returns:
         Total HPWL in mm.
     """
-    net_pads: dict[str, list[tuple[float, float]]] = defaultdict(list)
-    for item in data:
-        if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
-            continue
-        for pad in _get_fp_pads_world(item):
-            if pad["net"]:
-                net_pads[pad["net"]].append((pad["x"], pad["y"]))
-
     total = 0.0
-    for positions in net_pads.values():
-        if len(positions) < 2:
-            continue
-        xs = [p[0] for p in positions]
-        ys = [p[1] for p in positions]
-        total += (max(xs) - min(xs)) + (max(ys) - min(ys))
+    for value in per_net_hpwl(data).values():
+        total += value
     return total
 
 

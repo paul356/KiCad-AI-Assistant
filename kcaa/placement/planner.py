@@ -10,7 +10,7 @@ cannot drift apart.  Neither half mutates the parsed board tree; callers apply
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,6 +51,7 @@ def plan_placement(
     locked_refs: Collection[str] = (),
     cancel: CancelToken | None = None,
     progress: Callable[[int], None] | None = None,
+    net_weights: Mapping[str, float] | None = None,
 ) -> PlacementPlan:
     """Solve and legalize a placement for *data* without mutating it.
 
@@ -64,6 +65,9 @@ def plan_placement(
             objective.  An unknown reference is an error.
         cancel: Optional cooperative cancellation token.
         progress: Optional callback receiving completed iteration counts.
+        net_weights: Optional per-net HPWL multipliers (issue #434).  They
+            enter the smooth wirelength surrogate; the exact objective is
+            evaluated by the caller with the same mapping.
 
     Returns:
         The legal plan plus both stages' diagnostics.
@@ -92,6 +96,7 @@ def plan_placement(
         locked_refs=refs,
         cancel=cancel,
         progress=progress,
+        net_weights=net_weights,
     )
     targets = {ref: analytic.positions[ref] for ref in analytic.movable}
     legalization = legalize_placement(data, targets, set(analytic.movable), locked_refs=refs)
