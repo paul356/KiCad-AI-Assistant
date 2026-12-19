@@ -1,7 +1,7 @@
 ---
 name: pcb-placement
 priority: 60
-description: "Footprint positioning, overlap check, group align/distribute operations, analytic placement job, placement scoring and placement-order suggestion"
+description: "Footprint positioning, overlap check, group align/distribute operations, analytic placement job, placement scoring, placement-order suggestion and free-area search"
 tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, add_footprints_to_pcb, remove_footprints_from_pcb, suggest_placement_order, score_placement, start_placement_job, get_placement_job_status, cancel_placement_job, find_free_pcb_area]
 ---
 # PCB placement workflow
@@ -79,9 +79,10 @@ parts; keep the manual tools above for targeted adjustments afterwards.
    After a writing run, re-score the board with the baseline from step 2 to
    confirm the on-disk result; a dry run leaves the board untouched, so the
    job's reported metrics are the comparison.
-7. **Write only a confirmed improvement** — re-dispatch with
-   ``dry_run=False`` when the result improves; the job writes once,
-   atomically, and creates a ``.bak``.
+7. **Write only after human confirmation** — present the before/after J
+   comparison to the user and re-dispatch with ``dry_run=False`` only when
+   the user explicitly confirms the improvement; never write autonomously.
+   The job writes once, atomically, and creates a ``.bak``.
 
 ### Invariants
 
@@ -101,28 +102,34 @@ parts; keep the manual tools above for targeted adjustments afterwards.
   argument; tier 1/2 anchors are fixed; footprints without courtyard
   geometry are fixed.  Parts pinned by ``locked_refs`` still contribute to
   the metrics — only their coordinates are not variables.
-- Writes are atomic and paired with a ``.bak``.  ``dry_run=True`` never
-  writes (content and mtime unchanged).  Cancellation before the write
-  leaves the bytes unchanged and creates no backup.  The job fingerprints
-  the board when it reads it and re-checks the fingerprint before writing:
-  an external change in between ends the job in ``conflict`` — nothing
-  written, no backup — and the job must be re-dispatched against the
-  current board.
+- **Writing is human-gated, atomic and reversible** — dispatch
+  ``dry_run=False`` only after the user explicitly confirms the dry-run
+  improvement; the job then writes once, atomically, and creates a ``.bak``
+  next to the board.  ``dry_run=True`` never writes (content and mtime
+  unchanged).  Cancellation before the write leaves the bytes unchanged and
+  creates no backup.  The job fingerprints the board when it reads it and
+  re-checks the fingerprint before writing: an external change in between
+  ends the job in ``conflict`` — nothing written, no backup — and the job
+  must be re-dispatched against the current board.
 
 ## Finding a free area for one footprint
 
 **find_free_pcb_area(pcb_path, footprint_ref?)** scans the board on a
 1.27 mm (50 mil) grid and returns non-overlapping candidate anchor
 positions for one footprint (``candidates`` with ``x``/``y``/``rank``,
-plus ``board_bounds``, ``footprint_size`` and ``search_grid_mm``).
+plus ``board_bounds``, ``footprint_size`` and ``search_grid_mm``).  Only
+footprints on the same side block candidates (an F.Cu footprint may sit
+directly over a B.Cu one); without ``footprint_ref`` there is no side to
+compare, so parts on both sides block.
 
 - Give ``footprint_ref`` to take the size from that footprint's courtyard,
   or explicit ``width``/``height``; one of the two is required.
-- Only footprints on the **same side** block candidates (the side comes
-  from ``footprint_ref``; without it every footprint blocks).  An F.Cu
-  part may sit over a B.Cu one.
-- The Edge.Cuts outline bounds the search softly — it confines candidates
-  but does not forbid placing outside it deliberately.
+- The Edge.Cuts outline is the candidate search area: a rectangular board
+  is confined to its AABB, while a non-rectangular outline or a panel is
+  enforced as a real polygon; candidates intruding into a blocking keepout
+  are excluded (``footprints allowed`` keepouts still permit them).  This
+  is a query — it does not forbid placing outside the area deliberately
+  via ``set_footprint_position``.
 - ``margin`` (default 0.5 mm) inflates each blocking courtyard;
   ``prefer_near_ref`` sorts candidates by distance to that footprint's
   courtyard centre; ``max_candidates`` caps the list (default 5).
