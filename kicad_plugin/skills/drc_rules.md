@@ -13,7 +13,7 @@ tools: [get_effective_design_rules, set_design_rules, set_net_class_rules, assig
 - **delete_net_class** — Delete a net class definition entirely. Associated net_patterns are cleaned up (nets revert to Default). The Default class cannot be deleted.
 - **add_custom_rule** — Add a conditional DRC rule using KiCad's constraint DSL (e.g. `"A.NetClass == 'HV'"`).
 - **del_custom_rule** — Remove a custom DRC rule by name.
-- **run_drc_check** — Run Design Rules Check headlessly with `kicad-cli pcb drc` and return the structured violations. No GUI or IPC connection is needed, and the board is never written.
+- **run_drc_check** — Run Design Rules Check headlessly with `kicad-cli pcb drc` and return the structured violations. No GUI or IPC connection is needed. The board is not written by default; `persist_refill=True` (KiCad 10+) implies the zone refill and writes the refilled board back, with `board_written`/`refill_applied` reporting what actually happened.
 
 # Three-layer DRC model
 KiCad checks **all three layers independently** during DRC — violating ANY one triggers an error:
@@ -107,8 +107,12 @@ when `items` is empty), fix the issues, then call the tool again until it report
 errors.
 
 Optional parameters: `severity` (`"default"`, `"all"`, `"error"`, `"warning"`),
-`schematic_parity` (compare against the schematic), `all_track_errors`, and
-`refill_zones` (requires KiCad 10+). The board is never modified.
+`schematic_parity` (compare against the schematic), `all_track_errors`,
+`refill_zones` (requires KiCad 10+), and `persist_refill` (requires KiCad 10+;
+implies the refill and writes the refilled board back to the board file). The
+board is not modified by default; `persist_refill=True` is the explicit write
+switch, and the older CLI returns a structured error instead of degrading
+silently. The result reports `board_written` and `refill_applied`.
 
 ## 9. Reopen after .kicad_pro changes
 After `set_net_class_rules` or `assign_nets_to_class`, tell the user to reopen the

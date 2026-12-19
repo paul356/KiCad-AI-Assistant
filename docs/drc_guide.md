@@ -17,8 +17,10 @@ kicad-cli pcb drc <board> --format json --output <report>
 
 No running KiCad instance and no IPC connection are needed. The JSON report is
 parsed and the violations are returned to the assistant as structured data, so
-the model can read them and act on them directly. The board is never written:
-the tool is read-only, and even `refill_zones` refills zones in memory only.
+the model can read them and act on them directly. The tool is read-only by
+default: `refill_zones` refills zones in memory only, and the one explicit
+exception is `persist_refill=True` (KiCad 10+), which writes the refilled board
+back to disk.
 
 ## Running a DRC Check
 
@@ -38,12 +40,15 @@ accepted) and returns the violation report.
 | `schematic_parity` | `false` | Compare the board against the schematic (`--schematic-parity`) |
 | `all_track_errors` | `false` | Report every error per track instead of only the first (`--all-track-errors`) |
 | `refill_zones` | `false` | Refill copper zones in memory before checking (`--refill-zones`); requires KiCad 10 or later |
+| `persist_refill` | `false` | Refill copper zones and write the refilled board back to disk (`--refill-zones` + `--save-board`); implies `refill_zones` and requires KiCad 10 or later. An older CLI returns a structured error instead of silently skipping the write |
 
 ## Reading the Results
 
 A successful run returns `success: true`, the violation counts
 (`violation_count`, `error_count`, `warning_count`, `exclusion_count`), the
-report metadata (`kicad_version`, `source`, `coordinate_units`), and the
+report metadata (`kicad_version`, `source`, `coordinate_units`), the
+`board_written` / `refill_applied` flags (whether this call actually wrote the
+board and whether the CLI refilled zones; both `false` by default), and the
 `violations` list. Each violation has:
 
 - `type` — rule name (e.g. `clearance`, `track_width`)
@@ -120,6 +125,9 @@ tool response includes a `warning` saying so.
   text carries the CLI's stderr.
 - **`refill_zones requires KiCad 10 or later`** — `--refill-zones` does not
   exist in the 9.x CLI; upgrade KiCad or run without `refill_zones`.
+  `persist_refill=True` needs the same version and reports
+  `persist_refill requires KiCad 10 or later` instead, rather than silently
+  skipping the board write.
 
 ### Rule changes do not show up
 

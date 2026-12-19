@@ -8,7 +8,7 @@ This document records the **keep / defer / remove** classification for the tools
 
 ### 1.1 Keep — plugin-facing surface (37 tools)
 
-Every tool listed here is registered by the plugin profile, grouped by area; the profile's other areas (e.g. PCB, sheets, no-connect, versioning, skills, ERC, KiCad IPC) are out of scope for this document and documented in the README. `run_drc_check` runs headless `kicad-cli pcb drc` (read-only; it never writes the board); the rest edit files directly (skip or `sexpdata`; no `kicad-cli`).
+Every tool listed here is registered by the plugin profile, grouped by area; the profile's other areas (e.g. PCB, sheets, no-connect, versioning, skills, ERC, KiCad IPC) are out of scope for this document and documented in the README. `run_drc_check` runs headless `kicad-cli pcb drc` (read-only by default; `persist_refill=True` on KiCad 10+ writes the refilled board); the rest edit files directly (skip or `sexpdata`; no `kicad-cli`).
 
 #### Netlist / Inspection (`netlist_tools.py`)
 
@@ -88,7 +88,7 @@ Empty-only deletion refuses to remove a library that still holds definitions. On
 
 | Tool | Purpose |
 |------|---------|
-| `run_drc_check` | Run Design Rules Check headlessly via `kicad-cli` and return structured violations (read-only) |
+| `run_drc_check` | Run Design Rules Check headlessly via `kicad-cli` and return structured violations (read-only by default; `persist_refill=True` on KiCad 10+ writes the refilled board) |
 
 ---
 
