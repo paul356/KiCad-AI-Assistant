@@ -1,8 +1,8 @@
 ---
 name: pcb-placement
 priority: 60
-description: "Footprint positioning, overlap check, group align/distribute operations"
-tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, add_footprints_to_pcb, remove_footprints_from_pcb]
+description: "Footprint positioning, overlap check, group align/distribute operations, analytic placement job, placement scoring and placement-order suggestion"
+tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, add_footprints_to_pcb, remove_footprints_from_pcb, suggest_placement_order, score_placement, start_placement_job, get_placement_job_status, cancel_placement_job, find_free_pcb_area]
 ---
 # PCB placement workflow
 - Before placing, call **get_board_info** + **list_footprints** to understand
@@ -36,6 +36,97 @@ tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip
   alignment, layer, and visibility; **set_footprint_text(pcb_path, items)**
   changes any subset of those per ``{"reference", "field", ...}`` entry
   (move, resize, rotate, align, hide/show) without changing the text value.
+
+## Automatic placement (analytic job)
+
+Use the analytic placement job for a first global pass over the movable
+parts; keep the manual tools above for targeted adjustments afterwards.
+
+1. **Read the tier order** — **suggest_placement_order(pcb_path)** sorts
+   every footprint by tier.  Tier 1 (connectors, mounting holes, test
+   points, single-pad parts) and tier 2 (ICs, transistors, regulators,
+   relays ``RLY``/``K``, high-pad-count parts) are the fixed anchors;
+   tier 3 (crystals, larger passives) and tier 4 (resistors, small
+   capacitors, inductors, diodes) are the movable ones.  The job uses the
+   same classification, so this call previews what it will keep pinned.
+2. **Take the baseline before optimizing** — call **score_placement(pcb_path)**
+   on the untouched board and keep ``hpwl_mm``, ``congestion.peak_density``
+   (peak component count per 5 mm grid cell) and ``decap_proximity_mm``
+   (``null`` when no decoupling capacitors are detected).  Rebuild the
+   ``baseline`` argument from these keys (``hpwl_mm``, ``peak_density``,
+   ``decap_proximity_mm``) for every later score call.  A baseline taken
+   after the optimization makes J meaningless (see invariants).
+3. **Dry run first** — **start_placement_job(pcb_path, dry_run=True, ...)**
+   returns a ``job_id`` in well under a second and runs the solve on a
+   worker thread: solve → legalize → (skipped) write.  ``weights``
+   (``hpwl``/``density``/``decap``, default 1.0/0.3/0.2), ``iterations``
+   (1-500, default 100) and ``locked_refs`` are the other knobs.  The
+   default is ``dry_run=False``, which **writes the board**.
+4. **Poll** — **get_placement_job_status(job_id)** reports ``state``
+   (``queued``/``running``/``done``/``cancelled``/``failed``/``conflict``),
+   ``phase`` (``solve``/``write``/``done``) and ``iteration``.  A ``done``
+   job carries ``result`` (``objective_before``/``objective_after``,
+   ``terms_after``, metrics, ``effective_weight_sum``, ``backup_path``) —
+   or ``report_error`` instead of ``result`` when building the report
+   failed after the board was committed; that case is still ``done``,
+   never ``failed``.
+5. **Cancel if needed** — **cancel_placement_job(job_id)** sets the
+   cancel token and returns immediately.  A cancellation before the single
+   atomic write leaves the board file byte-identical and creates no backup;
+   the terminal state is ``cancelled``, not ``failed``.
+6. **Compare on the same baseline** — the job reports ``objective_before``,
+   ``objective_after``, ``terms_after`` and ``improved`` in ``result``.
+   After a writing run, re-score the board with the baseline from step 2 to
+   confirm the on-disk result; a dry run leaves the board untouched, so the
+   job's reported metrics are the comparison.
+7. **Write only a confirmed improvement** — re-dispatch with
+   ``dry_run=False`` when the result improves; the job writes once,
+   atomically, and creates a ``.bak``.
+
+### Invariants
+
+- The baseline must be captured **before** optimization.  Without one,
+  ``score_placement`` returns ``objective: None``; a baseline derived from
+  the current board would make J a constant equal to the weight sum.
+- **J is a relative compass, not an absolute pass criterion.**  There is no
+  universal "good" J value; the job does not refuse a result that does not
+  improve; J is only compared before/after against the same baseline.
+- ``J = w_hpwl * HPWL / HPWL_0 + w_density * peak_density / peak_0 +
+  w_decap * decap_proximity / decap_0``.  A term whose metric or baseline is
+  unavailable is omitted and reported as ``null``, never as ``0.0``;
+  ``effective_weight_sum`` names the sum of the weights that actually
+  contributed.  When no term contributes, ``objective`` is ``None`` and
+  ``improved`` is false.
+- Locked parts stay put: the KiCad ``locked`` flag plus the ``locked_refs``
+  argument; tier 1/2 anchors are fixed; footprints without courtyard
+  geometry are fixed.  Parts pinned by ``locked_refs`` still contribute to
+  the metrics — only their coordinates are not variables.
+- Writes are atomic and paired with a ``.bak``.  ``dry_run=True`` never
+  writes (content and mtime unchanged).  Cancellation before the write
+  leaves the bytes unchanged and creates no backup.  The job fingerprints
+  the board when it reads it and re-checks the fingerprint before writing:
+  an external change in between ends the job in ``conflict`` — nothing
+  written, no backup — and the job must be re-dispatched against the
+  current board.
+
+## Finding a free area for one footprint
+
+**find_free_pcb_area(pcb_path, footprint_ref?)** scans the board on a
+1.27 mm (50 mil) grid and returns non-overlapping candidate anchor
+positions for one footprint (``candidates`` with ``x``/``y``/``rank``,
+plus ``board_bounds``, ``footprint_size`` and ``search_grid_mm``).
+
+- Give ``footprint_ref`` to take the size from that footprint's courtyard,
+  or explicit ``width``/``height``; one of the two is required.
+- Only footprints on the **same side** block candidates (the side comes
+  from ``footprint_ref``; without it every footprint blocks).  An F.Cu
+  part may sit over a B.Cu one.
+- The Edge.Cuts outline bounds the search softly — it confines candidates
+  but does not forbid placing outside it deliberately.
+- ``margin`` (default 0.5 mm) inflates each blocking courtyard;
+  ``prefer_near_ref`` sorts candidates by distance to that footprint's
+  courtyard centre; ``max_candidates`` caps the list (default 5).
+- Coordinates are mm, +X right, **+Y down**.
 
 # PCB group operations
 - **align_footprints(pcb_path, references, axis, coordinate)** — align all
