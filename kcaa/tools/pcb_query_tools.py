@@ -1003,9 +1003,21 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
           - **hpwl_mm**: Total Half-Perimeter Wirelength.  Sum of per-net
             bounding-box half-perimeters across all nets.  Estimates the
             minimum copper length needed to route the board.
-          - **congestion**: Peak component density in a 5 mm grid.
-            ``peak_density`` is the number of components in the most crowded
-            cell; ``hotspot_x/y`` locates that cell in board coordinates.
+          - **congestion**: Courtyard area-fraction density on the fixed
+            5 mm reporting grid (``grid_size_mm``, anchored at the board
+            bounds minimum; not configurable).  ``peak_density`` is the peak
+            cell fraction — the summed area of
+            ``courtyard_bbox ∩ cell`` divided by the cell area (25 mm²),
+            dimensionless.  **Semantic change (issue #433): this is no longer
+            a component count.**  A value above 1.0 means courtyards overlap
+            (an illegal placement); it is never clamped.  ``mean_density``
+            averages the fraction over *all* ``nx * ny`` cells — total
+            clipped courtyard area / total grid area — not only occupied
+            cells.  ``peak_component_count`` keeps the legacy diagnostic:
+            courtyard centres in the most crowded cell (a 0402 and a BGA
+            each count 1).  ``hotspot_x/y`` locates the area-peak cell's
+            centre.  Courtyard area left/above the origin or beyond the last
+            cell is clipped and not counted.
           - **decap_proximity_mm**: Mean distance between each decoupling
             capacitor and the nearest power-pad on an IC that shares its net.
             ``null`` when no decoupling capacitors are detected.
@@ -1028,9 +1040,12 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
               + w_density * peak_density / peak_0
               + w_decap   * decap_proximity_mm / decap_0
 
-        The reference values (``HPWL_0``, ``peak_0``, ``decap_0``) must be
-        captured *before* optimization and supplied via *baseline* — typically
-        ``ObjectiveBaseline.from_board(data)`` on the pre-optimization board.
+        ``peak_density`` in this formula is the courtyard area fraction
+        described above (not a count).  The reference values (``HPWL_0``,
+        ``peak_0``, ``decap_0``) must be captured *before* optimization and
+        supplied via *baseline* — typically ``ObjectiveBaseline.from_board``
+        on the pre-optimization board.  A count-era ``peak_0`` is semantically
+        stale under the area-fraction caliber.
         Without a baseline ``objective`` is ``None``: deriving one from the
         current board would make J a constant equal to the weight sum.  It is
         also ``None`` when no term contributes at all (every metric/baseline
@@ -1053,7 +1068,9 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             pcb_path: Absolute path to the .kicad_pcb file.
             baseline: Optional reference metrics keyed
                 ``hpwl_mm``/``peak_density``/``decap_proximity_mm``; values may
-                be ``None``.  When omitted, ``objective`` is ``None``.
+                be ``None``.  ``peak_density`` is a courtyard area fraction
+                (issue #433), so a count-era value is stale.  When omitted,
+                ``objective`` is ``None``.
             weights: Optional objective weights keyed ``hpwl``/``density``/
                 ``decap``.  Defaults to 1.0/0.3/0.2.  Negative or all-zero
                 weights are rejected.
@@ -1122,7 +1139,9 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         return {
             "hpwl_mm": round(hpwl_value, 2),
             "congestion": {
-                "peak_density": density.peak,
+                "peak_density": round(density.peak, 6),
+                "mean_density": round(density.mean, 6),
+                "peak_component_count": density.peak_component_count,
                 "hotspot_x": round(density.hotspot_x, 2),
                 "hotspot_y": round(density.hotspot_y, 2),
                 "grid_size_mm": density.grid_size_mm,

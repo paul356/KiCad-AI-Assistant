@@ -158,7 +158,9 @@ def test_tool_reports_shared_objective(placement_tools, board_path: Path) -> Non
     }
     assert result["metrics_after"] == {
         "hpwl_mm": _round_metric(after.hpwl_mm),
-        "peak_density": after.peak_density,
+        "peak_density": round(after.peak_density, 6),
+        "mean_density": round(after.mean_density, 6),
+        "peak_component_count": after.peak_component_count,
         "decap_proximity_mm": _round_metric(after.decap_proximity_mm),
     }
     assert result["effective_weight_sum"] == after.effective_weight_sum

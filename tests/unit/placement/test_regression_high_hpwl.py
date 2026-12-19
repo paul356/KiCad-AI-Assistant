@@ -67,8 +67,13 @@ def test_placer_improves_collision_free_high_hpwl_group() -> None:
 
     assert improved.j < high_hpwl.j
     assert improved.j < original_evaluation.j
-    # The analytic surrogate rebalances the three terms: the density and decap
-    # terms improve enough that J falls even when the wirelength term does not.
+    # Under the area-fraction caliber the density term is saturated (constant
+    # 1.0) on this board: five fixed tier-1/2 footprints each fully cover one
+    # 5 mm cell (U201, J201, U104, U106, U110), so no placement can lower the
+    # peak below 1.0 -- including the relocated-corner state, which does not
+    # raise any cell above it.  J here falls via decap (and HPWL), not
+    # density.  Non-worsening is the caliber-correct guard; the strict density
+    # contract lives in test_density_benchmark_nonsaturated.py.
     assert improved.density_term is not None
     assert high_hpwl.density_term is not None
-    assert improved.density_term < high_hpwl.density_term
+    assert improved.density_term <= high_hpwl.density_term + 1e-12

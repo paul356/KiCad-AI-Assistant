@@ -1,8 +1,10 @@
 """Unit tests for the shared placement objective and its score-tool report.
 
-The metric expectations are pinned to the values the old inline implementation
-in ``score_placement`` produced, so the extraction is verified as behaviour
-preserving rather than merely self-consistent.
+HPWL and decap expectations are pinned to the values the old inline
+implementation in ``score_placement`` produced, so the extraction is verified
+as behaviour preserving rather than merely self-consistent.  Density is pinned
+to the issue #433 courtyard-area-fraction caliber; the legacy count is kept as
+the ``peak_component_count`` diagnostic.
 """
 
 from __future__ import annotations
@@ -150,19 +152,36 @@ def test_hpwl_matches_previous_inline_implementation() -> None:
     assert round(hpwl_mm(data), 2) == 82.61
 
 
-def test_peak_density_and_hotspot_match_previous_behaviour() -> None:
-    """Density grid on test_group_placement.kicad_pcb matches the old report.
+def test_peak_density_is_courtyard_area_fraction() -> None:
+    """Density on test_group_placement.kicad_pcb is courtyard area fraction.
 
-    Five courtyard centres spread across distinct cells; the first peak cell
-    (19, 16) maps to hotspot (97.5, 82.5) on the old 5 mm board-relative grid.
+    Board bounds 0..200 x 0..120 mm -> a 40 x 24 grid of 5 mm cells
+    (24 000 mm^2 total).  Courtyard boxes and areas:
+
+        J3  9.42 x 10.64 = 100.2288
+        C1  2.96 x  1.46 =   4.3216
+        D1  4.70 x  2.30 =  10.8100
+        R2  2.96 x  1.46 =   4.3216
+        R1  2.96 x  1.46 =   4.3216
+        total               124.0036 mm^2 -> mean 124.0036 / 24000
+
+    J3 spans x 92.37..101.79, y 74.69..85.33, so it covers the cells
+    (95..100) x (75..80) and (95..100) x (80..85) completely: 25 mm^2 of
+    courtyard in a 25 mm^2 cell -> fraction 1.0.  Those are the only peak
+    cells; the lexicographically smallest is (ix, iy) = (19, 15), whose
+    centre is (97.5, 77.5).  The legacy count caliber still reports one
+    courtyard centre per cell; its first peak cell was (19, 16) = (97.5,
+    82.5), which the area peak legitimately outranks.
     """
     data = load_pcb(str(BOARD_FIXTURE))
 
     density = peak_density(data)
 
-    assert density.peak == 1
+    assert density.peak == pytest.approx(25.0 / 25.0, abs=1e-12)
+    assert density.mean == pytest.approx(124.0036 / 24000.0, abs=1e-12)
+    assert density.peak_component_count == 1
     assert density.hotspot_x == pytest.approx(97.5)
-    assert density.hotspot_y == pytest.approx(82.5)
+    assert density.hotspot_y == pytest.approx(77.5)
     assert density.grid_size_mm == DENSITY_GRID_MM == 5.0
 
 
@@ -191,25 +210,31 @@ def test_board_without_decaps_omits_decap_term(tmp_path: Path) -> None:
     assert result.decap_proximity_mm is None
     assert result.decap_term is None
     # HPWL is 0.0 (U1 is the only footprint, so no net has two pads) and the
-    # density term is 1/1; only J = 1.0 * 0.0 + 0.3 * 1.0 = 0.3 remains.
+    # density peak is 16/25 = 0.64 (U1's 4x4 courtyard fills the 5 mm cell).
+    # Under the count caliber this was 1/1; the baseline 1.0 is an arbitrary
+    # fraction here, so the term is 0.64/1.0.
+    # J = 1.0 * 0.0 + 0.3 * 0.64 = 0.192.
     assert result.effective_weight_sum == pytest.approx(1.3)
-    assert result.j == pytest.approx(0.3)
+    assert result.j == pytest.approx(0.192)
 
 
 def test_objective_matches_hand_computed_value(tmp_path: Path) -> None:
     """J equals the arithmetic below for the two-footprint board.
 
     Board metrics: HPWL = (12.5 - 10) + 0 = 2.5 mm (VCC pads; the GND pads
-    coincide), peak density 2 (both courtyard centres in one 5 mm cell),
-    decap proximity 2.5 mm.
+    coincide); decap proximity 2.5 mm.  Courtyard area fraction: the fallback
+    board bounds are the footprint union + 5 mm -> (3, 3)..(18, 16), a
+    3 x 3 grid of 5 mm cells.  U1's 4x4 courtyard sits wholly in cell
+    (1, 1) = 16 mm^2 and C1's 2x2 courtyard adds 4 mm^2 to the same cell,
+    so the peak fraction is 20/25 = 0.8 (the count caliber reported 2 here).
 
     Baseline: HPWL_0 = 5.0, peak_0 = 4.0, decap_0 = 5.0.
     Weights: 1.0 / 0.3 / 0.2.
 
-      hpwl term    = 2.5 / 5.0 = 0.5  -> 1.0 * 0.5 = 0.5
-      density term = 2.0 / 4.0 = 0.5  -> 0.3 * 0.5 = 0.15
-      decap term   = 2.5 / 5.0 = 0.5  -> 0.2 * 0.5 = 0.1
-      J = 0.5 + 0.15 + 0.1 = 0.75; effective weight sum = 1.0 + 0.3 + 0.2 = 1.5
+      hpwl term    = 2.5 / 5.0 = 0.5    -> 1.0 * 0.5 = 0.5
+      density term = 0.8 / 4.0 = 0.2    -> 0.3 * 0.2 = 0.06
+      decap term   = 2.5 / 5.0 = 0.5    -> 0.2 * 0.5 = 0.1
+      J = 0.5 + 0.06 + 0.1 = 0.66; effective weight sum = 1.0 + 0.3 + 0.2 = 1.5
     """
     data = load_pcb(_write_board(tmp_path))
     objective = PlacementObjective(
@@ -220,12 +245,13 @@ def test_objective_matches_hand_computed_value(tmp_path: Path) -> None:
     result = objective.evaluate(data)
 
     assert result.hpwl_mm == pytest.approx(2.5)
-    assert result.peak_density == 2
+    assert result.peak_density == pytest.approx(0.8)
+    assert result.peak_component_count == 2
     assert result.decap_proximity_mm == pytest.approx(2.5)
     assert result.hpwl_term == pytest.approx(0.5)
-    assert result.density_term == pytest.approx(0.5)
+    assert result.density_term == pytest.approx(0.2)
     assert result.decap_term == pytest.approx(0.5)
-    assert result.j == pytest.approx(0.75)
+    assert result.j == pytest.approx(0.66)
     assert result.effective_weight_sum == pytest.approx(1.5)
 
 
@@ -273,9 +299,11 @@ def test_zero_baseline_omits_term_instead_of_raising(tmp_path: Path) -> None:
     ).evaluate(data)
 
     assert result.hpwl_term is None
-    assert result.density_term == pytest.approx(0.5)
+    # Same board as above: peak fraction 0.8 / baseline 4.0 = 0.2, decap 0.5.
+    # J = 0.3 * 0.2 + 0.2 * 0.5 = 0.16 (HPWL omitted).
+    assert result.density_term == pytest.approx(0.2)
     assert result.decap_term == pytest.approx(0.5)
-    assert result.j == pytest.approx(0.25)
+    assert result.j == pytest.approx(0.16)
     assert result.effective_weight_sum == pytest.approx(0.5)
 
 
@@ -303,9 +331,13 @@ def test_score_placement_without_baseline_reports_legacy_keys(score_placement) -
     assert result["objective_terms"] == {"hpwl": None, "density": None, "decap": None}
     assert result["hpwl_mm"] == 82.61
     assert result["congestion"] == {
-        "peak_density": 1,
+        # Area fraction (J3 fills two 5 mm cells completely) plus the legacy
+        # count diagnostic; the old ``peak_density`` was the count 1.
+        "peak_density": 1.0,
+        "mean_density": 0.005167,
+        "peak_component_count": 1,
         "hotspot_x": 97.5,
-        "hotspot_y": 82.5,
+        "hotspot_y": 77.5,
         "grid_size_mm": 5.0,
     }
     assert result["decap_proximity_mm"] is None
@@ -336,7 +368,7 @@ def test_score_objective_equals_placement_objective(tmp_path: Path, score_placem
         ObjectiveBaseline.from_mapping(baseline),
     ).evaluate(load_pcb(path))
 
-    assert reported["objective"] == round(expected.j, 6) == 0.75
+    assert reported["objective"] == round(expected.j, 6) == 0.66
     assert reported["objective_basis"] == {
         "baseline": baseline,
         "weights": weights,
@@ -363,7 +395,7 @@ def test_score_exposes_shared_normalized_terms(tmp_path: Path, score_placement) 
         "decap": expected.decap_term,
     }
     assert reported["objective_terms"]["hpwl"] == pytest.approx(0.5)
-    assert reported["objective_terms"]["density"] == pytest.approx(0.5)
+    assert reported["objective_terms"]["density"] == pytest.approx(0.2)
     assert reported["objective_terms"]["decap"] == pytest.approx(0.5)
 
 

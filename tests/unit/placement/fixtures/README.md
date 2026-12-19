@@ -26,8 +26,9 @@ The extract keeps, verbatim from the source board:
 Omitted: zones, tracks, vias, silkscreen and fab text, 3D models, footprint
 `uuid`s and property metadata (effects, justification, uuid).  No geometry
 that participates in pads, courtyards or the outline was altered.  The extract
-reproduces the source board's HPWL (4476.6784 mm), peak density (4 at
-55.5, 55.5 mm) and decap proximity (10.4424 mm) exactly.
+reproduces the source board's HPWL (4476.6784 mm), decap proximity
+(10.4424 mm), peak courtyard area fraction (1.0 at hotspot (50.5, 60.5) mm;
+mean 0.31790) and legacy courtyard-centre count (4) exactly.
 
 Two connectors, `J201` and `J301`, intentionally overhang the board edge in
 the source design (their courtyard boxes cross the Edge.Cuts rectangle by
@@ -80,29 +81,32 @@ The keepout cross-validation test uses the router fixture
 `tests/unit/router/fixtures/zone_keepout_with_fill.kicad_pcb` directly, so
 placement and routing parse the same zone.
 
-## Golden baseline (`golden/`, issue #432)
+## Golden baseline (`golden/`, issues #432 and #433)
 
-The golden files pin rectangular-board behaviour to `origin/develop` at
+The golden files pin rectangular-board solver output for the current
+implementation.  They were originally captured from `origin/develop` at
 `50ae5d1` ("test(placement): pin B-side mirror semantics against KiCad ground
-truth (A6) (#440)"):
+truth (A6) (#440)") and were **regenerated for issue #433**: switching the
+density caliber to courtyard area fraction changes the analytic placement
+trajectory, hence the legalized positions, and `score_placement`'s
+`congestion` payload gains `mean_density`/`peak_component_count` while
+`peak_density` becomes a dimensionless fraction.  The A4 legality rules
+themselves are unchanged.
 
 | File | Content |
 | --- | --- |
 | `board_mozc_dial.legalized.positions.json` | `plan_placement(board_mozc_dial, iterations=30)` reference -> `[x, y]` |
 | `board_mozc_dial.legalized.kicad_pcb` | bytes after `apply_positions` + `save_pcb` on a copy of the fixture |
-| `board_mozc_dial.score.json` | `score_placement` payloads without and with an `ObjectiveBaseline` |
+| `board_mozc_dial.score.json` | `score_placement` payloads without and with an `ObjectiveBaseline`, including the area-fraction congestion keys |
 
-Generation (run from the repo root; `<scratch>` is outside the repo):
+Generation (run from the repo root, in the worktree that contains the change):
 
 ```sh
-git worktree add --detach <scratch>/base-432 50ae5d1
-PYTHONPATH=<scratch>/base-432 KICAD_VERSION=10 .venv/bin/python <script>
-git worktree remove <scratch>/base-432
+KICAD_VERSION=10 uv run python <script>
 ```
 
-The script must assert that `kcaa.__file__` resolves inside `<scratch>/base-432`
-before importing anything from `kcaa`, then run the same
-`plan_placement`/`apply_positions`/`save_pcb` and `score_placement` calls the
-tests use.  `test_hard_legality_gate.py` re-runs them in the working tree and
-compares positions value-for-value and the saved board byte-for-byte; the
-score comparison excludes only the new `legality` key.
+The script runs the same `plan_placement`/`apply_positions`/`save_pcb` and
+`score_placement` calls the tests use.  `test_hard_legality_gate.py` re-runs
+them in the working tree and compares positions value-for-value and the saved
+board byte-for-byte; the score comparison excludes only the generated
+`legality` key.

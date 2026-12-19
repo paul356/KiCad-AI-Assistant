@@ -164,6 +164,11 @@ KICAD_VERSION=10 uv run python -m pytest tests/unit/placement/test_b_side_mirror
 Job run on the flipped board with default weights (`hpwl=1.0`, `density=0.3`,
 `decap=0.2`) and default `iterations=100`:
 
+> **Historical note:** the numbers in this section were measured before issue
+> #433.  `peak_density` here is the pre-#433 component-count caliber; #433
+> switched density to courtyard area fraction (and the changed field also
+> moves the plan positions and `objective_after`).
+
 | Field | Value |
 | --- | --- |
 | `metrics_before.hpwl_mm` | 89.75 mm |

@@ -386,26 +386,31 @@ def test_dry_run_job_reports_kicad_truth_and_leaves_board_bytes(
     assert result["dry_run"] is True
     assert result["metrics_before"] == {
         "hpwl_mm": 89.75,
-        "peak_density": 1,
+        # Area-fraction caliber (issue #433); the old count was 1.
+        "peak_density": 0.86,
+        "mean_density": 0.076875,
+        "peak_component_count": 1,
         "decap_proximity_mm": 7.941,
     }
     assert result["objective_before"] == 1.5
     assert result["metrics_after"] == {
-        "hpwl_mm": 77.52,
-        "peak_density": 1,
+        "hpwl_mm": 76.68,
+        "peak_density": 0.8,
+        "mean_density": 0.076875,
+        "peak_component_count": 1,
         "decap_proximity_mm": 2.242,
     }
-    assert result["objective_after"] == 1.220209
+    assert result["objective_after"] == 1.189919
     assert _sha256(flipped_board) == before
 
     plan = plan_placement(load_pcb(str(flipped_board)))
     assert plan.positions == {
         "J1": (10.0, 10.0),
         "U1": (25.0, 25.0),
-        "R1": (16.51, 10.16),
-        "R2": (13.97, 21.59),
+        "R1": (19.05, 13.97),
+        "R2": (15.24, 21.59),
         "C1": (24.13, 29.21),
-        "R3": (26.67, 11.43),
+        "R3": (25.4, 13.97),
     }
 
     applied = load_pcb(str(flipped_board))

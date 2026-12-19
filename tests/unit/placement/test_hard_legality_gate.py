@@ -619,7 +619,7 @@ def test_footprints_allowed_zone_does_not_block() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Golden baseline: rectangular boards are byte-identical to origin/develop
+# Golden baseline: rectangular-board solver output is pinned byte-for-byte
 # ---------------------------------------------------------------------------
 
 

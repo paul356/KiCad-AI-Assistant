@@ -61,10 +61,17 @@ def _objective_terms(result: ObjectiveResult) -> dict[str, float | None]:
 
 
 def _objective_metrics(result: ObjectiveResult) -> dict[str, float | int | None]:
-    """Return the raw objective metrics for reporting."""
+    """Return the raw objective metrics for reporting.
+
+    ``peak_density``/``mean_density`` are courtyard area fractions (issue
+    #433), rounded only here; ``peak_component_count`` is the legacy count
+    diagnostic.
+    """
     return {
         "hpwl_mm": round(result.hpwl_mm, 3),
-        "peak_density": result.peak_density,
+        "peak_density": round(result.peak_density, 6),
+        "mean_density": round(result.mean_density, 6),
+        "peak_component_count": result.peak_component_count,
         "decap_proximity_mm": (
             None if result.decap_proximity_mm is None else round(result.decap_proximity_mm, 3)
         ),
@@ -1069,6 +1076,10 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
               + w_density * peak_density / peak_0
               + w_decap * decap_proximity / decap_0
 
+        ``peak_density`` and the reported ``mean_density`` are courtyard
+        **area fractions** on the fixed 5 mm reporting grid (issue #433, not
+        component counts); ``peak_component_count`` keeps the legacy count
+        diagnostic.  ``metrics_before``/``metrics_after`` carry all three.
         The reference values are captured from the board as it is *before* the
         job, so ``objective_before`` is the baseline (the sum of the
         contributing weights) and ``objective_after`` is measured against it.

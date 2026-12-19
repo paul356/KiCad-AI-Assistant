@@ -17,7 +17,7 @@ from kcaa.placement.analytic import (
     apply_positions,
     solve_analytic_placement,
 )
-from kcaa.placement.objective import decap_pairs
+from kcaa.placement.objective import ObjectiveWeights, decap_pairs
 from kcaa.placement.planner import plan_placement
 from kcaa.tools.pcb_placement_helpers import (
     _classify_footprint,
@@ -49,16 +49,33 @@ def _footprint_node(data: list, reference: str) -> list:
     raise AssertionError(f"fixture has no footprint {reference!r}")
 
 
-def test_smooth_objective_and_components_decrease(plan) -> None:
-    """The solve must decrease its own smooth objective, density and decap terms."""
+def test_smooth_objective_and_decap_term_decrease(plan) -> None:
+    """The solve must decrease its own smooth objective and the decap term."""
     analytic = plan.analytic
 
     assert analytic.iterations > 0
     assert analytic.smooth_objective < analytic.smooth_objective_initial
-    assert analytic.density_energy < analytic.density_energy_initial
     assert analytic.decap_distance_initial is not None
     assert analytic.decap_distance is not None
     assert analytic.decap_distance <= analytic.decap_distance_initial
+
+
+def test_density_energy_decreases_when_it_is_the_only_field_term(board: list) -> None:
+    """The electrostatic surrogate still descends on its own density energy.
+
+    With the default weights the decap spring can win the trade on this dense
+    real board: capacitors move into IC neighbourhoods, raising the courtyard
+    area fraction slightly, while the smooth objective falls.  ``F`` does not
+    promise every component falls.  With the decap weight at zero the density
+    field is the only non-wirelength term and must decrease.
+    """
+    result = solve_analytic_placement(
+        board,
+        iterations=ITERATIONS,
+        weights=ObjectiveWeights(decap=0.0),
+    )
+
+    assert result.density_energy < result.density_energy_initial
 
 
 def test_solve_is_deterministic(board: list) -> None:

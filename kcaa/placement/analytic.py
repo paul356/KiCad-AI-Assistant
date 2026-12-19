@@ -31,16 +31,26 @@ pad/courtyard geometry through the shared placement helpers and returns
 continuous positions.  The exact objective is evaluated by the caller on the
 resulting board.
 
-Semantic gap, stated plainly
-----------------------------
-``PlacementObjective``'s density term is the peak *count* of courtyard centres
-per 5 mm cell, while ``U`` is a smooth electrostatic surrogate of courtyard
-area density on a finer grid.  They are related but not identical.  The
-optimizer minimizes ``F`` above; it does **not** minimize ``J`` exactly.  A
-decrease in ``J`` is demonstrated empirically by the benchmark test, not
-assumed.  The decap-proximity term **is** part of ``F``: it enters as a spring
-penalty pulling each decoupling capacitor toward the IC power pad it serves,
-mirroring ``J``'s decap term, so the two agree on what that term rewards.
+Density caliber, stated plainly
+-------------------------------
+Both this module and :mod:`kcaa.placement.objective` measure courtyard **area
+fraction**.  ``objective.accumulate_courtyard_area`` is the single courtyard
+overlap implementation in the codebase, and both accumulators go through it:
+each footprint with courtyard geometry spreads unit *areal* mass over its
+courtyard box, so occupancy is covered area and ``rho = occupancy / bin_area``
+is the dimensionless fraction of a bin covered by courtyards.  Exactly the
+quantity ``PlacementObjective`` reports as the peak 5 mm cell fraction in
+``J``.
+
+The two views differ in functional and resolution, not in caliber: ``U`` is a
+smooth electrostatic energy of that field on a fine bin grid
+(:data:`DENSITY_BIN_MM` = 2 mm), while ``J``'s density term is the peak cell
+fraction on the fixed 5 mm reporting grid.  The optimizer minimizes ``F``
+above; it does **not** minimize ``J`` exactly.  A decrease in ``J`` is
+demonstrated empirically by the benchmark test, not assumed.  The
+decap-proximity term **is** part of ``F``: it enters as a spring penalty
+pulling each decoupling capacitor toward the IC power pad it serves, mirroring
+``J``'s decap term, so the two agree on what that term rewards.
 
 Anchors and semi-fixed footprints
 ---------------------------------
@@ -67,7 +77,12 @@ from typing import Any
 import numpy as np
 from scipy.fft import dctn, idctn
 
-from kcaa.placement.objective import DecapPair, ObjectiveWeights, decap_pairs
+from kcaa.placement.objective import (
+    DecapPair,
+    ObjectiveWeights,
+    accumulate_courtyard_area,
+    decap_pairs,
+)
 from kcaa.tools.pcb_placement_helpers import (
     _classify_footprint,
     _get_board_bounds_or_fallback,
@@ -463,20 +478,21 @@ class _Problem:
         self.bin_h = height / self.ny
         self.bin_area = self.bin_w * self.bin_h
 
-        # Density is measured in *placed parts per mm^2*: each footprint with
-        # courtyard geometry contributes unit mass spread uniformly over its
-        # courtyard box.  That aligns the electrostatic surrogate with the
-        # shared objective, whose density term counts footprint centres per
-        # 5 mm cell rather than copper/courtyard area.
-        mass = []
+        # Density is courtyard AREA FRACTION: each footprint with courtyard
+        # geometry contributes unit areal mass spread over its courtyard box,
+        # so the occupancy grid accumulates covered courtyard area in mm^2 and
+        # ``rho = occupancy / bin_area`` is the dimensionless fraction of the
+        # bin covered by courtyards.  That is the same physical quantity the
+        # shared objective reports as its 5 mm peak cell fraction (issue #433);
+        # the two grids share one overlap implementation.
+        courtyard_area = 0.0
         for cell in cells:
             if cell.bbox_off is None:
-                mass.append(0.0)
                 continue
             area = (cell.bbox_off[2] - cell.bbox_off[0]) * (cell.bbox_off[3] - cell.bbox_off[1])
-            mass.append(1.0 / area if area > 0.0 else 0.0)
-        self.mass = np.array(mass, dtype=float)
-        self.target_density = float(np.count_nonzero(self.mass)) / (width * height)
+            if area > 0.0:
+                courtyard_area += area
+        self.target_density = courtyard_area / (width * height)
 
         # Nets: flattened pad arrays with a slice per multi-pad net.
         net_pads: dict[str, list[tuple[int, float, float]]] = {}
@@ -603,9 +619,8 @@ class _Problem:
         grad[~self.movable_mask] = 0.0
         return total / count, grad
 
-    def density(self, pos: np.ndarray, *, with_gradient: bool) -> tuple[float, np.ndarray]:
-        """Electrostatic density energy and its gradient with respect to anchors."""
-        occupancy = np.zeros((self.ny, self.nx), dtype=float)
+    def _boxes(self, pos: np.ndarray) -> list[tuple[int, float, float, float, float] | None]:
+        """World-coordinate courtyard boxes ``(index, min_x, min_y, max_x, max_y)``."""
         boxes: list[tuple[int, float, float, float, float] | None] = []
         for index, cell in enumerate(self.cells):
             if cell.bbox_off is None:
@@ -619,9 +634,37 @@ class _Problem:
                 boxes.append(None)
                 continue
             boxes.append((index, min_x, min_y, max_x, max_y))
-            self._accumulate(occupancy, min_x, min_y, max_x, max_y, self.mass[index])
+        return boxes
 
-        rho = occupancy / self.bin_area
+    def occupancy(self, pos: np.ndarray) -> np.ndarray:
+        """Covered courtyard area in mm² per bin at *pos*.
+
+        Delegates every box overlap to
+        :func:`kcaa.placement.objective.accumulate_courtyard_area` -- the one
+        implementation shared with the 5 mm reporting grid.
+        """
+        return self._occupancy(self._boxes(pos))
+
+    def _occupancy(self, boxes: list[tuple[int, float, float, float, float] | None]) -> np.ndarray:
+        occupancy = np.zeros((self.ny, self.nx), dtype=float)
+        for box in boxes:
+            if box is None:
+                continue
+            _, min_x, min_y, max_x, max_y = box
+            accumulate_courtyard_area(
+                occupancy,
+                (min_x, min_y, max_x, max_y),
+                self.bounds["min_x"],
+                self.bounds["min_y"],
+                self.bin_w,
+                self.bin_h,
+            )
+        return occupancy
+
+    def density(self, pos: np.ndarray, *, with_gradient: bool) -> tuple[float, np.ndarray]:
+        """Electrostatic density energy and its gradient with respect to anchors."""
+        boxes = self._boxes(pos)
+        rho = self._occupancy(boxes) / self.bin_area
         charge = rho - self.target_density
         charge -= charge.mean()
 
@@ -642,47 +685,20 @@ class _Problem:
                 cy = 0.5 * (min_y + max_y)
                 height = max_y - min_y
                 width = max_x - min_x
-                # Unit mass spread over the box: dU/dx is the edge potential
-                # integral divided by the box area, i.e. (phi_r - phi_l) / w.
+                # Uniform unit areal mass over the box: dU/dx is the edge
+                # potential integral (phi_r - phi_l) * h over the box area
+                # w * h, i.e. (phi_r - phi_l) * h.  (With unit *total* mass
+                # per footprint the box area would cancel and the old /w form
+                # would be correct; area-mass calibration keeps the explicit
+                # factor, otherwise the gradient would not match the energy.)
                 grad[index, 0] = (
                     self._sample(phi, max_x, cy) - self._sample(phi, min_x, cy)
-                ) / width
+                ) * height
                 grad[index, 1] = (
                     self._sample(phi, cx, max_y) - self._sample(phi, cx, min_y)
-                ) / height
+                ) * width
             grad[~self.movable_mask] = 0.0
         return energy, grad
-
-    def _accumulate(
-        self,
-        occupancy: np.ndarray,
-        min_x: float,
-        min_y: float,
-        max_x: float,
-        max_y: float,
-        mass: float,
-    ) -> None:
-        """Add *mass* times a box's overlap fraction to every bin it touches."""
-        x0 = (min_x - self.bounds["min_x"]) / self.bin_w
-        x1 = (max_x - self.bounds["min_x"]) / self.bin_w
-        y0 = (min_y - self.bounds["min_y"]) / self.bin_h
-        y1 = (max_y - self.bounds["min_y"]) / self.bin_h
-        i0 = max(0, int(math.floor(x0)))
-        i1 = min(self.nx - 1, int(math.ceil(x1)) - 1)
-        j0 = max(0, int(math.floor(y0)))
-        j1 = min(self.ny - 1, int(math.ceil(y1)) - 1)
-        if i0 > i1 or j0 > j1:
-            return
-        for j in range(j0, j1 + 1):
-            top = self.bounds["min_y"] + j * self.bin_h
-            overlap_y = min(max_y, top + self.bin_h) - max(min_y, top)
-            if overlap_y <= 0.0:
-                continue
-            for i in range(i0, i1 + 1):
-                left = self.bounds["min_x"] + i * self.bin_w
-                overlap_x = min(max_x, left + self.bin_w) - max(min_x, left)
-                if overlap_x > 0.0:
-                    occupancy[j, i] += mass * overlap_x * overlap_y
 
     def _sample(self, field: np.ndarray, x: float, y: float) -> float:
         """Bilinearly sample the bin-centred field; values outside the board are zero."""
