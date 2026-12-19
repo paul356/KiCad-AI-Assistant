@@ -414,13 +414,18 @@ classes: `set_net_class_rules(project_path, class_name, updates)` writes
 `assign_nets_to_class(project_path, class_name, nets)` puts the nets in that
 class (both are declared by the drc-rules skill).  Gate the write on the
 solve: `reason: "unreachable"` means no in-range answer exists, so do not
-write any dimension; `reason: "invalid_constraints"` needs the inputs fixed;
-check `in_range` — an out-of-fit-range number is reported, never
-extrapolated.  A `tolerance_not_met` answer is the best reachable dimension
-with its stated `residual_ohm`.  `gap` is edge-to-edge, and `via_gap` stays
-a lower bound, never a cap.  Existing tracks keep their stored width; only
-new copper picks up the netclass values.  The full workflow lives in the
-`pcb-routing` skill's "Writing the answer back" section.
+write any dimension — report `reachable_ohm` and suggest a different target
+or a corrected stackup (see "Correcting the stackup" below);
+`reason: "invalid_constraints"` needs the inputs fixed; check `in_range` —
+an out-of-fit-range number is reported, never extrapolated.  A
+`tolerance_not_met` answer is the best reachable dimension with its stated
+`residual_ohm`.  Present the solved dimension and the class's current values
+to the user and get explicit confirmation before either netclass tool
+writes the `.kicad_pro` (each change leaves a `.bak`).  `gap` is
+edge-to-edge, and `via_gap` stays a lower bound, never a cap.  Existing
+tracks keep their stored width; only new copper picks up the netclass
+values.  The full workflow lives in the `pcb-routing` skill's "Writing the
+answer back" section.
 
 ## Correcting the stackup (closed loop)
 

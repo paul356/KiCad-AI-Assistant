@@ -158,7 +158,11 @@ classes; these two impedance tools stay read-only.
    ``in_range``, ``success`` and ``reason``:
    - ``reason="unreachable"`` (with ``reachable_ohm``) — the target is
      outside what in-range dimensions can produce.  Do **not** write any
-     dimension; there is no solution inside the model's fit range.
+     dimension; there is no solution inside the model's fit range.  Report
+     the unreachable target with ``reachable_ohm`` (the scanned reachable
+     span) as evidence, then adjust ``target_ohm`` or correct the stackup
+     against the board house's real data and re-solve — see *Correcting the
+     stackup (closed loop)* below.
    - ``reason="invalid_constraints"`` — the inputs are contradictory or
      physically impossible; fix the inputs first.
    - ``reason="tolerance_not_met"`` — the answer carries the achieved
@@ -167,13 +171,17 @@ classes; these two impedance tools stay read-only.
      residual* and state that residual explicitly.
    - A value outside the fit range is never extrapolated silently: it comes
      back with ``in_range: false`` and a named warning.
-4. **Write the netclass** — ``set_net_class_rules(project_path, class_name,
-   updates)`` writes ``track_width``, ``diff_pair_width`` and
+4. **Write the netclass** — before ``set_net_class_rules`` or
+   ``assign_nets_to_class`` runs, present the solved dimension and the
+   class's current values to the user and get explicit confirmation; both
+   tools write the ``.kicad_pro`` (each change leaves a ``.bak``) and the
+   author owns the rule values.  ``set_net_class_rules(project_path,
+   class_name, updates)`` writes ``track_width``, ``diff_pair_width`` and
    ``diff_pair_gap`` (millimetres; the full legal field set is in its
-   docstring).  Read ``get_design_rules`` first to see the current values.
+   docstring).  Read ``get_effective_design_rules`` first to see the current
+   values.
    A missing class is auto-created from Default (``created: true``) with the
-   updates applied on top.  The write targets the ``.kicad_pro`` and
-   creates a ``.bak``.  Both netclass tools are declared by the drc-rules
+   updates applied on top.  Both netclass tools are declared by the drc-rules
    skill.
 5. **Assign the nets** — ``assign_nets_to_class(project_path, class_name,
    nets)`` moves each net into the class by exact-match pattern; a net
