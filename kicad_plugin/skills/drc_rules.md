@@ -120,7 +120,12 @@ project in KiCad for the changes to take effect. The `.bak` backup is created
 automatically.
 
 # Caveats & gotchas
-- All mutation tools create a `.bak` backup before writing.
+- The in-process rule writers in this skill (`set_design_rules`, `set_net_class_rules`,
+  `assign_nets_to_class`, `remove_nets_from_class`, `delete_net_class`,
+  `add_custom_rule`, `del_custom_rule`) create a `.bak` backup before writing.
+- `run_drc_check` is read-only unless `persist_refill=True`. When it writes the board
+  through `kicad-cli`, it does **not** create a `.bak`; the plugin takes a
+  project-version snapshot instead.
 - `set_design_rules` and `set_net_class_rules` operate on the `.kicad_pro` project file.
   `add_custom_rule` and `del_custom_rule` operate on the `.kicad_pcb` file.
 - Net class values can be **stricter** than board minimums, but not **looser**.
