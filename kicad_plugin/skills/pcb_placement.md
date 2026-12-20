@@ -227,10 +227,14 @@ collecting evidence:
     group_name)** / **list_footprint_groups(pcb_path)**.  An empty group
     returns an error telling you to assign footprints first — do not retry
     the move until you have.
-  - Before writing, inter-group collisions are checked and a
-    `.kicad_pcb.bak` backup is created; the result reports `group_name,
-    anchor_ref, anchor_position, moved_count, inter_group_collisions,
-    backup_path`.
+  - Inter-group collisions are checked **before** any write.  On collision
+    the tool returns `{error, inter_group_collisions, group_name}`, does
+    **not** move the group, writes no backup and does **not** write the
+    file — choose a different `(anchor_x, anchor_y)` and call again, and do
+    not assume anything was written.  Only when the collision check passes
+    is the `.kicad_pcb.bak` backup created and the file written; success
+    returns `{group_name, anchor_ref, anchor_position, moved_count,
+    backup_path, pcb_path}` (no `inter_group_collisions` key).
   - After the move, re-check overlaps with **get_footprint_bbox** /
     **get_footprint_group** and re-run **score_placement** to compare the
     placement score.

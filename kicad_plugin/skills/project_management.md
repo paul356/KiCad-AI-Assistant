@@ -21,8 +21,11 @@ tools: [create_project, validate_project]
 
 ## Self-check after creation
 - **validate_project(project_path)** takes the path to the `.kicad_pro`
-  file (e.g. `<project_dir>/<name>.kicad_pro`) and returns
-  `{valid, path, issues, files_found}`.
+  file (e.g. `<project_dir>/<name>.kicad_pro`).  When the file exists it
+  returns `{valid, path, issues, files_found}`, where `issues` is `None`
+  (not `[]`) when the project is clean and a list of strings otherwise.
+  If the path does not exist it returns `{valid: False, error: "Project
+  not found: ..."}` with no `path`, `issues` or `files_found` keys.
 - Call it immediately after **create_project** succeeds, and again after
   any later step that rewrites or replaces the project files, so the agent
   verifies its own output without a human.

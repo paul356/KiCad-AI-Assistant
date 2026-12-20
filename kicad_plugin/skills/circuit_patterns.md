@@ -25,6 +25,10 @@ schematic — it never modifies project files.
    connectivity; the tool returns `success`, `schematic_path`,
    `component_count`, `identified_patterns` (one list per category) and
    `total_patterns_found`.
-3. If nothing is recognised, fall back to **extract_schematic_netlist**
-   and **list_nets** to inspect components/nets directly, then fix the
-   schematic and call `identify_circuit_patterns` again.
+3. If nothing is recognised, inspect the schematic directly with
+   **extract_schematic_netlist(schematic_path)** for the component
+   inventory and nets (it requires `kicad-cli`), or
+   **list_labels_in_schematic(schematic_path)** for labels and
+   **list_symbol_properties(schematic_path, references)** for specific
+   symbols' properties; then fix the schematic and call
+   `identify_circuit_patterns` again.

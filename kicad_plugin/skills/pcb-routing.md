@@ -55,17 +55,21 @@ instead of guessing coordinates.
 
 1. Call **list_tracks(pcb_path, net=?, layer=?)** to inspect the copper
    already on the board.  Segments and arcs sharing an endpoint (0.01 mm
-   tolerance) are grouped into connected traces and ordered into polylines
-   (T-branches become separate polylines).  The result carries `traces[]`
-   (each with `polylines` and `segments`: `kind` = `segment` | `arc`,
-   endpoints, `width`, `layer`, `net`; arcs also carry `mid`),
-   `segment_count` and `trace_count`.  Filtering by `net` or `layer` keeps
-   traces from crossing nets/layers.
+   tolerance) on the same layer and net are grouped into connected traces;
+   an exception is a shared point at a pad centre — items meet through the
+   pad, so they are **not** joined into one trace.  The result carries
+   `traces[]` and top-level `segment_count` (total segments + arcs) and
+   `trace_count`.  Each trace has `width`, `layer`, `net`, `segment_count`,
+   `segments` and `pads`; `layer`/`net` live on the trace itself, not on
+   individual segment entries.  Each `segments` entry has `start`, `end`,
+   `width`, `kind` (`segment` | `arc`), and `mid` for arcs.  Filtering by
+   `net` or `layer` only considers matching items, so traces never cross
+   nets or layers.
 2. Pick the segments of the trace you want to rip up and build
    `segments=[{"x1": ..., "y1": ..., "x2": ..., "y2": ..., "layer"?}, ...]`
-   from the listing.  For arcs the match is on the start/end endpoints
-   (no `mid` needed); `layer` is optional, the endpoint tolerance is
-   0.01 mm (both directions).
+   from each segment's `start`/`end` (plus the trace's `layer`).  For arcs
+   the match is on the start/end endpoints (no `mid` needed); `layer` is
+   optional, the endpoint tolerance is 0.01 mm (both directions).
 3. Call **pcb_delete_tracks(pcb_path, segments)**.  It writes a
    `.kicad_pcb.bak` backup and returns `deleted_count, matched_count,
    not_found, backup_path, pcb_path`.  An empty list is a no-op (no backup,
