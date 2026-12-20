@@ -8,11 +8,12 @@ Two server profiles are supported, selected via the KICAD_MCP_PROFILE environmen
                      such as Claude Desktop.
 
   plugin            — registers the skip-based schematic/PCB editing tools
-                     plus the ``get_project_structure`` query tool. No
-                     resources, no prompts, no kicad-cli-dependent tools.
-                     Intended for the KiCad plugin integration where the
-                     plugin supplies project context directly and the LLM
-                     drives editing via tool calls.
+                     plus the ``get_project_structure`` query tool and
+                     ``create_project`` skeleton writer. No resources, no
+                     prompts, no kicad-cli-dependent tools. Intended for the
+                     KiCad plugin integration where the plugin supplies
+                     project context directly and the LLM drives editing via
+                     tool calls.
 """
 
 import atexit
@@ -123,9 +124,10 @@ def _register_plugin_profile(mcp: FastMCP) -> None:
     """Register the skip-based schematic/PCB editing tools + IPC-based tools for the plugin profile."""
     logging.info("Registering plugin profile: schematic + PCB tools")
     register_netlist_tools(mcp)
-    # Project structure query for the plugin LLM; keep full-profile
-    # management tools (list_projects/open_project) out of this profile.
-    register_project_tools(mcp, tools=("get_project_structure",))
+    # Project structure queries plus skeleton creation for the plugin LLM;
+    # keep full-profile management tools (list_projects/open_project) out of
+    # this profile.
+    register_project_tools(mcp, tools=("get_project_structure", "create_project"))
     register_symbol_tools(mcp)
     register_symbol_edit_tools(mcp)
     register_sheet_tools(mcp)
@@ -209,8 +211,9 @@ def create_server(profile: ServerProfile = "full") -> FastMCP:
         profile: Server capability profile.
             "full"   — all tools; no resources or prompts (default; for Claude Desktop etc.)
             "plugin" — plugin-facing profile: skip-based schematic/PCB editing
-                       tools plus the get_project_structure query tool; no
-                       resources, no prompts, no kicad-cli-dependent tools.
+                       tools plus the get_project_structure query tool and
+                       create_project skeleton writer; no resources, no
+                       prompts, no kicad-cli-dependent tools.
                        Override via KICAD_MCP_PROFILE env var.
     """
     # Allow env var to override the profile argument; strip whitespace/case variants

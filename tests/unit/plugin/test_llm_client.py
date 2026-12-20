@@ -2903,6 +2903,143 @@ class TestWriteArgPolicy:
 
 
 # ---------------------------------------------------------------------------
+# create_project policy execution (issue #454 F1)
+# ---------------------------------------------------------------------------
+
+
+class _ProjectToolMCP:
+    """FastMCP stand-in that captures the tools ``register_project_tools`` registers."""
+
+    def __init__(self):
+        self.tools: dict = {}
+
+    def tool(self):
+        def decorator(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+
+def _create_project_real_tool():
+    """Return the real ``create_project`` closure registered by the server code."""
+    from kcaa.tools.project_tools import register_project_tools
+
+    mock = _ProjectToolMCP()
+    register_project_tools(mock)
+    return mock.tools["create_project"]
+
+
+class TestCreateProjectPolicy:
+    """``create_project`` is a bare file_mutation: no snapshot, no dirty path.
+
+    These tests drive the real policy executor, patch only the HTTP transport
+    (``call_mcp_tool``), and dispatch the ``create_project`` call to the real
+    tool function registered by ``register_project_tools``.  A published
+    project record is only used to prove the executor takes no snapshot even
+    when one is resolvable.
+    """
+
+    @staticmethod
+    def _trust_validator(monkeypatch, root):
+        import kcaa.utils.path_validator as path_validator_mod
+
+        monkeypatch.setattr(
+            path_validator_mod,
+            "_default_validator",
+            path_validator_mod.PathValidator(trusted_roots={str(root)}),
+        )
+
+    @staticmethod
+    def _transport(real_tool, calls):
+        def _call(base_url, tool_name, arguments, timeout=30.0):
+            calls.append(tool_name)
+            if tool_name == "create_project":
+                return real_tool(**arguments)
+            if tool_name in ("save_document", "save_project_version"):
+                return {"success": True, "version_id": "v1"}
+            return {"success": False, "error": f"unexpected tool {tool_name}"}
+
+        return _call
+
+    def test_empty_directory_creates_without_snapshot_or_dirty(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(pstate.PROJECT_STATE_ENV, raising=False)
+        self._trust_validator(monkeypatch, tmp_path)
+        client = _make_client()
+        assert client._state_file is None
+        state = llm_client._ToolExecutionState()
+        calls = []
+
+        with patch(
+            "kicad_plugin.llm_client.call_mcp_tool",
+            side_effect=self._transport(_create_project_real_tool(), calls),
+        ):
+            result = client._execute_tool_with_policy(
+                "create_project",
+                {"project_dir": str(tmp_path), "name": "demo"},
+                state,
+                None,
+            )
+
+        assert result["success"] is True, result
+        assert calls == ["create_project"]
+        assert "save_document" not in calls
+        assert "save_project_version" not in calls
+        assert state.dirty_paths == set()
+        assert state.snapshotted_paths == set()
+
+        project = tmp_path / "demo.kicad_pro"
+        for path in (project, tmp_path / "demo.kicad_sch", tmp_path / "demo.kicad_pcb"):
+            assert path.is_file(), path
+        data = json.loads(project.read_text(encoding="utf-8"))
+        assert data["meta"]["filename"] == "demo.kicad_pro"
+
+    def test_published_project_subdirectory_creates_without_snapshot_or_dirty(
+        self, tmp_path, monkeypatch
+    ):
+        sch = tmp_path / "board.kicad_sch"
+        pro = tmp_path / "board.kicad_pro"
+        sch.write_text("(kicad_sch)\n", encoding="utf-8")
+        pro.write_text("{}\n", encoding="utf-8")
+        state_file = tmp_path / "project_state.json"
+        record = pstate.build_record(str(pro))
+        assert record is not None
+        assert pstate.write_state(str(state_file), record)
+        monkeypatch.setenv(pstate.PROJECT_STATE_ENV, str(state_file))
+        self._trust_validator(monkeypatch, tmp_path)
+        client = _make_client()
+        assert client._state_file is not None
+        project_dir = tmp_path / "sub"
+        project_dir.mkdir()
+        state = llm_client._ToolExecutionState()
+        calls = []
+
+        with patch(
+            "kicad_plugin.llm_client.call_mcp_tool",
+            side_effect=self._transport(_create_project_real_tool(), calls),
+        ):
+            result = client._execute_tool_with_policy(
+                "create_project",
+                {"project_dir": str(project_dir), "name": "demo"},
+                state,
+                None,
+            )
+
+        assert result["success"] is True, result
+        assert calls == ["create_project"]
+        assert "save_project_version" not in calls
+        assert state.snapshotted_paths == set()
+        assert state.dirty_paths == set()
+
+        for path in (
+            project_dir / "demo.kicad_pro",
+            project_dir / "demo.kicad_sch",
+            project_dir / "demo.kicad_pcb",
+        ):
+            assert path.is_file(), path
+
+
+# ---------------------------------------------------------------------------
 # OpenAI-compatible endpoint and HTTPS fallback tests
 # ---------------------------------------------------------------------------
 
