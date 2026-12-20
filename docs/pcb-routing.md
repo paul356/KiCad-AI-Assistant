@@ -412,13 +412,16 @@ A solved dimension reaches copper only through the project file's net
 classes: `set_net_class_rules(project_path, class_name, updates)` writes
 `track_width` / `diff_pair_width` / `diff_pair_gap`, and
 `assign_nets_to_class(project_path, class_name, nets)` puts the nets in that
-class (both are declared by the drc-rules skill).  The solver brackets
-strictly inside the model's fit range, so a solved dimension is never an
-extrapolation.  Gate the write on the solve: only when the solve succeeded
-and the answer is in range (`success: true` / `solved: true`, i.e. not
-`invalid_constraints`, not `tolerance_not_met`, not `unreachable`, and
-`pcb_get_impedance` is not reporting `in_range: false`) write the netclass
-directly — do not wait for user confirmation before writing.  In the reply,
+class (both are declared by the drc-rules skill).  The solver brackets the
+solved dimension (width or gap) inside the model's fit range, so the solved
+value itself is never an extrapolation; a fixed dimension held during the
+solve (e.g. a fixed `gap_mm` when solving width) may still be out of range.
+Gate the write on the solve: only when the solve succeeded and the answer
+is in range (`success: true` / `solved: true`, equivalent to `reason: null`;
+do not write for any other `success: false` reason such as `unreachable`,
+`invalid_constraints` or `tolerance_not_met`, and `pcb_get_impedance` is
+not reporting `in_range: false`) write the netclass directly — do not wait
+for user confirmation before writing.  In the reply,
 report the solved dimension, the before/after values of the changed fields
 and the `.bak` path; the author owns the rule values and can roll back from
 the `.bak` (each `.kicad_pro` write leaves a `.bak`).  Do not write any

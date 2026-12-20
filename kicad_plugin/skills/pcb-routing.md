@@ -154,10 +154,13 @@ classes; these two impedance tools stay read-only.
 2. **Solve** — ``pcb_solve_impedance`` returns the width (``mode="z0"``) or,
    for ``mode="zdiff"``, the gap at the resolved width by default
    (``solve_for="width"`` holds the gap and solves the width).
-3. **Gate on the result before writing** — the solver brackets strictly
-   inside the model's fit range, so a solved dimension is never an
-   extrapolation.  Check ``success`` and ``reason``, and confirm
-   ``pcb_get_impedance`` is not reporting ``in_range: false``:
+3. **Gate on the result before writing** — the solver brackets the solved
+   dimension (width or gap) inside the model's fit range, so the solved
+   value itself is never an extrapolation; a fixed dimension held during the
+   solve (e.g. a fixed ``gap_mm`` when solving width) may still be out of
+   range.  Check ``success`` and ``reason``, and confirm
+   ``pcb_get_impedance`` reports the full geometry in range (not
+   ``in_range: false``):
    - ``reason="unreachable"`` (with ``reachable_ohm``) — the target is
      outside what in-range dimensions can produce.  Do **not** write any
      dimension; there is no solution inside the model's fit range.  Report
@@ -176,10 +179,10 @@ classes; these two impedance tools stay read-only.
      result has no ``in_range`` key) for an out-of-fit-range geometry with a
      named warning.  Do **not** write; fix the geometry or stackup first.
    - Only when the solve succeeded and the answer is in range
-     (``success: true`` / ``solved: true``, i.e. not
-     ``invalid_constraints``, not ``tolerance_not_met``, not
-     ``unreachable``, and the geometry is not ``in_range: false``) proceed
-     to step 4.
+     (``success: true`` / ``solved: true``, equivalent to ``reason: null``;
+     do **not** write for any other ``success: false`` reason — such as
+     ``unreachable``, ``invalid_constraints`` or ``tolerance_not_met`` — and
+     not when the geometry is ``in_range: false``) proceed to step 4.
 4. **Write the netclass** — when the solve succeeded and the answer is in
    range (``success: true`` / ``solved: true`` and not
    ``in_range: false``), write the netclass directly with
