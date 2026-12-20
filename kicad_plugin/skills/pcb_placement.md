@@ -2,7 +2,7 @@
 name: pcb-placement
 priority: 60
 description: "Footprint positioning, overlap check, group align/distribute operations, analytic placement job, placement scoring, placement-order suggestion and free-area search"
-tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, add_footprints_to_pcb, remove_footprints_from_pcb, suggest_placement_order, score_placement, start_placement_job, get_placement_job_status, cancel_placement_job, find_free_pcb_area, run_placement_gate]
+tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, move_footprint_group, add_footprints_to_pcb, remove_footprints_from_pcb, suggest_placement_order, score_placement, start_placement_job, get_placement_job_status, cancel_placement_job, find_free_pcb_area, run_placement_gate]
 ---
 # PCB placement workflow
 - Before placing, call **get_board_info** + **list_footprints** to understand
@@ -215,6 +215,25 @@ collecting evidence:
   ``violations`` and nothing is written.
 - **move_footprints_by_delta(pcb_path, references, dx, dy)** — shift a group
   by the same offset without changing their relative positions.
+- **move_footprint_group(pcb_path, group_name, anchor_x, anchor_y)** — move
+  a named placement group as one rigid body (the delta is applied to every
+  member, relative layout unchanged), placing the group's anchor at
+  `(anchor_x, anchor_y)`.
+  - Precondition: the group must already have members — create or update
+    it first with **assign_footprints_to_group(pcb_path, references,
+    group_name)** (membership is stored as each footprint's
+    `placement_group` property, persisted in the `.kicad_pcb`).  Inspect
+    members, `anchor_ref` and bbox with **get_footprint_group(pcb_path,
+    group_name)** / **list_footprint_groups(pcb_path)**.  An empty group
+    returns an error telling you to assign footprints first — do not retry
+    the move until you have.
+  - Before writing, inter-group collisions are checked and a
+    `.kicad_pcb.bak` backup is created; the result reports `group_name,
+    anchor_ref, anchor_position, moved_count, inter_group_collisions,
+    backup_path`.
+  - After the move, re-check overlaps with **get_footprint_bbox** /
+    **get_footprint_group** and re-run **score_placement** to compare the
+    placement score.
 
 # Adding / removing footprints
 - **add_footprints_to_pcb(pcb_path, footprints)** — place several footprints
