@@ -61,7 +61,7 @@ parts; keep the manual tools above for targeted adjustments afterwards.
    ``hpwl_mm``, plus ``peak_density`` and ``decap_proximity_mm``) for every
    later score call.  A baseline taken
    after the optimization makes J meaningless (see invariants).
-3. **Dry run first** — **start_placement_job(pcb_path, dry_run=True, ...)**
+3. **Preview with a dry run (recommended)** — **start_placement_job(pcb_path, dry_run=True, ...)**
    returns a ``job_id`` in well under a second and runs the solve on a
    worker thread: solve → legalize → (skipped) write.  ``weights``
    (``hpwl``/``density``/``decap``, default 1.0/0.3/0.2, plus optional
@@ -86,10 +86,14 @@ parts; keep the manual tools above for targeted adjustments afterwards.
    After a writing run, re-score the board with the baseline from step 2 to
    confirm the on-disk result; a dry run leaves the board untouched, so the
    job's reported metrics are the comparison.
-7. **Write only after human confirmation** — present the before/after J
-   comparison to the user and re-dispatch with ``dry_run=False`` only when
-   the user explicitly confirms the improvement; never write autonomously.
-   The job writes once, atomically, and creates a ``.bak``.
+7. **Write once the hard legality gate passes** — dispatch
+   ``dry_run=False`` on its own once the plan is legal: a blocking
+   violation (``courtyard_overlap``, ``outline_violation``,
+   ``keepout_violation`` or ``opening_violation``) refuses the write and
+   returns structured ``violations``.  Report the before/after J
+   comparison and any ``violations`` to the user, but do not wait for
+   user confirmation before writing.  The job writes once, atomically,
+   and creates a ``.bak``.
 
 ### Invariants
 
@@ -114,10 +118,10 @@ parts; keep the manual tools above for targeted adjustments afterwards.
   argument; tier 1/2 anchors are fixed; footprints without courtyard
   geometry are fixed.  Parts pinned by ``locked_refs`` still contribute to
   the metrics — only their coordinates are not variables.
-- **Writing is human-gated, atomic and reversible** — dispatch
-  ``dry_run=False`` only after the user explicitly confirms the dry-run
-  improvement; the job then writes once, atomically, and creates a ``.bak``
-  next to the board.  ``dry_run=True`` never writes (content and mtime
+- **Writing is atomic and reversible** — the hard legality gate runs
+  before the write: a blocking ``violations`` finding refuses the write
+  and nothing is written; otherwise the job then writes once, atomically,
+  and creates a ``.bak`` next to the board.  ``dry_run=True`` never writes (content and mtime
   unchanged).  Cancellation before the write leaves the bytes unchanged and
   creates no backup.  The job fingerprints the board when it reads it and
   re-checks the fingerprint before writing: an external change in between

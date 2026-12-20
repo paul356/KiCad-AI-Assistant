@@ -720,7 +720,7 @@ def test_unfillable_board_dry_run_fails_with_the_same_shape(
 def test_job_gate_refuses_an_illegal_plan_before_apply(
     placement_tools, tmp_path: Path, monkeypatch
 ) -> None:
-    """The job-level backstop alone refuses a plan that reaches the keepout."""
+    """Job-level hard-gate refusal blocks the write even in autonomous write mode (dry_run=False)."""
     board = tmp_path / "board.kicad_pcb"
     shutil.copy(KEEPOUT_FIXTURE, board)
     before_hash = _sha256(board)
@@ -748,6 +748,7 @@ def test_job_gate_refuses_an_illegal_plan_before_apply(
     status = _run_placement(placement_tools, board, iterations=5)
 
     assert status["state"] == "failed", status
+    assert status["dry_run"] is False
     assert status["error"].startswith("Hard legality gate failed:")
     assert status["violations"]
     assert {entry["rule"] for entry in status["violations"]} == {"keepout_violation"}
