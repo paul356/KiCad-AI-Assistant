@@ -289,8 +289,8 @@ Repository-level exclusions recorded in the collection report:
 - `Nuand/bladeRF`, `ttrftech/NanoVNA`, `hugen79/NanoVNA-H`, `opulo-inc/paste-extruder`,
   `clockworkpi/uConsole`, `BastardKB/Charybdis`, `BastardKB/Skeletyl`: no KiCad board
   sources in the tree.
-- `vedderb/bldc-hardware`: `design/BLDC_4.kicad_pcb` has courtyard coverage 0.01 (127
-  footprints, pre-6 format with no courtyards) — below the gate.
+- `vedderb/bldc-hardware`: `design/BLDC_4.kicad_pcb` has courtyard coverage 0.008 (1 of 127
+  footprints; pre-6 format) — below the gate.
 - `Pine64/PinePhone-Keyboard`: repository not found (public) at collection time.
 - Verified spares not taken: `FrameworkComputer/ExpansionCards`, the remaining
   `wntrblm/castor_and_pollux` PCBs and the remaining `reform/reform` PCBs.
