@@ -392,7 +392,9 @@ tree is never mutated (the search works on an internal deep copy).
   `i < j` order; an accepted swap is kept immediately for later pairs.  (3)
   90-degree rotations when enabled: actors in sorted order, trying
   `(rotation + 90) % 360` then `(rotation + 270) % 360`; first accepted wins.
-  Rotated orientations are written as 0/90/180/270 degrees and rotation
+  The 90-degree rotation neighborhood applies quarter-turn (90° / 270°)
+  increments to the current orientation and normalizes the result to
+  `[0, 360)`; it does not force orientations to 0/90/180/270.  Rotation
   deltas propagate to child pad/property/fp_text `(at ...)` angles through
   `set_fp_at`.
 * **Acceptance rule.** A candidate is accepted only when the exact shared
@@ -629,7 +631,7 @@ A mutator that finds the board held by a placement job or a routing operation
 waits up to `BOARD_LOCK_TIMEOUT_S` (3 seconds) and then returns
 `{"error": "Board '<path>' is busy: ..."}`.  The timeout is orders of
 magnitude above a normal edit (milliseconds) but below a full job (about
-6 seconds on the benchmark in this environment at the default budget,
+7–8 seconds on the benchmark in this environment at the default budget,
 measured below): two quick edits still serialise transparently,
 while a manual edit issued during a job is refused with a clear message
 instead of hanging the caller or being lost.  The refused call performs no
@@ -679,7 +681,8 @@ resulting board against that baseline.  On the real 112-footprint
   prints the solve+legalize benchmark, measured as
   `J 1.500000 -> 1.343308` with
   `hpwl 4476.68->4473.59 mm`, `decap 10.442->2.297 mm`.
-* The default MCP job path (solve+legalize+refine) was measured with:
+* The benchmark configuration (`iterations=30`, solve+legalize+refine) was
+  measured with:
 
   ```sh
   KICAD_VERSION=10 uv run --offline python -c "import time; from kcaa.placement.planner import plan_placement; from kcaa.utils.pcb_sexp_utils import load_pcb; d=load_pcb('tests/unit/placement/fixtures/board_mozc_dial.kicad_pcb'); t=time.monotonic(); p0=plan_placement(d,iterations=30); t1=time.monotonic(); p1=plan_placement(d,iterations=30,refine=True); t2=time.monotonic(); r=p1.refinement; print(f'legalize={t1-t:.3f}s legalize+refine={t2-t1:.3f}s J={r.objective_before:.9f}->{r.objective_after:.9f} attempts={r.actions_attempted} accepted={r.actions_accepted} moves={r.accepted_moves} stopped={r.stopped_reason}')"
@@ -688,8 +691,13 @@ resulting board against that baseline.  On the real 112-footprint
   Measured output: `legalize=2.466s legalize+refine=5.805s
   J=1.343307801->1.342933067 attempts=120 accepted=2 moves=2
   stopped=max_actions` (default `RefinementConfig`; the refinement stopped on
-  its 120-attempt budget).  The job reports `J = 1.500000 -> 1.342933`, with
-  the three normalized terms in `terms_after`.  The
+  its 120-attempt budget).  The MCP job default is `iterations=100`; a probe
+  at `iterations=100` with `refine=True` on the same fixture measured
+  `elapsed=7.475s` and the same `J = 1.343307801 -> 1.342933067` (120
+  attempts, 2 accepted moves, `stopped=max_actions`), so default-budget
+  timing is about 7–8 seconds in this environment.  The job reports
+  `J = 1.500000 -> 1.342933`, with the three normalized terms in
+  `terms_after`.  The
   `tests/unit/placement/test_regression_high_hpwl.py` test covers the
   specific case of a collision-free but high-HPWL group that the old group
   placer returned unchanged.

@@ -111,7 +111,7 @@ class RefinementConfig:
 
     ``move_steps_mm`` is non-empty and every step is positive and finite;
     ``max_passes`` and ``max_actions`` are at least 1; ``time_limit_s`` is
-    positive and finite; ``eps`` is non-negative and finite.
+    positive and finite; ``eps`` is positive and finite.
     ``allow_anchor_actions`` is off by default so tier-1 anchors stay fixed.
     """
 
