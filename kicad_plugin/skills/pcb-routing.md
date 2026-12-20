@@ -154,8 +154,13 @@ classes; these two impedance tools stay read-only.
 2. **Solve** — ``pcb_solve_impedance`` returns the width (``mode="z0"``) or,
    for ``mode="zdiff"``, the gap at the resolved width by default
    (``solve_for="width"`` holds the gap and solves the width).
-3. **Gate on the result before writing** — check ``validity``,
-   ``in_range``, ``success`` and ``reason``:
+3. **Gate on the result before writing** — the solver brackets the solved
+   dimension (width or gap) inside the model's fit range, so the solved
+   value itself is never an extrapolation; a fixed dimension held during the
+   solve (e.g. a fixed ``gap_mm`` when solving width) may still be out of
+   range.  Check ``success`` and ``reason``, and confirm
+   ``pcb_get_impedance`` reports the full geometry in range (not
+   ``in_range: false``):
    - ``reason="unreachable"`` (with ``reachable_ohm``) — the target is
      outside what in-range dimensions can produce.  Do **not** write any
      dimension; there is no solution inside the model's fit range.  Report
@@ -164,22 +169,32 @@ classes; these two impedance tools stay read-only.
      against the board house's real data and re-solve — see *Correcting the
      stackup (closed loop)* below.
    - ``reason="invalid_constraints"`` — the inputs are contradictory or
-     physically impossible; fix the inputs first.
+     physically impossible; do **not** write; fix the inputs first and
+     re-solve.
    - ``reason="tolerance_not_met"`` — the answer carries the achieved
      dimension with ``achieved_ohm`` and ``residual_ohm`` (dimensions sit on
-     a 1e-6 mm grid).  Treat it as the best reachable value *with a
-     residual* and state that residual explicitly.
-   - A value outside the fit range is never extrapolated silently: it comes
-     back with ``in_range: false`` and a named warning.
-4. **Write the netclass** — before ``set_net_class_rules`` or
-   ``assign_nets_to_class`` runs, present the solved dimension and the
-   class's current values to the user and get explicit confirmation; both
-   tools write the ``.kicad_pro`` (each change leaves a ``.bak``) and the
-   author owns the rule values.  ``set_net_class_rules(project_path,
-   class_name, updates)`` writes ``track_width``, ``diff_pair_width`` and
-   ``diff_pair_gap`` (millimetres; the full legal field set is in its
-   docstring).  Read ``get_effective_design_rules`` first to see the current
-   values.
+     a 1e-6 mm grid).  Do **not** write; report the achieved dimension with
+     ``achieved_ohm`` and ``residual_ohm`` explicitly.
+   - ``in_range: false`` — reported by ``pcb_get_impedance`` (the solve
+     result has no ``in_range`` key) for an out-of-fit-range geometry with a
+     named warning.  Do **not** write; fix the geometry or stackup first.
+   - Only when the solve succeeded and the answer is in range
+     (``success: true`` / ``solved: true``, equivalent to ``reason: null``;
+     do **not** write for any other ``success: false`` reason — such as
+     ``unreachable``, ``invalid_constraints`` or ``tolerance_not_met`` — and
+     not when the geometry is ``in_range: false``) proceed to step 4.
+4. **Write the netclass** — when the solve succeeded and the answer is in
+   range (``success: true`` / ``solved: true`` and not
+   ``in_range: false``), write the netclass directly with
+   ``set_net_class_rules`` (or ``assign_nets_to_class``);
+   do not wait for user confirmation before writing.  In the reply, report
+   the solved dimension, the before/after values of the changed fields and
+   the ``.bak`` path; the author owns the rule values and can roll back from
+   the ``.bak``.  Both tools write the ``.kicad_pro`` (each change leaves a
+   ``.bak``).  ``set_net_class_rules(project_path, class_name, updates)``
+   writes ``track_width``, ``diff_pair_width`` and ``diff_pair_gap``
+   (millimetres; the full legal field set is in its docstring).  Read
+   ``get_effective_design_rules`` first to see the current values.
    A missing class is auto-created from Default (``created: true``) with the
    updates applied on top.  Both netclass tools are declared by the drc-rules
    skill.

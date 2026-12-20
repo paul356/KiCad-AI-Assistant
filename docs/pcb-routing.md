@@ -412,20 +412,34 @@ A solved dimension reaches copper only through the project file's net
 classes: `set_net_class_rules(project_path, class_name, updates)` writes
 `track_width` / `diff_pair_width` / `diff_pair_gap`, and
 `assign_nets_to_class(project_path, class_name, nets)` puts the nets in that
-class (both are declared by the drc-rules skill).  Gate the write on the
-solve: `reason: "unreachable"` means no in-range answer exists, so do not
-write any dimension — report `reachable_ohm` and suggest a different target
-or a corrected stackup (see "Correcting the stackup" below);
-`reason: "invalid_constraints"` needs the inputs fixed; check `in_range` —
-an out-of-fit-range number is reported, never extrapolated.  A
-`tolerance_not_met` answer is the best reachable dimension with its stated
-`residual_ohm`.  Present the solved dimension and the class's current values
-to the user and get explicit confirmation before either netclass tool
-writes the `.kicad_pro` (each change leaves a `.bak`).  `gap` is
-edge-to-edge, and `via_gap` stays a lower bound, never a cap.  Existing
-tracks keep their stored width; only new copper picks up the netclass
-values.  The full workflow lives in the `pcb-routing` skill's "Writing the
-answer back" section.
+class (both are declared by the drc-rules skill).  The solver brackets the
+solved dimension (width or gap) inside the model's fit range, so the solved
+value itself is never an extrapolation; a fixed dimension held during the
+solve (e.g. a fixed `gap_mm` when solving width) may still be out of range.
+Gate the write on the solve: only when the solve succeeded and the answer
+is in range (`success: true` / `solved: true`, equivalent to `reason: null`;
+do not write for any other `success: false` reason such as `unreachable`,
+`invalid_constraints` or `tolerance_not_met`, and `pcb_get_impedance` is
+not reporting `in_range: false`) write the netclass directly — do not wait
+for user confirmation before writing.  In the reply,
+report the solved dimension, the before/after values of the changed fields
+and the `.bak` path; the author owns the rule values and can roll back from
+the `.bak` (each `.kicad_pro` write leaves a `.bak`).  Do not write any
+dimension when:
+
+- `reason: "unreachable"` (with `reachable_ohm`) — no in-range answer
+  exists; report `reachable_ohm` and suggest a different target or a
+  corrected stackup (see "Correcting the stackup" below);
+- `reason: "invalid_constraints"` — fix the inputs first and re-solve;
+- `reason: "tolerance_not_met"` — report the achieved dimension with
+  `achieved_ohm` and `residual_ohm` explicitly;
+- `pcb_get_impedance` reports `in_range: false` (out-of-fit-range geometry
+  with a named warning; the solve result has no `in_range` key).
+
+`gap` is edge-to-edge, and `via_gap` stays a lower bound, never a cap.
+Existing tracks keep their stored width; only new copper picks up the
+netclass values.  The full workflow lives in the `pcb-routing` skill's
+"Writing the answer back" section.
 
 ## Correcting the stackup (closed loop)
 
