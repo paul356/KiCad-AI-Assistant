@@ -347,6 +347,19 @@ def test_tools_have_valid_docstring_summary_line() -> None:
     )
 
 
+def test_run_drc_check_has_intended_policy() -> None:
+    """persist_refill write switch: explicit snapshot/dirty only on real writes."""
+    from kicad_plugin.tool_registry import TOOL_POLICIES
+
+    policy = TOOL_POLICIES["run_drc_check"]
+    assert policy.kind == "file_mutation"
+    assert policy.path_arg == "project_path"
+    assert policy.auto_snapshot is True
+    assert policy.mark_dirty is True
+    assert policy.write_arg == "persist_refill"
+    assert policy.dry_run_arg is None
+
+
 def test_global_route_tools_have_intended_policies() -> None:
     """The new async global-routing tools must have explicit plugin policies."""
     from kicad_plugin.tool_registry import TOOL_POLICIES

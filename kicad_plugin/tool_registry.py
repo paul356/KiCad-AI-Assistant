@@ -30,6 +30,12 @@ class ToolPolicy:
     # Optional hook run *after* the MCP tool returns, on the plugin side.
     # Receives the MCP result dict; returns the (possibly modified) result.
     post_process: PostProcessHook | None = None
+    # Argument name that, when exactly True, enables write side effects.
+    # Inverse polarity of dry_run_arg, for tools whose own default is
+    # read-only: an absent argument or exactly False keeps the call a dry
+    # run; every other value counts as a real write (same conservative
+    # identity discipline as dry_run_arg — pydantic coerces lax bools).
+    write_arg: str | None = None
 
 
 TOOL_POLICIES: dict[str, ToolPolicy] = {
@@ -488,10 +494,15 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "list_tracks": ToolPolicy(kind="query"),
     "list_vias": ToolPolicy(kind="query"),
     # DRC tools
-    # run_drc_check runs headless kicad-cli pcb drc (read-only; never writes the board).
+    # run_drc_check runs headless kicad-cli pcb drc. Read-only by default;
+    # persist_refill=True (KiCad 10+) refills zones AND writes the board, so
+    # that call gets the pre-call snapshot and the dirty mark.
     "run_drc_check": ToolPolicy(
-        kind="query",
+        kind="file_mutation",
         path_arg="project_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        write_arg="persist_refill",
     ),
     # ERC tool (headless kicad-cli, read-only)
     "run_erc": ToolPolicy(
