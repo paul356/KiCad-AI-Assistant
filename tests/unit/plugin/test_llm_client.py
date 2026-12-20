@@ -2782,6 +2782,126 @@ class TestDryRunPolicy:
             assert llm_client.tool_call_is_dry_run(policy, {"dry_run": value}) is False
 
 
+class TestWriteArgPolicy:
+    """``write_arg`` is the inverse of ``dry_run_arg``: default is read-only."""
+
+    @staticmethod
+    def _project(tmp_path, monkeypatch):
+        pro = tmp_path / "board.kicad_pro"
+        pro.write_text("{}\n")
+        sch = tmp_path / "board.kicad_sch"
+        sch.write_text("(kicad_sch)\n")
+        state_file = tmp_path / "project_state.json"
+        record = pstate.build_record(str(pro))
+        assert record is not None
+        assert pstate.write_state(str(state_file), record)
+        monkeypatch.setenv(pstate.PROJECT_STATE_ENV, str(state_file))
+        return str(pro), str(sch)
+
+    def test_default_call_skips_snapshot_and_dirty(self, tmp_path, monkeypatch):
+        pro, _ = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "violations": []}
+            result = client._execute_tool_with_policy(
+                "run_drc_check", {"project_path": pro}, state, None
+            )
+
+        assert result["success"] is True
+        assert [c.args[1] for c in mock_call.call_args_list] == ["run_drc_check"]
+        assert state.dirty_paths == set()
+        assert state.snapshotted_paths == set()
+
+    def test_persist_refill_true_snapshots_and_marks_dirty(self, tmp_path, monkeypatch):
+        pro, _ = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.side_effect = [
+                {"success": True},  # save_document
+                {"success": True, "version_id": "v1"},  # save_project_version
+                {"success": True, "board_written": True},
+            ]
+            result = client._execute_tool_with_policy(
+                "run_drc_check",
+                {"project_path": pro, "persist_refill": True},
+                state,
+                None,
+            )
+
+        assert result["success"] is True
+        assert [c.args[1] for c in mock_call.call_args_list] == [
+            "save_document",
+            "save_project_version",
+            "run_drc_check",
+        ]
+        assert state.dirty_paths == {pro}
+        assert (pro, os.path.abspath(pro)) in state.snapshotted_paths
+
+    def test_persist_refill_false_is_a_dry_run(self, tmp_path, monkeypatch):
+        pro, _ = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "violations": []}
+            client._execute_tool_with_policy(
+                "run_drc_check",
+                {"project_path": pro, "persist_refill": False},
+                state,
+                None,
+            )
+
+        assert [c.args[1] for c in mock_call.call_args_list] == ["run_drc_check"]
+        assert state.dirty_paths == set()
+        assert state.snapshotted_paths == set()
+
+    def test_string_false_persist_refill_is_a_real_write(self, tmp_path, monkeypatch):
+        # pydantic coerces "false" to False at the MCP layer, so the client
+        # must not skip the snapshot for it.
+        pro, _ = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.side_effect = [
+                {"success": True},  # save_document
+                {"success": True, "version_id": "v1"},  # save_project_version
+                {"success": True, "board_written": True},
+            ]
+            client._execute_tool_with_policy(
+                "run_drc_check",
+                {"project_path": pro, "persist_refill": "false"},
+                state,
+                None,
+            )
+
+        assert [c.args[1] for c in mock_call.call_args_list] == [
+            "save_document",
+            "save_project_version",
+            "run_drc_check",
+        ]
+        assert state.dirty_paths == {pro}
+        assert (pro, os.path.abspath(pro)) in state.snapshotted_paths
+
+    def test_write_arg_polarity(self):
+        policy = TOOL_POLICIES["run_drc_check"]
+        assert policy.write_arg == "persist_refill"
+        assert llm_client.tool_call_is_dry_run(policy, {}) is True
+        assert llm_client.tool_call_is_dry_run(policy, {"persist_refill": False}) is True
+        for value in (True, "true", "false", 0, 1, None):
+            assert llm_client.tool_call_is_dry_run(policy, {"persist_refill": value}) is False
+
+        # dry_run_arg family keeps its opposite polarity.
+        dry = TOOL_POLICIES["prune_orphan_junctions"]
+        assert llm_client.tool_call_is_dry_run(dry, {}) is True
+        assert llm_client.tool_call_is_dry_run(dry, {"dry_run": True}) is True
+        assert llm_client.tool_call_is_dry_run(dry, {"dry_run": False}) is False
+
+
 # ---------------------------------------------------------------------------
 # OpenAI-compatible endpoint and HTTPS fallback tests
 # ---------------------------------------------------------------------------
