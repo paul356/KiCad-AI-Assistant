@@ -292,6 +292,234 @@ def _footprint_node(data: list, reference: str) -> list:
     raise AssertionError(f"board has no footprint {reference!r}")
 
 
+def _node_at(node: list, head: str, **match: str) -> list:
+    """Return the first ``at`` child under a direct child of *node*."""
+    for sub in node:
+        if not (isinstance(sub, list) and sub and str(sub[0]) == head):
+            continue
+        for key, expected in match.items():
+            index = int(key.removeprefix("arg"))
+            if len(sub) <= index or str(sub[index]) != expected:
+                break
+        else:
+            for child in sub:
+                if isinstance(child, list) and child and str(child[0]) == "at":
+                    return child
+    raise AssertionError(f"no {head} at child in {node!r}")
+
+
+def _rich_footprint_text(reference: str, *, net: str | None = None) -> str:
+    """Asymmetric footprint with angled children for rotation tests."""
+    net_text = f' (net "{net}")' if net else ""
+    return (
+        f'(footprint "Test:{reference}" (layer "F.Cu") (at 20 20)\n'
+        f'  (property "Reference" "{reference}" (at 1 0))\n'
+        '  (property "Value" "X" (at 2 0 30))\n'
+        '  (fp_text user "MARK" (at 4 0 15) (layer "F.SilkS"))\n'
+        "  (fp_rect (start -1 -1) (end 3 1) "
+        '(stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd"))\n'
+        f'  (pad "1" smd rect (at 3 0) (size 0.4 0.4) '
+        f'(layers "F.Cu"){net_text})\n'
+        '  (pad "2" smd rect (at 0 0) (size 0.4 0.4) (layers "F.Cu"))\n'
+        ")"
+    )
+
+
+def _rotation_child_board_text() -> str:
+    return _board([_rich_footprint_text("R1", net="N1")], nets=("N1",))
+
+
+def _rotation_rollback_board_text() -> str:
+    return _board(
+        [
+            _fp(
+                "U1",
+                10,
+                10,
+                [_pad("1", net="N1"), _pad("2", at=(0.5, 0))],
+            ),
+            _fp(
+                "U2",
+                30,
+                10,
+                [_pad("1", net="N1"), _pad("2", at=(0.5, 0))],
+            ),
+            _rich_footprint_text("R1"),
+        ],
+        height=30,
+        nets=("N1",),
+    )
+
+
+def _equal_j_board_text() -> str:
+    """R1 is electrically irrelevant: every move/rotation leaves J equal."""
+    return _board(
+        [
+            _fp("U1", 10, 10, [_pad("1", net="N1"), _pad("2", at=(0.5, 0))]),
+            _fp("U2", 30, 10, [_pad("1", net="N1"), _pad("2", at=(0.5, 0))]),
+            _fp("R1", 20, 20, [_pad("1"), _pad("2", at=(0.5, 0))]),
+        ],
+        nets=("N1",),
+    )
+
+
+def _acceptance_board_text() -> str:
+    court = (-0.1, -0.1, 0.7, 0.1)
+    return _board(
+        [
+            _fp(
+                "U1",
+                10,
+                10,
+                [_pad("1", net="N1"), _pad("2", at=(0.5, 0))],
+                courtyard=court,
+            ),
+            _fp(
+                "R1",
+                11,
+                10,
+                [_pad("1", net="N1"), _pad("2", at=(0.5, 0))],
+                courtyard=court,
+            ),
+        ],
+        width=30,
+        nets=("N1",),
+    )
+
+
+def _step_decay_board_text() -> str:
+    court = (-0.1, -0.1, 0.7, 0.1)
+    return _board(
+        [
+            _fp(
+                "U1",
+                10,
+                9,
+                [_pad("1", net="N1"), _pad("2", at=(0.5, 0))],
+                courtyard=court,
+            ),
+            _fp(
+                "R1",
+                10,
+                10,
+                [_pad("1", net="N1"), _pad("2", at=(0.5, 0))],
+                courtyard=court,
+            ),
+        ],
+        width=30,
+        nets=("N1",),
+    )
+
+
+def _plus_270_board_text() -> str:
+    """Target lies below R1: +90 is neutral, +270 improves J."""
+    return _board(
+        [
+            _fp(
+                "U1",
+                20,
+                24,
+                [_pad("1", net="N1"), _pad("2", at=(0.5, 0))],
+                courtyard=(-0.5, -0.5, 0.5, 0.5),
+            ),
+            _fp(
+                "R1",
+                20,
+                20,
+                [_pad("1", net="N1", at=(3, 0)), _pad("2", at=(0.5, 0))],
+                courtyard=(-1.0, -1.0, 3.0, 1.0),
+            ),
+        ],
+        width=40,
+        height=40,
+        nets=("N1",),
+    )
+
+
+def _swap_order_board_text() -> str:
+    """Three actors where the lexicographically first swap changes later pairs."""
+    body = [
+        _fp("U1", 30, 10, [_pad("1", net="N1"), _pad("2", at=(0.5, 0))]),
+        _fp("U2", 40, 10, [_pad("1", net="N2"), _pad("2", at=(0.5, 0))]),
+        _fp("U3", 50, 10, [_pad("1", net="N3"), _pad("2", at=(0.5, 0))]),
+        _fp("R1", 30, 20, [_pad("1", net="N1"), _pad("2", at=(0.5, 0))]),
+        _fp("R2", 40, 20, [_pad("1", net="N2"), _pad("2", at=(0.5, 0))]),
+        _fp("R3", 50, 20, [_pad("1", net="N3"), _pad("2", at=(0.5, 0))]),
+    ]
+    return _board(body, width=80, nets=("N1", "N2", "N3"))
+
+
+def _locked_seed_board_text() -> str:
+    return _board(
+        [
+            _fp("U1", 10, 10, [_pad("1", net="N1"), _pad("2", at=(0.5, 0))]),
+            _fp(
+                "R1",
+                20,
+                20,
+                [_pad("1"), _pad("2", at=(0.5, 0))],
+                rotation=90,
+                locked=True,
+            ),
+            _fp("R2", 15, 25, [_pad("1"), _pad("2", at=(0.5, 0))]),
+            _fp("R3", 10, 11, [_pad("1", net="N1"), _pad("2", at=(0.5, 0))]),
+        ],
+        width=40,
+        nets=("N1",),
+    )
+
+
+def _anchor_allow_board_text() -> str:
+    court = (-0.1, -0.1, 0.7, 0.1)
+    return _board(
+        [
+            _fp(
+                "U1",
+                10,
+                10,
+                [_pad("1", net="N1"), _pad("2", at=(0.5, 0))],
+                courtyard=court,
+            ),
+            _fp(
+                "J1",
+                12,
+                10,
+                [_pad("1", net="N1"), _pad("2", at=(0.5, 0))],
+                courtyard=court,
+            ),
+            _fp(
+                "R2",
+                20,
+                20,
+                [_pad("1"), _pad("2", at=(0.5, 0))],
+                locked=True,
+            ),
+        ],
+        width=40,
+        nets=("N1",),
+    )
+
+
+def _net_weight_plan_board_text() -> str:
+    """R1 sits on two nets whose weighted targets pull in different directions."""
+    return _board(
+        [
+            _fp("U1", 10, 10, [_pad("1", net="N1")]),
+            _fp("U2", 45, 25, [_pad("1", net="N2")]),
+            _fp(
+                "R1",
+                25,
+                30,
+                [_pad("1", net="N1", at=(0, 0)), _pad("2", net="N2", at=(1, 0))],
+                courtyard=(-0.5, -0.5, 1.5, 0.5),
+            ),
+        ],
+        width=80,
+        height=50,
+        nets=("N1", "N2"),
+    )
+
+
 # ---------------------------------------------------------------------------
 # 1. A legal but degraded placement is improved and reaches the baseline J
 # ---------------------------------------------------------------------------
@@ -439,6 +667,74 @@ def test_90_degree_rotation_shrinks_asymmetric_pad_distance() -> None:
         {"x": 20.0, "y": 17.0, "net": "N1"},
         {"x": 20.0, "y": 20.0, "net": ""},
     ]
+
+
+def test_apply_positions_propagates_rotation_to_pad_and_text_children() -> None:
+    """Rotating a footprint also rotates child pad/property/fp_text angles."""
+    data = sexpdata.loads(_rotation_child_board_text())
+
+    apply_positions(data, {"R1": (20.0, 20.0)}, rotations={"R1": 90.0})
+
+    node = _footprint_node(data, "R1")
+    assert get_fp_at(node) == (20.0, 20.0, 90.0)
+    pad_at = _node_at(node, "pad")
+    assert len(pad_at) == 4
+    assert [float(pad_at[1]), float(pad_at[2]), float(pad_at[3])] == [3.0, 0.0, 90.0]
+    reference_at = _node_at(node, "property", arg1="Reference")
+    assert len(reference_at) == 4
+    assert [float(reference_at[1]), float(reference_at[2]), float(reference_at[3])] == [
+        1.0,
+        0.0,
+        90.0,
+    ]
+    value_at = _node_at(node, "property", arg1="Value")
+    assert len(value_at) == 4
+    assert float(value_at[3]) == 120.0
+    text_at = _node_at(node, "fp_text")
+    assert len(text_at) == 4
+    assert float(text_at[3]) == 105.0
+
+
+def test_rejected_rotation_restores_child_angle_nodes(monkeypatch) -> None:
+    """A rejected rotation trial restores the whole footprint subtree exactly."""
+    from kcaa.placement import refinement as refinement_module
+
+    data = sexpdata.loads(_rotation_rollback_board_text())
+    baseline = ObjectiveBaseline.from_board(data)
+    snapshots: list[str] = []
+    real_measure = refinement_module.measure_violations
+
+    def spy(data_arg, positions_arg, *args, **kwargs):
+        snapshots.append(sexpdata.dumps(_footprint_node(data_arg, "R1")))
+        return real_measure(data_arg, positions_arg, *args, **kwargs)
+
+    monkeypatch.setattr(refinement_module, "measure_violations", spy)
+    start = {"U1": (10.0, 10.0), "U2": (30.0, 10.0), "R1": (20.0, 20.0)}
+    result = refine_placement(
+        data,
+        start,
+        {"R1"},
+        weights=HPWL_ONLY,
+        baseline=baseline,
+        config=RefinementConfig(max_passes=1, allow_rotations=True),
+    )
+
+    assert result.accepted_rotations == 0
+    assert result.actions_rejected > 0
+    assert result.positions["R1"] == (20.0, 20.0)
+    assert result.rotations["R1"] == 0.0
+    assert len(snapshots) >= 2
+    assert snapshots[-1] == snapshots[0]
+    restored = sexpdata.loads(snapshots[-1])
+    assert len(_node_at(restored, "pad")) == 3
+    assert float(_node_at(restored, "property", arg1="Value")[3]) == 30.0
+
+    placed = copy.deepcopy(data)
+    apply_positions(placed, result.positions, rotations=result.rotations)
+    replayed = _footprint_node(placed, "R1")
+    assert get_fp_at(replayed) == (20.0, 20.0, 0.0)
+    assert len(_node_at(replayed, "pad")) == 3
+    assert float(_node_at(replayed, "property", arg1="Value")[3]) == 30.0
 
 
 def test_measure_violations_rotation_override_uses_overridden_angle() -> None:
@@ -709,6 +1005,186 @@ def test_locked_and_tier1_anchor_footprints_never_change() -> None:
         )
 
 
+def test_move_step_decays_to_second_step_on_pass_two() -> None:
+    """Pass 1 moves 2.54 mm; pass 2 moves by the smaller 1.27 mm step."""
+    data = sexpdata.loads(_step_decay_board_text())
+    baseline = ObjectiveBaseline.from_board(data)
+    start = {"U1": (10.0, 9.0), "R1": (16.35, 10.0)}
+
+    one_pass = refine_placement(
+        data,
+        start,
+        {"R1"},
+        weights=HPWL_ONLY,
+        baseline=baseline,
+        config=RefinementConfig(max_passes=1, allow_rotations=False),
+    )
+    two_passes = refine_placement(
+        data,
+        start,
+        {"R1"},
+        weights=HPWL_ONLY,
+        baseline=baseline,
+        config=RefinementConfig(max_passes=2, allow_rotations=False),
+    )
+
+    assert one_pass.positions["R1"][0] == pytest.approx(16.35 - 2.54)
+    assert two_passes.positions["R1"][0] == pytest.approx(16.35 - 2.54 - 1.27)
+    assert one_pass.positions["R1"][0] - two_passes.positions["R1"][0] == pytest.approx(1.27)
+    assert two_passes.accepted_moves == 2
+    assert two_passes.passes_completed == 2
+    assert two_passes.stopped_reason == "max_passes"
+    assert two_passes.objective_after < two_passes.objective_before
+
+
+def test_rotation_accepts_plus_270_when_plus_90_does_not_improve() -> None:
+    """Only ``(rotation + 270) % 360`` lowers J on this target geometry."""
+    data = sexpdata.loads(_plus_270_board_text())
+    baseline = ObjectiveBaseline.from_board(data)
+
+    result = refine_placement(
+        data,
+        {"U1": (20.0, 24.0), "R1": (20.0, 20.0)},
+        {"R1"},
+        weights=HPWL_ONLY,
+        baseline=baseline,
+        config=RefinementConfig(
+            move_steps_mm=(100.0,),
+            max_passes=1,
+            allow_rotations=True,
+        ),
+    )
+
+    assert result.accepted_moves == 0
+    assert result.accepted_rotations == 1
+    assert result.rotations["R1"] == 270.0
+    assert result.positions["R1"] == (20.0, 20.0)
+    assert result.objective_before == pytest.approx(1.0, abs=1e-9)
+    assert result.objective_after == pytest.approx(1.0 / 7.0, abs=1e-9)
+    assert result.objective_after < result.objective_before - DEFAULT_ACCEPT_EPS
+
+
+def test_swap_order_first_accepted_pair_changes_later_pairs() -> None:
+    """Lexicographic pair order yields anchors that reverse pair order cannot."""
+    data = sexpdata.loads(_swap_order_board_text())
+    baseline = ObjectiveBaseline.from_board(data)
+    start = {"R1": (50.0, 20.0), "R2": (20.0, 20.0), "R3": (30.0, 20.0)}
+
+    result = refine_placement(
+        data,
+        start,
+        {"R1", "R2", "R3"},
+        weights=HPWL_ONLY,
+        baseline=baseline,
+        config=RefinementConfig(
+            move_steps_mm=(100.0,),
+            max_passes=1,
+            allow_rotations=False,
+        ),
+    )
+
+    assert result.accepted_moves == 0
+    assert result.accepted_swaps == 2
+    assert result.positions["R1"] == (20.0, 20.0)
+    assert result.positions["R2"] == (30.0, 20.0)
+    assert result.positions["R3"] == (50.0, 20.0)
+    assert result.objective_before == pytest.approx(3.0, abs=1e-9)
+    assert result.objective_after == pytest.approx(5.0 / 3.0, abs=1e-9)
+
+
+def test_planner_forwards_net_weights_to_refinement() -> None:
+    """Netclass weights change refinement J and which moves are accepted."""
+    data = sexpdata.loads(_net_weight_plan_board_text())
+    net_weights = {"N1": 5.0, "N2": 1.0}
+    baseline = ObjectiveBaseline.from_board(data, net_weights)
+    objective = PlacementObjective(HPWL_ONLY, baseline, net_weights=net_weights)
+
+    plan = plan_placement(
+        data,
+        iterations=1,
+        weights=HPWL_ONLY,
+        net_weights=net_weights,
+        refine=True,
+    )
+
+    assert plan.refinement is not None
+    refinement = plan.refinement
+    legalized = copy.deepcopy(data)
+    apply_positions(legalized, plan.legalization.positions)
+    final_board = copy.deepcopy(data)
+    apply_positions(final_board, plan.positions, rotations=refinement.rotations)
+    weighted_before = objective.evaluate(legalized).j
+    weighted_after = objective.evaluate(final_board).j
+    assert weighted_before is not None
+    assert weighted_after is not None
+    assert refinement.objective_before == pytest.approx(weighted_before, abs=1e-12)
+    assert refinement.objective_after == pytest.approx(weighted_after, abs=1e-12)
+    assert refinement.objective_before == pytest.approx(0.9204020100502512, abs=1e-9)
+    assert refinement.objective_after == pytest.approx(0.7927638190954774, abs=1e-9)
+    assert refinement.accepted_moves == 4
+    assert plan.positions["R1"] == pytest.approx((17.78, 27.94), abs=1e-9)
+
+
+def test_locked_footprints_ignore_caller_positions_seed() -> None:
+    """KiCad-locked and caller-locked footprints keep their board anchor/rotation."""
+    data = sexpdata.loads(_locked_seed_board_text())
+    baseline = ObjectiveBaseline.from_board(data)
+    caller_positions = {
+        "U1": (10.0, 10.0),
+        "R1": (30.0, 30.0),
+        "R2": (35.0, 30.0),
+        "R3": (10.0, 14.54),
+    }
+
+    result = refine_placement(
+        data,
+        caller_positions,
+        {"R1", "R2", "R3"},
+        weights=HPWL_ONLY,
+        baseline=baseline,
+        locked_refs=["R2"],
+        config=RefinementConfig(max_passes=1, allow_rotations=False),
+    )
+
+    assert result.positions["R1"] == (20.0, 20.0)
+    assert result.rotations["R1"] == 90.0
+    assert result.positions["R2"] == (15.0, 25.0)
+    assert result.rotations["R2"] == 0.0
+    assert result.positions["R3"] == pytest.approx((10.0, 12.0))
+    assert result.legality_after["gate_passed"] is True
+
+
+def test_allow_anchor_actions_moves_tier1_but_never_kicad_locked() -> None:
+    """allow_anchor_actions=True admits J1 but KiCad-locked R2 still stays put."""
+    data = sexpdata.loads(_anchor_allow_board_text())
+    baseline = ObjectiveBaseline.from_board(data)
+    assert _classify_footprint("J1", 2, "X") == 1
+
+    result = refine_placement(
+        data,
+        {
+            "U1": (10.0, 10.0),
+            "J1": (14.54, 10.0),
+            "R2": (25.0, 25.0),
+        },
+        {"J1", "R2"},
+        weights=HPWL_ONLY,
+        baseline=baseline,
+        config=RefinementConfig(
+            max_passes=1,
+            allow_rotations=False,
+            allow_anchor_actions=True,
+        ),
+    )
+
+    assert result.accepted_moves >= 1
+    assert result.positions["J1"] == pytest.approx((12.0, 10.0))
+    assert result.objective_after < result.objective_before
+    assert result.positions["R2"] == (20.0, 20.0)
+    assert result.rotations["R2"] == 0.0
+    assert result.rotations["J1"] == 0.0
+
+
 # ---------------------------------------------------------------------------
 # 8. Determinism
 # ---------------------------------------------------------------------------
@@ -841,6 +1317,7 @@ def test_refinement_reports_max_passes_and_converged() -> None:
         {"time_limit_s": -1.0},
         {"time_limit_s": float("inf")},
         {"time_limit_s": float("nan")},
+        {"eps": 0.0},
         {"eps": -1e-9},
         {"eps": float("inf")},
         {"eps": float("nan")},
@@ -869,6 +1346,80 @@ def test_refinement_default_constants() -> None:
     }
 
 
+def test_refinement_config_rejects_zero_eps() -> None:
+    with pytest.raises(ValueError, match="eps"):
+        RefinementConfig(eps=0.0)
+
+
+def test_equal_j_candidate_is_rejected_with_positive_eps() -> None:
+    """With the default eps=1e-9 an equal-J candidate is not accepted."""
+    data = sexpdata.loads(_equal_j_board_text())
+    baseline = ObjectiveBaseline.from_board(data)
+    start = {"U1": (10.0, 10.0), "U2": (30.0, 10.0), "R1": (20.0, 20.0)}
+
+    result = refine_placement(
+        data,
+        start,
+        {"R1"},
+        weights=HPWL_ONLY,
+        baseline=baseline,
+        config=RefinementConfig(max_passes=1, max_actions=20),
+    )
+
+    assert result.config.eps == DEFAULT_ACCEPT_EPS
+    assert result.objective_before == pytest.approx(1.0, abs=1e-12)
+    assert result.objective_after == result.objective_before
+    assert result.actions_accepted == 0
+    assert result.actions_rejected > 0
+
+
+@pytest.mark.parametrize(
+    ("eps", "should_accept"),
+    [
+        (0.25, True),  # candidate J == J_old - eps: inclusive boundary accepts
+        (0.5, False),  # candidate J == J_old - 0.5*eps: below tolerance rejects
+    ],
+)
+def test_acceptance_tolerance_boundary_is_inclusive(eps: float, should_accept: bool) -> None:
+    """Accepted iff J_new <= J_old - eps; pin exact equality and half-eps."""
+    data = sexpdata.loads(_acceptance_board_text())
+    baseline = ObjectiveBaseline.from_board(data)
+    start = {"U1": (10.0, 10.0), "R1": (12.0, 10.0)}
+
+    result = refine_placement(
+        data,
+        start,
+        {"R1"},
+        weights=HPWL_ONLY,
+        baseline=baseline,
+        config=RefinementConfig(
+            move_steps_mm=(0.25,),
+            max_passes=1,
+            allow_rotations=False,
+            eps=eps,
+        ),
+    )
+
+    assert result.objective_before == pytest.approx(2.0, abs=1e-12)
+    if should_accept:
+        assert result.accepted_moves == 1
+        assert result.positions["R1"] == pytest.approx((11.75, 10.0))
+        assert result.objective_after == pytest.approx(1.75, abs=1e-12)
+        assert result.objective_after == pytest.approx(result.objective_before - eps, abs=1e-12)
+    else:
+        assert result.accepted_moves == 0
+        assert result.actions_rejected > 0
+        assert result.positions["R1"] == pytest.approx((12.0, 10.0))
+        assert result.objective_after == pytest.approx(2.0, abs=1e-12)
+        candidate = copy.deepcopy(data)
+        candidate_positions = dict(start)
+        candidate_positions["R1"] = (11.75, 10.0)
+        apply_positions(candidate, candidate_positions)
+        candidate_j = PlacementObjective(HPWL_ONLY, baseline).evaluate(candidate).j
+        assert candidate_j is not None
+        assert candidate_j == pytest.approx(result.objective_before - 0.5 * eps, abs=1e-12)
+
+
 # ---------------------------------------------------------------------------
 # 10. Planner default is off; opt-in returns the refinement result
 # ---------------------------------------------------------------------------
@@ -892,14 +1443,29 @@ def test_plan_placement_default_refine_is_off_and_opt_in_returns_refinement() ->
 
 
 def test_real_board_refinement_is_monotone_legal_and_keeps_fixed_parts() -> None:
-    """``board_mozc_dial`` legalized plan vs refined plan under default caps."""
+    """``board_mozc_dial`` legalized plan vs refined plan with a deterministic cap.
+
+    Budget: solve/legalize with ``iterations=30``, then refinement with
+    ``RefinementConfig(max_passes=1, max_actions=20)``.  Twenty candidate
+    attempts stop the loop with ``max_actions`` (measured well under the 15 s
+    wall-clock limit), so the result does not depend on machine speed.  The
+    pinned J values and C103 anchor are the measured outcomes of this fixture
+    under that budget.
+    """
     data = load_pcb(str(MOZC_DIAL))
     weights = ObjectiveWeights()
     baseline = ObjectiveBaseline.from_board(data)
     objective = PlacementObjective(weights, baseline)
+    refine_config = RefinementConfig(max_passes=1, max_actions=20)
 
     legalized_plan = plan_placement(data, iterations=30, weights=weights)
-    refined_plan = plan_placement(data, iterations=30, weights=weights, refine=True)
+    refined_plan = plan_placement(
+        data,
+        iterations=30,
+        weights=weights,
+        refine=True,
+        refinement=refine_config,
+    )
     refinement = refined_plan.refinement
     assert refinement is not None
     assert legalized_plan.refinement is None
@@ -909,12 +1475,22 @@ def test_real_board_refinement_is_monotone_legal_and_keeps_fixed_parts() -> None
     j_before = objective.evaluate(legalized_board).j
     assert j_before is not None
     assert refinement.objective_before == pytest.approx(j_before, abs=1e-9)
+    assert refinement.objective_before == pytest.approx(1.343307801493352, abs=1e-9)
+    assert refinement.objective_after == pytest.approx(1.343075702926993, abs=1e-9)
 
-    if refinement.actions_accepted > 0:
-        assert refinement.objective_after is not None
-        assert refinement.objective_after <= refinement.objective_before - DEFAULT_ACCEPT_EPS
-    else:
-        assert refinement.objective_after == refinement.objective_before
+    assert refinement.actions_accepted > 0
+    assert refinement.actions_attempted == 20
+    assert refinement.actions_accepted == 1
+    assert refinement.actions_rejected == 19
+    assert refinement.accepted_moves == 1
+    assert refinement.accepted_swaps == 0
+    assert refinement.accepted_rotations == 0
+    assert refinement.passes_completed == 0
+    assert refinement.stopped_reason == "max_actions"
+    assert refinement.objective_after is not None
+    assert refinement.objective_after <= refinement.objective_before - DEFAULT_ACCEPT_EPS
+    assert refined_plan.positions["C103"] == pytest.approx((50.8, 55.88))
+    assert legalized_plan.positions["C103"] == pytest.approx((48.26, 55.88))
 
     assert refinement.legality_after["gate_passed"] is True
     final_violations = measure_violations(

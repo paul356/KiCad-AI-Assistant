@@ -18,8 +18,8 @@ tried per pass, in this fixed order:
 
 Acceptance criterion
 --------------------
-A candidate is accepted when the shared placement objective strictly
-improves with a tolerance and the shared hard legality gate passes::
+A candidate is accepted when the shared placement objective improves by at
+least a positive tolerance and the shared hard legality gate passes::
 
     J_new <= J_old - eps      (eps = 1e-9 by default)
 
@@ -101,7 +101,7 @@ DEFAULT_MAX_ACTIONS: int = 120
 #: Wall-clock time budget for the refinement loop in seconds.
 DEFAULT_TIME_LIMIT_S: float = 15.0
 
-#: Strict-improvement tolerance: accept iff ``J_new <= J_old - eps``.
+#: Positive acceptance tolerance: accept iff ``J_new <= J_old - eps``.
 DEFAULT_ACCEPT_EPS: float = 1e-9
 
 
@@ -164,9 +164,9 @@ class RefinementConfig:
             isinstance(self.eps, bool)
             or not isinstance(self.eps, (int, float))
             or not math.isfinite(float(self.eps))
-            or float(self.eps) < 0.0
+            or float(self.eps) <= 0.0
         ):
-            raise ValueError(f"eps must be a non-negative finite number, got {self.eps!r}")
+            raise ValueError(f"eps must be a positive finite number, got {self.eps!r}")
 
     def as_dict(self) -> dict[str, Any]:
         """Return all configuration fields as a plain JSON-friendly dict."""
@@ -294,17 +294,20 @@ def refine_placement(
     if unknown_locks:
         raise ValueError(f"locked_refs names unknown footprint(s): {', '.join(unknown_locks)}")
 
-    # Seed the working tree with the starting positions while preserving each
-    # footprint's current rotation.
-    for reference, node in nodes.items():
-        if reference in positions:
-            x, y, rotation = get_fp_at(node)
-            new_x, new_y = positions[reference]
-            set_fp_at(node, new_x, new_y, rotation)
-
+    # Collect every locked reference before seeding positions: KiCad-locked
+    # footprints stay at their board anchor/rotation regardless of the
+    # caller-supplied positions map.
     for reference, node in nodes.items():
         if get_fp_locked(node):
             locks.add(reference)
+
+    # Seed the working tree with the starting positions while preserving each
+    # footprint's current rotation.
+    for reference, node in nodes.items():
+        if reference in positions and reference not in locks:
+            x, y, rotation = get_fp_at(node)
+            new_x, new_y = positions[reference]
+            set_fp_at(node, new_x, new_y, rotation)
 
     actors: list[str] = []
     for reference in sorted(set(movable)):
@@ -386,7 +389,11 @@ def refine_placement(
         if clock() - start > config_used.time_limit_s:
             return "time_limit"
 
-        saved = {reference: get_fp_at(nodes[reference]) for reference in changes}
+        # Snapshot the whole footprint subtree so a rejected rotation or move
+        # restores child pad/text ``at`` nodes byte-for-byte, not merely the
+        # footprint-level anchor.  Restoring in place keeps ``nodes`` and the
+        # working board's footprint object identity intact.
+        saved_nodes = {reference: copy.deepcopy(nodes[reference]) for reference in changes}
         for reference, (nx, ny, nrot) in changes.items():
             set_fp_at(nodes[reference], nx, ny, nrot)
 
@@ -394,6 +401,7 @@ def refine_placement(
         actions_attempted += 1
 
         accepted = False
+        # Inclusive tolerance: a candidate improves iff J_new <= J_old - eps.
         if j_new is not None and j_new <= j_cur - config_used.eps:
             violations = measure_violations(
                 working,
@@ -419,8 +427,8 @@ def refine_placement(
                 accepted_rotations += 1
             return "accepted"
 
-        for reference, (old_x, old_y, old_rot) in saved.items():
-            set_fp_at(nodes[reference], old_x, old_y, old_rot)
+        for reference, snapshot in saved_nodes.items():
+            nodes[reference][:] = snapshot
         actions_rejected += 1
         return "rejected"
 
