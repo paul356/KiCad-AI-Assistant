@@ -22,7 +22,7 @@ The existing gate was applied unchanged (decision 1 of #436):
 - **Storage**: one file per board, outside the repository; per board we record repository, commit, licence and a content hash.
 - **Courtyard coverage ≥ 0.60**: measured per footprint as `with_courtyard / footprints`.
 - **Content-hash dedupe**: identical files are removed by SHA-256 of the board file.
-- **Two tiers**: `unrouted` (no routed tracks; at most ~200 track segments) and
+- **Two tiers**: `unrouted` (sparse routing; at most ~200 track segments) and
   `routed-reference` (finished layout by the original author).
 - **File format is not a gate**: older-format boards are admitted with a
   `needs_conversion` flag and are converted to the current format for use.
@@ -241,15 +241,13 @@ ffbcbb107022d445d655eb8803bded0ea1a4b45363667ffc133d1bb26bbeb741  system76__laun
 
 Notes:
 
-- `AnaviTechnology/anavi-flex`: the manifest records licence `none` — no licence file was
-  detected at collection; recorded as-is (board from the earlier corpus batch).
+- `AnaviTechnology/anavi-flex`: the manifest records licence `none` — no licence file was detected at collection (board from the earlier corpus batch).
 - `opulo-inc/lumenpnp`: the manifest records `NOASSERTION`. The repository LICENSE states
   the hardware designs under `./pnp/cad` and `./pnp/pcb` are CERN-OHL-W v2 (item 1),
   while the accepted boards sit under `src/PCB/`; recorded as `NOASSERTION` with this note.
 - `Neumi/ethersweep`: MIT text plus a non-commercial sale clause (see section 5).
   `reform/reform` is hosted at source.mnt.re (not GitHub).
-- All board files stay outside the repository and are not redistributed; licences are
-  recorded for attribution only.
+- All board files stay outside the repository and are not redistributed; licences are recorded for attribution only.
 
 ## 8. Conversion and verification notes
 
@@ -261,7 +259,7 @@ Notes:
   c4puter ×2, freeDSP ×2, reform ×2 (keyboard, trackball), 4ch-RF-FE, anavi-flex.
   Placement evaluation reads courtyards and the outline, which are unaffected; copper
   length or DRC measurements on these boards must re-verify the fills.
-- c4puter ×2 (`motherboard`, `motherboard-stable`) needed 31 quoted net names in the
+- c4puter ×2 (`motherboard`, `motherboard-stable`) each needed 31 quoted net names in the
   upgraded file (name quoting only).
 - All 9 new boards converted with zero footprint / courtyard / segment / via / zone changes;
   `boards-current/` holds 35 `.kicad_pcb` + 35 `.kicad_prl` pairs.
@@ -287,12 +285,13 @@ Repository-level exclusions recorded in the collection report:
 
 - `loxodes/vna`: modern breakouts pass coverage (0.91 / 0.95) but the repository declares
   no licence at root (only vendored-library licences) — left out.
-- `odriverobotics/ODriveHardware`, `myriadrf/LimeSDR-Mini`: not KiCad (Altium sources).
-  `greatscottgadgets/greatfet-hardware`, `eez-open/psu-hw`, `myriadrf/LimeRFE`: all boards
-  below 0.60.
+- `odriverobotics/ODriveHardware`, `myriadrf/LimeSDR-Mini`: not KiCad (Altium). `greatscottgadgets/greatfet-hardware`, `eez-open/psu-hw`, `myriadrf/LimeRFE`: all boards below 0.60.
 - `Nuand/bladeRF`, `ttrftech/NanoVNA`, `hugen79/NanoVNA-H`, `opulo-inc/paste-extruder`,
   `clockworkpi/uConsole`, `BastardKB/Charybdis`, `BastardKB/Skeletyl`: no KiCad board
   sources in the tree.
+- `vedderb/bldc-hardware`: `design/BLDC_4.kicad_pcb` has courtyard coverage 0.01 (127
+  footprints, pre-6 format with no courtyards) — below the gate.
+- `Pine64/PinePhone-Keyboard`: repository not found (public) at collection time.
 - Verified spares not taken: `FrameworkComputer/ExpansionCards`, the remaining
   `wntrblm/castor_and_pollux` PCBs and the remaining `reform/reform` PCBs.
 
