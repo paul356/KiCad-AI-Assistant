@@ -91,8 +91,7 @@ parts; keep the manual tools above for targeted adjustments afterwards.
    violation (``courtyard_overlap``, ``outline_violation``,
    ``keepout_violation`` or ``opening_violation``) refuses the write and
    returns structured ``violations``.  Report the before/after J
-   comparison and any ``violations`` to the user, but do not wait for
-   user confirmation before writing.  The job writes once, atomically,
+   comparison and any ``violations`` to the user, but do not wait for user confirmation before writing.  The job writes once, atomically,
    and creates a ``.bak``.
 
 ### Invariants
