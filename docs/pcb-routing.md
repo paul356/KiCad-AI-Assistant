@@ -92,6 +92,117 @@ an external writer changed the board first, the job ends `failed`, leaves
 that save and its backup untouched, and reports the conflict instead of
 rolling over it.
 
+## DRC-driven routing feedback loop
+
+`pcb_route_drc_loop` is the deterministic outer loop for batch routing:
+one synchronous call runs the initial global route (Stage A/B/C), checks
+DRC headlessly with `kicad-cli`, and reworks copper-class violations
+until the board is clean, the rework budget is exhausted, cancellation is
+requested, or an error/conflict stops it.  It lives in
+`kcaa/tools/pcb_routing_tools.py` and reuses the shared headless DRC
+helper from `kcaa/tools/drc_tools.py`.
+
+```python
+result = await pcb_route_drc_loop(
+    pcb_path="/path/to/board.kicad_pcb",
+    nets=None,              # all nets with >= 2 pads; or explicit names
+    options={
+        "track_width_mm": 0.25,   # required
+        "clearance_mm": 0.2,      # required
+        # same optional keys as pcb_route_global:
+        # pitch_mm, via_diameter_mm, via_penalty_mm, history_growth,
+        # max_iterations, pres_fac_init, pres_fac_mult, pres_fac_cap,
+        # guide_retry_limit
+    },
+    max_rework_rounds=2,    # default: rework rounds after the initial route
+    max_seconds=600.0,      # default: total wall-clock budget
+)
+```
+
+Returned fields:
+
+| field | meaning |
+| --- | --- |
+| `pcb_path` | board path passed to the call |
+| `drc_clean` | `True` iff the final classified copper-violation list is empty |
+| `halted_reason` | `clean`, `max_rounds`, `cancelled`, or `error` |
+| `halted_detail` | optional diagnosis: `round_budget`, `time_budget`, `no_actionable_violations`, `kicad_cli_unavailable`, `external_conflict`, … |
+| `rounds` | rework-round records; each has `round` (1-based), `violations_before`, `violations_after`, `reworked_nets`, and optional `deleted_tracks` / `deleted_vias` / `pres_fac_used`. The initial route does not occupy a round entry. |
+| `remaining_violations` | last classified copper violations (`[]` when `clean`); each entry carries a `nets` list |
+| `backup_path` | latest `.bak` written by the loop, or `None` if it wrote nothing |
+| `error` | message when `halted_reason == "error"`, otherwise `None` |
+
+`net_selection` matches `pcb_route_global`: `nets=None` routes every net
+with at least two pads, and explicit `nets` are routed as given.  The
+same writer discipline applies — `.bak` backup, atomic write, per-board
+route lock, and no overwrite of an external writer's save.
+
+### Convergence semantics
+
+* **`clean`** — the initial DRC (or a rework round) has no classified
+  copper violations; `drc_clean=True`, `remaining_violations=[]`.
+* **`max_rounds`** — `drc_clean=False`; `remaining_violations` keeps the
+  last DRC classification.  `halted_detail` distinguishes the round budget
+  (`round_budget`), the `max_seconds` budget (`time_budget`), and a
+  non-empty violation list with no reroutable net names
+  (`no_actionable_violations`, e.g. violations without a parseable net).
+* **`cancelled`** — cancellation (task/session close) was observed; the
+  current round is rolled back (see below).
+* **`error`** — preflight, DRC, routing, or external-conflict failure;
+  `error` explains it.  A missing/unusable `kicad-cli` is detected before
+  any lock or write and returns `error` naming `kicad-cli` — never a
+  silent clean result.
+
+### Classification boundary
+
+Only live (not `excluded`) copper/route violation types are actionable:
+
+`shorting_items`, `clearance`, `track_width`, `track_dangling`,
+`via_diameter`, `via_hole`, `via_dangling`, `hole_clearance`,
+`tracks_crossing`, `unconnected_items`.
+
+All other types — silkscreen (`silk_*`, `silk_over_copper`), board
+edge/outline (`board_edge_clearance`, `outline*`, `malformed_outline`),
+library (`lib_*`), footprint, courtyard, padstack, schematic parity,
+zones, and text — are ignored: they never trigger rework, never affect
+`drc_clean`, and never appear in `remaining_violations`.  Net names come
+from the first `[<name>]` token in each item description (for example
+`Track [VCC] on F.Cu`); `<no net>`, `<invalid>` and empty tokens are
+ignored and the original case is preserved.
+
+### Rework strategy
+
+Each rework round (at most `max_rework_rounds`, default `2`):
+
+1. Snapshot the round-start board bytes and `.bak` bytes.
+2. Remove every `(segment ...)`, `(arc ...)` and `(via ...)` belonging
+   to the offending nets (other nets' copper, footprints, and zones are
+   untouched).
+3. Raise the Stage-B initial present-sharing factor for round `n` to
+   `min(pres_fac_cap, base_pres_fac_init * pres_fac_mult ** n)` (base and
+   multiplier from `options` or their defaults), carry the previous
+   Stage-B `history` forward, and run Stage A/B/C only for those nets.
+4. Re-run headless DRC, classify again, and record
+   `violations_before` / `violations_after` in the round entry.
+
+The total `max_seconds` budget covers the initial route and every rework
+round, including DRC time; each rework round checks the budget before
+starting.  Placement is never modified — no footprint is moved, swapped,
+or added, and no layout optimization runs.
+
+### Cancellation, rollback, and external writes
+
+The loop runs on a worker thread under the per-board lock.  On
+cancellation or an in-round error the board is restored to the exact
+round-start bytes and the `.bak` is restored or removed to its
+round-start state; earlier completed rounds are kept, not rolled back
+across the whole job.  Each write/commit and round boundary checks the
+board fingerprint: if an external writer changed the board, the loop
+stops with `halted_reason="error"`, does not overwrite or roll back that
+save, leaves the external save and its backup untouched, and reports
+where the backup was preserved.  Without `kicad-cli`, the call fails
+before taking the lock or touching the board.
+
 ## Measuring copper length
 
 `pcb_get_length_report` measures what the board file actually contains —

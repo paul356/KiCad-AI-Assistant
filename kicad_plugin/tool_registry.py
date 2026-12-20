@@ -490,6 +490,12 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     ),
     "get_global_route_status": ToolPolicy(kind="query"),
     "cancel_global_route": ToolPolicy(kind="query"),
+    "pcb_route_drc_loop": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
     "pcb_delete_tracks": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",

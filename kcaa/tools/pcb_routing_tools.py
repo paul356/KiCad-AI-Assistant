@@ -45,6 +45,9 @@ from shapely.ops import unary_union
 
 from kcaa.router.congestion import _positive_float, build_congestion_map
 from kcaa.router.global_route import (
+    DEFAULT_PRES_FAC_CAP,
+    DEFAULT_PRES_FAC_INIT,
+    DEFAULT_PRES_FAC_MULT,
     _non_negative_float,
     _non_negative_int,
     _pitch_mm,
@@ -89,6 +92,7 @@ from kcaa.router.router import (
     connect_with_via,
 )
 from kcaa.router.via_check import ProposedVia, check_vias
+from kcaa.tools.drc_tools import run_drc_headless
 from kcaa.tools.pcb_length_tools import _resolve_pairs
 from kcaa.tools.render_board_tools import _validate_region, estimate_image_token_cost
 from kcaa.tools.render_route_state import render_route_attempt
@@ -100,6 +104,7 @@ from kcaa.utils.config import (
     render_route_png_enabled,
     route_frame_budget,
 )
+from kcaa.utils.kicad_cli import get_kicad_version
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
@@ -162,6 +167,7 @@ class _GlobalRouteJob:
     result: dict[str, Any] | None = None
     error: str | None = None
     created_at: float = field(default_factory=time.time)
+    final_identity: tuple[int, str] | None = None
 
 
 class _GlobalRouteConflict(RuntimeError):
@@ -836,6 +842,7 @@ def _refine_global_route(
         result["unrouted"] = failed
         result["all_routed"] = not failed
         result["history"] = history
+        job.final_identity = expected_identity
         with _GLOBAL_ROUTE_JOBS_LOCK:
             current = _GLOBAL_ROUTE_JOBS.get(job_id)
             if current is not None:
@@ -1008,6 +1015,801 @@ async def _run_global_route_job_async(job_id: str) -> None:
                 job.cancel_requested = True
                 job.cancel.cancel()
         raise
+
+
+# ---------------------------------------------------------------------------
+# DRC-driven route feedback loop (#468)
+# ---------------------------------------------------------------------------
+
+_COPPER_VIOLATION_TYPES = frozenset(
+    {
+        "shorting_items",
+        "clearance",
+        "track_width",
+        "track_dangling",
+        "via_diameter",
+        "via_hole",
+        "via_dangling",
+        "hole_clearance",
+        "tracks_crossing",
+        "unconnected_items",
+    }
+)
+
+_NET_BRACKET_RE = re.compile(r"\[([^\[\]]+)\]")
+_IGNORED_NET_TOKENS = frozenset({"<no net>", "<invalid>", ""})
+
+
+def _violation_nets(violation: dict[str, Any]) -> list[str]:
+    """Extract de-duplicated net names from a violation's item descriptions.
+
+    kicad-cli describes items like ``Track [VCC] on F.Cu`` or
+    ``Pad 1 [GND] of D1 on In1.Cu``.  Only the first bracketed token in each
+    item description is considered; sentinel names are ignored and the
+    original case is preserved.
+    """
+    nets: list[str] = []
+    seen: set[str] = set()
+    for item in violation.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        description = item.get("description")
+        if not isinstance(description, str):
+            continue
+        match = _NET_BRACKET_RE.search(description)
+        if match is None:
+            continue
+        name = match.group(1)
+        if name.strip().lower() in _IGNORED_NET_TOKENS:
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        nets.append(name)
+    return nets
+
+
+def classify_copper_violations(violations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only live copper/route violations (type whitelist) and tag nets.
+
+    A violation qualifies when it is not excluded and its ``type`` is in
+    the copper whitelist: ``shorting_items``, ``clearance``,
+    ``track_width``, ``track_dangling``, ``via_diameter``, ``via_hole``,
+    ``via_dangling``, ``hole_clearance``, ``tracks_crossing`` or
+    ``unconnected_items``.  Everything else (silkscreen, outline, library,
+    footprint, courtyard, padstack, schematic parity, zones, text, ...) is
+    non-routing and is dropped here.
+
+    Each returned entry is a shallow copy of the original violation with an
+    added ``"nets"`` list (de-duplicated, in first-seen order).
+    """
+    classified: list[dict[str, Any]] = []
+    for violation in violations or []:
+        if not isinstance(violation, dict):
+            continue
+        if violation.get("excluded") or violation.get("type") not in _COPPER_VIOLATION_TYPES:
+            continue
+        entry = dict(violation)
+        entry["nets"] = _violation_nets(violation)
+        classified.append(entry)
+    return classified
+
+
+def _initial_net_order(nets: list[str] | None, assignment_result: dict[str, Any]) -> list[str]:
+    """Order of the nets this loop is allowed to rework.
+
+    Explicit ``nets`` keep the caller's order (deduplicated).  ``None``
+    uses the same multi-pad net selection as Stage B, ordered
+    alphabetically as ``assign_subnets`` selects them.
+    """
+    if nets is not None:
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for net in nets:
+            if net not in seen:
+                seen.add(net)
+                ordered.append(net)
+        return ordered
+    selected: set[str] = set()
+    for bucket in ("subnets", "unrouted"):
+        for entry in assignment_result.get(bucket, []) or []:
+            name = entry.get("net")
+            if isinstance(name, str):
+                selected.add(name)
+    return sorted(selected)
+
+
+def _reworked_nets_for(
+    violations: list[dict[str, Any]], routable_order: Sequence[str]
+) -> list[str]:
+    """Intersect classified violation nets with the routable net set."""
+    conflict_nets: set[str] = set()
+    for violation in violations:
+        conflict_nets.update(violation.get("nets") or [])
+    routable = set(routable_order)
+    conflict_nets &= routable
+    ordered = [net for net in routable_order if net in conflict_nets]
+    leftover = sorted(conflict_nets - set(ordered))
+    return ordered + leftover
+
+
+def _kicad_cli_unavailable_reason() -> str | None:
+    """Return why kicad-cli cannot be used, or ``None`` when available."""
+    try:
+        version = get_kicad_version()
+    except Exception as exc:  # noqa: BLE001 - preflight reports the failure
+        return f"kicad-cli is not available: {exc}"
+    if not version:
+        return "kicad-cli is not available (executable missing or --version check failed)"
+    return None
+
+
+def _pres_fac_for_round(options: dict[str, Any], rework_index: int) -> float:
+    """Stage-B initial present-sharing factor for a round.
+
+    The first route (index 0) keeps the user's base value.  Rework round
+    ``n`` starts at ``min(cap, base * mult ** n)``.
+    """
+    base = float(options.get("pres_fac_init", DEFAULT_PRES_FAC_INIT))
+    if rework_index <= 0:
+        return base
+    mult = float(options.get("pres_fac_mult", DEFAULT_PRES_FAC_MULT))
+    cap = float(options.get("pres_fac_cap", DEFAULT_PRES_FAC_CAP))
+    return min(cap, base * (mult**rework_index))
+
+
+def _snapshot_round_snapshot(pcb_path: str) -> tuple[bytes, bytes | None]:
+    """Exact board bytes and ``.bak`` bytes (or None) at a round boundary."""
+    with open(pcb_path, "rb") as handle:
+        pre_bytes = handle.read()
+    bak_path = pcb_path + ".bak"
+    pre_bak_bytes: bytes | None = None
+    if os.path.exists(bak_path):
+        with open(bak_path, "rb") as handle:
+            pre_bak_bytes = handle.read()
+    return pre_bytes, pre_bak_bytes
+
+
+def _require_board_identity(
+    pcb_path: str, expected_identity: tuple[int, str] | None, context: str
+) -> None:
+    """Raise a conflict when the board differs from our last written state."""
+    if _board_identity(pcb_path) != expected_identity:
+        raise _GlobalRouteConflict(f"board changed externally ({context}); refusing to write")
+
+
+def _external_conflict_message(exc: BaseException, pcb_path: str) -> str:
+    detail = str(exc) or exc.__class__.__name__
+    bak_path = pcb_path + ".bak"
+    if "board changed externally" in detail:
+        return (
+            f"{detail}; refusing to overwrite the external save; backup preserved at {bak_path!r}"
+        )
+    return (
+        f"board changed externally: {detail}; refusing to overwrite the "
+        f"external save; backup preserved at {bak_path!r}"
+    )
+
+
+def _node_net_name(node: Any) -> str | None:
+    """Net name of a top-level copper node, or ``None`` when absent."""
+    if not isinstance(node, list) or not node:
+        return None
+    for sub in node[1:]:
+        if isinstance(sub, list) and len(sub) >= 2 and _is_sym(sub[0], "net"):
+            return _get_net_name(sub)
+    return None
+
+
+def _delete_copper_for_nets_sync(
+    pcb_path: str,
+    nets: Sequence[str],
+    *,
+    expected_identity: tuple[int, str] | None,
+    cancel: CancelToken,
+) -> tuple[tuple[int, str] | None, int, int, str | None]:
+    """Remove all track/arc/via copper belonging to *nets* (atomic save).
+
+    Returns ``(new_identity, deleted_tracks, deleted_vias, backup_path)``.
+    When no copper matched nothing is written and ``backup_path`` is None.
+    """
+    targets = set(nets)
+    check_cancel(cancel, "drc-route-loop-delete")
+    data, digest = _load_with_identity_sync(pcb_path)
+    if digest != expected_identity:
+        raise _GlobalRouteConflict(
+            "board changed externally before copper removal; refusing to write"
+        )
+    kept: list[Any] = []
+    deleted_tracks = 0
+    deleted_vias = 0
+    for node in data:
+        kind = None
+        if isinstance(node, list) and node and isinstance(node[0], sexpdata.Symbol):
+            kind = str(node[0])
+        if kind in ("segment", "arc", "via") and _node_net_name(node) in targets:
+            if kind == "via":
+                deleted_vias += 1
+            else:
+                deleted_tracks += 1
+            continue
+        kept.append(node)
+    if deleted_tracks == 0 and deleted_vias == 0:
+        return expected_identity, 0, 0, None
+    check_cancel(cancel, "drc-route-loop-delete")
+    data[:] = kept
+    if _board_identity(pcb_path) != expected_identity:
+        raise _GlobalRouteConflict(
+            "board changed externally before copper removal write; refusing to write"
+        )
+    backup_path = save_pcb(pcb_path, data)
+    new_identity = _board_identity(pcb_path)
+    if new_identity is None:
+        raise RuntimeError("failed to fingerprint the board after writing")
+    return new_identity, deleted_tracks, deleted_vias, backup_path
+
+
+def _route_subset_sync(
+    pcb_path: str,
+    *,
+    nets: list[str] | None,
+    job_options: dict[str, Any],
+    guide_retry_limit: int,
+    expected_identity: tuple[int, str] | None,
+    pres_fac_init: float,
+    history: list[dict[str, Any]] | None,
+    cancel: CancelToken,
+) -> tuple[dict[str, Any], list[dict[str, Any]], tuple[int, str] | None]:
+    """Run Stage A/B/C for *nets* against the current board contents."""
+    check_cancel(cancel, "drc-route-loop-route")
+    tree, digest = _load_with_identity_sync(pcb_path)
+    if digest != expected_identity:
+        raise _GlobalRouteConflict(
+            "board changed externally before routing round; refusing to write"
+        )
+    map_options = {
+        key: job_options[key]
+        for key in ("pitch_mm", "track_width_mm", "clearance_mm")
+        if key in job_options
+    }
+    map_payload = build_congestion_map(pcb_path, data=tree, cancel=cancel, **map_options)
+    check_cancel(cancel, "drc-route-loop-route")
+    assign_options = {
+        key: value for key, value in job_options.items() if key != "guide_retry_limit"
+    }
+    assign_options["pres_fac_init"] = pres_fac_init
+    job = _GlobalRouteJob(
+        job_id=uuid.uuid4().hex,
+        pcb_path=pcb_path,
+        nets=nets,
+        dry_run=False,
+        options=job_options,
+        net_selection="all_multi_pad_nets" if nets is None else "explicit",
+        final_identity=expected_identity,
+    )
+    assignment = assign_subnets(
+        pcb_path,
+        nets=nets,
+        data=tree,
+        cancel=cancel,
+        congestion_map=map_payload,
+        progress=None,
+        history=history,
+        **assign_options,
+    )
+    check_cancel(cancel, "drc-route-loop-route")
+    result, records = _refine_global_route(
+        job.job_id,
+        job,
+        pre_job_tree=tree,
+        pre_job_identity=expected_identity,
+        map_payload=map_payload,
+        assignment=assignment,
+        guide_retry_limit=guide_retry_limit,
+        assign_options=assign_options,
+        cancel=cancel,
+    )
+    new_identity = job.final_identity if job.final_identity is not None else expected_identity
+    return result, records, new_identity
+
+
+def _run_drc_classified(pcb_path: str, cancel: CancelToken) -> list[dict[str, Any]]:
+    check_cancel(cancel, "drc-route-loop-drc")
+    drc = run_drc_headless(pcb_path)
+    check_cancel(cancel, "drc-route-loop-drc-after")
+    if not drc.get("success"):
+        raise RuntimeError(f"DRC failed: {drc.get('error', 'unknown error')}")
+    return classify_copper_violations(drc.get("violations", []))
+
+
+def _loop_result(
+    pcb_path: str,
+    *,
+    drc_clean: bool,
+    halted_reason: str,
+    halted_detail: str | None,
+    rounds: list[dict[str, Any]],
+    remaining_violations: list[dict[str, Any]],
+    backup_path: str | None,
+    error: str | None,
+    max_rework_rounds: int,
+    max_seconds: float,
+    started: float,
+    initial_route: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "pcb_path": pcb_path,
+        "drc_clean": drc_clean,
+        "halted_reason": halted_reason,
+        "halted_detail": halted_detail,
+        "rounds": rounds,
+        "remaining_violations": remaining_violations,
+        "backup_path": backup_path,
+        "error": error,
+        "max_rework_rounds": max_rework_rounds,
+        "max_seconds": max_seconds,
+        "elapsed_seconds": max(0.0, time.monotonic() - started),
+    }
+    if initial_route is not None:
+        result["initial_route"] = initial_route
+    return result
+
+
+def _rollback_round(
+    pcb_path: str,
+    *,
+    pre_bytes: bytes,
+    pre_bak_bytes: bytes | None,
+    current_identity: tuple[int, str] | None,
+    wrote: bool,
+) -> str | None:
+    """Restore the round-start snapshot; return conflict/error text on failure.
+
+    When nothing was written the board is left untouched.  If an external
+    writer changed the board since our last write, no rollback is performed
+    and a conflict description is returned.
+    """
+    if not wrote:
+        return None
+    if _board_identity(pcb_path) != current_identity:
+        return _external_conflict_message(
+            _GlobalRouteConflict("board changed externally during rollback; board left untouched"),
+            pcb_path,
+        )
+    try:
+        _rollback_stage_c(pcb_path, pre_bytes, pre_bak_bytes)
+    except Exception as exc:  # noqa: BLE001 - report rollback failure
+        return f"failed to rollback the current round: {exc}"
+    return None
+
+
+def _run_drc_route_loop_sync(
+    pcb_path: str,
+    nets: list[str] | None,
+    options: dict[str, Any],
+    max_rework_rounds: int,
+    max_seconds: float,
+    *,
+    cancel: CancelToken | None = None,
+    cli_preflight_done: bool = False,
+) -> dict[str, Any]:
+    """Synchronous worker for ``pcb_route_drc_loop``.
+
+    Called from a worker thread while the per-board route lock is held.
+    Returns the structured loop result; cancellation via ``cancel`` and
+    failures are returned structurally (never raised).  The current round
+    is rolled back to its exact start bytes and ``.bak`` state; completed
+    earlier rounds are kept.
+    """
+    token = cancel or CancelToken()
+    started = time.monotonic()
+    rounds: list[dict[str, Any]] = []
+    remaining: list[dict[str, Any]] = []
+    last_backup: str | None = None
+    current_history: list[dict[str, Any]] = []
+
+    if not cli_preflight_done:
+        unavailable = _kicad_cli_unavailable_reason()
+        if unavailable:
+            return _loop_result(
+                pcb_path,
+                drc_clean=False,
+                halted_reason="error",
+                halted_detail="kicad_cli_unavailable",
+                rounds=[],
+                remaining_violations=[],
+                backup_path=None,
+                error=unavailable,
+                max_rework_rounds=max_rework_rounds,
+                max_seconds=max_seconds,
+                started=started,
+            )
+
+    try:
+        validated = _validate_global_route_options(options)
+    except ValueError as exc:
+        return _loop_result(
+            pcb_path,
+            drc_clean=False,
+            halted_reason="error",
+            halted_detail="invalid_options",
+            rounds=[],
+            remaining_violations=[],
+            backup_path=None,
+            error=str(exc),
+            max_rework_rounds=max_rework_rounds,
+            max_seconds=max_seconds,
+            started=started,
+        )
+
+    guide_retry_limit = int(validated.get("guide_retry_limit", DEFAULT_GUIDE_RETRY_LIMIT))
+    initial_route_summary: dict[str, Any] | None = None
+    current_identity: tuple[int, str] | None = None
+    try:
+        init_pre_bytes, init_pre_bak = _snapshot_round_snapshot(pcb_path)
+        init_wrote = False
+        init_identity: tuple[int, str] | None = None
+        try:
+            check_cancel(token, "drc-route-loop")
+            _, init_identity = _load_with_identity_sync(pcb_path)
+            if init_identity is None:
+                raise RuntimeError("could not fingerprint the board before routing")
+            current_identity = init_identity
+            result, _records, routed_identity = _route_subset_sync(
+                pcb_path,
+                nets=nets,
+                job_options=validated,
+                guide_retry_limit=guide_retry_limit,
+                expected_identity=current_identity,
+                pres_fac_init=_pres_fac_for_round(validated, 0),
+                history=current_history,
+                cancel=token,
+            )
+            current_identity = routed_identity
+            if current_identity != init_identity:
+                init_wrote = True
+                last_backup = pcb_path + ".bak"
+            if isinstance(result.get("history"), list):
+                current_history = result["history"]
+            _require_board_identity(pcb_path, current_identity, "after initial routing")
+            check_cancel(token, "drc-route-loop")
+            violations = _run_drc_classified(pcb_path, token)
+            _require_board_identity(pcb_path, current_identity, "after initial DRC")
+        except RouteCancelled:
+            rollback_error = _rollback_round(
+                pcb_path,
+                pre_bytes=init_pre_bytes,
+                pre_bak_bytes=init_pre_bak,
+                current_identity=current_identity,
+                wrote=init_wrote,
+            )
+            if rollback_error is not None:
+                return _loop_result(
+                    pcb_path,
+                    drc_clean=False,
+                    halted_reason="error",
+                    halted_detail="external_conflict_or_rollback_failed",
+                    rounds=[],
+                    remaining_violations=[],
+                    backup_path=last_backup if init_wrote else None,
+                    error=rollback_error,
+                    max_rework_rounds=max_rework_rounds,
+                    max_seconds=max_seconds,
+                    started=started,
+                )
+            return _loop_result(
+                pcb_path,
+                drc_clean=False,
+                halted_reason="cancelled",
+                halted_detail="cancelled",
+                rounds=[],
+                remaining_violations=[],
+                backup_path=None if init_wrote else last_backup,
+                error=None,
+                max_rework_rounds=max_rework_rounds,
+                max_seconds=max_seconds,
+                started=started,
+            )
+        except _GlobalRouteConflict as exc:
+            return _loop_result(
+                pcb_path,
+                drc_clean=False,
+                halted_reason="error",
+                halted_detail="external_conflict",
+                rounds=[],
+                remaining_violations=[],
+                backup_path=last_backup,
+                error=_external_conflict_message(exc, pcb_path),
+                max_rework_rounds=max_rework_rounds,
+                max_seconds=max_seconds,
+                started=started,
+            )
+        except Exception as exc:  # noqa: BLE001 - structured failure result
+            rollback_error = _rollback_round(
+                pcb_path,
+                pre_bytes=init_pre_bytes,
+                pre_bak_bytes=init_pre_bak,
+                current_identity=current_identity,
+                wrote=init_wrote,
+            )
+            message = rollback_error or str(exc)
+            return _loop_result(
+                pcb_path,
+                drc_clean=False,
+                halted_reason="error",
+                halted_detail="initial_route_failed",
+                rounds=[],
+                remaining_violations=[],
+                backup_path=None if (init_wrote and rollback_error is None) else last_backup,
+                error=message,
+                max_rework_rounds=max_rework_rounds,
+                max_seconds=max_seconds,
+                started=started,
+            )
+
+        routable_order = _initial_net_order(nets, result)
+        initial_route_summary = {
+            "selected_nets": routable_order,
+            "subnets": len(result.get("subnets", []) or []),
+            "unrouted": len(result.get("unrouted", []) or []),
+            "iterations": result.get("iterations", 0),
+            "converged": result.get("converged", False),
+            "all_routed": result.get("all_routed", False),
+        }
+        if not violations:
+            return _loop_result(
+                pcb_path,
+                drc_clean=True,
+                halted_reason="clean",
+                halted_detail=None,
+                rounds=[],
+                remaining_violations=[],
+                backup_path=last_backup,
+                error=None,
+                max_rework_rounds=max_rework_rounds,
+                max_seconds=max_seconds,
+                started=started,
+                initial_route=initial_route_summary,
+            )
+
+        halted_reason = "max_rounds"
+        halted_detail: str | None = "round_budget"
+        for rework_index in range(1, max_rework_rounds + 1):
+            if time.monotonic() - started >= max_seconds:
+                halted_reason = "max_rounds"
+                halted_detail = "time_budget"
+                break
+            reworked = _reworked_nets_for(violations, routable_order)
+            if not reworked:
+                halted_reason = "max_rounds"
+                halted_detail = "no_actionable_violations"
+                break
+            pre_bytes, pre_bak_bytes = _snapshot_round_snapshot(pcb_path)
+            backup_before_round = last_backup
+            round_wrote = False
+            deleted_tracks = 0
+            deleted_vias = 0
+            pres_fac_used = _pres_fac_for_round(validated, rework_index)
+            try:
+                _require_board_identity(pcb_path, current_identity, "before rework round")
+                check_cancel(token, "drc-route-loop")
+                (
+                    current_identity,
+                    deleted_tracks,
+                    deleted_vias,
+                    delete_backup,
+                ) = _delete_copper_for_nets_sync(
+                    pcb_path,
+                    reworked,
+                    expected_identity=current_identity,
+                    cancel=token,
+                )
+                if delete_backup is not None:
+                    round_wrote = True
+                    last_backup = delete_backup
+                _require_board_identity(pcb_path, current_identity, "after copper removal")
+                check_cancel(token, "drc-route-loop")
+                pre_refine_identity = current_identity
+                rework_result, _rework_records, new_identity = _route_subset_sync(
+                    pcb_path,
+                    nets=list(reworked),
+                    job_options=validated,
+                    guide_retry_limit=guide_retry_limit,
+                    expected_identity=current_identity,
+                    pres_fac_init=pres_fac_used,
+                    history=current_history,
+                    cancel=token,
+                )
+                if new_identity != pre_refine_identity:
+                    round_wrote = True
+                    last_backup = pcb_path + ".bak"
+                current_identity = new_identity
+                if isinstance(rework_result.get("history"), list):
+                    current_history = rework_result["history"]
+                _require_board_identity(pcb_path, current_identity, "after rework routing")
+                check_cancel(token, "drc-route-loop")
+                violations_after = _run_drc_classified(pcb_path, token)
+                _require_board_identity(pcb_path, current_identity, "after rework DRC")
+            except RouteCancelled:
+                rollback_error = _rollback_round(
+                    pcb_path,
+                    pre_bytes=pre_bytes,
+                    pre_bak_bytes=pre_bak_bytes,
+                    current_identity=current_identity,
+                    wrote=round_wrote,
+                )
+                if rollback_error is not None:
+                    return _loop_result(
+                        pcb_path,
+                        drc_clean=False,
+                        halted_reason="error",
+                        halted_detail="external_conflict_or_rollback_failed",
+                        rounds=rounds,
+                        remaining_violations=violations,
+                        backup_path=last_backup,
+                        error=rollback_error,
+                        max_rework_rounds=max_rework_rounds,
+                        max_seconds=max_seconds,
+                        started=started,
+                        initial_route=initial_route_summary,
+                    )
+                if round_wrote:
+                    last_backup = backup_before_round
+                return _loop_result(
+                    pcb_path,
+                    drc_clean=False,
+                    halted_reason="cancelled",
+                    halted_detail="cancelled",
+                    rounds=rounds,
+                    remaining_violations=violations,
+                    backup_path=last_backup,
+                    error=None,
+                    max_rework_rounds=max_rework_rounds,
+                    max_seconds=max_seconds,
+                    started=started,
+                    initial_route=initial_route_summary,
+                )
+            except _GlobalRouteConflict as exc:
+                return _loop_result(
+                    pcb_path,
+                    drc_clean=False,
+                    halted_reason="error",
+                    halted_detail="external_conflict",
+                    rounds=rounds,
+                    remaining_violations=violations,
+                    backup_path=last_backup,
+                    error=_external_conflict_message(exc, pcb_path),
+                    max_rework_rounds=max_rework_rounds,
+                    max_seconds=max_seconds,
+                    started=started,
+                    initial_route=initial_route_summary,
+                )
+            except Exception as exc:  # noqa: BLE001 - structured failure result
+                rollback_error = _rollback_round(
+                    pcb_path,
+                    pre_bytes=pre_bytes,
+                    pre_bak_bytes=pre_bak_bytes,
+                    current_identity=current_identity,
+                    wrote=round_wrote,
+                )
+                if rollback_error is None and round_wrote:
+                    last_backup = backup_before_round
+                return _loop_result(
+                    pcb_path,
+                    drc_clean=False,
+                    halted_reason="error",
+                    halted_detail="rework_round_failed",
+                    rounds=rounds,
+                    remaining_violations=violations,
+                    backup_path=last_backup,
+                    error=rollback_error or str(exc),
+                    max_rework_rounds=max_rework_rounds,
+                    max_seconds=max_seconds,
+                    started=started,
+                    initial_route=initial_route_summary,
+                )
+
+            rounds.append(
+                {
+                    "round": rework_index,
+                    "violations_before": violations,
+                    "violations_after": violations_after,
+                    "reworked_nets": reworked,
+                    "deleted_tracks": deleted_tracks,
+                    "deleted_vias": deleted_vias,
+                    "pres_fac_used": pres_fac_used,
+                }
+            )
+            violations = violations_after
+            if not violations:
+                halted_reason = "clean"
+                halted_detail = None
+                break
+        else:
+            halted_reason = "max_rounds"
+            halted_detail = "round_budget"
+
+        remaining = [] if halted_reason == "clean" else violations
+        return _loop_result(
+            pcb_path,
+            drc_clean=halted_reason == "clean",
+            halted_reason=halted_reason,
+            halted_detail=halted_detail,
+            rounds=rounds,
+            remaining_violations=remaining,
+            backup_path=last_backup,
+            error=None,
+            max_rework_rounds=max_rework_rounds,
+            max_seconds=max_seconds,
+            started=started,
+            initial_route=initial_route_summary,
+        )
+    except RouteCancelled:
+        return _loop_result(
+            pcb_path,
+            drc_clean=False,
+            halted_reason="cancelled",
+            halted_detail="cancelled",
+            rounds=rounds,
+            remaining_violations=remaining,
+            backup_path=last_backup,
+            error=None,
+            max_rework_rounds=max_rework_rounds,
+            max_seconds=max_seconds,
+            started=started,
+        )
+    except _GlobalRouteConflict as exc:
+        return _loop_result(
+            pcb_path,
+            drc_clean=False,
+            halted_reason="error",
+            halted_detail="external_conflict",
+            rounds=rounds,
+            remaining_violations=remaining,
+            backup_path=last_backup,
+            error=_external_conflict_message(exc, pcb_path),
+            max_rework_rounds=max_rework_rounds,
+            max_seconds=max_seconds,
+            started=started,
+        )
+    except Exception as exc:  # noqa: BLE001 - never raise out of the worker
+        return _loop_result(
+            pcb_path,
+            drc_clean=False,
+            halted_reason="error",
+            halted_detail="loop_failed",
+            rounds=rounds,
+            remaining_violations=remaining,
+            backup_path=last_backup,
+            error=str(exc),
+            max_rework_rounds=max_rework_rounds,
+            max_seconds=max_seconds,
+            started=started,
+        )
+
+
+def _drc_route_loop_worker(
+    pcb_path: str,
+    nets: list[str] | None,
+    options: dict[str, Any],
+    max_rework_rounds: int,
+    max_seconds: float,
+    cancel: CancelToken,
+    owner: _RouteLockOwner,
+) -> dict[str, Any]:
+    """Worker-thread target; releases lock ownership when the work stops."""
+    try:
+        return _run_drc_route_loop_sync(
+            pcb_path,
+            nets,
+            options,
+            max_rework_rounds,
+            max_seconds,
+            cancel=cancel,
+            cli_preflight_done=True,
+        )
+    finally:
+        owner.worker_finished()
 
 
 def register_pcb_routing_tools(mcp: FastMCP) -> None:
@@ -2876,6 +3678,162 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             "pcb_path": job.pcb_path,
             "net_selection": job.net_selection,
         }
+
+    @mcp.tool()
+    async def pcb_route_drc_loop(
+        pcb_path: str,
+        nets: list[str] | None = None,
+        options: dict[str, Any] | None = None,
+        max_rework_rounds: int = 2,
+        max_seconds: float = 600.0,
+    ) -> dict[str, Any]:
+        """Route a batch, check DRC, and rework copper violations synchronously.
+
+        One call runs the deterministic outer feedback loop and returns the
+        final structured result (no background job / polling): preflight
+        ``kicad-cli`` -> acquire the per-board route lock -> initial Stage
+        A/B/C global route of the selected nets (``nets=None`` selects every
+        net with at least two pads) -> headless DRC (``kicad-cli pcb drc
+        --format json`` via the shared ``run_drc_headless`` helper, default
+        severity, no refill, no schematic parity) -> classify copper
+        violations -> rework rounds.
+
+        **Classification boundary:** only live copper/route violations whose
+        ``type`` is in the whitelist (``shorting_items``, ``clearance``,
+        ``track_width``, ``track_dangling``, ``via_diameter``,
+        ``via_hole``, ``via_dangling``, ``hole_clearance``,
+        ``tracks_crossing``, ``unconnected_items``) count.  Excluded
+        violations and all non-routing types (silkscreen, board edge /
+        outline, library, footprint, courtyard, padstack, schematic parity,
+        zones, text) never trigger rework and never affect ``drc_clean`` or
+        ``remaining_violations``.  Net names are parsed from the first
+        ``[<name>]`` token in each item description; ``<no net>``,
+        ``<invalid>`` and empty tokens are ignored and case is preserved.
+
+        **Rework rounds:** up to ``max_rework_rounds`` (default ``2``).
+        Each round snapshots the round-start board and ``.bak`` bytes,
+        removes every ``(segment ...)`` / ``(arc ...)`` / ``(via ...)``
+        belonging to the offending routable nets, raises the Stage-B
+        ``pres_fac_init`` for round ``n`` to
+        ``min(pres_fac_cap, base * pres_fac_mult ** n)`` while carrying the
+        previous Stage-B history over, re-runs Stage A/B/C only for those
+        nets, and re-runs DRC.  Other nets' copper, footprints and zones
+        are untouched; placement is never modified.  Wall-clock budget
+        ``max_seconds`` (default ``600.0``) covers the initial route and
+        all rework rounds including DRC time.
+
+        **Convergence:** ``halted_reason`` is one of ``"clean"`` (no
+        classified copper violations remain; ``drc_clean=True``),
+        ``"max_rounds"`` (round budget exhausted, time budget exceeded with
+        ``halted_detail="time_budget"``, or no actionable/reroutable nets
+        with ``halted_detail="no_actionable_violations"``;
+        ``drc_clean=False`` and ``remaining_violations`` holds the last
+        classification), ``"cancelled"``, or ``"error"``.
+
+        **Cancellation / conflicts:** runs in a worker thread under the
+        single-writer route lock.  Cancellation restores the exact
+        round-start board bytes and ``.bak`` state for the current round
+        (earlier completed rounds are kept).  If an external writer changed
+        the board, the external save is not overwritten or rolled back; the
+        loop stops with ``halted_reason="error"`` and a message naming the
+        board change and preserved backup.  A missing/unusable
+        ``kicad-cli`` is reported before any lock or write with
+        ``halted_reason="error"``, ``drc_clean=False`` and an error naming
+        ``kicad-cli`` (never a silent clean result).
+
+        Args:
+            pcb_path: Absolute path to the ``.kicad_pcb`` file.
+            nets: Net names to route, or ``None`` for every net with two or
+                more pads.
+            options: Same 11 board-stable keys as ``pcb_route_global``
+                (``track_width_mm`` and ``clearance_mm`` are required;
+                unknown keys are rejected with ``{"error": ...}``).
+            max_rework_rounds: Maximum rework rounds, int ``>= 0``
+                (default ``2``; ``0`` runs only the initial route + DRC).
+            max_seconds: Total time budget in seconds, finite number
+                ``> 0`` (default ``600.0``).
+
+        Returns:
+            dict with ``pcb_path``, ``drc_clean`` (bool),
+            ``halted_reason`` (``"clean"`` / ``"max_rounds"`` /
+            ``"cancelled"`` / ``"error"``), ``halted_detail`` (str or
+            None), ``rounds`` (one entry per rework round with
+            ``round``, ``violations_before``, ``violations_after``,
+            ``reworked_nets``, plus optional deletion/pres_fac details),
+            ``remaining_violations`` (final classified copper violations,
+            each with ``nets``), ``backup_path`` (latest ``.bak`` written,
+            or None), and ``error`` (message when halted with ``"error"``,
+            otherwise None).  Invalid arguments return ``{"error": ...}``
+            without touching the board.
+        """
+        if nets is not None and (
+            not isinstance(nets, list) or not all(isinstance(net, str) for net in nets)
+        ):
+            return {"error": "nets must be a list of net names"}
+        try:
+            validated = _validate_global_route_options(options)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        if (
+            isinstance(max_rework_rounds, bool)
+            or not isinstance(max_rework_rounds, int)
+            or max_rework_rounds < 0
+        ):
+            return {"error": "max_rework_rounds must be an int >= 0"}
+        if (
+            isinstance(max_seconds, bool)
+            or not isinstance(max_seconds, (int, float))
+            or not math.isfinite(float(max_seconds))
+            or float(max_seconds) <= 0
+        ):
+            return {"error": "max_seconds must be a finite number > 0"}
+        max_seconds = float(max_seconds)
+        started = time.monotonic()
+
+        unavailable = await _to_thread(_kicad_cli_unavailable_reason)
+        if unavailable:
+            return _loop_result(
+                pcb_path,
+                drc_clean=False,
+                halted_reason="error",
+                halted_detail="kicad_cli_unavailable",
+                rounds=[],
+                remaining_violations=[],
+                backup_path=None,
+                error=unavailable,
+                max_rework_rounds=max_rework_rounds,
+                max_seconds=max_seconds,
+                started=started,
+            )
+
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
+        acquired = False
+        try:
+            await _acquire_route_lock(lock)
+            acquired = True
+            worker_future = asyncio.ensure_future(
+                _to_thread(
+                    _drc_route_loop_worker,
+                    pcb_path,
+                    nets,
+                    validated,
+                    max_rework_rounds,
+                    max_seconds,
+                    cancel,
+                    owner,
+                )
+            )
+            worker_future.add_done_callback(_consume_future_exception)
+            return await asyncio.shield(worker_future)
+        except asyncio.CancelledError:
+            cancel.cancel()
+            owner.handoff_to_worker()
+            raise
+        finally:
+            if acquired:
+                owner.release_from_loop()
 
     @mcp.tool()
     async def get_global_route_status(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
