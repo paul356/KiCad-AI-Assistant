@@ -8,5 +8,9 @@ Module map:
 * :mod:`kcaa.placement.analytic` — global analytic placement (smooth
   wirelength plus an electrostatic density potential, Nesterov-accelerated).
 * :mod:`kcaa.placement.legalizer` — deterministic overlap/outline legalization.
-* :mod:`kcaa.placement.planner` — solve + legalize in one call.
+* :mod:`kcaa.placement.refinement` — deterministic discrete local search
+  (single-footprint moves, pairwise swaps, 90-degree rotations) after
+  legalization.
+* :mod:`kcaa.placement.planner` — solve + legalize (+ optional refine) in one
+  call.
 """

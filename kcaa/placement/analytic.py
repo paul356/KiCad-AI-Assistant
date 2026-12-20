@@ -192,17 +192,45 @@ class AnalyticResult:
     decap_distance_initial: float | None
 
 
-def apply_positions(data: list[Any], positions: dict[str, tuple[float, float]]) -> None:
-    """Write *positions* into the parsed board tree, preserving rotations.
+def apply_positions(
+    data: list[Any],
+    positions: dict[str, tuple[float, float]],
+    *,
+    rotations: Mapping[str, float] | None = None,
+) -> None:
+    """Write *positions* (and optional *rotations*) into the parsed board tree.
 
-    References absent from *positions* are left untouched.
+    References absent from *positions* are left untouched.  When *rotations*
+    is supplied, a footprint whose anchor and rotation are both unchanged is
+    not rewritten at all, preserving its original S-expression byte shape
+    (for example ``(at 10 20)`` keeps no trailing ``0``).  A reference in
+    *rotations* whose angle differs from the node's current rotation by more
+    than ``1e-9`` degrees is written through :func:`set_fp_at`, which
+    propagates the delta to pads and text children; references missing from
+    *rotations* keep their current board rotation.  With ``rotations=None``
+    the legacy rewrite-every-referenced-footprint path is kept for byte-level
+    compatibility with the legalized-only golden output.
     """
     for node in _iter_footprints(data):
         ref = get_fp_property(node, "Reference") or ""
-        if ref in positions:
-            x, y, rotation = get_fp_at(node)
-            new_x, new_y = positions[ref]
+        if ref not in positions:
+            continue
+        x, y, rotation = get_fp_at(node)
+        new_x, new_y = positions[ref]
+        if rotations is None:
+            # Legacy path: historically every referenced footprint was
+            # rewritten through ``set_fp_at``.  Keeping that behavior when no
+            # rotation map is supplied preserves the byte-level golden output
+            # of the legalized-only planner path.
             set_fp_at(node, new_x, new_y, rotation)
+            continue
+        new_rot = rotation
+        if ref in rotations:
+            candidate_rot = float(rotations[ref])
+            if abs(candidate_rot - rotation) > 1e-9:
+                new_rot = candidate_rot
+        if new_x != x or new_y != y or new_rot != rotation:
+            set_fp_at(node, new_x, new_y, new_rot)
 
 
 def solve_analytic_placement(

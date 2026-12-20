@@ -87,7 +87,7 @@ error bounded by ``r * (1 - cos(pi / 32))`` (about ``0.048 mm`` at
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 import math
 from typing import Any, NamedTuple
@@ -454,6 +454,7 @@ def _footprint_entries(
     data: list[Any],
     positions: dict[str, tuple[float, float]],
     sides: dict[str, str | None],
+    rotations: Mapping[str, float] | None = None,
 ) -> list[_Entry]:
     entries: list[_Entry] = []
     for node in data:
@@ -463,6 +464,8 @@ def _footprint_entries(
         x, y, rotation = get_fp_at(node)
         if reference in positions:
             x, y = positions[reference]
+        if rotations is not None and reference in rotations:
+            rotation = rotations[reference]
         box = courtyard_box_at(node, x, y, rotation)
         if box is None:
             continue
@@ -486,6 +489,7 @@ def measure_violations(
     *,
     edge_clearance_mm: float,
     movable: Collection[str] = (),
+    rotations: Mapping[str, float] | None = None,
 ) -> list[Violation]:
     """Measure every legality rule and return structured violations.
 
@@ -499,11 +503,14 @@ def measure_violations(
             reference of a courtyard-overlap pair (the movable side is
             reported).  When neither or both are movable, the later reference
             in sort order is reported.
+        rotations: Optional reference -> rotation override in degrees.  A
+            reference absent from the mapping (or a ``None`` mapping) uses the
+            footprint's current board rotation.
     """
     geometry = outline_geometry(data)
     rules = keepout_rules(data)
     sides = _get_footprint_sides(data)
-    entries = _footprint_entries(data, positions, sides)
+    entries = _footprint_entries(data, positions, sides, rotations)
     movable_set = set(movable)
     outline_shape = _outline_shape(geometry)
     outline_exterior = outline_shape.exterior
