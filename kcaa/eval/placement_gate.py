@@ -11,8 +11,10 @@ The gate has two layers:
 
 The deterministic pre-checks are never re-judged by the agent.  A
 ``pass``/``fail`` checklist verdict without valid evidence is downgraded to
-``insufficient-evidence``.  ``insufficient-evidence`` is never a pass and
-there is no human review or escalation channel.
+``insufficient-evidence``.  ``not-applicable`` is only accepted when board
+facts derived by the gate make that item truly inapplicable; otherwise it is
+downgraded to ``insufficient-evidence``.  ``insufficient-evidence`` is never
+a pass and there is no human review or escalation channel.
 
 Verdict records are persisted through the existing project-version archive
 mechanism in :mod:`kcaa.utils.version_manager` (same mechanism as decision 2).
@@ -35,6 +37,7 @@ from kcaa.eval.placement_thresholds import THRESHOLD_SCHEMA_VERSION, extract_met
 from kcaa.placement.legality import BLOCKING_RULES, resolve_edge_clearance_mm
 from kcaa.utils import version_manager
 from kcaa.utils.pcb_sexp_utils import load_pcb
+from kcaa.utils.project_resolution import find_project_file
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 VERDICT_SCHEMA_VERSION = "b3-verdict-v1"
@@ -265,7 +268,7 @@ def _legality_precheck(record: dict[str, Any]) -> dict[str, Any]:
     legality = record.get("legality")
     if not isinstance(legality, dict):
         return {
-            "pass": None,
+            "pass": None,  # nosec B105 - schema field, not a secret
             "applicability": "unavailable",
             "reason": "legality_measurement_unavailable",
             "blocking_rules": sorted(BLOCKING_RULES),
@@ -301,7 +304,7 @@ def _legality_precheck(record: dict[str, Any]) -> dict[str, Any]:
         reason = "violations_unavailable"
     else:
         return {
-            "pass": None,
+            "pass": None,  # nosec B105 - schema field, not a secret
             "applicability": "unavailable",
             "reason": "legality_measurement_unavailable",
             "blocking_rules": sorted(BLOCKING_RULES),
@@ -350,7 +353,7 @@ def _panel_precheck(record: dict[str, Any]) -> dict[str, Any]:
     score, panel_meta = _panel_payload(record)
     if not isinstance(score, dict) or not score:
         return {
-            "pass": None,
+            "pass": None,  # nosec B105 - schema field, not a secret
             "applicability": "unavailable",
             "reason": "panel_not_measured",
             "callable": panel_meta.get("callable"),
@@ -360,7 +363,7 @@ def _panel_precheck(record: dict[str, Any]) -> dict[str, Any]:
         }
     if panel_meta.get("applicability") in ("not_run", "unavailable"):
         return {
-            "pass": None,
+            "pass": None,  # nosec B105 - schema field, not a secret
             "applicability": "unavailable",
             "reason": f"panel_{panel_meta.get('applicability')}",
             "callable": panel_meta.get("callable"),
@@ -382,7 +385,7 @@ def _panel_precheck(record: dict[str, Any]) -> dict[str, Any]:
         "J": score.get("objective"),
     }
     return {
-        "pass": True,
+        "pass": True,  # nosec B105 - schema field, not a secret
         "applicability": "measured",
         "reason": None,
         "callable": panel_meta.get("callable") or "score_placement",
@@ -400,7 +403,7 @@ def _panel_precheck(record: dict[str, Any]) -> dict[str, Any]:
 def _drc_entry(drc_record: Any, phase: str) -> dict[str, Any]:
     if not isinstance(drc_record, dict) or not drc_record:
         return {
-            "pass": None,
+            "pass": None,  # nosec B105 - schema field, not a secret
             "applicability": "unavailable",
             "reason": f"no_{phase}_drc",
             "callable": None,
@@ -421,7 +424,7 @@ def _drc_entry(drc_record: Any, phase: str) -> dict[str, Any]:
         if not reason:
             reason = "drc_failed" if success is False else f"{phase}_drc_error_count_unavailable"
         return {
-            "pass": None,
+            "pass": None,  # nosec B105 - schema field, not a secret
             "applicability": "unavailable",
             "reason": reason,
             "callable": drc_record.get("callable"),
@@ -472,7 +475,7 @@ def _routing_completion_precheck(record: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(ratsnest, dict):
         return {
             **base,
-            "pass": None,
+            "pass": None,  # nosec B105 - schema field, not a secret
             "applicability": "unavailable",
             "reason": "missing_ratsnest",
         }
@@ -485,14 +488,14 @@ def _routing_completion_precheck(record: dict[str, Any]) -> dict[str, Any]:
     if fully_bool and fully_routed is False or (unconnected_int and unconnected != 0):
         return {
             **base,
-            "pass": False,
+            "pass": False,  # nosec B105 - schema field, not a secret
             "applicability": "measured" if fully_bool and unconnected_int else "partial",
             "reason": None,
         }
     if fully_bool and fully_routed is True and unconnected_int and unconnected == 0:
         return {
             **base,
-            "pass": True,
+            "pass": True,  # nosec B105 - schema field, not a secret
             "applicability": "measured",
             "reason": None,
         }
@@ -503,7 +506,7 @@ def _routing_completion_precheck(record: dict[str, Any]) -> dict[str, Any]:
         reasons.append("unconnected_count_unavailable")
     return {
         **base,
-        "pass": None,
+        "pass": None,  # nosec B105 - schema field, not a secret
         "applicability": "unavailable",
         "reason": ",".join(reasons) or "routing_completion_unavailable",
     }
@@ -537,6 +540,18 @@ def _copper_quantity_precheck(record: dict[str, Any]) -> dict[str, Any]:
     copper = copper if isinstance(copper, dict) else {}
     totals = copper.get("totals")
     unavailable_reasons = _copper_unavailability_reasons(copper)
+    per_net = copper.get("per_net")
+    unrouted_with_reason: list[dict[str, Any]] = []
+    if isinstance(per_net, list):
+        for net in per_net:
+            if not isinstance(net, dict):
+                continue
+            reason = net.get("unrouted_reason")
+            if net.get("unrouted") is True and isinstance(reason, str) and reason.strip():
+                unrouted_with_reason.append({"net": net.get("name"), "unrouted_reason": reason})
+    copper_error = copper.get("error")
+    copper_errors = copper.get("errors")
+    has_copper_error = bool(copper_error) or bool(copper_errors)
     base: dict[str, Any] = {
         "length_mm": None,
         "copper_length_mm": None,
@@ -545,20 +560,35 @@ def _copper_quantity_precheck(record: dict[str, Any]) -> dict[str, Any]:
         "unrouted_nets": None,
         "via_count": copper.get("via_count"),
         "unavailable_reasons": unavailable_reasons,
+        "unrouted_with_reason": unrouted_with_reason,
         "notes": (
             f"{len(unavailable_reasons)} net reason field(s) recorded"
             if unavailable_reasons
             else None
         ),
     }
+    if has_copper_error:
+        reason = copper_error if isinstance(copper_error, str) and copper_error else copper_errors
+        return {
+            **base,
+            "pass": False,  # nosec B105 - schema field, not a secret
+            "applicability": "measured",
+            "reason": f"copper_error:{reason}",
+        }
+    if unrouted_with_reason:
+        names = ", ".join(str(entry["net"]) for entry in unrouted_with_reason)
+        return {
+            **base,
+            "pass": False,  # nosec B105 - schema field, not a secret
+            "applicability": "measured",
+            "reason": f"unrouted_net_with_reason:{names}",
+        }
     if not isinstance(totals, dict):
         return {
             **base,
-            "pass": None,
+            "pass": None,  # nosec B105 - schema field, not a secret
             "applicability": "unavailable",
-            "reason": copper.get("error")
-            if isinstance(copper.get("error"), str)
-            else "missing_copper_totals",
+            "reason": "missing_copper_totals",
         }
     length = totals.get("length_mm")
     copper_length = totals.get("copper_length_mm")
@@ -586,7 +616,7 @@ def _copper_quantity_precheck(record: dict[str, Any]) -> dict[str, Any]:
             missing.append("unrouted_nets")
         return {
             **base,
-            "pass": None,
+            "pass": None,  # nosec B105 - schema field, not a secret
             "applicability": "unavailable",
             "reason": "missing_copper_totals:" + ",".join(missing),
         }
@@ -595,7 +625,7 @@ def _copper_quantity_precheck(record: dict[str, Any]) -> dict[str, Any]:
     if length_value is None or copper_value is None:
         return {
             **base,
-            "pass": False,
+            "pass": False,  # nosec B105 - schema field, not a secret
             "applicability": "measured",
             "reason": "non_finite_copper_length",
         }
@@ -603,7 +633,7 @@ def _copper_quantity_precheck(record: dict[str, Any]) -> dict[str, Any]:
         **base,
         "pass": unrouted == 0,
         "applicability": "measured",
-        "reason": None,
+        "reason": None if unrouted == 0 else f"unrouted_nets:{unrouted}",
     }
 
 
@@ -626,7 +656,7 @@ def build_threshold_checks(
             "value": None,
             "threshold": None,
             "direction": None,
-            "pass": None,
+            "pass": None,  # nosec B105 - schema field, not a secret
             "applicability": "unavailable",
             "reason": reason,
         }
@@ -677,7 +707,7 @@ def build_threshold_checks(
                     "value": None if unknown_metric else value,
                     "threshold": threshold,
                     "direction": direction,
-                    "pass": None,
+                    "pass": None,  # nosec B105 - schema field, not a secret
                     "applicability": "not_thresholded",
                     "status": status,
                     "reason": reason,
@@ -701,7 +731,7 @@ def build_threshold_checks(
                     "value": None,
                     "threshold": threshold,
                     "direction": direction,
-                    "pass": None,
+                    "pass": None,  # nosec B105 - schema field, not a secret
                     "applicability": "unavailable",
                     "status": status,
                     "reason": "missing_value",
@@ -910,8 +940,10 @@ def validate_checklist(
     :class:`ChecklistError`.  Missing items become ``insufficient-evidence``.
     Evidence-free ``pass``/``fail`` assertions and evidence citing a tool not
     allowed for that item are downgraded to ``insufficient-evidence``.
-    ``not-applicable`` requires non-empty ``notes`` and is marked
-    ``applicable: False``.
+    ``not-applicable`` is only honoured when board facts make the item truly
+    inapplicable (``derive_applicability``); otherwise it is downgraded to
+    ``insufficient-evidence`` with a clear note and never removes the item
+    from the aggregate verdict.
     """
     if items is None:
         items = []
@@ -995,11 +1027,10 @@ def validate_checklist(
         reasons: list[str] = []
 
         if verdict == "not-applicable":
+            final_verdict = "insufficient-evidence"
+            reasons.append("not-applicable not supported by board facts")
             if not notes_text:
-                final_verdict = "insufficient-evidence"
                 reasons.append("not-applicable requires non-empty notes")
-            else:
-                applicable = False
         elif verdict in ("pass", "fail"):
             if not cleaned_evidence or "evidence_missing" in evidence_problems:
                 final_verdict = "insufficient-evidence"
@@ -1249,13 +1280,7 @@ def _resolve_project_file(pcb_path: str, project_file: str | None) -> str | None
     if project_file is not None:
         candidate = os.path.abspath(project_file)
         return candidate if os.path.isfile(candidate) else None
-    stem = os.path.splitext(os.path.abspath(pcb_path))[0]
-    sibling = stem + ".kicad_pro"
-    if os.path.isfile(sibling):
-        return sibling
     try:
-        from kcaa.utils.project_resolution import find_project_file
-
         found = find_project_file(pcb_path)
     except Exception:  # noqa: BLE001 - missing project is recorded, never fatal
         found = None
@@ -1455,6 +1480,7 @@ async def run_gate(
         verdict["identity"]["project_version_id"] = None
         return verdict
 
-    assert resolved_project is not None
+    if resolved_project is None:
+        raise ValueError("run_gate with persist=True requires a .kicad_pro file for the board")
     persisted = persist_verdict(resolved_project, verdict, keep=keep, record_name=record_name)
     return persisted["verdict"]

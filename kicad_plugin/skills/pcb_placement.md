@@ -189,7 +189,10 @@ collecting evidence:
    `pcb_get_length_report`, `list_tracks`, `list_vias`, `list_zones`,
    `get_board_info` for `R-ROUTE`).  Evidence-free assertions and tools
    outside the item's allow-list are downgraded to `insufficient-evidence`.
-   `not-applicable` requires non-empty `notes`; missing items count as
+   `not-applicable` is only accepted when board facts make the item truly
+   inapplicable (for example `R-HS` with no differential pairs); otherwise it
+   is downgraded to `insufficient-evidence` and never removes the item from
+   the aggregate verdict.  Missing items count as
    `insufficient-evidence`.
 4. Call `run_placement_gate(pcb_path, items, project_file?, corpus_class?,
    threshold_set_file?, corpus_identity?, persist=True)`.  Pass the B2

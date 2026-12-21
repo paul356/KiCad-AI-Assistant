@@ -35,6 +35,21 @@ CALIBRATION_SCHEMA_VERSION = "b3-calibration-report-v1"
 
 MUTATION_KINDS = ("degraded", "control")
 
+MUTATION_OPERATIONS = (
+    "bump_drc_errors",
+    "mark_unrouted",
+    "zero_fully_routed",
+    "raise_peak_density",
+    "worsen_decap_proximity",
+    "degrade_copper_length",
+    "create_courtyard_overlap",
+    "create_outline_violation",
+    "create_keepout_violation",
+    "create_opening_violation",
+    "add_blocking_violation",
+    "add_edge_clearance_diagnostic",
+)
+
 
 class GateAdoptionError(RuntimeError):
     """Structured refusal when a calibration report is not adopted."""
@@ -293,11 +308,15 @@ def independent_downstream_truth(record: dict[str, Any]) -> dict[str, Any]:
                 pour_only_connections.append(net.get("name"))
     copper_pass: bool | None
     copper_reason: str | None = None
-    if unrouted_with_reason or copper.get("error"):
+    copper_errors = copper.get("errors")
+    if unrouted_with_reason or copper.get("error") or copper_errors:
         copper_pass = False
-        copper_reason = (
-            "unrouted_net_with_reason" if unrouted_with_reason else str(copper.get("error"))
-        )
+        if unrouted_with_reason:
+            copper_reason = "unrouted_net_with_reason"
+        elif copper.get("error"):
+            copper_reason = str(copper.get("error"))
+        else:
+            copper_reason = str(copper_errors)
     elif length_mm is None or copper_length_mm is None:
         copper_pass = None
         copper_reason = "missing_copper_length_totals"
@@ -436,9 +455,9 @@ def _new_class_report() -> dict[str, Any]:
     return {
         "counts": {
             "boards": 0,
-            "gate_pass": 0,
-            "gate_not_pass": 0,
-            "downstream_pass": 0,
+            "gate_pass": 0,  # nosec B105 - schema field, not a secret
+            "gate_not_pass": 0,  # nosec B105 - schema field, not a secret
+            "downstream_pass": 0,  # nosec B105 - schema field, not a secret
             "downstream_fail": 0,
             "downstream_unavailable": 0,
             "false_passes": 0,
@@ -532,7 +551,8 @@ def calibrate_downstream_truth(
 
     for record in auto_records:
         clazz = _record_class(record)
-        assert clazz is not None
+        if clazz is None:
+            continue
         board_file = _board_file(record)
         identity = _identity(record)
         legacy = bool(identity.get("legacy_zone_fill_warning"))
@@ -667,6 +687,8 @@ def calibrate_downstream_truth(
 
     false_passes = confusion_overall["fp"]
     false_fails = confusion_overall["fn"]
+    compared = sum(confusion_overall.values())
+    unavailable = sum(1 for entry in board_entries if entry.get("downstream_pass") is None)
     unexplained_fn = sum(
         1
         for entry in board_entries
@@ -680,7 +702,17 @@ def calibrate_downstream_truth(
                 "detail": "Method (a) requires at least one auto-placed product board.",
             }
         )
-    passed = bool(board_entries) and false_passes == 0 and unexplained_fn == 0
+    passed = compared > 0 and unavailable == 0 and false_passes == 0 and unexplained_fn == 0
+    if not passed and compared == 0 and board_entries and unavailable == len(board_entries):
+        reason = "downstream_truth_unavailable"
+    elif not passed and unavailable > 0:
+        reason = "downstream_truth_unavailable"
+    elif not passed and not board_entries:
+        reason = "no_auto_placed_records"
+    elif not passed:
+        reason = "false_pass_or_unexplained_false_fail"
+    else:
+        reason = None
     deterministic_consistency = {
         "compared": len(deterministic_boards),
         "agree": deterministic_confusion["tp"] + deterministic_confusion["tn"],
@@ -694,14 +726,10 @@ def calibrate_downstream_truth(
     }
     return {
         "passed": passed,
-        "reason": None
-        if passed
-        else (
-            "no_auto_placed_records"
-            if not board_entries
-            else "false_pass_or_unexplained_false_fail"
-        ),
+        "reason": reason,
         "confusion_overall": confusion_overall,
+        "compared": compared,
+        "downstream_unavailable": unavailable,
         "false_passes": false_passes,
         "false_fails": false_fails,
         "unexplained_false_fails": unexplained_fn,
@@ -776,7 +804,8 @@ def calibrate_author_layouts(
     }
     for record in selected:
         clazz = _record_class(record)
-        assert clazz is not None
+        if clazz is None:
+            continue
         board_file = _board_file(record)
         legacy = bool(_identity(record).get("legacy_zone_fill_warning"))
         if legacy:
@@ -1075,15 +1104,28 @@ def validate_mutation_entry(entry: Any) -> list[str]:
         else:
             errors.append("target must be metric:<name> or item:<id>")
     operation = entry.get("operation")
-    if not isinstance(operation, str) or not operation.strip():
-        errors.append("operation must be a non-empty string")
+    if not isinstance(operation, str) or operation not in MUTATION_OPERATIONS:
+        errors.append("operation must be one of: " + ", ".join(sorted(MUTATION_OPERATIONS)))
     for key in ("source_sha256", "result_sha256"):
         value = entry.get(key)
         if not isinstance(value, str) or not value.strip():
             errors.append(f"{key} must be non-empty")
+    if entry.get("level") != "board":
+        errors.append("level must be 'board'")
+    board_hashes: dict[str, str] = {}
     for key in ("source_board_sha256", "result_board_sha256"):
-        if key in entry and (not isinstance(entry[key], str) or not entry[key].strip()):
-            errors.append(f"{key} must be non-empty when present")
+        value = entry.get(key)
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f"{key} must be a non-empty string")
+        else:
+            board_hashes[key] = value
+    if (
+        len(board_hashes) == 2
+        and board_hashes["source_board_sha256"] == board_hashes["result_board_sha256"]
+    ):
+        errors.append("result_board_sha256 must differ from source_board_sha256")
+    if "source_record" in entry and not isinstance(entry.get("source_record"), dict):
+        errors.append("source_record must be an object when present")
     if not isinstance(entry.get("record"), dict):
         errors.append("record must be an object")
     return errors
@@ -1116,6 +1158,26 @@ def _derived_metrics_by_class(
     return result
 
 
+def _mutation_entry_matches_filters(
+    entry: Any,
+    classes: list[str] | tuple[str, ...] | set[str] | None,
+    boards: list[str] | tuple[str, ...] | set[str] | None,
+) -> bool:
+    if not isinstance(entry, dict):
+        return classes is None and not boards
+    if classes is not None and entry.get("class") not in set(classes):
+        return False
+    if boards:
+        record = entry.get("record")
+        if not isinstance(record, dict):
+            record = entry.get("source_record")
+        if not isinstance(record, dict):
+            return False
+        if not _matches_filters(record, None, boards):
+            return False
+    return True
+
+
 def calibrate_mutations(
     entries: list[dict[str, Any]],
     *,
@@ -1124,9 +1186,28 @@ def calibrate_mutations(
     checklist_items: dict[str, Any] | list[Any] | None = None,
     classes: list[str] | tuple[str, ...] | set[str] | None = None,
     boards: list[str] | tuple[str, ...] | set[str] | None = None,
+    records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Calibration method (c): degraded mutations fail, controls pass."""
-    entries = list(entries or [])
+    """Calibration method (c): degraded mutations fail, controls pass.
+
+    Each entry must bind its source and result records by SHA-256, carry
+    board-level provenance (``level == "board"`` plus distinct non-empty
+    ``source_board_sha256`` / ``result_board_sha256``), use a built-in
+    mutation operation, and produce a real content change.  Target
+    attribution is verified by running the gate evaluation: a degraded
+    ``metric:<m>`` must fail that threshold check and overall fail, a control
+    must pass both; a degraded ``item:<id>`` must fail that checklist item
+    and overall fail, a control must pass both.
+    """
+    entries = [
+        entry
+        for entry in list(entries or [])
+        if _mutation_entry_matches_filters(entry, classes, boards)
+    ]
+    source_by_sha: dict[str, dict[str, Any]] = {}
+    for source_record in records or []:
+        if isinstance(source_record, dict):
+            source_by_sha[record_sha256(source_record)] = source_record
     derived = _derived_metrics_by_class(threshold_set)
     gaps: list[dict[str, Any]] = []
     validation_errors: list[dict[str, Any]] = []
@@ -1135,20 +1216,21 @@ def calibrate_mutations(
         "entries": len(entries),
         "degraded": 0,
         "control": 0,
-        "degraded_pass": 0,
+        "degraded_pass": 0,  # nosec B105 - schema field, not a secret
         "degraded_not_fail": 0,
         "control_fail": 0,
-        "control_not_pass": 0,
+        "control_not_pass": 0,  # nosec B105 - schema field, not a secret
         "invalid": 0,
     }
 
     present_pairs: set[tuple[str, str, str]] = set()
+    board_level_provenance = 0
     for index, entry in enumerate(entries):
         errors = validate_mutation_entry(entry)
-        if errors:
-            validation_errors.append({"index": index, "errors": errors})
-            counts["invalid"] += 1
         if not isinstance(entry, dict):
+            if errors:
+                validation_errors.append({"index": index, "errors": errors})
+                counts["invalid"] += 1
             results.append(
                 {
                     "index": index,
@@ -1169,9 +1251,39 @@ def calibrate_mutations(
         kind = entry.get("kind")
         target = entry.get("target")
         record = entry.get("record")
-        if cls := (clazz if clazz in PRODUCT_CLASSES else None):
-            if kind in MUTATION_KINDS and isinstance(target, str) and target:
-                present_pairs.add((cls, target, kind))
+
+        source = entry.get("source_record")
+        if not isinstance(source, dict):
+            source_sha = entry.get("source_sha256")
+            source = source_by_sha.get(source_sha) if isinstance(source_sha, str) else None
+        if source is None:
+            errors.append(
+                "source record cannot be resolved from source_record or records by source_sha256"
+            )
+        else:
+            source_sha_value = entry.get("source_sha256")
+            if not isinstance(source_sha_value, str) or source_sha_value != record_sha256(source):
+                errors.append("source_sha256 does not match source record content")
+        if isinstance(record, dict):
+            result_sha_value = entry.get("result_sha256")
+            if not isinstance(result_sha_value, str) or result_sha_value != record_sha256(record):
+                errors.append("result_sha256 does not match record content")
+            if isinstance(source, dict) and record == source:
+                errors.append(
+                    "record must differ from source record (mutation did not change content)"
+                )
+
+        provenance_ok = (
+            entry.get("level") == "board"
+            and isinstance(entry.get("source_board_sha256"), str)
+            and bool(entry["source_board_sha256"].strip())
+            and isinstance(entry.get("result_board_sha256"), str)
+            and bool(entry["result_board_sha256"].strip())
+            and entry["source_board_sha256"] != entry["result_board_sha256"]
+        )
+        if provenance_ok:
+            board_level_provenance += 1
+
         if kind == "degraded":
             counts["degraded"] += 1
         elif kind == "control":
@@ -1189,7 +1301,51 @@ def calibrate_mutations(
             )
             observed = verdict["overall_verdict"]
         expected = "fail" if kind == "degraded" else "pass" if kind == "control" else None
-        ok = not errors and expected is not None and observed == expected
+        if verdict is not None and expected is not None and observed != expected:
+            errors.append(
+                f"overall verdict {observed!r} does not match expected {expected!r} for {kind}"
+            )
+
+        if isinstance(target, str) and target.startswith("metric:") and verdict is not None:
+            metric = target[len("metric:") :]
+            checks = verdict["deterministic_prechecks"].get("threshold_checks")
+            matching = [
+                check
+                for check in (checks if isinstance(checks, list) else [])
+                if isinstance(check, dict) and check.get("metric") == metric
+            ]
+            if not matching:
+                errors.append(f"target metric {metric!r} not present in threshold checks")
+            else:
+                check_pass = matching[0].get("pass")
+                if kind == "degraded" and check_pass is not False:
+                    errors.append(
+                        f"target metric {metric!r} degraded check pass is "
+                        f"{check_pass!r}, expected False"
+                    )
+                elif kind == "control" and check_pass is not True:
+                    errors.append(
+                        f"target metric {metric!r} control check pass is "
+                        f"{check_pass!r}, expected True"
+                    )
+        elif isinstance(target, str) and target.startswith("item:") and verdict is not None:
+            item_id = target[len("item:") :]
+            matching_items = [
+                item
+                for item in verdict.get("items") or []
+                if isinstance(item, dict) and item.get("id") == item_id
+            ]
+            if not matching_items:
+                errors.append(f"target item {item_id!r} not present in checklist verdict")
+            elif kind in MUTATION_KINDS:
+                expected_item_verdict = "fail" if kind == "degraded" else "pass"
+                actual_item_verdict = matching_items[0].get("verdict")
+                if actual_item_verdict != expected_item_verdict:
+                    errors.append(
+                        f"target item {item_id!r} {kind} verdict is "
+                        f"{actual_item_verdict!r}, expected {expected_item_verdict!r}"
+                    )
+
         if kind == "degraded":
             if observed == "pass":
                 counts["degraded_pass"] += 1
@@ -1200,6 +1356,19 @@ def calibrate_mutations(
                 counts["control_fail"] += 1
             if observed != "pass":
                 counts["control_not_pass"] += 1
+
+        ok = not errors and expected is not None and observed == expected
+        if errors:
+            validation_errors.append({"index": index, "errors": errors})
+            counts["invalid"] += 1
+        if (
+            ok
+            and clazz in PRODUCT_CLASSES
+            and kind in MUTATION_KINDS
+            and isinstance(target, str)
+            and target
+        ):
+            present_pairs.add((clazz, target, kind))
         result: dict[str, Any] = {
             "index": index,
             "class": clazz,
@@ -1208,6 +1377,7 @@ def calibrate_mutations(
             "operation": entry.get("operation"),
             "source_sha256": entry.get("source_sha256"),
             "result_sha256": entry.get("result_sha256"),
+            "level": entry.get("level"),
             "verdict": observed,
             "expected_verdict": expected,
             "ok": ok,
@@ -1217,10 +1387,9 @@ def calibrate_mutations(
             if key in entry:
                 result[key] = entry.get(key)
         if verdict is not None:
-            result["failed_prechecks"] = _verdict_evidence_summary(verdict)["failed_prechecks"]
-            result["failed_items"] = [
-                item["id"] for item in _verdict_evidence_summary(verdict)["failed_items"]
-            ]
+            summary = _verdict_evidence_summary(verdict)
+            result["failed_prechecks"] = summary["failed_prechecks"]
+            result["failed_items"] = [item["id"] for item in summary["failed_items"]]
         results.append(result)
 
     sample_gaps: list[dict[str, Any]] = []
@@ -1261,25 +1430,40 @@ def calibrate_mutations(
                     sample_sufficient = False
 
     gaps.extend(sample_gaps)
+    if entries and board_level_provenance == 0:
+        gaps.append(
+            {
+                "code": "record_level_mutations_only",
+                "method": "mutations",
+                "detail": (
+                    "No mutation entry carries board-level source/result SHA-256 "
+                    "provenance; record-level mutations alone cannot establish "
+                    "calibration coverage."
+                ),
+            }
+        )
     passed = (
         sample_sufficient
         and not validation_errors
+        and board_level_provenance > 0
         and counts["degraded"] > 0
         and counts["control"] > 0
         and counts["degraded_not_fail"] == 0
         and counts["control_not_pass"] == 0
     )
+    if passed:
+        reason = None
+    elif entries and board_level_provenance == 0:
+        reason = "record_level_mutations_only"
+    elif not sample_sufficient:
+        reason = "missing_mutation_samples"
+    elif validation_errors:
+        reason = "invalid_mutation_entries"
+    else:
+        reason = "degraded_not_fail_or_control_not_pass"
     return {
         "passed": passed,
-        "reason": None
-        if passed
-        else (
-            "missing_mutation_samples"
-            if not sample_sufficient
-            else "invalid_mutation_entries"
-            if validation_errors
-            else "degraded_not_fail_or_control_not_pass"
-        ),
+        "reason": reason,
         "counts": counts,
         "degraded_pass": counts["degraded_pass"],
         "control_fail": counts["control_fail"],
@@ -1418,23 +1602,22 @@ def run_calibration(
         classes=classes,
         boards=boards,
     )
-    mutation_entries = list(mutations or [])
-    if classes is not None or boards is not None:
-        filtered_mutations: list[dict[str, Any]] = []
-        for entry in mutation_entries:
-            if not isinstance(entry, dict):
-                filtered_mutations.append(entry)
-                continue
-            if classes is not None and entry.get("class") not in set(classes):
-                continue
-            filtered_mutations.append(entry)
-        mutation_entries = filtered_mutations
+    mutation_entries = [
+        entry
+        for entry in list(mutations or [])
+        if _mutation_entry_matches_filters(entry, classes, boards)
+    ]
+    mutation_source_records = [rec for rec in selected_records if isinstance(rec, dict)]
+    mutation_source_records.extend(rec for rec in auto_records if isinstance(rec, dict))
+    mutation_source_records.extend(rec for rec in author_list if isinstance(rec, dict))
     method_c = calibrate_mutations(
         mutation_entries,
         threshold_set=threshold_set,
         reviewer=reviewer,
         checklist_items=checklist_items,
         classes=classes,
+        boards=boards,
+        records=mutation_source_records,
     )
 
     verdicts = {
@@ -1460,7 +1643,13 @@ def run_calibration(
 
     classes_report: dict[str, Any] = {}
     mutation_by_class: dict[str, dict[str, int]] = {
-        cls: {"entries": 0, "degraded": 0, "control": 0, "degraded_pass": 0, "control_fail": 0}
+        cls: {
+            "entries": 0,
+            "degraded": 0,
+            "control": 0,
+            "degraded_pass": 0,  # nosec B105 - schema field, not a secret
+            "control_fail": 0,
+        }
         for cls in PRODUCT_CLASSES
     }
     for entry in mutation_entries:

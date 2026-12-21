@@ -152,6 +152,11 @@ def main(argv: list[str] | None = None) -> int:
         help="JSON file mapping board_file to an explicit false-fail explanation",
     )
     parser.add_argument("--output", help="write the calibration report JSON here (default stdout)")
+    parser.add_argument(
+        "--require-adopted",
+        action="store_true",
+        help="return a non-zero exit code when the calibration report status is not 'adopted'",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -203,6 +208,15 @@ def main(argv: list[str] | None = None) -> int:
             fh.write(text + "\n")
     else:
         print(text)
+    if args.require_adopted and report.get("status") != "adopted":
+        print(
+            json.dumps(
+                {"error": "calibration report is not adopted", "status": report.get("status")},
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

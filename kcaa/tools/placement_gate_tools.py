@@ -47,8 +47,10 @@ def register_placement_gate_tools(mcp: FastMCP) -> None:
         least one ``evidence`` entry ``{"tool", "field", "value"}`` whose
         ``tool`` is listed for that item; evidence-free assertions are
         downgraded to ``insufficient-evidence`` and never pass.
-        ``not-applicable`` requires non-empty ``notes``.  Missing items are
-        treated as ``insufficient-evidence``.
+        ``not-applicable`` is only accepted when board facts derived by the
+        gate make that item truly inapplicable; otherwise it is downgraded to
+        ``insufficient-evidence`` with a note.  Missing items are treated as
+        ``insufficient-evidence``.
 
         The deterministic pre-checks (legality, panel, DRC, routing
         completion, copper quantity and threshold checks) are computed by the

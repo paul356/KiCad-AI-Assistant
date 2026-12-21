@@ -377,9 +377,20 @@ def test_not_applicable_excluded_requires_notes_and_board_facts():
     items[0]["notes"] = "no routing channel issue on this board"
     items[0]["evidence"] = []
     normalized = validate_checklist(items)
-    assert normalized[0]["applicable"] is False
-    assert normalized[0]["verdict"] == "not-applicable"
-    assert aggregate_verdict(prechecks, items) == "pass"
+    assert normalized[0]["applicable"] is True
+    assert normalized[0]["verdict"] == "insufficient-evidence"
+    assert "not-applicable not supported by board facts" in (normalized[0]["notes"] or "")
+    assert aggregate_verdict(prechecks, items) == "insufficient-evidence"
+
+    all_na_items = _items_pass()
+    for item in all_na_items:
+        item["verdict"] = "not-applicable"
+        item["notes"] = "agent claims this item does not apply"
+        item["evidence"] = []
+    all_na_normalized = validate_checklist(all_na_items)
+    assert all(item["applicable"] is True for item in all_na_normalized)
+    assert all(item["verdict"] == "insufficient-evidence" for item in all_na_normalized)
+    assert aggregate_verdict(prechecks, all_na_items) == "insufficient-evidence"
 
     bad_items = _items_pass()
     bad_items[0]["verdict"] = "not-applicable"
@@ -709,6 +720,25 @@ def test_drc_routing_copper_unavailable_and_failures():
     )
     assert prechecks["copper_quantity"]["pass"] is False
     assert prechecks["copper_quantity"]["unavailable_reasons"]
+
+    record = _record()
+    record["copper"]["per_net"][0]["unrouted"] = True
+    record["copper"]["per_net"][0]["unrouted_reason"] = "no_copper"
+    assert record["copper"]["totals"]["unrouted_nets"] == 0
+    prechecks = build_deterministic_prechecks(
+        record, corpus_class="A", threshold_set=_threshold_set()
+    )
+    assert prechecks["copper_quantity"]["pass"] is False
+    assert "unrouted_net_with_reason" in (prechecks["copper_quantity"]["reason"] or "")
+    assert aggregate_verdict(prechecks, _items_pass()) == "fail"
+
+    record = _record()
+    record["copper"]["error"] = "length report failed"
+    prechecks = build_deterministic_prechecks(
+        record, corpus_class="A", threshold_set=_threshold_set()
+    )
+    assert prechecks["copper_quantity"]["pass"] is False
+    assert aggregate_verdict(prechecks, _items_pass()) == "fail"
 
 
 # ---------------------------------------------------------------------------
