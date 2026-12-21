@@ -2,7 +2,7 @@
 name: pcb-placement
 priority: 60
 description: "Footprint positioning, overlap check, group align/distribute operations, analytic placement job, placement scoring, placement-order suggestion and free-area search"
-tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, add_footprints_to_pcb, remove_footprints_from_pcb, suggest_placement_order, score_placement, start_placement_job, get_placement_job_status, cancel_placement_job, find_free_pcb_area]
+tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, add_footprints_to_pcb, remove_footprints_from_pcb, suggest_placement_order, score_placement, start_placement_job, get_placement_job_status, cancel_placement_job, find_free_pcb_area, run_placement_gate]
 ---
 # PCB placement workflow
 - Before placing, call **get_board_info** + **list_footprints** to understand
@@ -162,6 +162,48 @@ compare, so parts on both sides block.
   ``prefer_near_ref`` sorts candidates by distance to that footprint's
   courtyard centre; ``max_candidates`` caps the list (default 5).
 - Coordinates are mm, +X right, **+Y down**.
+
+## Agent review gate (`run_placement_gate`)
+
+After placement and routing are complete, the board is not a passing result
+until **run_placement_gate** returns ``overall_verdict == "pass"``.  Call it
+with the six checklist items after running the deterministic checks and
+collecting evidence:
+
+1. Run the deterministic measurements first (`score_placement` with
+   `include_indicators=True`, `run_drc_check`, `get_ratsnest`,
+   `pcb_get_length_report`, legality via `score_placement`).  Do not re-judge
+   legality, DRC, panel metrics, routing completion, copper quantity or
+   threshold checks yourself — the gate computes those deterministic
+   pre-checks from the board.
+2. Build `items` with exactly the six checklist ids in order: `R-ROUTE`
+   (routability beyond deterministic checks), `R-ESCAPE` (BGA/connector
+   escape space), `R-PDN` (power/return-path plausibility), `R-HS`
+   (high-speed/differential compactness and symmetry), `R-THERMAL` (heat
+   spread/copper access) and `R-ASSEMBLY` (assembly/rework/test access).
+   Each item is `{"id", "verdict", "evidence", "notes"?}` with verdict
+   `pass`, `fail`, `insufficient-evidence` or `not-applicable`.
+3. Every `pass` or `fail` item must cite at least one `evidence` entry
+   `{"tool", "field", "value"}` using a board-query tool allowed for that
+   item (for example `score_placement`, `get_ratsnest`,
+   `pcb_get_length_report`, `list_tracks`, `list_vias`, `list_zones`,
+   `get_board_info` for `R-ROUTE`).  Evidence-free assertions and tools
+   outside the item's allow-list are downgraded to `insufficient-evidence`.
+   `not-applicable` is only accepted when board facts make the item truly
+   inapplicable (for example `R-HS` with no differential pairs); otherwise it
+   is downgraded to `insufficient-evidence` and never removes the item from
+   the aggregate verdict.  Missing items count as
+   `insufficient-evidence`.
+4. Call `run_placement_gate(pcb_path, items, project_file?, corpus_class?,
+   threshold_set_file?, corpus_identity?, persist=True)`.  Pass the B2
+   threshold record path as `threshold_set_file`.  The gate persists
+   `placement-gate-verdict.json` through the existing project-version
+   mechanism (`list_project_versions` / `restore_project_version`) and never
+   modifies the input board.
+5. Only `overall_verdict == "pass"` is a passing result.  `fail` and
+   `insufficient-evidence` are not passes; there is no human review, manual
+   exemption or escalation channel — fix the board or supply missing board
+   evidence and re-run the gate.
 
 # PCB group operations
 - **align_footprints(pcb_path, references, axis, coordinate)** — align all

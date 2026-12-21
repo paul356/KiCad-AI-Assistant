@@ -48,6 +48,7 @@ from kcaa.tools.pcb_routing_tools import register_pcb_routing_tools
 from kcaa.tools.pcb_stackup_tools import register_pcb_stackup_tools
 from kcaa.tools.pcb_text_tools import register_pcb_text_tools
 from kcaa.tools.pcb_zone_tools import register_pcb_zone_tools
+from kcaa.tools.placement_gate_tools import register_placement_gate_tools
 from kcaa.tools.placement_helpers import register_placement_helpers
 from kcaa.tools.project_tools import register_project_tools
 from kcaa.tools.render_board_tools import register_render_board_tools
@@ -143,6 +144,8 @@ def _register_plugin_profile(mcp: FastMCP) -> None:
     register_pcb_text_tools(mcp)
     register_pcb_placement_helper_tools(mcp)
     register_placement_helpers(mcp)
+    # B3 agent review gate tool: run_placement_gate
+    register_placement_gate_tools(mcp)
     register_pcb_group_tools(mcp)
     register_schematic_group_tools(mcp)
     register_pcb_zone_tools(mcp)
@@ -195,6 +198,8 @@ def _register_full_profile(mcp: FastMCP) -> None:
     register_pcb_text_tools(mcp)
     register_pcb_placement_helper_tools(mcp)
     register_placement_helpers(mcp)
+    # B3 agent review gate tool: run_placement_gate
+    register_placement_gate_tools(mcp)
     register_pcb_group_tools(mcp)
     register_schematic_group_tools(mcp)
     register_pcb_zone_tools(mcp)

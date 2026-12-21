@@ -584,6 +584,11 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         path_arg="project_file",
         track_snapshot=True,
     ),
+    "run_placement_gate": ToolPolicy(
+        kind="versioning",
+        path_arg="project_file",
+        track_snapshot=True,
+    ),
     "list_project_versions": ToolPolicy(kind="versioning"),
     "restore_project_version": ToolPolicy(
         kind="versioning",
