@@ -475,6 +475,47 @@ def test_time_budget_stops_before_rework(monkeypatch, tools, tmp_path):
     assert len(drc_calls) == 1
 
 
+def test_time_budget_checked_between_rounds_not_mid_round(monkeypatch, tools, tmp_path):
+    from types import SimpleNamespace
+
+    board = _board_copy(tmp_path)
+    assign_calls = _install_stub_routing(monkeypatch)
+    violation = _violation("clearance", ["Track [VCC] on F.Cu"])
+    now = {"value": 0.0}
+    fake_time = SimpleNamespace(
+        monotonic=lambda: now["value"],
+        time=lambda: 1000.0,
+        sleep=lambda _seconds: None,
+    )
+    monkeypatch.setattr(routing_tools, "time", fake_time)
+
+    def drc_response(pcb_path, call_index):
+        if call_index == 2:
+            now["value"] = 10.0
+        return [violation]
+
+    drc_calls = _install_drc(monkeypatch, [drc_response])
+
+    result = asyncio.run(
+        tools["pcb_route_drc_loop"](
+            pcb_path=board,
+            nets=["VCC"],
+            options=_options(),
+            max_rework_rounds=3,
+            max_seconds=5.0,
+        )
+    )
+    _assert_result_contract(result)
+    assert result["halted_reason"] == "max_rounds"
+    assert result["halted_detail"] == "time_budget"
+    assert result["drc_clean"] is False
+    assert len(result["rounds"]) == 1
+    assert len(assign_calls) == 2
+    assert len(drc_calls) == 2
+    assert len(result["remaining_violations"]) == 1
+    assert result["elapsed_seconds"] == pytest.approx(10.0)
+
+
 def test_no_actionable_violations_stops_without_looping(monkeypatch, tools, tmp_path):
     board = _board_copy(tmp_path)
     assign_calls = _install_stub_routing(monkeypatch)
@@ -830,6 +871,111 @@ def test_external_save_preserved_and_completed_rounds_kept(monkeypatch, tools, t
     assert len(result["remaining_violations"]) == 1
     assert Path(board).read_bytes() == external_board
     assert Path(board + ".bak").read_bytes() == external_bak
+
+
+def test_external_board_only_save_without_backup_reports_no_backup(monkeypatch, tools, tmp_path):
+    board = _board_copy(tmp_path)
+    bak_path = Path(board + ".bak")
+    if bak_path.exists():
+        bak_path.unlink()
+    violation = _violation("clearance", ["Track [VCC] on F.Cu"])
+
+    def route_without_write(
+        pcb_path,
+        *,
+        nets,
+        job_options,
+        guide_retry_limit,
+        expected_identity,
+        pres_fac_init,
+        history,
+        cancel,
+    ):
+        return (
+            {
+                "subnets": [{"net": "VCC"}],
+                "unrouted": [],
+                "iterations": 1,
+                "converged": True,
+                "all_routed": True,
+                "history": [],
+            },
+            [],
+            expected_identity,
+        )
+
+    monkeypatch.setattr(routing_tools, "_route_subset_sync", route_without_write)
+    external_bytes = Path(board).read_bytes() + b"\n"
+
+    def drc_after_external_edit(pcb_path, call_index):
+        Path(pcb_path).write_bytes(external_bytes)
+        return [violation]
+
+    _install_drc(monkeypatch, [drc_after_external_edit])
+
+    result = asyncio.run(
+        tools["pcb_route_drc_loop"](
+            pcb_path=board,
+            nets=["VCC"],
+            options=_options(),
+            max_rework_rounds=2,
+            max_seconds=30.0,
+        )
+    )
+    _assert_result_contract(result)
+    assert result["halted_reason"] == "error"
+    assert result["halted_detail"] == "external_conflict"
+    assert result["drc_clean"] is False
+    assert not bak_path.exists()
+    assert "backup preserved" not in result["error"]
+    assert "no backup exists" in result["error"]
+    assert result["backup_path"] is None
+    assert len(result["remaining_violations"]) == 1
+    assert Path(board).read_bytes() == external_bytes
+
+
+def test_round_snapshot_error_preserves_last_known_violations(monkeypatch, tools, tmp_path):
+    board = _board_copy(tmp_path)
+    _install_stub_routing(monkeypatch)
+    initial_violation = _violation("track_dangling", ["Track [VCC] on F.Cu"])
+    clearance_violation = _violation("clearance", ["Track [GND] on F.Cu"])
+    short_violation = _violation(
+        "shorting_items", ["Track [VCC] on In1.Cu", "Track [GND] on In1.Cu"]
+    )
+    _install_drc(
+        monkeypatch,
+        [[initial_violation], [clearance_violation, short_violation]],
+    )
+    real_snapshot = routing_tools._snapshot_round_snapshot
+    snapshot_calls = {"count": 0}
+
+    def fail_on_round_two(path):
+        snapshot_calls["count"] += 1
+        if snapshot_calls["count"] == 3:
+            raise OSError("snapshot read failed")
+        return real_snapshot(path)
+
+    monkeypatch.setattr(routing_tools, "_snapshot_round_snapshot", fail_on_round_two)
+
+    result = asyncio.run(
+        tools["pcb_route_drc_loop"](
+            pcb_path=board,
+            nets=["VCC"],
+            options=_options(),
+            max_rework_rounds=2,
+            max_seconds=30.0,
+        )
+    )
+    _assert_result_contract(result)
+    assert result["halted_reason"] == "error"
+    assert result["halted_detail"] == "loop_failed"
+    assert "snapshot read failed" in result["error"]
+    assert len(result["rounds"]) == 1
+    assert [entry["type"] for entry in result["remaining_violations"]] == [
+        "clearance",
+        "shorting_items",
+    ]
+    assert result["remaining_violations"][1]["nets"] == ["VCC", "GND"]
 
 
 def _kicad_cli_available() -> bool:

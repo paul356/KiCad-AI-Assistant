@@ -862,7 +862,7 @@ def _refine_global_route(
             else:
                 raise RuntimeError(
                     "board changed externally during cancellation; board left "
-                    f"untouched; backup preserved at {bak_path!r}"
+                    f"untouched; {_backup_status_phrase(pcb_path)}"
                 ) from None
         raise
     except Exception:
@@ -872,7 +872,7 @@ def _refine_global_route(
             else:
                 raise RuntimeError(
                     "board changed externally during refinement; board left "
-                    f"untouched; backup preserved at {bak_path!r}"
+                    f"untouched; {_backup_status_phrase(pcb_path)}"
                 ) from None
         raise
 
@@ -1178,16 +1178,22 @@ def _require_board_identity(
         raise _GlobalRouteConflict(f"board changed externally ({context}); refusing to write")
 
 
+def _backup_status_phrase(pcb_path: str) -> str:
+    """Describe whether the loop's ``.bak`` backup actually exists."""
+    bak_path = pcb_path + ".bak"
+    if os.path.exists(bak_path):
+        return f"backup preserved at {bak_path!r}"
+    return f"no backup exists at {bak_path!r}"
+
+
 def _external_conflict_message(exc: BaseException, pcb_path: str) -> str:
     detail = str(exc) or exc.__class__.__name__
-    bak_path = pcb_path + ".bak"
+    backup_status = _backup_status_phrase(pcb_path)
     if "board changed externally" in detail:
-        return (
-            f"{detail}; refusing to overwrite the external save; backup preserved at {bak_path!r}"
-        )
+        return f"{detail}; refusing to overwrite the external save; {backup_status}"
     return (
         f"board changed externally: {detail}; refusing to overwrite the "
-        f"external save; backup preserved at {bak_path!r}"
+        f"external save; {backup_status}"
     )
 
 
@@ -1474,6 +1480,7 @@ def _run_drc_route_loop_sync(
             _require_board_identity(pcb_path, current_identity, "after initial routing")
             check_cancel(token, "drc-route-loop")
             violations = _run_drc_classified(pcb_path, token)
+            remaining = violations
             _require_board_identity(pcb_path, current_identity, "after initial DRC")
         except RouteCancelled:
             rollback_error = _rollback_round(
@@ -1490,7 +1497,7 @@ def _run_drc_route_loop_sync(
                     halted_reason="error",
                     halted_detail="external_conflict_or_rollback_failed",
                     rounds=[],
-                    remaining_violations=[],
+                    remaining_violations=remaining,
                     backup_path=last_backup if init_wrote else None,
                     error=rollback_error,
                     max_rework_rounds=max_rework_rounds,
@@ -1503,7 +1510,7 @@ def _run_drc_route_loop_sync(
                 halted_reason="cancelled",
                 halted_detail="cancelled",
                 rounds=[],
-                remaining_violations=[],
+                remaining_violations=remaining,
                 backup_path=None if init_wrote else last_backup,
                 error=None,
                 max_rework_rounds=max_rework_rounds,
@@ -1517,7 +1524,7 @@ def _run_drc_route_loop_sync(
                 halted_reason="error",
                 halted_detail="external_conflict",
                 rounds=[],
-                remaining_violations=[],
+                remaining_violations=remaining,
                 backup_path=last_backup,
                 error=_external_conflict_message(exc, pcb_path),
                 max_rework_rounds=max_rework_rounds,
@@ -1539,7 +1546,7 @@ def _run_drc_route_loop_sync(
                 halted_reason="error",
                 halted_detail="initial_route_failed",
                 rounds=[],
-                remaining_violations=[],
+                remaining_violations=remaining,
                 backup_path=None if (init_wrote and rollback_error is None) else last_backup,
                 error=message,
                 max_rework_rounds=max_rework_rounds,
@@ -1629,6 +1636,7 @@ def _run_drc_route_loop_sync(
                 _require_board_identity(pcb_path, current_identity, "after rework routing")
                 check_cancel(token, "drc-route-loop")
                 violations_after = _run_drc_classified(pcb_path, token)
+                remaining = violations_after
                 _require_board_identity(pcb_path, current_identity, "after rework DRC")
             except RouteCancelled:
                 rollback_error = _rollback_round(
@@ -1645,7 +1653,7 @@ def _run_drc_route_loop_sync(
                         halted_reason="error",
                         halted_detail="external_conflict_or_rollback_failed",
                         rounds=rounds,
-                        remaining_violations=violations,
+                        remaining_violations=remaining,
                         backup_path=last_backup,
                         error=rollback_error,
                         max_rework_rounds=max_rework_rounds,
@@ -1661,7 +1669,7 @@ def _run_drc_route_loop_sync(
                     halted_reason="cancelled",
                     halted_detail="cancelled",
                     rounds=rounds,
-                    remaining_violations=violations,
+                    remaining_violations=remaining,
                     backup_path=last_backup,
                     error=None,
                     max_rework_rounds=max_rework_rounds,
@@ -1676,7 +1684,7 @@ def _run_drc_route_loop_sync(
                     halted_reason="error",
                     halted_detail="external_conflict",
                     rounds=rounds,
-                    remaining_violations=violations,
+                    remaining_violations=remaining,
                     backup_path=last_backup,
                     error=_external_conflict_message(exc, pcb_path),
                     max_rework_rounds=max_rework_rounds,
@@ -1700,7 +1708,7 @@ def _run_drc_route_loop_sync(
                     halted_reason="error",
                     halted_detail="rework_round_failed",
                     rounds=rounds,
-                    remaining_violations=violations,
+                    remaining_violations=remaining,
                     backup_path=last_backup,
                     error=rollback_error or str(exc),
                     max_rework_rounds=max_rework_rounds,
@@ -3718,9 +3726,15 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``min(pres_fac_cap, base * pres_fac_mult ** n)`` while carrying the
         previous Stage-B history over, re-runs Stage A/B/C only for those
         nets, and re-runs DRC.  Other nets' copper, footprints and zones
-        are untouched; placement is never modified.  Wall-clock budget
-        ``max_seconds`` (default ``600.0``) covers the initial route and
-        all rework rounds including DRC time.
+        are untouched; placement is never modified.  ``max_seconds``
+        (default ``600.0``) is a wall-clock checkpoint budget checked before
+        each rework round starts: once elapsed time reaches it, no further
+        rework round starts (``halted_reason="max_rounds"``,
+        ``halted_detail="time_budget"``).  It does not interrupt the initial
+        route/DRC or a round already in progress; those are bounded by the
+        route's ``max_iterations`` (default ``30``) and the headless DRC
+        subprocess timeout (300 s), so wall time can exceed ``max_seconds`` by
+        that work.
 
         **Convergence:** ``halted_reason`` is one of ``"clean"`` (no
         classified copper violations remain; ``drc_clean=True``),
@@ -3736,7 +3750,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         (earlier completed rounds are kept).  If an external writer changed
         the board, the external save is not overwritten or rolled back; the
         loop stops with ``halted_reason="error"`` and a message naming the
-        board change and preserved backup.  A missing/unusable
+        board change and whether a ``.bak`` backup exists (with its path
+        when present).  A missing/unusable
         ``kicad-cli`` is reported before any lock or write with
         ``halted_reason="error"``, ``drc_clean=False`` and an error naming
         ``kicad-cli`` (never a silent clean result).
@@ -3750,8 +3765,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 unknown keys are rejected with ``{"error": ...}``).
             max_rework_rounds: Maximum rework rounds, int ``>= 0``
                 (default ``2``; ``0`` runs only the initial route + DRC).
-            max_seconds: Total time budget in seconds, finite number
-                ``> 0`` (default ``600.0``).
+            max_seconds: Wall-clock checkpoint budget in seconds, finite
+                number ``> 0`` (default ``600.0``).  Checked before each
+                rework round starts; it never interrupts the initial
+                route/DRC or an in-progress round.
 
         Returns:
             dict with ``pcb_path``, ``drc_clean`` (bool),

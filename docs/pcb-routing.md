@@ -115,7 +115,7 @@ result = await pcb_route_drc_loop(
         # guide_retry_limit
     },
     max_rework_rounds=2,    # default: rework rounds after the initial route
-    max_seconds=600.0,      # default: total wall-clock budget
+    max_seconds=600.0,      # default: wall-clock checkpoint between rework rounds
 )
 ```
 
@@ -128,7 +128,11 @@ Returned fields:
 | `halted_reason` | `clean`, `max_rounds`, `cancelled`, or `error` |
 | `halted_detail` | optional diagnosis: `round_budget`, `time_budget`, `no_actionable_violations`, `kicad_cli_unavailable`, `external_conflict`, … |
 | `rounds` | rework-round records; each has `round` (1-based), `violations_before`, `violations_after`, `reworked_nets`, and optional `deleted_tracks` / `deleted_vias` / `pres_fac_used`. The initial route does not occupy a round entry. |
-| `remaining_violations` | last classified copper violations (`[]` when `clean`); each entry carries a `nets` list |
+| `remaining_violations` | last known classified copper violations (kept on error/cancellation once a classification is known; `[]` when `clean`); each entry carries a `nets` list |
+| `max_rework_rounds` | effective rework-round limit from the call arguments |
+| `max_seconds` | effective wall-clock checkpoint budget from the call arguments |
+| `elapsed_seconds` | non-negative wall time spent by the call (`time.monotonic()`) |
+| `initial_route` | optional summary present only when the initial route ran: `selected_nets`, `subnets`, `unrouted`, `iterations`, `converged`, `all_routed` |
 | `backup_path` | latest `.bak` written by the loop, or `None` if it wrote nothing |
 | `error` | message when `halted_reason == "error"`, otherwise `None` |
 
@@ -185,10 +189,17 @@ Each rework round (at most `max_rework_rounds`, default `2`):
 4. Re-run headless DRC, classify again, and record
    `violations_before` / `violations_after` in the round entry.
 
-The total `max_seconds` budget covers the initial route and every rework
-round, including DRC time; each rework round checks the budget before
-starting.  Placement is never modified — no footprint is moved, swapped,
-or added, and no layout optimization runs.
+`max_seconds` is a wall-clock checkpoint budget, not a hard deadline for
+the whole call: elapsed time is checked before each rework round starts.
+Once it reaches `max_seconds`, no further rework round starts and the call
+returns `halted_reason="max_rounds"`, `halted_detail="time_budget"` with
+the last classified violations.  It never interrupts the initial route or
+initial DRC, nor a rework round already in progress; those are bounded by
+the route's `max_iterations` (default `30`) and the headless DRC subprocess
+timeout (300 s), so wall time can exceed `max_seconds` by that work.  The
+reported `elapsed_seconds` is the full call's monotonic wall time.
+Placement is never modified — no footprint is moved, swapped, or added,
+and no layout optimization runs.
 
 ### Cancellation, rollback, and external writes
 
@@ -199,8 +210,9 @@ round-start state; earlier completed rounds are kept, not rolled back
 across the whole job.  Each write/commit and round boundary checks the
 board fingerprint: if an external writer changed the board, the loop
 stops with `halted_reason="error"`, does not overwrite or roll back that
-save, leaves the external save and its backup untouched, and reports
-where the backup was preserved.  Without `kicad-cli`, the call fails
+save, leaves the external save and any backup untouched, and reports the
+board change together with whether a `.bak` backup actually exists and
+its path.  Without `kicad-cli`, the call fails
 before taking the lock or touching the board.
 
 ## Measuring copper length
