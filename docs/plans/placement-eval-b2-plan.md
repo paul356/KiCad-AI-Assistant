@@ -119,11 +119,17 @@ plan does not reopen the collection result.
 ### 2.1 Scope and input states
 
 The pipeline consumes the corpus `boards-current/` files (35 converted boards according
-to `docs/placement-eval-corpus.md` §8). Four `earthtojake/text-to-cad` boards were not
-converted and exist only in the corpus `boards/` directory; they are recorded as a
-conversion gap rather than silently dropped or replaced. Corpus identity is pinned per
-board by repository commit and SHA-256 content hash from the corpus manifest/testset
-files.
+to `docs/placement-eval-corpus.md` §8). Two of those 35 are `qa` fixtures, so the
+**converted product population is 33 boards** — A 3, B 9, C 7, D 7, E 7 — plus 2 `qa`
+boards excluded from product evaluation. Four `earthtojake/text-to-cad` boards were not
+converted and exist only in the corpus `boards/` directory: 3 class A (`ttc-blinky`,
+`ttc-pi-servo-hat`, `ttc-usb-uart`) and 1 class C (`ttc-servo-power`), all `unrouted`.
+They remain counted in the class taxonomy but have no `boards-current/` copy, no
+auto-placed pipeline record and no post-route calibration record; they are recorded as a
+conversion gap in `gaps` rather than silently dropped or replaced. All 26 product
+`routed-reference` boards have `boards-current/` copies and are available for
+author-layout measurement. Corpus identity is pinned per board by repository commit and
+SHA-256 content hash from the corpus manifest/testset files.
 
 The corpus is stored outside the repository; all paths inside this repository are
 relative (`docs/...`, `kcaa/...`). The pipeline works on copies and never writes back to
@@ -133,8 +139,11 @@ Two board states are recorded separately and never mixed:
 
 - **Author layout** (`routed-reference` boards only): the original author's finished
   layout as-is. This is the expert reference.
-- **Auto-placed layout** (all product boards): the board after the in-repo placement
-  pipeline with `refine` enabled, then the downstream stages.
+- **Auto-placed layout** (the 33 product boards with a `boards-current/` copy: A 3,
+  B 9, C 7, D 7, E 7): the board after the in-repo placement pipeline with `refine`
+  enabled, then the downstream stages. The 4 conversion-gap boards have no auto-placed
+  state; their absence is recorded in `gaps` and they are not counted as auto-placed
+  samples.
 
 For the auto-placed state, pre-existing author copper (tracks, vias, zones) must not be
 counted as router output or as evidence of auto-placement routability. The B2 coding
@@ -162,10 +171,10 @@ entry points rather than duplicate their logic.
 | Stage | Callable / command | Pinned version / inputs | JSON record produced | Determinism notes |
 |---|---|---|---|---|
 | 0. Corpus identity and format | `kicad-cli pcb upgrade` (already applied for 35 boards); identity from corpus `manifest.json`, `testset.json`, `class-labels.json` | `kicad-cli` 10.0.6; per-board commit + SHA-256; board file relative to corpus root | Identity block: class, family, tier, repository, commit, licence, SHA-256, conversion status, legacy-zone flag | Content hash identifies the exact input; no board file is rewritten by the pipeline |
-| 1. Baseline / auto placement (`refine` on) | `kcaa.placement.planner.plan_placement(data, refine=True, refinement=RefinementConfig(...))`, then `kcaa.placement.analytic.apply_positions`; the MCP job is `start_placement_job` with `refine=True` | Project commit; parsed tree from `kcaa.utils.pcb_sexp_utils.load_pcb`; explicit `refine=True` because `plan_placement` defaults to `refine=False`; default refinement config recorded | Placement diagnostics: config, positions/rotations hash, `objective_before`/`objective_after`, `actions_attempted`/`accepted`, `stopped_reason`, legality before/after | Analytic solver, legalizer and refinement are deterministic; the refinement wall-clock budget (`DEFAULT_TIME_LIMIT_S`) means `stopped_reason` must be recorded and a re-run stability check is required |
+| 1. Baseline / auto placement (`refine` on) | `kcaa.placement.planner.plan_placement(data, refine=True, refinement=RefinementConfig(...))`, then `kcaa.placement.analytic.apply_positions(data, plan.positions, rotations=plan.refinement.rotations)`; the MCP job is `start_placement_job` with `refine=True` | Project commit; parsed tree from `kcaa.utils.pcb_sexp_utils.load_pcb`; explicit `refine=True` because `plan_placement` defaults to `refine=False`; `apply_positions` must receive `plan.refinement.rotations` so accepted rotations are not dropped; default refinement config recorded | Placement diagnostics: config, positions hash, rotations hash, `objective_before`/`objective_after`, `actions_attempted`/`accepted`, `stopped_reason`, legality before/after | Analytic solver and legalizer are deterministic. Refinement is deterministic only when its wall-clock budget does not bind: a record with `stopped_reason == "time_limit"` is non-reproducible. Every calibration record must have `stopped_reason` in `{"converged", "max_passes", "max_actions"}`; if `"time_limit"` occurs, record it and re-run with a fixed budget that completes without `"time_limit"` before including the board |
 | 2. Hard legality gate | `kcaa.placement.legality.measure_violations(...)` + `kcaa.placement.legality.hard_gate(...)`; reported by `score_placement` under `legality` | Same parsed/placed tree; `edge_clearance_mm` resolved by `resolve_edge_clearance_mm` | `gate_passed`, `violation_count`, `violations[]`, `edge_clearance_mm`, `outline_mode` | Deterministic geometry checks |
 | 3. Placement panel | `score_placement(pcb_path=..., baseline=..., weights=...)` (MCP tool backed by `kcaa.placement.objective`) | Baseline captured before optimisation via `ObjectiveBaseline.from_board` or equivalent weighted pre-optimisation metrics; default term weights `w_hpwl=1.0`, `w_density=0.3`, `w_decap=0.2`; default netclass weights 2.0/3.0/2.0/1.0 when netclass data exists | Full panel payload: `hpwl_mm`, `hpwl_weighted_mm`, `netclass_hpwl`, `congestion` (`peak_density`, `mean_density`, `peak_component_count`, hotspot), `decap_proximity_mm`, `worst_contributors`, `objective` (J), `objective_terms`, `objective_basis`, `legality` | Deterministic; values are computed unrounded and rounded at the reporting boundary; a board without a readable `.kicad_pro` has inert netclass weighting at 1.0, which must be recorded, not guessed |
-| 4. Pre-route headless DRC | `run_drc_check(project_path=..., severity="all", schematic_parity=False, all_track_errors=True, refill_zones=True, persist_refill=False)` | `kicad-cli` 10.0.6; `project_path` is the board path (the corpus has no `.kicad_pro` requirement; `get_project_files` accepts a `.kicad_pcb` and returns `pcb_file`); read-only: `persist_refill=False` writes no board | `success`, `violation_count`, `error_count`, `warning_count`, `exclusion_count`, `violations[]` with `excluded` flags, `kicad_version`, `board_written`, `refill_applied` | Excluded markers retain their underlying severity but are counted in `exclusion_count` and excluded from live `error_count`/`warning_count`; `all` includes excluded buckets; `refill_zones=True` refills in memory on the working copy; record KiCad version |
+| 4. Pre-route headless DRC | `run_drc_check(project_path=..., severity="all", schematic_parity=False, all_track_errors=True, refill_zones=True, persist_refill=False)` | `kicad-cli` 10.0.6; `project_path` is the board path (the corpus has no `.kicad_pro` requirement; `get_project_files` resolves the `.kicad_pcb` under key `pcb`, and the DRC result reports it as `pcb_file`); read-only: `persist_refill=False` writes no board | `success`, `violation_count`, `error_count`, `warning_count`, `exclusion_count`, `violations[]` with `excluded` flags, `kicad_version`, `board_written`, `refill_applied` | Excluded markers retain their underlying severity but are counted in `exclusion_count` and excluded from live `error_count`/`warning_count`; `all` includes excluded buckets; `refill_zones=True` refills in memory on the working copy; record KiCad version |
 | 5. In-repo routing | `pcb_route_global(pcb_path=..., nets=None, dry_run=False, options=...)` backed by `kcaa/router` (`kcaa.router.global_route.assign_subnets`, `guide_to_waypoints`, `kcaa.router.congestion.build_congestion_map`, `kcaa.router.router.auto_route_pair`, `kcaa.router.route_engine.route_engine`) | Project commit; board working copy; `track_width_mm` and `clearance_mm` required by the global route tool must be resolved from the board's effective design rules and recorded; other options recorded verbatim | Routing record: options, `total_overflow`, `subnets_done`/`subnets_total`, `per_subnet` statuses (`routed`, `pending-refine`, `refined`, `unrouted`, `unrouted-in-guide`, `via-violation`, `route-failure`) | Deterministic given fixed options and board hash; record options and router commit; never use FreeRouting |
 | 6. Completion and copper metrics | `get_ratsnest(pcb_path=...)`; `pcb_get_length_report(pcb_path=..., scope="board", names=None, options={"pad_to_pad": True, "per_layer": True})` backed by `kcaa.router.length.measure_board`; post-route `run_drc_check(...)` with the same pinned arguments; `list_zones`; `get_board_info` | Project commit; `kicad-cli` 10.0.6 for post-route DRC | Completion: `unconnected_count`, `fully_routed`; per-net length fields including `unrouted`, `unrouted_reason` (`no_copper`, `incomplete_connection`, `no_pads`), `length_unavailable_reason`, `length_mm`, `copper_length_mm`, `track_length_mm`, `arc_length_mm`, `via_length_mm`, `via_count`, `delay_ps`; totals; zone counts; board info counts | Deterministic geometry measurement over written copper; zone pours join connectivity but contribute no `length_mm`; pour-only nets carry `length_unavailable_reason: "pour_only_connection"`; no copper-area estimator exists in-repo |
 
@@ -220,6 +229,7 @@ but every source group below must be represented.
     "callable": "plan_placement(refine=True)",
     "config": {},
     "positions_hash": "<hash>",
+    "rotations_hash": "<hash>",
     "objective_before": null,
     "objective_after": null,
     "stopped_reason": "<reason>"
@@ -237,18 +247,22 @@ but every source group below must be represented.
   "drc": {
     "pre_route": {
       "success": false,
+      "violation_count": 0,
       "error_count": 0,
       "warning_count": 0,
       "exclusion_count": 0,
+      "violations": [],
       "refill_applied": false,
       "board_written": false,
       "kicad_version": "10.0.6"
     },
     "post_route": {
       "success": false,
+      "violation_count": 0,
       "error_count": 0,
       "warning_count": 0,
       "exclusion_count": 0,
+      "violations": [],
       "refill_applied": false,
       "board_written": false,
       "kicad_version": "10.0.6"
@@ -256,6 +270,7 @@ but every source group below must be represented.
   },
   "routing": {
     "options": {},
+    "total_overflow": null,
     "subnets_total": null,
     "subnets_done": null,
     "per_subnet": {},
@@ -280,7 +295,8 @@ but every source group below must be represented.
     "zones": {
       "count": null,
       "copper_pour_count": null,
-      "keepout_count": null
+      "keepout_count": null,
+      "per_zone": []
     },
     "board_info": {
       "segment_count": null,
@@ -295,17 +311,24 @@ but every source group below must be represented.
 The `gaps` array records unavailable measurements and board-specific limitations (for
 example a missing `.kicad_pro`/netclass table, a missing `boards-current/` copy, or a
 legacy-zone-fill re-verification flag). `null` is used for unavailable values; a value is
-never fabricated to fill a record field.
+never fabricated to fill a record field. `copper.zones.per_zone` carries the `list_zones`
+zone rows, including each zone's type, net, layer and `fill` state; `drc.*.violations`
+carries the flattened DRC violation records with their `excluded` flags.
 
 ### 2.4 Determinism and re-run stability
 
 - The analytic solver, legalizer, legality gate, panel metrics and length measurement are
   deterministic given the same board content and project commit.
 - Placement refinement has a wall-clock budget (`DEFAULT_TIME_LIMIT_S` in
-  `kcaa/placement/refinement.py`); the derivation run must record the refinement config
-  and `stopped_reason`. The pipeline must be re-run on the same corpus version and the
-  JSON records compared after removing timing/path fields. Any non-identical result is
-  recorded as a determinism failure and blocks threshold adoption until resolved.
+  `kcaa/placement/refinement.py`) and is deterministic only when that budget does not
+  bind. The derivation run must record the refinement config and `stopped_reason`;
+  every record used for threshold derivation or calibration must have `stopped_reason`
+  in `{"converged", "max_passes", "max_actions"}` (never `"time_limit"`). If a run stops
+  with `"time_limit"`, record it as non-reproducible and re-run with a fixed budget that
+  completes without `"time_limit"` before including the board. The pipeline must be
+  re-run on the same corpus version and the JSON records compared after removing
+  timing/path fields. Any non-identical result is recorded as a determinism failure and
+  blocks threshold adoption until resolved.
 - DRC is pinned to headless `kicad-cli` 10.0.6 and records `kicad_version`; routing is
   pinned to the project commit and fixed option dictionaries.
 - Re-run stability is checked on the full corpus (or at minimum a fixed representative
@@ -323,13 +346,13 @@ field-solver result is invented here.
 | Design rule check | `run_drc_check` over headless `kicad-cli` 10.0.6 | Deterministic counts and violations; pre- and post-route records |
 | Routability / completion | `pcb_route_global` (`kcaa/router`), `get_ratsnest`, `pcb_get_length_report` | Deterministic completion/unrouted counts and router status |
 | Copper quantity / routing cost | `pcb_get_length_report` / `kcaa.router.length.measure_board` | Deterministic copper length, track/arc/via length, via count, delay approximation, routed/unrouted net counts |
-| Zone/copper-pour quantity | `list_zones` (zone count, pour count, fill state) | Counts recorded; filled copper **area** is not measured by an in-repo instrument and is recorded as unavailable |
-| High-speed length matching / differential pairs | `pcb_get_length_report(scope="pair")` (`skew_mm`, `coupled_mm`, `uncoupled_mm`, `coupled_ratio`, `measured_gap_mm`); transmission-line impedance estimates via `pcb_get_impedance` / `kcaa.router.impedance` | Available as numeric evidence where pairs exist; it is a closed-form transmission-line approximation, not a field solver |
-| SI beyond length/skew/delay/impedance (insertion loss, eye, crosstalk) | No field solver or SI simulation instrument in-repo | Deferred; enters only as an agent-review checklist item without a numeric threshold |
-| PI / IR drop / PDN loop inductance | No power-integrity solver in-repo | Deferred; enters only as an agent-review checklist item without a numeric threshold |
-| Thermal hotspots | No thermal simulator in-repo | Deferred; enters only as an agent-review checklist item without a numeric threshold |
-| EMC / emissions | No EMC instrument in-repo | Deferred; enters only as an agent-review checklist item without a numeric threshold |
-| Assembly / test accessibility | No dedicated numeric accessibility instrument; board-query geometry is available | Deferred; enters only as an agent-review checklist item without a numeric threshold |
+| Zone/copper-pour quantity | `list_zones` (zone count, pour count, per-zone fill state) | Counts and per-zone fill state recorded; filled copper **area** is not measured by an in-repo instrument and is recorded as unavailable in `gaps` (no checklist item or numeric threshold in B2) |
+| High-speed length matching / differential pairs | `pcb_get_length_report(scope="pair")` (`skew_mm`, `coupled_mm`, `uncoupled_mm`, `coupled_ratio`, `measured_gap_mm`); transmission-line impedance estimates via `pcb_get_impedance` / `kcaa.router.impedance` | Available as numeric evidence where pairs exist; selected pair metrics receive class thresholds (section 3); placement symmetry/compactness remainder is `R-HS`; it is a closed-form transmission-line approximation, not a field solver |
+| SI beyond length/skew/delay/impedance (insertion loss, eye, crosstalk) | No field solver or SI simulation instrument in-repo | Recorded as a gap (no in-repo instrument); out of the bounded B3 checklist scope in B2 and no numeric threshold; adding an item later is a checklist revision |
+| PI / IR drop / PDN loop inductance | No power-integrity solver in-repo | No numeric threshold. Qualitative PDN/return-path plausibility is bounded checklist item `R-PDN`; quantitative IR drop and loop inductance are recorded as gaps |
+| Thermal hotspots | No thermal simulator in-repo | No numeric threshold; enters only as bounded agent-review checklist item `R-THERMAL` |
+| EMC / emissions | No EMC instrument in-repo | Recorded as a gap (no in-repo instrument); out of the bounded B3 checklist scope in B2 and no numeric threshold; adding an item later is a checklist revision |
+| Assembly / test accessibility | No dedicated numeric accessibility instrument; board-query geometry is available | No numeric threshold; enters only as bounded agent-review checklist item `R-ASSEMBLY` |
 
 ### 2.6 Legacy-zone-fill warning caveat
 
@@ -399,8 +422,9 @@ Metrics with a draft per-class threshold in B2 **now** (lower-is-better unless n
   netclass weighting on boards without `.kicad_pro` is recorded);
 - post-route DRC `error_count` and non-excluded `warning_count` (with `exclusion_count`
   recorded separately);
-- routing completion: `unrouted_nets` (lower) and the corresponding completion state
-  from `get_ratsnest`;
+- routing completion: `unrouted_nets` and `get_ratsnest` `unconnected_count`
+  (lower-is-better); `fully_routed` is a binary check; a higher-is-better completion
+  fraction is diagnostic only and is not thresholded;
 - `via_count` and routed copper length (`length_mm` / `copper_length_mm`), recorded with
   their reports;
 - differential-pair `skew_mm` and `uncoupled_mm` where a board has pairs
@@ -411,9 +435,12 @@ Metrics that are **diagnostic only** (recorded, no threshold): `mean_density`,
 alongside `hpwl_weighted_mm`, and `J`/`objective_terms` as relative panel diagnostics.
 
 Metrics deferred to **later / no numeric threshold in B2**: zone filled copper area (no
-in-repo area instrument), SI beyond length/skew/delay/impedance, PI/IR drop/PDN loop
-inductance, thermal, EMC and assembly/test accessibility. These enter only as the
-agent-review checklist items in section 4 with no numeric threshold.
+in-repo area instrument; recorded as unavailable), SI beyond length/skew/delay/impedance,
+and EMC emissions (no in-repo instrument; recorded as gaps and out of the bounded B3
+checklist scope in B2). PI / IR drop / PDN loop inductance, thermal and assembly/test
+accessibility have no numeric threshold in B2; their qualitative checks are the bounded
+checklist items `R-PDN`, `R-THERMAL` and `R-ASSEMBLY` in section 4 (quantitative IR drop
+and loop inductance remain recorded gaps).
 
 ### 3.4 Draft derivation rule
 
@@ -431,12 +458,18 @@ are filled by the derivation run**):
 3. **Margin rule (draft)**:
    - lower-is-better: `threshold = max_ref + max(margin_floor, margin_fraction * max_ref)`
      for positive `max_ref`; when `max_ref` is zero, `threshold = margin_floor`;
-   - higher-is-better: `threshold = min_ref - max(margin_floor, margin_fraction * abs(min_ref))`
-     for non-zero `min_ref`; when `min_ref` is zero, `threshold = -margin_floor`.
+   - higher-is-better: derive a numeric threshold only when `min_ref > 0`:
+     `threshold = min_ref - max(margin_floor, margin_fraction * min_ref)`. When
+     `min_ref <= 0`, the metric is **non-discriminative** and receives no numeric
+     threshold: record it as diagnostic or use a bounded binary metric (for example
+     `fully_routed`) instead. Express completion as lower-is-better (`unrouted_nets`,
+     `unconnected_count`) rather than as a higher-is-better fraction.
    `margin_fraction` and `margin_floor` are explicit derivation-run parameters recorded in
    the derivation report and confirmed by the owner; they are not adopted as numeric
    values in this draft. The draft's intent is that every reference author layout passes
-   by construction while mutated degraded layouts fail during calibration.
+   by construction while mutated degraded layouts fail during calibration; a
+   non-discriminative metric is not thresholded and cannot pass mutated layouts
+   trivially.
 4. **Binary rules**: the hard legality gate requires zero blocking findings (the
    blocking set and the diagnostic `edge_clearance` rule are recorded separately), and a
    DRC error-count rule may use a zero-slack floor only if the derivation and mutation
@@ -489,7 +522,7 @@ confirm.
 | A | `decap_proximity_mm` | lower | max(reference) + margin rule §3.4 | 3 | pending derivation run | draft |
 | A | `hpwl_weighted_mm` | lower | max(reference) + margin rule §3.4 | 3 | pending derivation run | draft |
 | A | post-route DRC error/warning counts | lower | worst reference + margin rule §3.4 | 3 | pending derivation run | draft |
-| A | `unrouted_nets` / completion | lower / higher | worst reference + margin rule §3.4 | 3 | pending derivation run | draft |
+| A | `unrouted_nets` / `unconnected_count` (`fully_routed` binary) | lower / binary | worst reference + margin rule §3.4 | 3 | pending derivation run | draft |
 | A | `via_count`, routed copper length | lower | max(reference) + margin rule §3.4 | 3 | pending derivation run | draft |
 | A | pair `skew_mm`, `uncoupled_mm` (when applicable) | lower | max(reference) + margin rule §3.4 | 3 | pending derivation run | draft |
 | B | same metric set as A | per metric | same rule §3.4 | 5 | pending derivation run | draft |
@@ -526,24 +559,39 @@ The B3 gate is a **pure agent automatic gate**:
 
 ### 4.2 Calibration method (a): downstream physical truth consistency
 
-- **Inputs**: all product boards in classes A-E (37 boards / 31 families in the current
-  corpus, `qa` excluded; per-class board counts A 6, B 9, C 8, D 7, E 7), auto-placed
-  states, plus the routed-reference author layouts for cross-checking. Tiers: both
-  `routed-reference` and `unrouted` product boards; classes and sample sizes are
-  recorded per board from `docs/placement-eval-corpus.md`.
-- **Procedure**: run the complete B3 gate on each auto-placed board; compare its overall
-  verdict with the B2 ground-truth record's downstream physical truth — post-route DRC
-  (`run_drc_check`), routing completion (`get_ratsnest` / `pcb_route_global`) and copper
-  quantity (`pcb_get_length_report` / `measure_board`) measured against the class
-  thresholds. Build the confusion matrix (gate pass/fail vs downstream truth pass/fail)
-  per class and overall. The calibration report also lists every disagreement with the
-  cited evidence.
+- **Inputs**: the 33 product boards with a `boards-current/` copy (35 converted minus 2
+  `qa`; per-class auto-placed board counts A 3, B 9, C 7, D 7, E 7; tier split
+  routed-reference/unrouted: A 3/0, B 6/3, C 5/2, D 7/0, E 5/2), auto-placed states,
+  plus the 26 routed-reference author layouts (all converted) for cross-checking. The 4
+  conversion-gap boards (A 3, C 1; all `unrouted`) have no auto-placed state and are
+  excluded from method (a)'s auto-placed comparison; their exclusion is recorded in the
+  calibration report (`gaps`), not filled with synthetic data. Corpus class totals remain
+  37 product boards / 31 families (`qa` excluded).
+- **Procedure**: run the complete B3 gate on each auto-placed board. Separately compute
+  an **independent downstream-truth verdict** from the raw post-route physical outcome
+  only, not from the gate's deterministic threshold pre-checks: downstream-pass requires
+  (i) post-route DRC `error_count == 0` (with `warning_count` and `exclusion_count`
+  recorded), (ii) routed completion (`get_ratsnest` `fully_routed` true and
+  `pcb_get_length_report` `unrouted_nets == 0`), and (iii) valid copper quantity
+  measurements (no net left `unrouted` with an `unrouted_reason`; pour-only connections
+  accounted for via `length_unavailable_reason`; totals finite). The same post-route DRC,
+  completion and copper measurements are reported against the class thresholds as the
+  gate's deterministic pre-checks, so that comparison is a **consistency check by
+  construction**, not independent evidence. Method (a)'s independent calibration signal
+  is the agreement of the overall gate verdict and its agent-checklist verdicts with the
+  independent downstream-truth verdict — in particular false fails from the checklist
+  and false passes where the gate passes while downstream truth fails. Build the
+  confusion matrix (gate pass/fail vs downstream truth pass/fail) per class and overall;
+  record the deterministic consistency check separately. The calibration report lists
+  every disagreement with cited evidence.
 - **Pass criterion (draft; exact numbers are produced by the calibration run)**: the
-  gate verdict must agree with the downstream physical-truth verdict on the calibration
-  set, with zero false passes (no board passed by the gate while post-route DRC,
-  completion or copper quantity fails) and no unexplained false fails (a board that
-  satisfies the downstream checks and has complete evidence must pass). The exact
-  confusion matrix is recorded and confirmed with the owner.
+  gate verdict must agree with the independent downstream physical-truth verdict on the
+  auto-placed calibration set, with zero false passes (no board passed by the gate while
+  post-route DRC, completion or valid copper quantity fails) and no unexplained false
+  fails (a board that satisfies the independent downstream checks and has complete
+  evidence must pass). The deterministic pre-check consistency result is recorded
+  separately and is not counted as independent agreement. The exact confusion matrix is
+  recorded and confirmed with the owner.
 - **What failure means**: a false pass indicates a missing or too-lenient checklist item
   or threshold; a false fail indicates an over-strict item or insufficient evidence /
   tooling. The gate version is rejected; the checklist or threshold set is revised and
@@ -569,13 +617,15 @@ The B3 gate is a **pure agent automatic gate**:
 
 ### 4.4 Calibration method (c): mutation tests
 
-- **Inputs**: mutated placements derived from product boards across classes A-E, plus a
-  **negative-control set**. Minimum sample size: one degraded mutation and one matched
-  legal negative control for every thresholded metric and every agent checklist item in
-  every product class (A-E), drawn from that class's independent designs; the exact
-  count is fixed in the B3 coding sub-issue and recorded in the calibration report.
-  Mutations are applied to working copies with the mutation operation, source board
-  hash and result hash recorded.
+- **Inputs**: mutated placements derived from the 33 converted product boards with a
+  `boards-current/` copy across classes A-E (A 3, B 9, C 7, D 7, E 7), plus a
+  **negative-control set**. The 4 conversion-gap boards are not eligible for mutation
+  and their absence is recorded in the calibration report (`gaps`). Minimum sample size:
+  one degraded mutation and one matched legal negative control for every thresholded
+  metric and every agent checklist item in every product class (A-E), drawn from that
+  class's converted independent designs; the exact count is fixed in the B3 coding
+  sub-issue and recorded in the calibration report. Mutations are applied to working
+  copies with the mutation operation, source board hash and result hash recorded.
 - **Procedure**:
   - **Degraded mutations** (must fail): deliberate moves/rotations that create
     deterministic violations — `courtyard_overlap`, `outline_violation`,
@@ -623,14 +673,17 @@ Consequences:
 ### 4.6 Agent checklist draft (for owner confirmation)
 
 All items are agent-judgement items. Where partial numeric evidence exists it is cited
-as evidence, but no numeric threshold is adopted for these items in B2.
+as evidence, but no numeric threshold is adopted for these items in B2. Deterministic
+numeric conditions (legality, DRC, routing completion, copper length, policy thresholds)
+are decided by the deterministic pre-checks and are excluded from each item's pass/fail
+criterion; each item judges only the non-deterministic remainder.
 
 | ID | Question | Evidence the agent must cite from board-query tools | Draft pass/fail criterion | Numeric status |
 |---|---|---|---|---|
-| `R-ROUTE` | Are crowded regions still routable given the placed courtyards, nets and obstacles? | `score_placement` `congestion` (`peak_density`, `mean_density`, `hotspot_x`/`hotspot_y`) and `worst_contributors`; `get_ratsnest`; `pcb_get_length_report` `unrouted_nets`; `list_tracks`; `list_vias`; `list_zones`; `get_board_info` | Pass when cited density/net geometry leaves routing channels for all nets and no evidence of an unavoidable blockage; fail when a hotspot combines with obstacles/fanout shortage that prevents completion. No numeric threshold. | Partial numeric evidence; agent judgement |
-| `R-ESCAPE` | Do BGA and connector footprints have space and copper access for escape routing / fanout? | `list_footprints`; `get_footprint`; `get_footprint_bbox`; `get_board_bounding_box`; `get_board_outline`; `list_tracks`/`list_vias`; `score_placement` density hotspot | Pass when every BGA/connector has adjacent free space or demonstrated fanout on the relevant layers; fail when outer rows or connector pads are blocked by adjacent courtyards, keepouts or board edge. No numeric threshold. | Agent judgement |
-| `R-PDN` | Are decoupling capacitors and supply pads arranged for short, low-inductance power/return paths? | `score_placement` `decap_proximity_mm`; `get_ratsnest`; `list_nets` (power/ground nets); `get_footprint` (pad positions); `list_zones`; `pcb_get_length_report` on supply nets | Pass when each decap has a short direct path to a same-net IC power pad and a plausible return path, with no decap stranded from its IC; fail when a decap or power pin is clearly isolated or detoured. No numeric threshold. | Partial numeric evidence (`decap_proximity_mm`); agent judgement |
-| `R-HS` | Are high-speed and differential nets placed compactly, symmetrically and with matched pair geometry? | `list_nets` (pair/differential information); `pcb_get_length_report(scope="pair")` (`skew_mm`, `coupled_mm`, `uncoupled_mm`, `coupled_ratio`, `measured_gap_mm`); `score_placement` `netclass_hpwl`; `get_ratsnest`; `pcb_get_impedance` | Pass when pairs are symmetric and high-speed nets have compact, plausible paths without obvious detours or crossing-induced length mismatch; fail when pair geometry or placement forces severe asymmetry/uncoupling. No numeric threshold (length report values are evidence). | Partial numeric evidence; agent judgement |
+| `R-ROUTE` | Are crowded regions still routable beyond the deterministic density/completion checks? | `score_placement` `congestion` (`peak_density`, `mean_density`, `hotspot_x`/`hotspot_y`) and `worst_contributors`; `get_ratsnest`; `pcb_get_length_report` `unrouted_nets`; `list_tracks`; `list_vias`; `list_zones`; `get_board_info` | The numeric `peak_density` threshold and routing completion are decided deterministically; this item judges the non-deterministic remainder: pass when cited obstacle/net/fanout geometry leaves routing channels for all nets and shows no unavoidable blockage; fail when a hotspot combines with obstacles/fanout shortage that prevents completion. | Partial numeric evidence; deterministic numeric conditions excluded |
+| `R-ESCAPE` | Do BGA and connector footprints have space and copper access for escape routing / fanout beyond deterministic legality? | `list_footprints`; `get_footprint`; `get_footprint_bbox`; `get_board_bounding_box`; `get_board_outline`; `list_tracks`/`list_vias`; `score_placement` density hotspot | Deterministic legality findings are excluded; pass when evidence shows adjacent free space or demonstrated fanout on the relevant layers for every BGA/connector; fail when evidence shows insufficient escape channel/fanout access beyond any deterministic rule finding. No numeric threshold. | Agent judgement |
+| `R-PDN` | Is the power/return-path topology plausible beyond the deterministic decap-distance threshold? | `score_placement` `decap_proximity_mm`; `get_ratsnest`; `list_nets` (power/ground nets); `get_footprint` (pad positions); `list_zones`; `pcb_get_length_report` on supply nets | The numeric `decap_proximity_mm` condition is decided by the deterministic threshold check and is not re-judged here; pass when cited evidence shows a plausible return path and supply-pad topology with no obvious long detour or isolated power pin; fail when cited evidence shows a broken or implausible return path. | Partial numeric evidence; deterministic numeric condition excluded |
+| `R-HS` | Are high-speed and differential nets placed compactly and symmetrically beyond the deterministic length/skew thresholds? | `list_nets` (pair/differential information); `pcb_get_length_report(scope="pair")` (`skew_mm`, `coupled_mm`, `uncoupled_mm`, `coupled_ratio`, `measured_gap_mm`); `score_placement` `netclass_hpwl`; `get_ratsnest`; `pcb_get_impedance` | The numeric `skew_mm`/`uncoupled_mm` conditions are decided by the deterministic thresholds/length report and are not re-judged here; pass when cited evidence shows compact, symmetric placement/pair orientation with no crossing-forced detour or symmetry break; fail when placement symmetry or compactness is clearly broken. | Partial numeric evidence; deterministic numeric conditions excluded |
 | `R-THERMAL` | Are heat-dissipating components spread with enough clearance and copper access to avoid concentrating heat? | `list_footprints`; `get_footprint`; `get_footprint_bbox`; `score_placement` density hotspot; `get_board_bounding_box`; `list_zones`; `list_tracks` | Pass when high-dissipation parts are not clustered without spread or copper access; fail when multiple heat sources share a crowded hotspot with no thermal spreading evidence. No thermal solver exists in-repo; agent judgement. | Agent judgement; no numeric threshold |
 | `R-ASSEMBLY` | Are footprints, connectors and test points accessible for assembly, rework and test? | `list_footprints`; `get_footprint_bbox`; `get_board_outline`; `get_board_bounding_box`; `list_nets`; `score_placement` `legality` (including diagnostic `edge_clearance`); `export_pcb_layer_image` | Pass when connectors/test points are accessible at the board edge, mating faces are unobstructed and no footprint blocks assembly/rework access; fail when cited geometry shows inaccessible parts or blocked mating/test points. No numeric threshold. | Agent judgement |
 
@@ -727,13 +780,20 @@ split:
    decision, not a plan decision.
 2. **Ground-truth pipeline specification**: the stage callables and pinned versions
    (including headless `kicad-cli` 10.0.6, Python >= 3.10, corpus per-board commit +
-   SHA-256), the draft record schema, determinism/re-run checks, the handling of the 4
-   `earthtojake/text-to-cad` boards that have no `boards-current/` copy, the separation
-   of author and auto-placed copper states, and the fact that filled copper area and
-   SI/PI/thermal/EMC/assembly accessibility are not measurable with in-repo tooling
-   today (deferred to agent checklist items without numeric thresholds). Also confirm
-   the legacy-zone-fill re-verification caveat for the 8 affected boards and the pinned
-   DRC arguments (`severity="all"`, `all_track_errors=True`, `refill_zones=True`,
+   SHA-256), the draft record schema (including the rotations hash and per-zone fill
+   state), determinism/re-run checks requiring `stopped_reason != "time_limit"`, the
+   measurable auto-placed population (33 converted product boards: A 3, B 9, C 7, D 7,
+   E 7; 35 converted minus 2 `qa`), and the handling of the 4
+   `earthtojake/text-to-cad` conversion-gap boards (A 3, C 1, all `unrouted`) that have
+   no `boards-current/` copy and are excluded from auto-placed records and calibration
+   samples. Also confirm the separation of author and auto-placed copper states; that
+   filled copper area, SI beyond length/skew/delay/impedance and EMC are recorded as
+   unavailable/gaps and are out of the bounded checklist scope in B2; and that PI/PDN
+   loop inductance, thermal and assembly/test accessibility have no numeric threshold
+   and enter only as bounded qualitative checklist items (`R-PDN`, `R-THERMAL`,
+   `R-ASSEMBLY`; quantitative IR drop and loop inductance remain gaps). Confirm the
+   legacy-zone-fill re-verification caveat for the 8 affected boards and the pinned DRC
+   arguments (`severity="all"`, `all_track_errors=True`, `refill_zones=True`,
    `persist_refill=False`). Confirm that the code's blocking legality set is the four
    rules `courtyard_overlap`, `outline_violation`, `keepout_violation`,
    `opening_violation` plus the diagnostic `edge_clearance` rule (the issue text called
@@ -744,22 +804,30 @@ split:
    reference population; the reference-size issue for classes A, B, C and E (reference
    families 3, 5, 5 and 4 respectively, below 6) and how the owner wants the
    small-sample treatment handled; the draft statistic (worst reference value) and
-   margin rule with margin parameters to be recorded by the derivation run; the metric
-   set with thresholds now versus metrics deferred/diagnostic; the rule that numeric
+   margin rule with margin parameters to be recorded by the derivation run, including
+   the `min_ref > 0` condition for higher-is-better metrics (metrics with
+   `min_ref <= 0` are non-discriminative and receive no numeric threshold; completion
+   is expressed lower-is-better via `unrouted_nets`/`unconnected_count`); the metric set
+   with thresholds now versus metrics deferred/diagnostic; the rule that numeric
    threshold values follow from the derivation run and are not adopted in this document;
    and versioning with the corpus and project version without a second versioning
    scheme.
 4. **Three-method calibration plan**: the three distinct experiments (downstream
-   physical truth agreement, authors' finished layouts pass, mutation tests including
-   matched legal negative controls), the adoption rule requiring all three to pass
-   (reject and re-derive on failure; never loosen a threshold to make it pass), and the
-   draft pass criteria for each experiment.
+   physical truth agreement against an independent post-route truth verdict with
+   deterministic pre-check consistency recorded separately, authors' finished layouts
+   pass, mutation tests including matched legal negative controls), the adoption rule
+   requiring all three to pass (reject and re-derive on failure; never loosen a
+   threshold to make it pass), and the draft pass criteria for each experiment.
 5. **Agent checklist boundary and checklist draft**: the decision procedure "if it can
    be expressed as a deterministic check on the board or project, it is a deterministic
    rule"; explicit exclusion of the legality rules and deterministic panel/DRC/route/
    length pre-checks; and the six bounded checklist items (`R-ROUTE`, `R-ESCAPE`,
    `R-PDN`, `R-HS`, `R-THERMAL`, `R-ASSEMBLY`), their required evidence and draft
-   pass/fail criteria, including which items have no numeric threshold.
+   pass/fail criteria limited to the non-deterministic remainder (deterministic numeric
+   conditions such as `decap_proximity_mm`, `skew_mm`/`uncoupled_mm` and density/
+   completion are not re-judged), including which items have no numeric threshold and
+   the fact that SI beyond length/skew/delay/impedance, EMC and filled copper area are
+   out of the bounded checklist scope.
 6. **Verdict record schema and persistence**: the draft structured verdict fields
    (identity, gate/rule/corpus versions, deterministic pre-checks, per-item
    `pass`/`fail`/`insufficient-evidence` with cited evidence, overall verdict), the
