@@ -8,8 +8,9 @@ legalizer:
 | Objective | `kcaa/placement/objective.py` | the single implementation of (netclass-weighted) HPWL, peak density, decap proximity and the scalar `J` |
 | Global solve | `kcaa/placement/analytic.py` | continuous ePlace-family placement (smooth surrogate) |
 | Legalization | `kcaa/placement/legalizer.py` | 1.27 mm lattice (edge clamps may be off-grid), courtyard non-overlap, outline containment |
+| Refinement | `kcaa/placement/refinement.py` | deterministic discrete local search: single-footprint moves, pairwise swaps, 90-degree rotations on exact `J` and the hard gate |
 | Hard gate | `kcaa/placement/legality.py` | the shared legality rules and structured violation metrics (true outline, keepouts, openings, edge clearance) |
-| Orchestration | `kcaa/placement/planner.py` | solve + legalize in one call |
+| Orchestration | `kcaa/placement/planner.py` | solve + legalize + optional refine in one call |
 
 `score_placement` reports the metrics and `J` from the objective module; the
 placement job started by `start_placement_job` reports the same `J` before and
@@ -258,9 +259,10 @@ gradient target:
 The accepted, reported and compared objective is always the exact shared
 `PlacementObjective.evaluate` on the resulting board.  The benchmark and
 regression tests demonstrate that `J` decreases; the solver does not claim to
-minimize it exactly.  There is no detailed-improvement stage (single-component
-relocation, pairwise swap, 90-degree rotation accepted only on exact `J`);
-that is a known gap in the issue's design section.
+minimize it exactly.  After legalization the optional deterministic discrete
+refinement stage (single-footprint moves, pairwise swaps and 90-degree
+rotations accepted only on exact `J` plus the hard legality gate) improves the
+legalized placement further; see “Discrete refinement” below.
 
 ## Legalization model
 
@@ -364,10 +366,70 @@ behaviour.
 
 Limits: courtyard geometry without usable line/rect/arc/circle items cannot be
 bounded and stays fixed; the model does not enforce copper clearance or the
-rest of DRC (only courtyard/keepout/outline geometry).  The
-detailed-improvement stage (single-component relocation, pairwise swap and
-90-degree rotation accepted only when the exact `J` improves) is **not
-implemented**.
+rest of DRC (only courtyard/keepout/outline geometry).  The discrete
+refinement stage below is a bounded deterministic local search, not a global
+optimizer.
+
+## Discrete refinement
+
+After legalization, `kcaa/placement/refinement.py::refine_placement` runs a
+fully deterministic discrete local search consuming the same
+`PlacementObjective.evaluate` (A1/A2) and the same
+`measure_violations`/`hard_gate` legality implementation (A4); it has no
+second objective, no second legality rule and no randomness.  The input board
+tree is never mutated (the search works on an internal deep copy).
+
+* **Planner default vs MCP job default.** `plan_placement` keeps
+  `refine=False` by default so the golden legalized positions/board bytes
+  remain pinned; callers opt in with `plan_placement(..., refine=True,
+  refinement=RefinementConfig(...), edge_clearance_mm=...)`.  The MCP job
+  `start_placement_job` defaults to `refine=True` (pass `refine=False` to
+  disable it), so the user-facing job path refines for normal use.
+* **Neighborhoods, fixed order per pass.** (1) Single-footprint moves:
+  actors in sorted reference order, directions fixed as `(+step, 0)`,
+  `(-step, 0)`, `(0, +step)`, `(0, -step)`; first accepted direction per
+  footprint wins.  (2) Pairwise swaps: actor pairs in lexicographic
+  `i < j` order; an accepted swap is kept immediately for later pairs.  (3)
+  90-degree rotations when enabled: actors in sorted order, trying
+  `(rotation + 90) % 360` then `(rotation + 270) % 360`; first accepted wins.
+  The 90-degree rotation neighborhood applies quarter-turn (90° / 270°)
+  increments to the current orientation and normalizes the result to
+  `[0, 360)`; it does not force orientations to 0/90/180/270.  Rotation
+  deltas propagate to child pad/property/fp_text `(at ...)` angles through
+  `set_fp_at`.
+* **Acceptance rule.** A candidate is accepted only when the exact shared
+  objective improves by at least the positive tolerance, inclusively
+  `J_new <= J_old - eps` (default `eps = 1e-9`; `eps <= 0` is rejected by
+  `RefinementConfig`), **and** the shared hard legality gate passes for the
+  full movable set (`measure_violations(..., movable=set(movable))` followed
+  by `hard_gate`).  Passing the full movable set ensures a fixed-footprint
+  conflict is reported on the movable side.  Rejected candidates restore the
+  footprint subtree snapshot exactly, including child angle nodes.
+* **Locks and anchors.** `locked_refs` are validated like the legalizer
+  (unknown names raise `ValueError`); KiCad `(locked yes)` footprints are
+  added before seeding and keep their board anchor/rotation regardless of
+  the caller's `positions` map.  Tier-1 anchors (connectors, mounting holes,
+  test points, antennas) are not actors by default; set
+  `RefinementConfig(allow_anchor_actions=True)` to permit tier-1 moves.
+  Locked footprints never move, even with `allow_anchor_actions=True`.
+* **Budgets and defaults.** `move_steps_mm=(2.54, 1.27)` (2x/1x the 1.27 mm
+  grid; later passes reuse the last entry), `max_passes=4`,
+  `max_actions=120` candidate evaluations (attempts, not accepted actions),
+  `time_limit_s=15.0`, `eps=1e-9`.  Before every attempt the search checks
+  cancellation, then `max_actions`, then elapsed `clock() > time_limit_s`.
+  Stop reasons are `converged` (a complete pass accepted nothing),
+  `max_passes`, `max_actions`, and `time_limit`; `passes_completed` counts
+  only fully completed passes.
+* **Report.** `PlacementPlan.refinement` is a `RefinementResult` (or `None`
+  when `refine=False`) containing final `positions` and `rotations` for all
+  footprints, `objective_before`/`objective_after`,
+  `actions_attempted`/`actions_accepted`/`actions_rejected`,
+  `accepted_moves`/`accepted_swaps`/`accepted_rotations`,
+  `passes_completed`, `stopped_reason`, `legality_before`/`legality_after`
+  and `config`.  The MCP job result exposes the same report (without the
+  bulky positions/rotations maps) under `result["placement"]["refinement"]`;
+  job status also carries the `refine` flag.  Its before/after `J` and
+  legality payloads use the same caliber as `score_placement`.
 
 ## Hard legality gate
 
@@ -569,8 +631,8 @@ A mutator that finds the board held by a placement job or a routing operation
 waits up to `BOARD_LOCK_TIMEOUT_S` (3 seconds) and then returns
 `{"error": "Board '<path>' is busy: ..."}`.  The timeout is orders of
 magnitude above a normal edit (milliseconds) but below a full job (about
-8 seconds on the benchmark in this environment at the default budget): two
-quick edits still serialise transparently,
+7–8 seconds on the benchmark in this environment at the default budget,
+measured below): two quick edits still serialise transparently,
 while a manual edit issued during a job is refused with a clear message
 instead of hanging the caller or being lost.  The refused call performs no
 write and leaves no `.bak`.  If the job finishes within the timeout, the edit
@@ -613,8 +675,29 @@ The job started by `start_placement_job` captures the baseline from the board
 as it is before the job.  `objective_before` is therefore the sum of the contributing
 weights (typically `1.5`), and `objective_after` is the exact `J` of the
 resulting board against that baseline.  On the real 112-footprint
-`google/mozc-dial` benchmark fixture the default run reports
-`J = 1.500000 -> 1.343005`, with the three normalized terms in
-`terms_after`.  The `tests/unit/placement/test_regression_high_hpwl.py` test
-covers the specific case of a collision-free but high-HPWL group that the old
-group placer returned unchanged.
+`google/mozc-dial` benchmark fixture:
+
+* `KICAD_VERSION=10 uv run --offline python -m pytest tests/unit/placement/test_benchmark.py -s --no-cov`
+  prints the solve+legalize benchmark, measured as
+  `J 1.500000 -> 1.343308` with
+  `hpwl 4476.68->4473.59 mm`, `decap 10.442->2.297 mm`.
+* The benchmark configuration (`iterations=30`, solve+legalize+refine) was
+  measured with:
+
+  ```sh
+  KICAD_VERSION=10 uv run --offline python -c "import time; from kcaa.placement.planner import plan_placement; from kcaa.utils.pcb_sexp_utils import load_pcb; d=load_pcb('tests/unit/placement/fixtures/board_mozc_dial.kicad_pcb'); t=time.monotonic(); p0=plan_placement(d,iterations=30); t1=time.monotonic(); p1=plan_placement(d,iterations=30,refine=True); t2=time.monotonic(); r=p1.refinement; print(f'legalize={t1-t:.3f}s legalize+refine={t2-t1:.3f}s J={r.objective_before:.9f}->{r.objective_after:.9f} attempts={r.actions_attempted} accepted={r.actions_accepted} moves={r.accepted_moves} stopped={r.stopped_reason}')"
+  ```
+
+  Measured output: `legalize=2.466s legalize+refine=5.805s
+  J=1.343307801->1.342933067 attempts=120 accepted=2 moves=2
+  stopped=max_actions` (default `RefinementConfig`; the refinement stopped on
+  its 120-attempt budget).  The MCP job default is `iterations=100`; a probe
+  at `iterations=100` with `refine=True` on the same fixture measured
+  `elapsed=7.475s` and the same `J = 1.343307801 -> 1.342933067` (120
+  attempts, 2 accepted moves, `stopped=max_actions`), so default-budget
+  timing is about 7–8 seconds in this environment.  The job reports
+  `J = 1.500000 -> 1.342933`, with the three normalized terms in
+  `terms_after`.  The
+  `tests/unit/placement/test_regression_high_hpwl.py` test covers the
+  specific case of a collision-free but high-HPWL group that the old group
+  placer returned unchanged.

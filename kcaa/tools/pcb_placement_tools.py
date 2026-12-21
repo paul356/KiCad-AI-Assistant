@@ -103,6 +103,7 @@ class _PlacementJob:
     dry_run: bool
     locked_refs: tuple[str, ...]
     edge_clearance_mm: float | None = None
+    refine: bool = True
     cancel: CancelToken = field(default_factory=CancelToken)
     state: str = "queued"
     phase: str = "solve"
@@ -172,6 +173,7 @@ def _placement_status_payload(job: _PlacementJob) -> dict[str, Any]:
         "pcb_path": job.pcb_path,
         "locked_refs": list(job.locked_refs),
         "weights": job.weights.as_dict(),
+        "refine": job.refine,
     }
     if job.state == "done":
         if job.result is not None:
@@ -196,6 +198,7 @@ def _placement_payload(
 ) -> dict[str, Any]:
     """Build the done-job result: the exact shared objective before and after."""
     improved = before.j is not None and after.j is not None and after.j < before.j
+    refinement = getattr(plan, "refinement", None)
     return {
         "success": True,
         "improved": improved,
@@ -219,6 +222,7 @@ def _placement_payload(
             "smooth_objective_before": round(plan.analytic.smooth_objective_initial, 6),
             "smooth_objective_after": round(plan.analytic.smooth_objective, 6),
             "outside_fixed": list(plan.legalization.outside_fixed),
+            "refinement": None if refinement is None else refinement.as_dict(),
         },
         "backup_path": backup_path,
         "pcb_path": job.pcb_path,
@@ -274,6 +278,7 @@ def _run_placement_job(job_id: str) -> None:
         def _progress(completed: int) -> None:
             _set_placement_state(job_id, iteration=completed)
 
+        clearance = resolve_edge_clearance_mm(job.pcb_path, job.edge_clearance_mm)
         plan = plan_placement(
             data,
             iterations=job.iterations,
@@ -282,18 +287,22 @@ def _run_placement_job(job_id: str) -> None:
             cancel=cancel,
             progress=_progress,
             net_weights=net_weights,
+            refine=job.refine,
+            edge_clearance_mm=clearance,
         )
+        refinement = getattr(plan, "refinement", None)
+        refinement_rotations = refinement.rotations if refinement is not None else None
 
         # Hard legality gate between the plan and the single write.  The
         # legalizer already enforces the same rules; this is the job-level
         # backstop, and it runs before ``apply_positions`` so a refused plan
         # never reaches the board tree, the writer or the backup path.
-        clearance = resolve_edge_clearance_mm(job.pcb_path, job.edge_clearance_mm)
         gate_violations = measure_violations(
             data,
             plan.positions,
             edge_clearance_mm=clearance,
             movable=plan.movable,
+            rotations=refinement_rotations,
         )
         blocking = hard_gate(gate_violations, plan.movable)
         # Surface the full diagnostic set (including non-blocking
@@ -323,7 +332,7 @@ def _run_placement_job(job_id: str) -> None:
             return
 
         check_cancel(cancel, "placement-legalize")
-        apply_positions(data, plan.positions)
+        apply_positions(data, plan.positions, rotations=refinement_rotations)
         after = objective.evaluate(data)
 
         _set_placement_state(job_id, phase="write")
@@ -1054,6 +1063,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         dry_run: bool = False,
         *,
         edge_clearance_mm: float | None = None,
+        refine: bool = True,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Start a background analytic-placement job and return immediately.
@@ -1074,6 +1084,29 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         outline (the AABB for rectangular or open outlines; for a panel, the
         router's max-area face) and out of keepout zones and internal
         openings.
+
+        After legalization the job runs a deterministic discrete refinement
+        (:mod:`kcaa.placement.refinement`, enabled by default; pass
+        ``refine=False`` to skip it).  Each pass tries three neighborhoods in
+        a fixed order: single-footprint moves along the 1.27 mm grid (step
+        2.54 mm on the first pass, 1.27 mm on later passes), pairwise anchor
+        swaps and 90-degree rotations (``+90`` then ``+270``).  A candidate
+        is accepted only when the shared objective strictly improves with
+        tolerance, ``J_new <= J_old - 1e-9``, and the shared hard legality
+        gate reports no blocking violation for any movable reference.  The
+        default limits are ``max_passes=4``, ``max_actions=120`` candidate
+        evaluations and a 15 s wall-clock limit.  Tier-1 anchors (connectors,
+        mounting holes, test points, antennas) and locked footprints never
+        move or rotate.  The search is fully deterministic (sorted references,
+        fixed move/swap/rotation order, no randomness).  Its report is under
+        ``result["placement"]["refinement"]`` and carries
+        ``objective_before``/``objective_after``, ``legality_before``/
+        ``legality_after``, ``actions_attempted``/``actions_accepted``/
+        ``actions_rejected``, ``accepted_moves``/``accepted_swaps``/
+        ``accepted_rotations``, ``passes_completed``, ``stopped_reason`` and
+        ``config``.  The before/after J and legality measures use the same
+        caliber as ``score_placement`` and the job report above, so they are
+        directly comparable.
 
         A hard legality gate runs again on the planned positions before the
         board tree is modified.  If it reports any blocking violation
@@ -1159,6 +1192,9 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                 otherwise.  ``None`` reads the board's project
                 ``min_copper_edge_clearance`` (KiCad default 0.5 mm).  This
                 value never blocks a placement.
+            refine: Run the deterministic discrete refinement stage after
+                legalization.  Default True; set False for the legalized-only
+                plan.
             ctx: MCP context (unused).
 
         Returns:
@@ -1208,6 +1244,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             dry_run=dry_run,
             locked_refs=tuple(sorted(set(locked_refs or ()))),
             edge_clearance_mm=edge_clearance_mm,
+            refine=refine,
         )
         with _PLACEMENT_JOBS_LOCK:
             _PLACEMENT_JOBS[job.job_id] = job

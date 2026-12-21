@@ -567,9 +567,9 @@ def _cancel_after(
             cancel_job()
         return result
 
-    def apply_hook(data, positions):
+    def apply_hook(data, positions, **kwargs):
         applied["called"] = True
-        real_apply(data, positions)
+        real_apply(data, positions, **kwargs)
         if after == "apply":
             cancel_job()
 
