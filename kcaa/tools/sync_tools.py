@@ -145,18 +145,19 @@ def _footprint_pad_numbers(mod_path: str) -> list[str]:
 def _sheet_link_values(schematic_path: str) -> dict[str, str]:
     """Return the root-sheet association values for *schematic_path*.
 
-    Sheet-association mapping (root-sheet scope — ``extract_netlist``
-    surfaces the root schematic's components only):
+    Values follow ``kicad-cli sch export netlist`` (10.0.6) for a root-sheet
+    symbol, with one deliberate departure for ``Sheetfile``:
 
-    - ``Sheetfile`` — the schematic file name (``os.path.basename``), the
-      same value ``kicad-cli sch export netlist`` emits as the component's
-      ``(property (name "Sheetfile") ...)``.
-    - ``Sheetname`` — ``"Root"``: the name KiCad itself reports for the
-      root sheet (verified with ``kicad-cli sch export netlist`` 10.0.6;
-      ``list_sheet_symbols`` returns no entry for the root sheet, so the
-      root has no sheet-symbol name beyond this).
+    - ``Sheetname`` — the project name when the schematic has a sibling
+      project file ``<schematic_stem>.kicad_pro`` (``kicad-cli`` emits the
+      project stem, e.g. ``"demo"``, in that mode), otherwise ``"Root"`` for
+      a standalone schematic with no project file.
+    - ``Sheetfile`` — the schematic file name (``os.path.basename``).
+      Standalone KiCad emits a cwd-relative path in project-less mode,
+      while project mode emits this basename; sync always uses the
+      basename.
     - ``path`` — ``"/"``: the root sheet path, matching the export's
-      ``(sheetpath (names "/") (tstamps "/"))``.
+      ``(sheetpath (names "/") (tstamps "/"))`` in both modes.
 
     For a component on a hierarchical sub-sheet (not surfaced by
     ``extract_netlist``'s parsed component set, so out of scope here), the
@@ -164,9 +165,11 @@ def _sheet_link_values(schematic_path: str) -> dict[str, str]:
     ``Sheetfile`` = the sheet symbol's ``sheet_file``, ``Sheetname`` =
     ``sheet_name``, and ``path`` = ``"/<root uuid>/<sheet symbol uuid>"``.
     """
+    stem = os.path.splitext(schematic_path)[0]
+    has_project = os.path.isfile(stem + ".kicad_pro")
     return {
         "Sheetfile": os.path.basename(schematic_path),
-        "Sheetname": "Root",
+        "Sheetname": os.path.basename(stem) if has_project else "Root",
         "path": "/",
     }
 
@@ -267,7 +270,8 @@ def register_sync_tools(mcp: FastMCP) -> None:
         - **writes** the ``Sheetfile`` / ``Sheetname`` / ``path`` sheet
           association properties so the footprint links back to its
           schematic sheet (root-sheet scope: ``Sheetfile`` = the schematic
-          file name, ``Sheetname`` = ``"Root"``, ``path`` = ``"/"``);
+          file name, ``Sheetname`` = the project stem when a sibling
+          ``.kicad_pro`` exists else ``"Root"``, ``path`` = ``"/"``);
         - **skips** power/flag symbols (``#``-prefixed references such as
           ``#PWR01``) and hierarchical sheet symbols (``type == "sheet"``
           pseudo-components), which have no board footprint to place or
@@ -284,18 +288,24 @@ def register_sync_tools(mcp: FastMCP) -> None:
             schematic_path: Path to the ``.kicad_sch`` to sync from.
             pcb_path: Path to the ``.kicad_pcb`` board to sync into.
             dry_run: Return the plan only; do not write the board.
-            place_missing: Place references missing from the board.
+            place_missing: Place references missing from the board; when
+                False, a missing reference is reported in ``unmatched`` and
+                no placement is planned.
             update_nets: Rewrite pad nets of references already on the board.
             write_sheet_link: Write the sheet association properties.
             ctx: MCP context for progress reporting.
 
         Returns:
             dict with ``success``, ``dry_run``, ``added``
-            (``[{"ref", "footprint", "position", "pads"}]``), ``updated``
+            (``[{"ref", "footprint", "position", "pads"}]`` — planned
+            placements; written only when ``dry_run=False``), ``updated``
             (``[{"ref", "pads", "previous"}]``), ``unchanged`` (list of
-            refs), ``unmatched`` (``[{"ref", "footprint", "reason"}]``),
-            ``missing_nets`` (``[{"ref", "footprint", "pad"}]``) and
-            ``errors`` — each list ordered by ref.
+            refs), ``unmatched`` (``[{"ref", "footprint", "reason"}]`` —
+            references that cannot be placed, including missing/empty
+            ``Footprint``, unresolved footprint, and references skipped
+            because ``place_missing=False``), ``missing_nets``
+            (``[{"ref", "footprint", "pad"}]``) and ``errors`` — each list
+            ordered by ref.
         """
         if not os.path.exists(schematic_path):
             return _result(
@@ -365,6 +375,16 @@ def register_sync_tools(mcp: FastMCP) -> None:
 
             # Reference missing from the board.
             if not place_missing:
+                unmatched.append(
+                    {
+                        "ref": ref,
+                        "footprint": footprint,
+                        "reason": (
+                            "place_missing=False: reference missing from board "
+                            "and placement disabled"
+                        ),
+                    }
+                )
                 continue
             if not footprint:
                 unmatched.append(

@@ -332,13 +332,28 @@ class TestWrite:
     def test_second_run_is_noop_and_byte_identical(
         self, tools, board_with_table, schematic, monkeypatch
     ):
+        import kcaa.tools.sync_tools as sync_tools
+
         _patch_netlist(monkeypatch)
         _sync(tools, schematic, board_with_table, dry_run=False)
         after_first = _board_bytes(board_with_table)
+
+        # The second run must not call save_pcb at all: the matching-value
+        # guard in _apply_sheet_link keeps `changed` False.
+        real_save = sync_tools.save_pcb
+        saves: list[str] = []
+
+        def recording_save(pcb_path, data):
+            saves.append(pcb_path)
+            return real_save(pcb_path, data)
+
+        monkeypatch.setattr(sync_tools, "save_pcb", recording_save)
+
         result = _sync(tools, schematic, board_with_table, dry_run=False)
         assert result["added"] == []
         assert result["updated"] == []
         assert result["unchanged"] == ["C1", "R1", "R2", "R3"]
+        assert saves == []
         assert _board_bytes(board_with_table) == after_first
 
 
@@ -353,7 +368,24 @@ class TestToggles:
     ):
         _patch_netlist(monkeypatch)
         result = _sync(tools, schematic, board_with_table, dry_run=False, place_missing=False)
+        assert result["success"] is True
         assert result["added"] == []
+        assert result["unmatched"] == [
+            {
+                "ref": "R2",
+                "footprint": "TestLib:R_0402_1005Metric",
+                "reason": (
+                    "place_missing=False: reference missing from board and placement disabled"
+                ),
+            },
+            {
+                "ref": "R3",
+                "footprint": "TestLib:R_0402_1005Metric",
+                "reason": (
+                    "place_missing=False: reference missing from board and placement disabled"
+                ),
+            },
+        ]
         refs = _refs(board_with_table)
         assert "R2" not in refs and "R3" not in refs
         # net update still runs for existing refs
@@ -580,6 +612,54 @@ class TestSheetLinkMapping:
         assert by_name["Power Supply"]["sheet_file"] == "multi_sheet_sub1.kicad_sch"
         assert by_name["Amplifier"]["sheet_file"] == "multi_sheet_sub2.kicad_sch"
 
+    def test_sheet_link_values_project_present_vs_absent(self, tmp_path):
+        from kcaa.tools.sync_tools import _sheet_link_values
+
+        schematic = tmp_path / "demo.kicad_sch"
+        schematic.write_text("(kicad_sch (version 20231120))", encoding="utf-8")
+
+        # No sibling .kicad_pro: standalone export names the root "Root".
+        assert _sheet_link_values(str(schematic)) == {
+            "Sheetfile": "demo.kicad_sch",
+            "Sheetname": "Root",
+            "path": "/",
+        }
+
+        # A sibling <stem>.kicad_pro switches to the project-stem name.
+        (tmp_path / "demo.kicad_pro").write_text("{}\n", encoding="utf-8")
+        assert _sheet_link_values(str(schematic)) == {
+            "Sheetfile": "demo.kicad_sch",
+            "Sheetname": "demo",
+            "path": "/",
+        }
+
+    def test_apply_sheet_link_is_noop_when_values_match(self):
+        import copy
+
+        import sexpdata
+
+        from kcaa.tools.sync_tools import _apply_sheet_link
+
+        node = [
+            sexpdata.Symbol("footprint"),
+            "TestLib:R_0402_1005Metric",
+            [sexpdata.Symbol("property"), "Sheetfile", "demo.kicad_sch"],
+            [sexpdata.Symbol("property"), "Sheetname", "Root"],
+            [sexpdata.Symbol("property"), "path", "/"],
+        ]
+        values = {"Sheetfile": "demo.kicad_sch", "Sheetname": "Root", "path": "/"}
+        before = copy.deepcopy(node)
+        assert _apply_sheet_link(node, values) is False
+        assert node == before
+
+        # One differing value flips the return to True and updates only it.
+        mutated = copy.deepcopy(node)
+        changed_values = {"Sheetfile": "other.kicad_sch", "Sheetname": "Root", "path": "/"}
+        assert _apply_sheet_link(mutated, changed_values) is True
+        assert get_fp_property(mutated, "Sheetfile") == "other.kicad_sch"
+        assert get_fp_property(mutated, "Sheetname") == "Root"
+        assert get_fp_property(mutated, "path") == "/"
+
 
 # ---------------------------------------------------------------------------
 # run_drc_check(--schematic-parity) stays callable after a sync
@@ -802,11 +882,12 @@ class TestEndToEndRealCli:
             }
             assert _pad_nets(refs[ref]) == expected
 
-        # Sheet-link root values.
+        # Sheet-link values: create_project writes demo.kicad_pro, so the
+        # project-mode name is the project stem "demo".
         for ref in ("R1", "R2"):
             node = refs[ref]
             assert get_fp_property(node, "Sheetfile") == "demo.kicad_sch"
-            assert get_fp_property(node, "Sheetname") == "Root"
+            assert get_fp_property(node, "Sheetname") == "demo"
             assert get_fp_property(node, "path") == "/"
 
         # Second run is a byte-identical no-op.
