@@ -94,6 +94,18 @@ parts; keep the manual tools above for targeted adjustments afterwards.
    comparison and any ``violations`` to the user, but do not wait for user confirmation before writing.  The job writes once, atomically,
    and creates a ``.bak``.
 
+### Deterministic downstream indicators (opt-in, issue #474)
+
+**score_placement(pcb_path, include_indicators=True)** adds an
+``indicators`` block to the same payload: DRC counts (excluded separated
+from live errors/warnings, read-only), routing completion, copper quantity
+and differential-pair skew/uncoupling, each with ``applicability`` where a
+value can be ``null`` (no detected pairs gives ``"no_pairs"`` + ``null``;
+detected but unrouted pairs give ``"unrouted"`` + ``null``, never 0).
+It reuses the existing DRC/ratsnest/length tools, applies **no threshold**
+and leaves ``J`` unchanged; the default ``False`` keeps the report
+unchanged (plan §3.3 metric set, §2.5 instrumentation boundary).
+
 ### Invariants
 
 - The baseline must be captured **before** optimization.  Without one,
