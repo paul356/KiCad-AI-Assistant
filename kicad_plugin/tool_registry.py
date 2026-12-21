@@ -596,11 +596,13 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         track_snapshot=True,
         mark_dirty=True,
     ),
-    # Full-profile tools (Claude Desktop etc.) — project management, validation,
-    # BOM/pattern analysis and export. None of these mutate project files, so
-    # no snapshot/dirty flags.
+    # Shared plugin/full tools — file-only validation and schematic pattern
+    # analysis (no kicad-cli dependency), exposed in both profiles.
     "validate_project": ToolPolicy(kind="query", path_arg="project_path"),
     "identify_circuit_patterns": ToolPolicy(kind="query", path_arg="schematic_path"),
+    # Full-profile-only tools (Claude Desktop etc.) — BOM analysis, CSV export
+    # and thumbnail generation (kicad-cli / KiCad Python module dependent).
+    # None of these mutate project files, so no snapshot/dirty flags.
     "analyze_bom": ToolPolicy(kind="query", path_arg="project_path"),
     "export_bom_csv": ToolPolicy(kind="query", path_arg="project_path"),
     "generate_pcb_thumbnail": ToolPolicy(kind="query", path_arg="project_path"),

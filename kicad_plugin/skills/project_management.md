@@ -1,8 +1,8 @@
 ---
 name: project-management
 priority: 50
-description: "Create a KiCad project skeleton from an empty directory"
-tools: [create_project]
+description: "Create a KiCad project skeleton from an empty directory and validate the result"
+tools: [create_project, validate_project]
 ---
 # Project creation workflow
 - Create the skeleton: **create_project(project_dir, name, board_layers=2,
@@ -19,11 +19,31 @@ tools: [create_project]
 - `create_lib_tables=True` also writes empty project `sym-lib-table` /
   `fp-lib-table` files.
 
+## Self-check after creation
+- **validate_project(project_path)** takes the path to the `.kicad_pro`
+  file (e.g. `<project_dir>/<name>.kicad_pro`).  When the file exists it
+  returns `{valid, path, issues, files_found}`, where `issues` is `None`
+  (not `[]`) when the project is clean and a list of strings otherwise.
+  If the path does not exist it returns `{valid: False, error: "Project
+  not found: ..."}` with no `path`, `issues` or `files_found` keys.
+- Call it immediately after **create_project** succeeds, and again after
+  any later step that rewrites or replaces the project files, so the agent
+  verifies its own output without a human.
+- `issues` lists what is wrong: missing PCB layout file, missing schematic
+  file, `.kicad_pro` JSON parse error, or a read error.  When
+  `valid == false`, fix the reported issues (e.g. re-run `create_project`
+  with `overwrite=True` for a partial skeleton) and call
+  `validate_project` again.
+- This is a **shallow check**: it only confirms the project trio exists and
+  the `.kicad_pro` file parses as JSON — it does not prove KiCad can open
+  or render the project.
+
 ## End-to-end board start
 1. **create_project** — bootstrap the project trio.
-2. **set_board_outline_rect** — define Edge.Cuts on the new board.
-3. **add_footprints_to_pcb** — place footprints (register their library in
+2. **validate_project** — self-check the skeleton before building on it.
+3. **set_board_outline_rect** — define Edge.Cuts on the new board.
+4. **add_footprints_to_pcb** — place footprints (register their library in
    `fp-lib-table` first when using project libraries).
-4. **add_symbol_to_schematic** — build the schematic from library symbols.
-5. Later slices add `sync_pcb_from_schematic` to carry schematic changes
+5. **add_symbol_to_schematic** — build the schematic from library symbols.
+6. Later slices add `sync_pcb_from_schematic` to carry schematic changes
    onto the board.

@@ -87,3 +87,34 @@ def test_full_profile_advertises_tools_without_prompts_or_resources():
     # the existing profile comparison leaves out of the plugin.
     assert plugin_names < full_names
     assert {"list_projects", "open_project"} <= full_names - plugin_names
+
+
+def test_plugin_profile_exposes_file_only_analysis_and_validation_tools():
+    """File-only tools without kicad-cli dependency belong to the plugin profile."""
+    names = _tool_names("plugin")
+    assert "validate_project" in names
+    assert "identify_circuit_patterns" in names
+    assert len(names) == 154
+    # kicad-cli / KiCad-Python dependent tools stay out of the plugin profile.
+    for tool in (
+        "analyze_bom",
+        "export_bom_csv",
+        "generate_pcb_thumbnail",
+        "list_projects",
+        "open_project",
+    ):
+        assert tool not in names
+
+
+def test_full_profile_tool_set_is_plugin_plus_kicad_cli_dependent_tools():
+    """The full profile equals the plugin set plus the documented extras."""
+    plugin_names = _tool_names("plugin")
+    full_names = _tool_names("full")
+    assert len(full_names) == 159
+    assert full_names - plugin_names == {
+        "analyze_bom",
+        "export_bom_csv",
+        "generate_pcb_thumbnail",
+        "list_projects",
+        "open_project",
+    }

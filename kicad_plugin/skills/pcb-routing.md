@@ -2,7 +2,7 @@
 name: pcb-routing
 priority: 95
 description: "PCB pad-to-pad and differential-pair routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_diff_pair, length measurement and length/skew tuning, impedance (Z0/Zdiff) lookup and width/gap solving, netclass write-back, failure retry"
-tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
+tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
 ---
 # PCB routing workflow
 Connect pads belonging to the same net with DRC-clean tracks.
@@ -46,6 +46,41 @@ Connect pads belonging to the same net with DRC-clean tracks.
    same call.
 5. Optionally add or delete vias with ``pcb_add_vias`` / ``pcb_delete_vias``
    after routing (e.g. ground stitching).
+
+## Rip-up and reroute
+
+When an existing route is blocked or wrong, use this closed loop —
+**list_tracks → pcb_delete_tracks → reroute the net → run_drc_check** —
+instead of guessing coordinates.
+
+1. Call **list_tracks(pcb_path, net=?, layer=?)** to inspect the copper
+   already on the board.  Segments and arcs sharing an endpoint (0.01 mm
+   tolerance) on the same layer and net are grouped into connected traces;
+   an exception is a shared point at a pad centre — items meet through the
+   pad, so they are **not** joined into one trace.  The result carries
+   `traces[]` and top-level `segment_count` (total segments + arcs) and
+   `trace_count`.  Each trace has `width`, `layer`, `net`, `segment_count`,
+   `segments` and `pads`; `layer`/`net` live on the trace itself, not on
+   individual segment entries.  Each `segments` entry has `start`, `end`,
+   `width`, `kind` (`segment` | `arc`), and `mid` for arcs.  Filtering by
+   `net` or `layer` only considers matching items, so traces never cross
+   nets or layers.
+2. Pick the segments of the trace you want to rip up and build
+   `segments=[{"x1": ..., "y1": ..., "x2": ..., "y2": ..., "layer"?}, ...]`
+   from each segment's `start`/`end` (plus the trace's `layer`).  For arcs
+   the match is on the start/end endpoints (no `mid` needed); `layer` is
+   optional, the endpoint tolerance is 0.01 mm (both directions).
+3. Call **pcb_delete_tracks(pcb_path, segments)**.  It writes a
+   `.kicad_pcb.bak` backup and returns `deleted_count, matched_count,
+   not_found, backup_path, pcb_path`.  An empty list is a no-op (no backup,
+   no write).  If `not_found` is non-empty, re-read `list_tracks` and fix
+   the descriptors before continuing.  Only tracks (segments/arcs) are
+   removed — vias need **pcb_delete_vias**, and footprints/zones are never
+   touched.
+4. Reroute the affected net(s) with **pcb_route_pad_to_pad** or
+   **pcb_route_global**.
+5. Verify with **run_drc_check**; if violations remain, go back to step 1
+   and iterate.
 
 ## Batch global routing
 

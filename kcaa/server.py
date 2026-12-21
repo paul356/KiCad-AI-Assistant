@@ -7,13 +7,15 @@ Two server profiles are supported, selected via the KICAD_MCP_PROFILE environmen
                      in either profile. Intended for standalone MCP clients
                      such as Claude Desktop.
 
-  plugin            — registers the skip-based schematic/PCB editing tools
-                     plus the ``get_project_structure`` query tool and
-                     ``create_project`` skeleton writer. No resources, no
-                     prompts, no kicad-cli-dependent tools. Intended for the
-                     KiCad plugin integration where the plugin supplies
-                     project context directly and the LLM drives editing via
-                     tool calls.
+  plugin            — registers the skip-based schematic/PCB editing tools,
+                     the ``get_project_structure`` query tool and
+                     ``create_project`` skeleton writer, plus the file-only
+                     analysis tools ``validate_project`` and
+                     ``identify_circuit_patterns``. No resources, no prompts,
+                     no kicad-cli-dependent tools. Intended for the KiCad
+                     plugin integration where the plugin supplies project
+                     context directly and the LLM drives editing via tool
+                     calls.
 """
 
 import atexit
@@ -29,6 +31,7 @@ from fastmcp import FastMCP
 # Full-profile imports are deferred inside _register_full_profile() to avoid
 # loading kicad-cli-dependent modules when running in plugin mode.
 from kcaa.context import kicad_lifespan
+from kcaa.tools.analysis_tools import register_analysis_tools
 from kcaa.tools.drc_tools import register_drc_tools
 from kcaa.tools.erc_tools import register_erc_tools
 from kcaa.tools.kipy_tools import register_kipy_tools
@@ -36,6 +39,7 @@ from kcaa.tools.kipy_tools import register_kipy_tools
 # Plugin profile tools — always imported (skip-based, no kicad-cli dependency)
 from kcaa.tools.netlist_tools import register_netlist_tools
 from kcaa.tools.no_connect_tools import register_no_connect_tools
+from kcaa.tools.pattern_tools import register_pattern_tools
 from kcaa.tools.pcb_edit_tools import register_pcb_edit_tools
 from kcaa.tools.pcb_group_tools import register_pcb_group_tools
 from kcaa.tools.pcb_impedance_tools import register_pcb_impedance_tools
@@ -122,13 +126,17 @@ def register_signal_handlers(server: FastMCP) -> None:
 
 
 def _register_plugin_profile(mcp: FastMCP) -> None:
-    """Register the skip-based schematic/PCB editing tools + IPC-based tools for the plugin profile."""
+    """Register the skip-based editing, file-only analysis and IPC tools for the plugin profile."""
     logging.info("Registering plugin profile: schematic + PCB tools")
     register_netlist_tools(mcp)
     # Project structure queries plus skeleton creation for the plugin LLM;
     # keep full-profile management tools (list_projects/open_project) out of
     # this profile.
     register_project_tools(mcp, tools=("get_project_structure", "create_project"))
+    # File-only validation/pattern analysis (no kicad-cli dependency) so the
+    # agent can self-check the project skeleton it just created.
+    register_analysis_tools(mcp, tools=("validate_project",))
+    register_pattern_tools(mcp, tools=("identify_circuit_patterns",))
     register_symbol_tools(mcp)
     register_symbol_edit_tools(mcp)
     register_sheet_tools(mcp)
@@ -166,11 +174,9 @@ def _register_full_profile(mcp: FastMCP) -> None:
     """
     logging.info("Registering full profile: all tools")
 
-    from kcaa.tools.analysis_tools import register_analysis_tools
     from kcaa.tools.bom_tools import register_bom_tools
     from kcaa.tools.drc_tools import register_drc_tools
     from kcaa.tools.export_tools import register_export_tools
-    from kcaa.tools.pattern_tools import register_pattern_tools
     from kcaa.tools.project_tools import register_project_tools
 
     # Tools
@@ -216,10 +222,11 @@ def create_server(profile: ServerProfile = "full") -> FastMCP:
         profile: Server capability profile.
             "full"   — all tools; no resources or prompts (default; for Claude Desktop etc.)
             "plugin" — plugin-facing profile: skip-based schematic/PCB editing
-                       tools plus the get_project_structure query tool and
-                       create_project skeleton writer; no resources, no
-                       prompts, no kicad-cli-dependent tools.
-                       Override via KICAD_MCP_PROFILE env var.
+                       tools plus the get_project_structure query tool,
+                       create_project skeleton writer and the file-only
+                       validate_project / identify_circuit_patterns analysis
+                       tools; no resources, no prompts, no kicad-cli-dependent
+                       tools. Override via KICAD_MCP_PROFILE env var.
     """
     # Allow env var to override the profile argument; strip whitespace/case variants
     raw = os.environ.get("KICAD_MCP_PROFILE", profile).strip().lower()

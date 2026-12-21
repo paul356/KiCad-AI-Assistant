@@ -122,7 +122,7 @@ _EXEMPT_TOOLS: dict[str, tuple[str, str]] = {
         "mcp_only",
         "MCP-side only: the system prompt says 'Unless asked, never call save_project_version'; version snapshots are panel-driven.",
     ),
-    # deferred (35): pending a dedicated exposure.
+    # deferred (31): pending a dedicated exposure.
     "get_project_structure": (
         "deferred",
         "Pending a dedicated exposure (project/version management); #438 covers placement and impedance only.",
@@ -134,10 +134,6 @@ _EXEMPT_TOOLS: dict[str, tuple[str, str]] = {
     "restore_project_version": (
         "deferred",
         "Pending a dedicated exposure (project/version management: snapshot restore); #438 covers placement and impedance only.",
-    ),
-    "run_erc": (
-        "deferred",
-        "Pending a dedicated exposure (ERC); no ERC skill ships yet.",
     ),
     "add_no_connect": (
         "deferred",
@@ -239,10 +235,6 @@ _EXEMPT_TOOLS: dict[str, tuple[str, str]] = {
         "deferred",
         "Pending a dedicated exposure (footprint groups: listing); #438 covers placement and impedance only.",
     ),
-    "move_footprint_group": (
-        "deferred",
-        "Pending a dedicated exposure (footprint groups: rigid translation); #438 covers placement and impedance only.",
-    ),
     "rotate_footprint_group": (
         "deferred",
         "Pending a dedicated exposure (footprint groups: rigid rotation); #438 covers placement and impedance only.",
@@ -254,14 +246,6 @@ _EXEMPT_TOOLS: dict[str, tuple[str, str]] = {
     "remove_footprints_from_library": (
         "deferred",
         "Pending a dedicated exposure (footprint library: footprint removal); #438 covers placement and impedance only.",
-    ),
-    "list_tracks": (
-        "deferred",
-        "Pending a dedicated exposure (PCB query/edit: track listing); #438 covers placement and impedance only.",
-    ),
-    "pcb_delete_tracks": (
-        "deferred",
-        "Pending a dedicated exposure (PCB query/edit: track deletion); #438 covers placement and impedance only.",
     ),
 }
 
@@ -408,3 +392,28 @@ def test_coverage_helper_flags_removed_declaration(tmp_path):
     # The untouched directory keeps the tool covered.
     undeclared_on_disk, _ = _coverage_gaps(_SKILLS_DIR, registry, _EXEMPT_TOOLS)
     assert "score_placement" not in undeclared_on_disk
+
+
+def test_automation_loop_tools_are_declared_with_guidance():
+    """The previously deferred automation-loop tools ship in their owning skills
+    with prose guidance (not just a bare name in ``tools:``)."""
+    expected = {
+        "run_erc": "schematic_erc.md",
+        "list_tracks": "pcb-routing.md",
+        "pcb_delete_tracks": "pcb-routing.md",
+        "move_footprint_group": "pcb_placement.md",
+        "validate_project": "project_management.md",
+        "identify_circuit_patterns": "circuit_patterns.md",
+    }
+    registry = _plugin_tool_names()
+    declared = _declared_tools(_SKILLS_DIR)
+    for tool, filename in expected.items():
+        assert tool in registry
+        assert tool in declared, f"{tool} is declared by no skill"
+        assert declared[tool] == {filename}, (
+            f"{tool} declared in unexpected skills: {declared[tool]}"
+        )
+        assert tool not in _EXEMPT_TOOLS, f"{tool} is still exempt"
+        text = (_SKILLS_DIR / filename).read_text(encoding="utf-8")
+        body = text.split("---", 2)[2]
+        assert tool in body, f"{filename} names {tool} only in frontmatter, not in guidance"
