@@ -167,6 +167,7 @@ def save_project_version(
     keep: int | None = None,
     include_files: list[str] | None = None,
     exclude_versions: set[str] | None = None,
+    version_id: str | None = None,
 ) -> str:
     """Save a version archive bundling the whole project file set.
 
@@ -185,6 +186,10 @@ def save_project_version(
         project directory raises ``ValueError``.
     :param exclude_versions: Version ids that must never be pruned, such as
         the archive a restore is currently reading from.
+    :param version_id: Optional pre-allocated version id (timestamp form).
+        Callers that must embed the id in archived documents before the
+        archive exists can allocate it first; it must be a single filename
+        component and must not already exist for this project.
     :returns: Path of the (new or existing) archive.
     :raises ValueError: If an *include_files* entry is missing or outside
         the project directory.
@@ -202,11 +207,23 @@ def save_project_version(
     current_hashes = {rel: _file_hash(path) for rel, path in sorted(files.items())}
 
     existing = _list_project_archive_paths(project_file)
-    if existing:
+    if version_id is None and existing:
         latest_manifest = _read_project_manifest(existing[-1])
         if latest_manifest and latest_manifest.get("files") == current_hashes:
             return existing[-1]
 
+    if version_id is not None:
+        if not isinstance(version_id, str) or not version_id:
+            raise ValueError("version_id must be a non-empty string")
+        if os.path.basename(version_id) != version_id or version_id in (os.curdir, os.pardir):
+            raise ValueError("version_id must be a single filename component")
+        archive_path = os.path.join(
+            _project_versions_dir(project_file),
+            f"{_archive_prefix(project_file)}.{version_id}.tar.gz",
+        )
+        if os.path.exists(archive_path):
+            raise FileExistsError(f"Version id already exists for this project: {version_id}")
+    timestamp = version_id if version_id is not None else timestamp
     archive_path = _write_project_archive(project_file, timestamp, files)
 
     limit = MAX_PROJECT_VERSIONS if keep is None else keep
