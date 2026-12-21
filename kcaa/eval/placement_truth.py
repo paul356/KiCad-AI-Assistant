@@ -44,11 +44,13 @@ from kcaa.placement.objective import (
 from kcaa.placement.planner import plan_placement
 from kcaa.placement.refinement import RefinementConfig
 from kcaa.tools.pcb_placement_helpers import board_net_names
+from kcaa.utils.file_utils import get_project_files
 from kcaa.utils.pcb_design_rules import (
     _KICAD_DEFAULT_DESIGN_RULES,
     get_effective_design_rules_from_file,
 )
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+from kcaa.utils.project_resolution import find_project_file
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 SCHEMA_VERSION = "b2-ground-truth-v1"
@@ -248,11 +250,12 @@ def _board_file_for_corpus(corpus_root: str, file_name: str) -> tuple[str | None
 
 def _project_file_for_board(metadata: dict[str, Any], file_name: str) -> str | None:
     root = metadata["corpus_root"]
-    stem = os.path.splitext(file_name)[0]
     for sub in ("boards-current", "boards"):
-        candidate = os.path.join(root, sub, f"{stem}.kicad_pro")
-        if os.path.isfile(candidate):
-            return candidate
+        board_path = os.path.join(root, sub, file_name)
+        if os.path.isfile(board_path):
+            project_file = find_project_file(board_path)
+            if project_file is not None:
+                return project_file
     return None
 
 
@@ -418,20 +421,23 @@ def prepare_working_copy(
     os.makedirs(work_dir, exist_ok=True)
     target = os.path.join(work_dir, "board.kicad_pcb")
     shutil.copy2(source_pcb, target)
-    project_candidates = [project_source] if project_source else []
-    project_candidates.append(os.path.splitext(source_pcb)[0] + ".kicad_pro")
-    source_project = next(
-        (path for path in project_candidates if path and os.path.isfile(path)), None
+    source_project = (
+        project_source
+        if project_source and os.path.isfile(project_source)
+        else find_project_file(source_pcb)
     )
+    copied_project: str | None = None
     if source_project:
-        shutil.copy2(source_project, os.path.splitext(target)[0] + ".kicad_pro")
+        shutil.copy2(source_project, work_dir)
+        copied_project = get_project_files(target).get("project")
+    project_file_copied = bool(copied_project and os.path.isfile(copied_project))
     removed = {"segments": 0, "arcs": 0, "vias": 0, "zones": 0}
     if not remove_author_copper:
         return target, {
             "author_copper_removed": False,
             "removed": removed,
             "method": "author_as_is_preserved",
-            "project_file_copied": source_project is not None,
+            "project_file_copied": project_file_copied,
         }
 
     data = load_pcb(target)
@@ -456,7 +462,7 @@ def prepare_working_copy(
         "author_copper_removed": True,
         "removed": removed,
         "method": "strip_top_level_segment_arc_via_zone_before_placement",
-        "project_file_copied": source_project is not None,
+        "project_file_copied": project_file_copied,
     }
 
 
@@ -1116,30 +1122,31 @@ def _empty_record(
 NON_REPRODUCIBLE_STOPPED_REASONS = frozenset({"time_limit", "routing_timeout"})
 
 
-def is_reproducible(record: dict[str, Any]) -> bool:
-    """Return False for records stopped by a wall-clock budget (refinement or routing)."""
-    if record.get("stopped_reason") in NON_REPRODUCIBLE_STOPPED_REASONS:
-        return False
+def _non_reproducible_reason(record: dict[str, Any]) -> str | None:
+    stopped = record.get("stopped_reason")
+    if stopped in NON_REPRODUCIBLE_STOPPED_REASONS:
+        return stopped
     placement = record.get("placement")
     if (
         isinstance(placement, dict)
         and placement.get("stopped_reason") in NON_REPRODUCIBLE_STOPPED_REASONS
     ):
-        return False
-    return True
+        return placement["stopped_reason"]
+    return None
+
+
+def is_reproducible(record: dict[str, Any]) -> bool:
+    """Return False for records stopped by a wall-clock budget (refinement or routing)."""
+    return _non_reproducible_reason(record) is None
 
 
 def require_reproducible(record: dict[str, Any]) -> None:
     """Raise ``ValueError`` when *record* is not reproducible."""
-    if not is_reproducible(record):
+    reason = _non_reproducible_reason(record)
+    if reason is not None:
         identity = record.get("corpus_identity") or {}
-        stopped = record.get("stopped_reason") or (
-            (record.get("placement") or {}).get("stopped_reason")
-            if isinstance(record.get("placement"), dict)
-            else None
-        )
         raise ValueError(
-            f"non-reproducible record (stopped_reason={stopped}): "
+            f"non-reproducible record (stopped_reason={reason}): "
             f"{identity.get('board_file', '<unknown>')}"
         )
 

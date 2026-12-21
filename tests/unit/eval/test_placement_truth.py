@@ -22,6 +22,7 @@ from kcaa.eval.placement_truth import (
     verify_collection,
 )
 from kcaa.utils.pcb_sexp_utils import load_pcb
+from kcaa.utils.project_resolution import find_project_file
 
 FIXTURE = (
     Path(__file__).resolve().parents[1] / "placement" / "fixtures" / "board_mozc_dial.kicad_pcb"
@@ -469,6 +470,8 @@ def test_time_limit_is_non_reproducible():
         "placement": {"stopped_reason": "time_limit"},
     }
     assert is_reproducible(placement_only) is False
+    with pytest.raises(ValueError, match="time_limit"):
+        require_reproducible(placement_only)
     routing_timeout = {
         "stopped_reason": "routing_timeout",
         "placement": {"stopped_reason": "converged"},
@@ -635,7 +638,7 @@ async def test_prepare_working_copy_copies_kicad_pro_and_gaps_reflect_it(tmp_pat
         str(source_pcb), str(tmp_path / "work"), remove_author_copper=False
     )
     assert preparation["project_file_copied"] is True
-    assert (Path(target).parent / "board.kicad_pro").is_file()
+    assert find_project_file(target) == str(Path(target).parent / "source.kicad_pro")
 
     monkeypatch.setattr(placement_truth, "_kicad_cli_version", lambda: "10.0.6")
     _patch_heavy_stages(monkeypatch)
