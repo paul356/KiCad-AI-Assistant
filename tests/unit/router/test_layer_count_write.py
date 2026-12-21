@@ -321,6 +321,348 @@ def test_removal_guard_refuses_and_lists_tracks_vias_and_zone_fills(tmp_path):
     assert result["errors"]
 
 
+@pytest.mark.parametrize(
+    "head",
+    [
+        "gr_line",
+        "gr_arc",
+        "gr_circle",
+        "gr_rect",
+        "gr_poly",
+        "gr_curve",
+        "gr_text",
+        "gr_textbox",
+        "dimension",
+        "target",
+        "rule_area",
+    ],
+)
+def test_removal_guard_refuses_top_level_graphics_on_removed_layer(tmp_path, head):
+    extra = f'\t({head}\n\t\t(layer "In1.Cu")\n\t\t(uuid "{head}-1")\n\t)\n'
+    path = _write_board(tmp_path, 4, extra=extra, name=f"graphic_{head}")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert result["changed"] is False
+    assert result["backup"] is None
+    assert _read_bytes(path) == before
+    assert not Path(path + ".bak").exists()
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == f"{head}-1")
+    assert conflict["type"] == head
+    assert conflict["head"] == head
+    assert conflict["layer"] == "In1.Cu"
+
+
+def test_removal_guard_refuses_footprint_on_removed_layer(tmp_path):
+    extra = (
+        '\t(footprint "Test:BAD"\n\t\t(layer "In1.Cu")\n\t\t(at 0 0)\n\t\t(uuid "fp-bad")\n\t)\n'
+    )
+    path = _write_board(tmp_path, 4, extra=extra, name="fp_bad_layer")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    assert not Path(path + ".bak").exists()
+    conflict = next(item for item in result["conflicts"] if item["type"] == "footprint")
+    assert conflict["head"] == "footprint"
+    assert conflict["layer"] == "In1.Cu"
+    assert conflict["uuid"] == "fp-bad"
+
+
+@pytest.mark.parametrize(
+    "head",
+    ["fp_line", "fp_arc", "fp_circle", "fp_rect", "fp_poly", "fp_text", "fp_textbox"],
+)
+def test_removal_guard_refuses_footprint_child_on_removed_layer(tmp_path, head):
+    extra = (
+        '\t(footprint "Test:FPCHILD"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(uuid "fp-child-parent")\n'
+        f"\t\t({head}\n"
+        '\t\t\t(layer "In2.Cu")\n'
+        f'\t\t\t(uuid "{head}-1")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, 4, extra=extra, name=f"fp_child_{head}")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    assert not Path(path + ".bak").exists()
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == f"{head}-1")
+    assert conflict["type"] == head
+    assert conflict["head"] == head
+    assert conflict["layer"] == "In2.Cu"
+    assert conflict["parent_uuid"] == "fp-child-parent"
+
+
+def test_removal_guard_ignores_non_copper_items(tmp_path):
+    extra = (
+        '\t(gr_text "SILK"\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(layer "F.SilkS")\n'
+        '\t\t(uuid "silk-gr")\n'
+        "\t)\n"
+        '\t(footprint "Test:NONCOPPER"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(uuid "fp-noncopper")\n'
+        '\t\t(fp_text user "REF"\n'
+        "\t\t\t(at 0 0)\n"
+        '\t\t\t(layer "F.SilkS")\n'
+        '\t\t\t(uuid "fp-silk")\n'
+        "\t\t)\n"
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0 0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu" "*.Mask")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, 4, extra=extra, name="non_copper")
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is True
+    assert result["changed"] is True
+    assert result["removed_layer_names"] == ["In1.Cu", "In2.Cu"]
+
+
+def test_removal_guard_refuses_arc_on_removed_layer(tmp_path):
+    extra = (
+        "\t(arc\n"
+        "\t\t(start 0 0)\n"
+        "\t\t(mid 1 1)\n"
+        "\t\t(end 2 0)\n"
+        "\t\t(width 0.25)\n"
+        '\t\t(layer "In2.Cu")\n'
+        '\t\t(net "N1")\n'
+        '\t\t(uuid "arc-1")\n'
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, 4, extra=extra, name="arc_conflict")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == "arc-1")
+    assert conflict["type"] == "arc"
+    assert conflict["layer"] == "In2.Cu"
+    assert conflict["net"] == "N1"
+
+
+def test_removal_guard_refuses_pad_on_removed_layer(tmp_path):
+    extra = (
+        '\t(footprint "Test:PADBAD"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(uuid "fp-pad-parent")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0 0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "In1.Cu")\n'
+        '\t\t\t(net "N1")\n'
+        '\t\t\t(uuid "pad-in1")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, 4, extra=extra, name="pad_conflict")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == "pad-in1")
+    assert conflict["type"] == "pad"
+    assert conflict["head"] == "pad"
+    assert conflict["layer"] == "In1.Cu"
+    assert conflict["net"] == "N1"
+    assert conflict["parent_uuid"] == "fp-pad-parent"
+
+
+def test_removal_guard_refuses_blind_buried_via_on_removed_layers(tmp_path):
+    extra = (
+        "\t(via\n"
+        "\t\t(at 1 0)\n"
+        "\t\t(size 0.6)\n"
+        "\t\t(drill 0.3)\n"
+        '\t\t(layers "In1.Cu" "In2.Cu")\n'
+        '\t\t(net "N1")\n'
+        '\t\t(uuid "via-blind-1")\n'
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, 4, extra=extra, name="blind_via")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == "via-blind-1")
+    assert conflict["type"] == "via"
+    assert conflict["layer"] == "In1.Cu"
+    assert conflict["layers"] == ["In1.Cu", "In2.Cu"]
+
+
+def test_removal_guard_refuses_wildcard_copper_zone(tmp_path):
+    extra = '\t(zone\n\t\t(net "N1")\n\t\t(layer "*.Cu")\n\t\t(uuid "zone-star")\n\t)\n'
+    path = _write_board(tmp_path, 4, extra=extra, name="zone_wildcard")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == "zone-star")
+    assert conflict["type"] == "zone"
+    assert conflict["layer"] == "In1.Cu"
+    assert conflict["layers"] == ["In1.Cu", "In2.Cu"]
+    assert conflict["layer_patterns"] == ["*.Cu"]
+
+
+def test_removal_guard_allows_through_hole_wildcard_pads(tmp_path):
+    extra = (
+        '\t(footprint "Test:THT"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(uuid "fp-tht-parent")\n'
+        '\t\t(pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) '
+        '(layers "*.Cu" "*.Mask") (net "N1") (uuid "pad-tht"))\n'
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, 4, name="tht", extra=extra)
+    result = set_board_layer_count(path, 2, dry_run=False)
+    assert result["success"] is True
+    assert result["changed"] is True
+    assert "conflicts" not in result
+    assert [layer["name"] for layer in result["layers"]] == ["F.Cu", "B.Cu"]
+    text = Path(path).read_text(encoding="utf-8")
+    assert '"*.Cu"' in text
+
+
+@pytest.mark.parametrize("layers_text", ['"*.Cu" "*.Mask"', '"F&B.Cu" "F.Mask"'])
+def test_removal_guard_refuses_wildcard_copper_pad(tmp_path, layers_text):
+    extra = (
+        '\t(footprint "Test:WILDCARD"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(uuid "fp-wildcard")\n'
+        '\t\t(pad "1" thru_hole circle\n'
+        "\t\t\t(at 0 0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        f"\t\t\t(layers {layers_text})\n"
+        '\t\t\t(uuid "pad-wildcard")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, 4, extra=extra, name="wildcard_pad")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == "pad-wildcard")
+    assert conflict["type"] == "pad"
+    assert conflict["layer"] == "In1.Cu"
+    assert set(conflict["layers"]) == {"In1.Cu", "In2.Cu"}
+    assert conflict["layer_patterns"]
+
+
+def test_removal_guard_refuses_top_level_layers_field(tmp_path):
+    extra = '\t(rule_area\n\t\t(layers "In1.Cu" "In2.Cu")\n\t\t(uuid "rule-layers-1")\n\t)\n'
+    path = _write_board(tmp_path, 4, extra=extra, name="rule_layers")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == "rule-layers-1")
+    assert conflict["type"] == "rule_area"
+    assert conflict["layer"] == "In1.Cu"
+    assert conflict["layers"] == ["In1.Cu", "In2.Cu"]
+
+
+def test_missing_file_returns_structured_error(tmp_path):
+    path = tmp_path / "missing.kicad_pcb"
+
+    result = set_board_layer_count(str(path), 4, dry_run=False)
+
+    assert result["success"] is False
+    assert result["backup"] is None
+    assert result["errors"][0]["type"] == "file_not_found"
+    assert not path.exists()
+    assert not Path(str(path) + ".bak").exists()
+
+
+def test_malformed_sexp_returns_structured_error(tmp_path):
+    path = tmp_path / "malformed.kicad_pcb"
+    path.write_text("(kicad_pcb\n\t(layers\n", encoding="utf-8")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(str(path), 4, dry_run=False)
+
+    assert result["success"] is False
+    assert result["errors"][0]["type"] == "parse_error"
+    assert _read_bytes(path) == before
+    assert not Path(str(path) + ".bak").exists()
+
+
+def test_non_utf8_file_returns_structured_error(tmp_path):
+    path = tmp_path / "binary.kicad_pcb"
+    data = b"\xff\xfe(kicad_pcb)\n"
+    path.write_bytes(data)
+
+    result = set_board_layer_count(str(path), 4, dry_run=False)
+
+    assert result["success"] is False
+    assert result["errors"][0]["type"] == "decode_error"
+    assert _read_bytes(path) == data
+    assert not Path(str(path) + ".bak").exists()
+
+
+def test_missing_layers_table_returns_structured_error(tmp_path):
+    path = tmp_path / "no_layers.kicad_pcb"
+    path.write_text(
+        '(kicad_pcb\n\t(version 20260206)\n\t(generator "pcbnew")\n)\n',
+        encoding="utf-8",
+    )
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(str(path), 4, dry_run=False)
+
+    assert result["success"] is False
+    assert result["errors"][0]["type"] == "missing_layers"
+    assert _read_bytes(path) == before
+    assert not Path(str(path) + ".bak").exists()
+
+
+def test_directory_path_returns_structured_error(tmp_path):
+    directory = tmp_path / "board_dir"
+    directory.mkdir()
+
+    result = set_board_layer_count(str(directory), 4, dry_run=False)
+
+    assert result["success"] is False
+    assert result["backup"] is None
+    assert result["errors"]
+    assert isinstance(result["errors"][0], dict)
+    assert result["errors"][0]["type"] == "file_not_found"
+    assert result["errors"][0]["message"]
+
+
 def test_same_layer_count_is_a_noop_and_keeps_bytes_and_backup(tmp_path):
     path = _write_board(tmp_path, 4, name="noop")
     Path(path + ".bak").write_bytes(b"sentinel")
@@ -333,6 +675,10 @@ def test_same_layer_count_is_a_noop_and_keeps_bytes_and_backup(tmp_path):
     assert result["dry_run"] is False
     assert result["backup"] is None
     assert result["errors"] == []
+    assert result["added_layers"] == []
+    assert result["removed_layers"] == []
+    assert result["added_layer_names"] == []
+    assert result["removed_layer_names"] == []
     assert _read_bytes(path) == before
     assert Path(path + ".bak").read_bytes() == b"sentinel"
 
@@ -368,6 +714,7 @@ def test_dry_run_default_reports_changes_without_writing(tmp_path):
         "B.Cu",
     ]
     assert set(result["added_layer_names"]) == {"In1.Cu", "In2.Cu"}
+    assert result["removed_layer_names"] == []
     dielectrics = [item for item in result["stackup"] if item["kind"] in ("core", "prepreg")]
     assert len(dielectrics) == 3
     assert all(item["thickness_mm"] == pytest.approx(0.15) for item in dielectrics)

@@ -23,16 +23,17 @@ import sexpdata
 
 from kcaa.router.length import parse_stackup
 from kcaa.router.stackup_write import (
-    _PARSE_ERRORS,
-    _apply_edits,
-    _Atom,
-    _atom_value,
-    _checked_number,
-    _child,
-    _format_number,
-    _head,
-    _Node,
-    _parse_document,
+    DIELECTRIC_KINDS,
+    PARSE_ERRORS,
+    Atom,
+    Node,
+    apply_edits,
+    atom_value,
+    checked_number,
+    child,
+    format_number,
+    head,
+    parse_document,
 )
 from kcaa.utils.atomic_io import atomic_write_text, detect_newline
 
@@ -74,34 +75,32 @@ DEFAULT_EPSILON_R = 4.5
 DEFAULT_LOSS_TANGENT = 0.02
 DEFAULT_MATERIAL = "FR4"
 
-_DIELECTRIC_KINDS = frozenset({"core", "prepreg", "dielectric"})
-
 
 @dataclass(frozen=True)
 class _LayerEntry:
-    node: _Node
+    node: Node
     id_text: str
     name: str
     role: str
 
 
-def _layer_entry_node(node: _Node) -> _LayerEntry | None:
+def _layer_entry_node(node: Node) -> _LayerEntry | None:
     """Return a parsed layer-table entry, or ``None`` for malformed nodes."""
     if len(node.items) < 2:
         return None
     id_atom, name_atom = node.items[0], node.items[1]
-    if not isinstance(id_atom, _Atom) or not isinstance(name_atom, _Atom):
+    if not isinstance(id_atom, Atom) or not isinstance(name_atom, Atom):
         return None
     role = ""
-    if len(node.items) >= 3 and isinstance(node.items[2], _Atom):
-        role = _atom_value(node.items[2])
-    return _LayerEntry(node, id_atom.text, _atom_value(name_atom), role)
+    if len(node.items) >= 3 and isinstance(node.items[2], Atom):
+        role = atom_value(node.items[2])
+    return _LayerEntry(node, id_atom.text, atom_value(name_atom), role)
 
 
-def _copper_entries(layers_node: _Node) -> list[_LayerEntry]:
+def _copper_entries(layers_node: Node) -> list[_LayerEntry]:
     entries: list[_LayerEntry] = []
     for item in layers_node.items[1:]:
-        if not isinstance(item, _Node):
+        if not isinstance(item, Node):
             continue
         entry = _layer_entry_node(item)
         if entry is None:
@@ -138,7 +137,7 @@ def _insert_after_line_end(text: str, pos: int) -> tuple[int, bool]:
     return pos, False
 
 
-def _deletion_span(text: str, node: _Node) -> tuple[int, int]:
+def _deletion_span(text: str, node: Node) -> tuple[int, int]:
     """Include the line indentation and newline when *node* is alone on a line."""
     start = _line_start(text, node.start)
     if text[start : node.start].strip() != "":
@@ -155,7 +154,7 @@ def _deletion_span(text: str, node: _Node) -> tuple[int, int]:
 
 def _layer_edits(
     text: str,
-    layers_node: _Node,
+    layers_node: Node,
     entries: list[_LayerEntry],
     preset: tuple[tuple[int, str, str], ...],
 ) -> tuple[list[tuple[int, int, str]], str | None]:
@@ -179,14 +178,14 @@ def _layer_edits(
         if existing is None:
             continue
         node = existing.node
-        if existing.id_text != str(layer_id) and isinstance(node.items[0], _Atom):
+        if existing.id_text != str(layer_id) and isinstance(node.items[0], Atom):
             atom = node.items[0]
             edits.append((atom.start, atom.end, str(layer_id)))
-        if existing.name != name and isinstance(node.items[1], _Atom):
+        if existing.name != name and isinstance(node.items[1], Atom):
             atom = node.items[1]
             edits.append((atom.start, atom.end, f'"{name}"'))
         if existing.role != role:
-            if len(node.items) >= 3 and isinstance(node.items[2], _Atom):
+            if len(node.items) >= 3 and isinstance(node.items[2], Atom):
                 atom = node.items[2]
                 edits.append((atom.start, atom.end, role))
             else:
@@ -244,33 +243,33 @@ def _layer_edits(
     return edits, None
 
 
-def _node_atom_value(node: _Node, tag: str) -> str | None:
-    field = _child(node, tag)
-    if field is None or len(field.items) < 2 or not isinstance(field.items[1], _Atom):
+def _node_atom_value(node: Node, tag: str) -> str | None:
+    field = child(node, tag)
+    if field is None or len(field.items) < 2 or not isinstance(field.items[1], Atom):
         return None
-    return _atom_value(field.items[1])
+    return atom_value(field.items[1])
 
 
-def _is_copper_or_dielectric_node(node: _Node) -> bool:
-    if _head(node) != "layer" or len(node.items) < 2:
+def _is_copper_or_dielectric_node(node: Node) -> bool:
+    if head(node) != "layer" or len(node.items) < 2:
         return False
-    if not isinstance(node.items[1], _Atom):
+    if not isinstance(node.items[1], Atom):
         return False
-    name = _atom_value(node.items[1])
+    name = atom_value(node.items[1])
     layer_type = _node_atom_value(node, "type") or ""
     return (
         name.endswith(".Cu")
         or name.startswith("dielectric")
-        or layer_type in _DIELECTRIC_KINDS
+        or layer_type in DIELECTRIC_KINDS
         or layer_type == "copper"
     )
 
 
-def _stackup_core_nodes(stackup_node: _Node) -> list[_Node]:
+def _stackup_core_nodes(stackup_node: Node) -> list[Node]:
     return [
         item
         for item in stackup_node.items[1:]
-        if isinstance(item, _Node) and _is_copper_or_dielectric_node(item)
+        if isinstance(item, Node) and _is_copper_or_dielectric_node(item)
     ]
 
 
@@ -285,7 +284,7 @@ def _target_stackup_records(
     for index, (_layer_id, name, _role) in enumerate(coppers):
         records.append(
             f'(layer "{name}" (type "copper") '
-            f"(thickness {_format_number(DEFAULT_COPPER_THICKNESS_MM)}))"
+            f"(thickness {format_number(DEFAULT_COPPER_THICKNESS_MM)}))"
         )
         if index < len(dielectrics):
             kind, default_thickness = dielectrics[index]
@@ -297,10 +296,10 @@ def _target_stackup_records(
             er = epsilon_r if epsilon_r is not None else DEFAULT_EPSILON_R
             records.append(
                 f'(layer "dielectric {index + 1}" (type "{kind}") '
-                f"(thickness {_format_number(thickness)}) "
+                f"(thickness {format_number(thickness)}) "
                 f'(material "{DEFAULT_MATERIAL}") '
-                f"(epsilon_r {_format_number(er)}) "
-                f"(loss_tangent {_format_number(DEFAULT_LOSS_TANGENT)}))"
+                f"(epsilon_r {format_number(er)}) "
+                f"(loss_tangent {format_number(DEFAULT_LOSS_TANGENT)}))"
             )
     return records
 
@@ -312,13 +311,13 @@ def _stackup_block(records: list[str], nl: str, stackup_indent: str, layer_inden
 
 def _stackup_edits(
     text: str,
-    document: _Node,
+    document: Node,
     records: list[str],
 ) -> tuple[list[tuple[int, int, str]], str | None]:
     edits: list[tuple[int, int, str]] = []
     nl = detect_newline(text)
-    setup = _child(document, "setup")
-    stackup_node = _child(setup, "stackup") if setup is not None else None
+    setup = child(document, "setup")
+    stackup_node = child(setup, "stackup") if setup is not None else None
 
     if stackup_node is not None:
         core_nodes = _stackup_core_nodes(stackup_node)
@@ -361,7 +360,7 @@ def _stackup_edits(
             )
         return edits, None
 
-    layers_node = _child(document, "layers")
+    layers_node = child(document, "layers")
     if layers_node is None:
         return [], "board has no (setup ...) or (layers ...) section"
     setup_indent = _line_indent(text, layers_node.start) or "\t"
@@ -377,123 +376,182 @@ def _stackup_edits(
     return edits, None
 
 
-def _node_uuid(node: _Node) -> str | None:
+def _node_uuid(node: Node) -> str | None:
     for item in node.items[1:]:
-        if isinstance(item, _Node) and _head(item) == "uuid":
-            if len(item.items) >= 2 and isinstance(item.items[1], _Atom):
-                return _atom_value(item.items[1])
+        if isinstance(item, Node) and head(item) == "uuid":
+            if len(item.items) >= 2 and isinstance(item.items[1], Atom):
+                return atom_value(item.items[1])
     return None
 
 
-def _node_net(node: _Node) -> str | None:
+def _node_net(node: Node) -> str | None:
     for item in node.items[1:]:
-        if not (isinstance(item, _Node) and _head(item) == "net"):
+        if not (isinstance(item, Node) and head(item) == "net"):
             continue
-        atoms = [entry for entry in item.items[1:] if isinstance(entry, _Atom)]
+        atoms = [entry for entry in item.items[1:] if isinstance(entry, Atom)]
         # KiCad 10 writes (net "NAME"); older files may write (net <id> "NAME").
         if len(atoms) >= 2:
-            return _atom_value(atoms[-1])
+            return atom_value(atoms[-1])
         if atoms:
-            value = _atom_value(atoms[0])
+            value = atom_value(atoms[0])
             if not value.isdigit():
                 return value
     return None
 
 
-def _node_layer_names(node: _Node) -> list[str]:
+def _node_layer_names(node: Node) -> list[str]:
     names: list[str] = []
-    head = _head(node)
-    if head == "layer" and len(node.items) >= 2 and isinstance(node.items[1], _Atom):
-        names.append(_atom_value(node.items[1]))
-    elif head == "layers":
+    node_head = head(node)
+    if node_head == "layer" and len(node.items) >= 2 and isinstance(node.items[1], Atom):
+        names.append(atom_value(node.items[1]))
+    elif node_head == "layers":
         for entry in node.items[1:]:
-            if isinstance(entry, _Atom):
-                names.append(_atom_value(entry))
+            if isinstance(entry, Atom):
+                names.append(atom_value(entry))
     return names
 
 
-def _direct_child_layer_names(node: _Node) -> list[str]:
+def _direct_child_layer_names(node: Node) -> list[str]:
     names: list[str] = []
     for item in node.items[1:]:
-        if isinstance(item, _Node) and _head(item) in ("layer", "layers"):
+        if isinstance(item, Node) and head(item) in ("layer", "layers"):
             names.extend(_node_layer_names(item))
     return names
 
 
-def _walk_nodes(node: _Node):
+def _walk_nodes(node: Node):
     for item in node.items:
-        if isinstance(item, _Node):
+        if isinstance(item, Node):
             yield item
             yield from _walk_nodes(item)
 
 
-def _conflicts(document: _Node, removed_layers: set[str]) -> list[dict[str, Any]]:
+def _is_copper_wildcard(name: str) -> bool:
+    # KiCad wildcard copper sets (`*.Cu`, `F&B.Cu`) can cover removed copper;
+    # treat them conservatively so no item is stranded on a disabled layer.
+    return name.endswith(".Cu") and ("*" in name or "&" in name)
+
+
+def _removed_layer_hits(names: list[str], removed_layers: set[str]) -> tuple[list[str], list[str]]:
+    hits: set[str] = set()
+    patterns: set[str] = set()
+    for name in names:
+        if name in removed_layers:
+            hits.add(name)
+        elif _is_copper_wildcard(name):
+            hits.update(removed_layers)
+            patterns.add(name)
+    return sorted(hits), sorted(patterns)
+
+
+def _conflict_entry(
+    node: Node,
+    *,
+    kind: str,
+    hits: list[str],
+    patterns: list[str],
+    parent_uuid: str | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "type": kind,
+        "head": kind,
+        "layer": hits[0],
+        "layers": hits,
+        "net": _node_net(node),
+        "uuid": _node_uuid(node),
+    }
+    if patterns:
+        entry["layer_patterns"] = patterns
+    if parent_uuid is not None:
+        entry["parent_uuid"] = parent_uuid
+    return entry
+
+
+def _subtree_layer_names(node: Node) -> list[str]:
+    names = _direct_child_layer_names(node)
+    for descendant in _walk_nodes(node):
+        names.extend(_direct_child_layer_names(descendant))
+    return names
+
+
+def _footprint_descendant_conflicts(
+    footprint: Node,
+    removed_layers: set[str],
+    parent_uuid: str | None,
+) -> list[dict[str, Any]]:
+    conflicts: list[dict[str, Any]] = []
+
+    def walk(node: Node) -> None:
+        for child_node in node.items[1:]:
+            if not isinstance(child_node, Node):
+                continue
+            child_head = head(child_node)
+            if child_head == "zone":
+                names = _subtree_layer_names(child_node)
+                hits, patterns = _removed_layer_hits(names, removed_layers)
+                if hits:
+                    conflicts.append(
+                        _conflict_entry(
+                            child_node,
+                            kind="zone",
+                            hits=hits,
+                            patterns=patterns,
+                            parent_uuid=parent_uuid,
+                        )
+                    )
+                continue
+            names = _direct_child_layer_names(child_node)
+            if child_head == "pad" and child(child_node, "drill") is not None:
+                # Through-hole pads use `*.Cu`; removing inner layers leaves
+                # them on the remaining copper layers instead of stranding
+                # them on a disabled one.
+                names = [name for name in names if name not in ("*.Cu", "*.Mask")]
+            if names:
+                hits, patterns = _removed_layer_hits(names, removed_layers)
+                if hits:
+                    conflicts.append(
+                        _conflict_entry(
+                            child_node,
+                            kind=child_head or "item",
+                            hits=hits,
+                            patterns=patterns,
+                            parent_uuid=parent_uuid,
+                        )
+                    )
+            walk(child_node)
+
+    walk(footprint)
+    return conflicts
+
+
+def _conflicts(document: Node, removed_layers: set[str]) -> list[dict[str, Any]]:
     conflicts: list[dict[str, Any]] = []
     for item in document.items[1:]:
-        if not isinstance(item, _Node):
+        if not isinstance(item, Node):
             continue
-        head = _head(item)
-        if head in ("segment", "arc"):
-            layer = _node_atom_value(item, "layer")
-            if layer in removed_layers:
+        item_head = head(item)
+        if item_head == "zone":
+            names = _subtree_layer_names(item)
+            hits, patterns = _removed_layer_hits(names, removed_layers)
+            if hits:
+                conflicts.append(_conflict_entry(item, kind="zone", hits=hits, patterns=patterns))
+            continue
+        names = _direct_child_layer_names(item)
+        if names:
+            hits, patterns = _removed_layer_hits(names, removed_layers)
+            if hits:
                 conflicts.append(
-                    {
-                        "type": head,
-                        "layer": layer,
-                        "net": _node_net(item),
-                        "uuid": _node_uuid(item),
-                    }
-                )
-        elif head == "via":
-            names = _direct_child_layer_names(item)
-            hit = sorted(set(names) & removed_layers)
-            if hit:
-                conflicts.append(
-                    {
-                        "type": "via",
-                        "layer": hit[0],
-                        "layers": hit,
-                        "net": _node_net(item),
-                        "uuid": _node_uuid(item),
-                    }
-                )
-        elif head == "zone":
-            hit_layers: list[str] = []
-            for descendant in _walk_nodes(item):
-                if _head(descendant) not in ("layer", "layers"):
-                    continue
-                for name in _node_layer_names(descendant):
-                    if name in removed_layers or name == "*.Cu":
-                        hit_layers.append(name)
-            if hit_layers:
-                unique = sorted(set(hit_layers))
-                conflicts.append(
-                    {
-                        "type": "zone",
-                        "layer": unique[0],
-                        "layers": unique,
-                        "net": _node_net(item),
-                        "uuid": _node_uuid(item),
-                    }
-                )
-        elif head == "footprint":
-            for descendant in _walk_nodes(item):
-                if _head(descendant) != "pad":
-                    continue
-                names = _direct_child_layer_names(descendant)
-                hit = sorted(
-                    {name for name in names if name not in ("*.Cu", "*.Mask")} & removed_layers
-                )
-                if hit:
-                    conflicts.append(
-                        {
-                            "type": "pad",
-                            "layer": hit[0],
-                            "layers": hit,
-                            "net": _node_net(descendant),
-                            "uuid": _node_uuid(descendant),
-                        }
+                    _conflict_entry(
+                        item,
+                        kind=item_head or "item",
+                        hits=hits,
+                        patterns=patterns,
                     )
+                )
+        if item_head == "footprint":
+            conflicts.extend(
+                _footprint_descendant_conflicts(item, removed_layers, _node_uuid(item))
+            )
     return conflicts
 
 
@@ -597,7 +655,7 @@ def _validate_edited_tree(
 
     try:
         stackup = parse_stackup(path, data=tree)
-    except _PARSE_ERRORS as exc:
+    except PARSE_ERRORS as exc:
         return f"edited stackup would be unreadable: {exc}"
 
     copper_names = [
@@ -611,7 +669,7 @@ def _validate_edited_tree(
     dielectrics = [
         record
         for record in stackup.layers
-        if record.kind in _DIELECTRIC_KINDS or record.name.startswith("dielectric")
+        if record.kind in DIELECTRIC_KINDS or record.name.startswith("dielectric")
     ]
     if len(dielectrics) != layer_count - 1:
         return f"edited stackup declares {len(dielectrics)} dielectrics; expected {layer_count - 1}"
@@ -666,12 +724,13 @@ def set_board_layer_count(
     thickness; when *epsilon_r* is supplied it replaces every dielectric
     ``epsilon_r``.
 
-    Removing layers is guarded: if tracks, arcs, vias, pads or zones still
-    reference a copper layer that would be removed, the call is refused with
-    the conflicts listed and the file stays untouched.  Targeting the current
-    layer count is a no-op (``changed: false``, file bytes unchanged).  A
-    real change is format-preserving (only the edited spans change) and is
-    written atomically with a ``.bak`` backup.
+    Removing layers is guarded: if tracks, arcs, vias, pads, zones, graphics
+    or footprint items still reference a copper layer that would be removed,
+    the call is refused with the conflicts listed and the file stays
+    untouched.  Targeting the current layer count is a no-op (``changed:
+    false``, file bytes unchanged).  A real change is format-preserving
+    (only the edited spans change) and is written atomically with a ``.bak``
+    backup.
 
     Args:
         pcb_path: Path to the ``.kicad_pcb`` file.
@@ -687,9 +746,10 @@ def set_board_layer_count(
         A dict with ``success``, ``changed``, ``dry_run``, ``layer_count``,
         ``layers``, ``stackup``, ``backup`` (``None`` unless written),
         ``errors`` (empty on success), plus ``pcb_path``, ``backup_path``,
-        ``added_layers`` and ``removed_layers``.  Failures also carry
-        ``error``; a removal refusal carries ``conflicts``.  On any failure
-        the board file is unchanged.
+        ``added_layers``, ``removed_layers``, ``added_layer_names`` and
+        ``removed_layer_names``.  Failures also carry ``error``; a removal
+        refusal carries ``conflicts``.  On any failure the board file is
+        unchanged.
     """
     requested = (
         layer_count if isinstance(layer_count, int) and not isinstance(layer_count, bool) else 0
@@ -711,7 +771,7 @@ def set_board_layer_count(
             errors=[{"type": "invalid_layer_count", "message": message}],
         )
 
-    checked_thickness, error = _checked_number(
+    checked_thickness, error = checked_number(
         dielectric_thickness_mm, "dielectric_thickness_mm", 0.0, exclusive=True
     )
     if error is not None:
@@ -721,7 +781,7 @@ def set_board_layer_count(
             dry_run=dry_run,
             errors=[{"type": "invalid_value", "message": error}],
         )
-    checked_epsilon, error = _checked_number(epsilon_r, "epsilon_r", 1.0, exclusive=False)
+    checked_epsilon, error = checked_number(epsilon_r, "epsilon_r", 1.0, exclusive=False)
     if error is not None:
         return _error_result(
             error,
@@ -760,7 +820,7 @@ def set_board_layer_count(
         )
 
     try:
-        document = _parse_document(text)
+        document = parse_document(text)
     except ValueError as exc:
         message = f"Cannot parse PCB text: {exc}"
         return _error_result(
@@ -770,7 +830,7 @@ def set_board_layer_count(
             errors=[{"type": "parse_error", "message": message}],
         )
 
-    layers_node = _child(document, "layers")
+    layers_node = child(document, "layers")
     if layers_node is None:
         message = "board has no (layers ...) table"
         return _error_result(
@@ -787,7 +847,7 @@ def set_board_layer_count(
     try:
         original_tree = sexpdata.loads(text.lstrip("\ufeff"))
         original_stackup = parse_stackup(path, data=original_tree)
-    except _PARSE_ERRORS as exc:
+    except PARSE_ERRORS as exc:
         message = f"Cannot read PCB stackup: {exc}"
         return _error_result(
             message,
@@ -812,6 +872,8 @@ def set_board_layer_count(
             "pcb_path": path,
             "added_layers": [],
             "removed_layers": [],
+            "added_layer_names": [],
+            "removed_layer_names": [],
         }
     if current_count == 0:
         message = "board declares no copper layers in (layers ...)"
@@ -880,7 +942,7 @@ def set_board_layer_count(
     edits.extend(stackup_edits)
 
     try:
-        new_text = _apply_edits(text, edits)
+        new_text = apply_edits(text, edits)
     except ValueError as exc:
         message = f"Cannot apply edits: {exc}"
         return _error_result(
@@ -894,7 +956,7 @@ def set_board_layer_count(
 
     try:
         new_tree = sexpdata.loads(new_text.lstrip("\ufeff"))
-    except _PARSE_ERRORS as exc:
+    except PARSE_ERRORS as exc:
         message = f"edited board would be unreadable: {exc}"
         return _error_result(
             message,
