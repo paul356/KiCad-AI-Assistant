@@ -131,8 +131,8 @@ Returned fields:
 | `remaining_violations` | last known classified copper violations (kept on error/cancellation once a classification is known; `[]` when `clean`); each entry carries a `nets` list |
 | `max_rework_rounds` | effective rework-round limit from the call arguments |
 | `max_seconds` | effective wall-clock checkpoint budget from the call arguments |
-| `elapsed_seconds` | non-negative wall time spent by the call (`time.monotonic()`) |
-| `initial_route` | optional summary present only when the initial route ran: `selected_nets`, `subnets`, `unrouted`, `iterations`, `converged`, `all_routed` |
+| `elapsed_seconds` | non-negative wall time of the call from before `kicad-cli` preflight and route-lock wait through the loop worker (`time.monotonic()`) |
+| `initial_route` | optional summary present only when the initial route ran (including outer fallback returns): `selected_nets`, `subnets`, `unrouted`, `iterations`, `converged`, `all_routed` |
 | `backup_path` | latest `.bak` written by the loop, or `None` if it wrote nothing |
 | `error` | message when `halted_reason == "error"`, otherwise `None` |
 
@@ -197,7 +197,9 @@ the last classified violations.  It never interrupts the initial route or
 initial DRC, nor a rework round already in progress; those are bounded by
 the route's `max_iterations` (default `30`) and the headless DRC subprocess
 timeout (300 s), so wall time can exceed `max_seconds` by that work.  The
-reported `elapsed_seconds` is the full call's monotonic wall time.
+reported `elapsed_seconds` starts before `kicad-cli` preflight and the
+route-lock wait, so it spans the full worker call (argument validation
+errors return only `{"error": ...}`).
 Placement is never modified — no footprint is moved, swapped, or added,
 and no layout optimization runs.
 

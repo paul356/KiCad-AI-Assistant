@@ -1398,6 +1398,7 @@ def _run_drc_route_loop_sync(
     *,
     cancel: CancelToken | None = None,
     cli_preflight_done: bool = False,
+    started: float | None = None,
 ) -> dict[str, Any]:
     """Synchronous worker for ``pcb_route_drc_loop``.
 
@@ -1405,10 +1406,13 @@ def _run_drc_route_loop_sync(
     Returns the structured loop result; cancellation via ``cancel`` and
     failures are returned structurally (never raised).  The current round
     is rolled back to its exact start bytes and ``.bak`` state; completed
-    earlier rounds are kept.
+    earlier rounds are kept.  ``started`` is the tool call's
+    ``time.monotonic()`` timestamp (recorded before preflight and lock
+    wait); when omitted the worker starts its own clock.
     """
     token = cancel or CancelToken()
-    started = time.monotonic()
+    if started is None:
+        started = time.monotonic()
     rounds: list[dict[str, Any]] = []
     remaining: list[dict[str, Any]] = []
     last_backup: str | None = None
@@ -1471,6 +1475,15 @@ def _run_drc_route_loop_sync(
                 history=current_history,
                 cancel=token,
             )
+            routable_order = _initial_net_order(nets, result)
+            initial_route_summary = {
+                "selected_nets": routable_order,
+                "subnets": len(result.get("subnets", []) or []),
+                "unrouted": len(result.get("unrouted", []) or []),
+                "iterations": result.get("iterations", 0),
+                "converged": result.get("converged", False),
+                "all_routed": result.get("all_routed", False),
+            }
             current_identity = routed_identity
             if current_identity != init_identity:
                 init_wrote = True
@@ -1503,6 +1516,7 @@ def _run_drc_route_loop_sync(
                     max_rework_rounds=max_rework_rounds,
                     max_seconds=max_seconds,
                     started=started,
+                    initial_route=initial_route_summary,
                 )
             return _loop_result(
                 pcb_path,
@@ -1516,6 +1530,7 @@ def _run_drc_route_loop_sync(
                 max_rework_rounds=max_rework_rounds,
                 max_seconds=max_seconds,
                 started=started,
+                initial_route=initial_route_summary,
             )
         except _GlobalRouteConflict as exc:
             return _loop_result(
@@ -1530,6 +1545,7 @@ def _run_drc_route_loop_sync(
                 max_rework_rounds=max_rework_rounds,
                 max_seconds=max_seconds,
                 started=started,
+                initial_route=initial_route_summary,
             )
         except Exception as exc:  # noqa: BLE001 - structured failure result
             rollback_error = _rollback_round(
@@ -1552,17 +1568,9 @@ def _run_drc_route_loop_sync(
                 max_rework_rounds=max_rework_rounds,
                 max_seconds=max_seconds,
                 started=started,
+                initial_route=initial_route_summary,
             )
 
-        routable_order = _initial_net_order(nets, result)
-        initial_route_summary = {
-            "selected_nets": routable_order,
-            "subnets": len(result.get("subnets", []) or []),
-            "unrouted": len(result.get("unrouted", []) or []),
-            "iterations": result.get("iterations", 0),
-            "converged": result.get("converged", False),
-            "all_routed": result.get("all_routed", False),
-        }
         if not violations:
             return _loop_result(
                 pcb_path,
@@ -1765,6 +1773,7 @@ def _run_drc_route_loop_sync(
             max_rework_rounds=max_rework_rounds,
             max_seconds=max_seconds,
             started=started,
+            initial_route=initial_route_summary,
         )
     except _GlobalRouteConflict as exc:
         return _loop_result(
@@ -1779,6 +1788,7 @@ def _run_drc_route_loop_sync(
             max_rework_rounds=max_rework_rounds,
             max_seconds=max_seconds,
             started=started,
+            initial_route=initial_route_summary,
         )
     except Exception as exc:  # noqa: BLE001 - never raise out of the worker
         return _loop_result(
@@ -1793,6 +1803,7 @@ def _run_drc_route_loop_sync(
             max_rework_rounds=max_rework_rounds,
             max_seconds=max_seconds,
             started=started,
+            initial_route=initial_route_summary,
         )
 
 
@@ -1804,6 +1815,7 @@ def _drc_route_loop_worker(
     max_seconds: float,
     cancel: CancelToken,
     owner: _RouteLockOwner,
+    started: float | None = None,
 ) -> dict[str, Any]:
     """Worker-thread target; releases lock ownership when the work stops."""
     try:
@@ -1815,6 +1827,7 @@ def _drc_route_loop_worker(
             max_seconds,
             cancel=cancel,
             cli_preflight_done=True,
+            started=started,
         )
     finally:
         owner.worker_finished()
@@ -3778,9 +3791,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             ``round``, ``violations_before``, ``violations_after``,
             ``reworked_nets``, plus optional deletion/pres_fac details),
             ``remaining_violations`` (final classified copper violations,
-            each with ``nets``), ``backup_path`` (latest ``.bak`` written,
-            or None), and ``error`` (message when halted with ``"error"``,
-            otherwise None).  Invalid arguments return ``{"error": ...}``
+            each with ``nets``), ``max_rework_rounds``, ``max_seconds``,
+            ``elapsed_seconds`` (monotonic wall time from before the
+            preflight and lock wait through the loop worker),
+            ``initial_route`` (optional summary present only when the
+            initial route ran, including outer fallback returns),
+            ``backup_path`` (latest ``.bak`` written, or None), and
+            ``error`` (message when halted with ``"error"``, otherwise
+            None).  Invalid arguments return ``{"error": ...}``
             without touching the board.
         """
         if nets is not None and (
@@ -3840,6 +3858,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     max_seconds,
                     cancel,
                     owner,
+                    started,
                 )
             )
             worker_future.add_done_callback(_consume_future_exception)

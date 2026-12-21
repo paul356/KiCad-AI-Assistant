@@ -389,6 +389,7 @@ def test_missing_kicad_cli_fails_before_lock_or_write(monkeypatch, tools, tmp_pa
     assert "kicad-cli" in result["error"]
     assert result["rounds"] == []
     assert result["remaining_violations"] == []
+    assert "initial_route" not in result
     assert result["backup_path"] is None
     assert lock_calls == []
     assert Path(board).read_bytes() == before
@@ -514,6 +515,47 @@ def test_time_budget_checked_between_rounds_not_mid_round(monkeypatch, tools, tm
     assert len(drc_calls) == 2
     assert len(result["remaining_violations"]) == 1
     assert result["elapsed_seconds"] == pytest.approx(10.0)
+
+
+def test_elapsed_seconds_covers_preflight_and_lock_wait(monkeypatch, tools, tmp_path):
+    from types import SimpleNamespace
+
+    board = _board_copy(tmp_path)
+    _install_stub_routing(monkeypatch)
+    _install_drc(monkeypatch, [[]])
+    now = {"value": 0.0}
+    fake_time = SimpleNamespace(
+        monotonic=lambda: now["value"],
+        time=lambda: 1000.0,
+        sleep=lambda _seconds: None,
+    )
+    monkeypatch.setattr(routing_tools, "time", fake_time)
+
+    def slow_preflight():
+        now["value"] += 2.0
+        return "10.0.6"
+
+    monkeypatch.setattr(routing_tools, "get_kicad_version", slow_preflight)
+    real_acquire = routing_tools._acquire_route_lock
+
+    async def slow_acquire(lock):
+        now["value"] += 3.0
+        await real_acquire(lock)
+
+    monkeypatch.setattr(routing_tools, "_acquire_route_lock", slow_acquire)
+
+    result = asyncio.run(
+        tools["pcb_route_drc_loop"](
+            pcb_path=board,
+            nets=["VCC"],
+            options=_options(),
+            max_rework_rounds=0,
+            max_seconds=30.0,
+        )
+    )
+    _assert_result_contract(result)
+    assert result["halted_reason"] == "clean"
+    assert result["elapsed_seconds"] == pytest.approx(5.0)
 
 
 def test_no_actionable_violations_stops_without_looping(monkeypatch, tools, tmp_path):
@@ -971,6 +1013,10 @@ def test_round_snapshot_error_preserves_last_known_violations(monkeypatch, tools
     assert result["halted_detail"] == "loop_failed"
     assert "snapshot read failed" in result["error"]
     assert len(result["rounds"]) == 1
+    assert result["initial_route"]["selected_nets"] == ["VCC"]
+    assert result["initial_route"]["subnets"] == 1
+    assert result["initial_route"]["converged"] is True
+    assert result["initial_route"]["all_routed"] is True
     assert [entry["type"] for entry in result["remaining_violations"]] == [
         "clearance",
         "shorting_items",
