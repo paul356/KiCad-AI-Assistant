@@ -249,6 +249,7 @@ def _mutation_entries(
                     "kind": "degraded",
                     "target": f"metric:{metric}",
                     "operation": "raise_peak_density",
+                    "params": {"delta": 1.0},
                     "source_sha256": record_sha256(source),
                     "result_sha256": record_sha256(degraded_record),
                     "source_board_sha256": _board_sha(degraded_board + ":source"),
@@ -267,6 +268,7 @@ def _mutation_entries(
                     "kind": "control",
                     "target": f"metric:{metric}",
                     "operation": "raise_peak_density",
+                    "params": {"delta": -0.01},
                     "source_sha256": record_sha256(control_source),
                     "result_sha256": record_sha256(control_record),
                     "source_board_sha256": _board_sha(control_board + ":source"),
@@ -304,6 +306,7 @@ def _mutation_entries(
                     "kind": "control",
                     "target": f"item:{item_id}",
                     "operation": "raise_peak_density",
+                    "params": {"delta": -0.01},
                     "source_sha256": record_sha256(control_source),
                     "result_sha256": record_sha256(control_record),
                     "source_board_sha256": _board_sha(control_board + ":source"),
@@ -341,6 +344,28 @@ def _matrix_reviewer(
 # ---------------------------------------------------------------------------
 # Method (a)
 # ---------------------------------------------------------------------------
+
+
+def test_downstream_truth_explicit_false_pass_is_recorded_and_fails():
+    record = _record("A", board_file="boards-current/a-false-pass.kicad_pcb")
+    record["copper"]["per_net"][0]["unrouted"] = True
+    record["copper"]["per_net"][0]["unrouted_reason"] = "   "
+    assert record["copper"]["totals"]["unrouted_nets"] == 0
+    result = calibrate_downstream_truth(
+        [record],
+        threshold_set=_threshold_set(),
+        reviewer=_all_pass_reviewer,
+    )
+    assert result["confusion_overall"] == {"tp": 0, "fp": 1, "fn": 0, "tn": 0}
+    assert result["false_passes"] == 1
+    assert result["passed"] is False
+    board_entry = result["boards"][0]
+    assert board_entry["confusion_cell"] == "fp"
+    assert board_entry["gate_pass"] is True
+    assert board_entry["downstream_pass"] is False
+    false_pass = next(entry for entry in result["disagreements"] if entry["kind"] == "false_pass")
+    assert false_pass["board_file"] == "boards-current/a-false-pass.kicad_pcb"
+    assert "failed_prechecks" in false_pass["evidence"]
 
 
 def test_downstream_truth_confusion_matrix_and_false_fail():
@@ -783,6 +808,56 @@ def test_calibration_board_subset_filters_mutations():
     assert all(result["target"] == "metric:peak_density" for result in results)
     assert report["classes"]["A"]["counts"]["mutations"] == 2
     assert report["classes"]["B"]["counts"]["mutations"] == 0
+
+
+def test_mutations_filter_rejects_unhashable_class_without_crashing():
+    entries = _mutation_entries(classes=("A",), metric_names=("peak_density",))
+    bad_entry = copy.deepcopy(entries[0])
+    bad_entry["class"] = ["A"]
+    result = calibrate_mutations(
+        [bad_entry],
+        threshold_set=_threshold_set(),
+        reviewer=_matrix_reviewer(),
+        classes=("A",),
+    )
+    assert result["passed"] is False
+    assert result["validation_errors"]
+    error_text = " ".join(
+        error for entry in result["validation_errors"] for error in entry["errors"]
+    )
+    assert "class must be one of A-E" in error_text
+
+    report = run_calibration(
+        [],
+        threshold_set=_threshold_set(),
+        reviewer=_matrix_reviewer(),
+        mutations=[bad_entry],
+        classes=("A",),
+    )
+    assert report["status"] == "rejected"
+    assert report["mutations"]["validation_errors"]
+
+
+def test_mutations_require_operation_to_match_record_transformation():
+    entries = _mutation_entries(classes=("A",), metric_names=("peak_density",))
+    mismatched = copy.deepcopy(entries)
+    entry = next(
+        item
+        for item in mismatched
+        if item["kind"] == "degraded" and item["target"] == "metric:peak_density"
+    )
+    entry["operation"] = "bump_drc_errors"
+    result = calibrate_mutations(
+        mismatched,
+        threshold_set=_threshold_set(),
+        reviewer=_matrix_reviewer(),
+        classes=("A",),
+    )
+    assert result["passed"] is False
+    assert result["validation_errors"]
+    bad_entry = next(item for item in result["results"] if item["operation"] == "bump_drc_errors")
+    assert bad_entry["ok"] is False
+    assert any("replayed mutation" in error for error in bad_entry["errors"])
 
 
 def test_mutate_record_helpers_are_deterministic():

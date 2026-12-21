@@ -1106,6 +1106,8 @@ def validate_mutation_entry(entry: Any) -> list[str]:
     operation = entry.get("operation")
     if not isinstance(operation, str) or operation not in MUTATION_OPERATIONS:
         errors.append("operation must be one of: " + ", ".join(sorted(MUTATION_OPERATIONS)))
+    if "params" in entry and not isinstance(entry.get("params"), dict):
+        errors.append("params must be an object when present")
     for key in ("source_sha256", "result_sha256"):
         value = entry.get(key)
         if not isinstance(value, str) or not value.strip():
@@ -1165,8 +1167,10 @@ def _mutation_entry_matches_filters(
 ) -> bool:
     if not isinstance(entry, dict):
         return classes is None and not boards
-    if classes is not None and entry.get("class") not in set(classes):
-        return False
+    if classes is not None:
+        clazz = entry.get("class")
+        if isinstance(clazz, str) and clazz not in set(classes):
+            return False
     if boards:
         record = entry.get("record")
         if not isinstance(record, dict):
@@ -1272,6 +1276,19 @@ def calibrate_mutations(
                 errors.append(
                     "record must differ from source record (mutation did not change content)"
                 )
+        if isinstance(source, dict) and isinstance(record, dict):
+            operation = entry.get("operation")
+            params = entry.get("params") if isinstance(entry.get("params"), dict) else None
+            if isinstance(operation, str):
+                try:
+                    replayed = mutate_record(source, operation, params)
+                except (TypeError, ValueError) as exc:
+                    errors.append(f"operation replay failed: {exc}")
+                else:
+                    if record_sha256(replayed) != record_sha256(record):
+                        errors.append(
+                            "record does not match replayed mutation for declared operation/params"
+                        )
 
         provenance_ok = (
             entry.get("level") == "board"
@@ -1656,7 +1673,7 @@ def run_calibration(
         if not isinstance(entry, dict):
             continue
         cls = entry.get("class")
-        if cls not in mutation_by_class:
+        if not isinstance(cls, str) or cls not in mutation_by_class:
             continue
         mutation_by_class[cls]["entries"] += 1
         if entry.get("kind") == "degraded":
@@ -1667,7 +1684,7 @@ def run_calibration(
         if not isinstance(result, dict):
             continue
         cls = result.get("class")
-        if cls not in mutation_by_class:
+        if not isinstance(cls, str) or cls not in mutation_by_class:
             continue
         if result.get("kind") == "degraded" and result.get("verdict") == "pass":
             mutation_by_class[cls]["degraded_pass"] += 1
