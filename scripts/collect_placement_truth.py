@@ -16,9 +16,8 @@ import argparse
 import asyncio
 import json
 import sys
-from typing import Any
 
-from kcaa.eval.placement_truth import collect_corpus, compare_records
+from kcaa.eval.placement_truth import collect_corpus, verify_collection
 
 
 def _parse_csv(values: list[str] | None) -> list[str] | None:
@@ -28,59 +27,6 @@ def _parse_csv(values: list[str] | None) -> list[str] | None:
     for value in values:
         out.extend(part.strip() for part in value.split(",") if part.strip())
     return out or None
-
-
-def _record_key(record: dict[str, Any]) -> tuple[str, str]:
-    identity = record.get("corpus_identity") or {}
-    run = record.get("run_identity") or {}
-    return (
-        str(identity.get("board_file") or ""),
-        str(run.get("board_state") or ""),
-    )
-
-
-def _verify(existing_payload: Any, fresh_payload: dict[str, Any]) -> dict[str, Any]:
-    existing_records = (
-        existing_payload.get("records", [])
-        if isinstance(existing_payload, dict)
-        else existing_payload
-    )
-    if not isinstance(existing_records, list):
-        existing_records = []
-    existing = {
-        _record_key(record): record for record in existing_records if isinstance(record, dict)
-    }
-    fresh = {_record_key(record): record for record in fresh_payload.get("records", [])}
-    all_keys = sorted(set(existing) | set(fresh))
-    results: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
-    for key in all_keys:
-        left = existing.get(key)
-        right = fresh.get(key)
-        if left is None or right is None:
-            entry = {
-                "board_file": key[0],
-                "board_state": key[1],
-                "identical": False,
-                "differing_fields": ["<missing_record>"],
-            }
-        else:
-            comparison = compare_records(left, right)
-            entry = {
-                "board_file": key[0],
-                "board_state": key[1],
-                "identical": comparison["identical"],
-                "differing_fields": comparison["differing_fields"],
-            }
-        results.append(entry)
-        if not entry["identical"]:
-            failures.append(entry)
-    return {
-        "identical": not failures,
-        "record_count": len(all_keys),
-        "compared": results,
-        "determinism_failures": failures,
-    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -102,6 +48,18 @@ def main(argv: list[str] | None = None) -> int:
         "--project-commit", help="override the project commit recorded in run_identity"
     )
     parser.add_argument(
+        "--refinement-time-limit-s",
+        type=float,
+        default=None,
+        help="explicit RefinementConfig time limit in seconds (recorded in placement.config)",
+    )
+    parser.add_argument(
+        "--route-timeout-s",
+        type=float,
+        default=None,
+        help="bounded global-route polling timeout in seconds",
+    )
+    parser.add_argument(
         "--verify-existing",
         metavar="PATH",
         help="re-run the same selection and compare against an existing collection JSON",
@@ -117,13 +75,15 @@ def main(argv: list[str] | None = None) -> int:
             states=states,
             include_qa=args.include_qa,
             project_commit=args.project_commit,
+            refinement_time_limit_s=args.refinement_time_limit_s,
+            route_timeout_s=args.route_timeout_s,
         )
     )
 
     if args.verify_existing:
         with open(args.verify_existing, encoding="utf-8") as fh:
             existing = json.load(fh)
-        verification = _verify(existing, payload)
+        verification = verify_collection(existing, payload)
         verification["corpus_version"] = payload["corpus_version"]
         text = json.dumps(verification, indent=2, sort_keys=True)
         if args.output:

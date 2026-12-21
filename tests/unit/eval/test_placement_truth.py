@@ -11,12 +11,15 @@ import pytest
 from kcaa.eval import placement_truth
 from kcaa.eval.placement_truth import (
     BASE_GAPS,
+    LEGACY_FILL_BOARD_COUNT,
     collect_board_record,
+    collect_corpus,
     compare_records,
     is_legacy_zone_fill_warning,
     is_reproducible,
     prepare_working_copy,
     require_reproducible,
+    verify_collection,
 )
 from kcaa.utils.pcb_sexp_utils import load_pcb
 
@@ -34,6 +37,7 @@ def _make_corpus(
     tier: str = "routed-reference",
     class_label: str = "A",
     board_bytes: bytes | None = None,
+    with_project: bool = False,
 ) -> tuple[Path, str]:
     root = tmp_path / "corpus"
     (root / "boards-current").mkdir(parents=True)
@@ -41,6 +45,10 @@ def _make_corpus(
     payload = board_bytes if board_bytes is not None else FIXTURE.read_bytes()
     if board_current:
         (root / "boards-current" / BOARD_FILE).write_bytes(payload)
+        if with_project:
+            (root / "boards-current" / (Path(BOARD_FILE).stem + ".kicad_pro")).write_text(
+                json.dumps({"meta": {"filename": "board.kicad_pro"}}), encoding="utf-8"
+            )
     else:
         (root / "boards" / BOARD_FILE).write_bytes(payload)
     manifest = [
@@ -91,6 +99,38 @@ def _make_corpus(
     return root, BOARD_FILE
 
 
+def _add_board(
+    root: Path,
+    file_name: str,
+    *,
+    class_label: str = "B",
+    family: str = "other-family",
+    tier: str = "unrouted",
+    current: bool = True,
+) -> None:
+    payload = FIXTURE.read_bytes()
+    if current:
+        (root / "boards-current" / file_name).write_bytes(payload)
+    else:
+        (root / "boards" / file_name).write_bytes(payload)
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    manifest[0]["boards"].append(
+        {"path": f"other/{file_name}", "stored_as": f"injected/path/{file_name}"}
+    )
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    testset = json.loads((root / "testset.json").read_text(encoding="utf-8"))
+    testset["accepted"].append({"file": file_name, "tier": tier, "sha256": "e" * 64})
+    (root / "testset.json").write_text(json.dumps(testset), encoding="utf-8")
+    labels = json.loads((root / "class-labels.json").read_text(encoding="utf-8"))
+    labels.append({"file": file_name, "class": class_label, "family": family, "rationale": "x"})
+    (root / "class-labels.json").write_text(json.dumps(labels), encoding="utf-8")
+    conversion = json.loads((root / "conversion.json").read_text(encoding="utf-8"))
+    conversion.append(
+        {"file": file_name, "status": "ok" if current else "upgrade-failed", "warnings": []}
+    )
+    (root / "conversion.json").write_text(json.dumps(conversion), encoding="utf-8")
+
+
 def _fake_panel() -> dict:
     return {
         "hpwl_mm": 123.4,
@@ -135,7 +175,7 @@ def _patch_heavy_stages(monkeypatch: pytest.MonkeyPatch) -> None:
 
     async def fake_drc(_path: str):
         return {
-            "callable": "run_drc_check_impl",
+            "callable": "run_drc_check",
             "arguments": dict(placement_truth.DRC_ARGUMENTS),
             "success": True,
             "violation_count": 1,
@@ -150,7 +190,7 @@ def _patch_heavy_stages(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def fake_ratsnest(_path: str):
         return {
-            "callable": "compute_ratsnest",
+            "callable": "get_ratsnest",
             "unconnected_count": 0,
             "fully_routed": True,
         }
@@ -252,6 +292,7 @@ async def test_author_record_schema_shape_and_no_absolute_paths(tmp_path, monkey
         "gaps",
         "stopped_reason",
         "reproducible",
+        "corpus_snapshot",
     ):
         assert key in record
 
@@ -275,15 +316,23 @@ async def test_author_record_schema_shape_and_no_absolute_paths(tmp_path, monkey
     assert run["board_state"] == "author"
 
     assert record["placement"]["callable"].startswith("plan_placement")
+    assert record["panel"]["callable"] == "score_placement"
     assert record["panel"]["score_placement"]["congestion"]["peak_density"] == 0.42
     assert record["legality"]["gate_passed"] is not None
     assert record["drc"]["pre_route"] is None
+    assert record["drc"]["post_route"]["callable"] == "run_drc_check"
     assert record["drc"]["post_route"]["arguments"] == placement_truth.DRC_ARGUMENTS
     assert record["drc"]["post_route"]["board_written"] is False
     assert record["drc"]["post_route"]["refill_applied"] is True
-    assert record["routing"]["ratsnest"] == {"unconnected_count": 0, "fully_routed": True}
+    assert record["routing"]["ratsnest"] == {
+        "callable": "get_ratsnest",
+        "unconnected_count": 0,
+        "fully_routed": True,
+    }
+    assert record["corpus_snapshot"]["testset_sha256"]
     assert record["copper"]["totals"]["unrouted_nets"] == 0
     assert record["copper"]["zones"]["per_zone"][0]["fill"] is True
+    assert record["copper"]["callables"]["length_report"] == "pcb_get_length_report"
     assert record["copper"]["board_info"]["segment_count"] == 5
     assert record["copper"]["copper_area_mm2"] is None
 
@@ -317,12 +366,15 @@ async def test_conversion_gap_record_is_recorded_not_dropped(tmp_path, monkeypat
         kicad_cli_version="10.0.6",
     )
     assert record["stopped_reason"] == "conversion_gap"
+    assert record["run_identity"]["board_state"] == "conversion_gap"
+    assert record["corpus_snapshot"]["testset_sha256"]
     assert record["corpus_identity"]["conversion_status"] == "not_available_in_boards_current"
     assert record["corpus_identity"]["board_file"] == f"boards/{board_file}"
     assert record["panel"]["score_placement"] is None
     assert record["drc"]["pre_route"] is None
     assert record["drc"]["post_route"] is None
     assert record["routing"]["ratsnest"] == {
+        "callable": "get_ratsnest",
         "unconnected_count": None,
         "fully_routed": None,
     }
@@ -342,9 +394,14 @@ def test_legacy_zone_fill_marking_for_the_eight_boards():
         "JohnnyGOX17__4ch-RF-FE__4ch_RF_FE_KiCad__4ch_RF_FE_KiCad.kicad_pcb",
         "AnaviTechnology__anavi-flex__RaspberyPI_Hat.kicad_pcb",
     ]
+    assert len(eight) == LEGACY_FILL_BOARD_COUNT
     warning = "05:06:47 PM: Warning: Legacy zone fill strategy is not supported anymore."
     for name in eight:
         assert is_legacy_zone_fill_warning({"file": name, "warnings": [warning]}) is True
+    # Filename fallback also flags exactly the eight when warning text is absent.
+    assert sum(is_legacy_zone_fill_warning({"file": name, "warnings": []}) for name in eight) == (
+        LEGACY_FILL_BOARD_COUNT
+    )
     assert is_legacy_zone_fill_warning({"file": "other.kicad_pcb", "warnings": []}) is False
 
 
@@ -479,8 +536,8 @@ async def test_auto_placed_record_strips_copper_and_runs_all_stages(tmp_path, mo
     monkeypatch.setattr(placement_truth, "_kicad_cli_version", lambda: "10.0.6")
     _patch_heavy_stages(monkeypatch)
 
-    async def fake_route(path: str, options: dict):
-        del path, options
+    async def fake_route(path: str, options: dict, *, timeout_s=None):
+        del path, options, timeout_s
         return {
             "state": "done",
             "total_overflow": 0.0,
@@ -505,6 +562,10 @@ async def test_auto_placed_record_strips_copper_and_runs_all_stages(tmp_path, mo
     assert record["preparation"]["removed"]["segments"] == 1
     assert record["preparation"]["removed"]["vias"] == 1
     assert record["preparation"]["removed"]["zones"] == 1
+    assert record["corpus_snapshot"]["testset_sha256"]
+    assert record["placement"]["callable"] == "plan_placement"
+    assert record["placement"]["apply_callable"] == "apply_positions"
+    assert record["panel"]["callable"] == "score_placement"
     assert record["placement"]["stopped_reason"] in {
         "converged",
         "max_passes",
@@ -524,7 +585,12 @@ async def test_auto_placed_record_strips_copper_and_runs_all_stages(tmp_path, mo
     assert record["routing"]["options_source"]["track_width_mm"]["source"] == (
         "fallback_no_project_rules"
     )
-    assert record["routing"]["ratsnest"] == {"unconnected_count": 0, "fully_routed": True}
+    assert record["routing"]["ratsnest"] == {
+        "callable": "get_ratsnest",
+        "unconnected_count": 0,
+        "fully_routed": True,
+    }
+    assert record["corpus_snapshot"]["testset_sha256"]
     assert record["copper"]["totals"]["length_mm"] == 10.5
     assert record["reproducible"] is True
     serialized = json.dumps(record)
@@ -542,3 +608,421 @@ def test_base_gaps_cover_section_2_5_instrumentation_boundary():
         "assembly_test_accessibility",
     }
     assert all(entry["detail"] for entry in copy.deepcopy(list(BASE_GAPS)))
+
+
+@pytest.mark.asyncio
+async def test_prepare_working_copy_copies_kicad_pro_and_gaps_reflect_it(tmp_path, monkeypatch):
+    source_pcb = tmp_path / "source.kicad_pcb"
+    source_pcb.write_text("(kicad_pcb (version 20260206))\n", encoding="utf-8")
+    (tmp_path / "source.kicad_pro").write_text("{}", encoding="utf-8")
+    target, preparation = prepare_working_copy(
+        str(source_pcb), str(tmp_path / "work"), remove_author_copper=False
+    )
+    assert preparation["project_file_copied"] is True
+    assert (Path(target).parent / "board.kicad_pro").is_file()
+
+    monkeypatch.setattr(placement_truth, "_kicad_cli_version", lambda: "10.0.6")
+    _patch_heavy_stages(monkeypatch)
+    root, board_file = _make_corpus(tmp_path, with_project=True)
+    record = await collect_board_record(
+        str(root),
+        board_file,
+        state="author",
+        project_commit="c" * 40,
+        kicad_cli_version="10.0.6",
+        work_root=str(tmp_path / "work2"),
+    )
+    assert record["preparation"]["project_file_copied"] is True
+    gap_codes = {gap["code"] for gap in record["gaps"]}
+    assert "missing_kicad_pro" not in gap_codes
+    assert "inert_netclass_weighting" not in gap_codes
+
+
+@pytest.mark.asyncio
+async def test_collect_corpus_version_identical_across_states_and_deduped(tmp_path, monkeypatch):
+    root, board_file = _make_corpus(tmp_path)
+
+    async def fake_collect(_root, file_name, *, state, **kwargs):
+        del kwargs
+        return {
+            "corpus_identity": {"board_file": f"boards-current/{file_name}"},
+            "run_identity": {"board_state": state},
+        }
+
+    monkeypatch.setattr(placement_truth, "collect_board_record", fake_collect)
+    author = await collect_corpus(str(root), classes=["A"], states=("author",))
+    auto = await collect_corpus(str(root), classes=["A"], states=("auto-placed",))
+    both = await collect_corpus(str(root), classes=["A"], states=("author", "auto-placed"))
+    assert author["corpus_version"] == auto["corpus_version"]
+    assert author["corpus_version"] == both["corpus_version"]
+    rows = both["corpus_version"]["boards"]
+    assert len(rows) == 1
+    assert rows[0]["board_file"] == f"boards-current/{board_file}"
+    assert len({row["board_file"] for row in rows}) == len(rows)
+    assert both["corpus_version"]["version_id"] == author["corpus_version"]["version_id"]
+
+
+@pytest.mark.asyncio
+async def test_collect_corpus_filters_class_board_and_state(tmp_path, monkeypatch):
+    root, board_a = _make_corpus(tmp_path, class_label="A", tier="routed-reference")
+    board_b = "other__owner__board.kicad_pcb"
+    _add_board(root, board_b, class_label="B", family="other-family", tier="unrouted")
+
+    async def fake_collect(_root, file_name, *, state, **kwargs):
+        del kwargs
+        return {
+            "corpus_identity": {"board_file": f"boards-current/{file_name}"},
+            "run_identity": {"board_state": state},
+        }
+
+    monkeypatch.setattr(placement_truth, "collect_board_record", fake_collect)
+    only_a_author = await collect_corpus(str(root), classes=["A"], states=("author",))
+    assert [
+        (r["corpus_identity"]["board_file"], r["run_identity"]["board_state"])
+        for r in only_a_author["records"]
+    ] == [(f"boards-current/{board_a}", "author")]
+    by_family = await collect_corpus(str(root), boards=["test-family"], states=("auto-placed",))
+    assert [r["corpus_identity"]["board_file"] for r in by_family["records"]] == [
+        f"boards-current/{board_a}"
+    ]
+    only_b_auto = await collect_corpus(str(root), classes=["B"], states=("auto-placed",))
+    assert [r["corpus_identity"]["board_file"] for r in only_b_auto["records"]] == [
+        f"boards-current/{board_b}"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_conversion_gap_author_state_is_not_labelled_author(tmp_path, monkeypatch):
+    monkeypatch.setattr(placement_truth, "_kicad_cli_version", lambda: "10.0.6")
+    root, board_file = _make_corpus(tmp_path, board_current=False, tier="unrouted", class_label="A")
+    with pytest.raises(ValueError, match="routed-reference"):
+        await collect_board_record(
+            str(root),
+            board_file,
+            state="author",
+            project_commit="c" * 40,
+            kicad_cli_version="10.0.6",
+        )
+    author_only = await collect_corpus(
+        str(root), states=("author",), project_commit="c" * 40, kicad_cli_version="10.0.6"
+    )
+    assert author_only["records"] == []
+    auto = await collect_corpus(
+        str(root), states=("auto-placed",), project_commit="c" * 40, kicad_cli_version="10.0.6"
+    )
+    assert len(auto["records"]) == 1
+    assert auto["records"][0]["run_identity"]["board_state"] == "conversion_gap"
+    assert auto["records"][0]["stopped_reason"] == "conversion_gap"
+
+
+def test_verify_collection_identical_and_tampered():
+    record = {
+        "corpus_identity": {"board_file": "boards-current/a.kicad_pcb"},
+        "run_identity": {"board_state": "author"},
+        "panel": {"peak": 0.5},
+    }
+    fresh = {"records": [copy.deepcopy(record)]}
+    existing = {"records": [copy.deepcopy(record)]}
+    assert verify_collection(existing, fresh)["identical"] is True
+    existing["records"][0]["panel"]["peak"] = 0.9
+    result = verify_collection(existing, fresh)
+    assert result["identical"] is False
+    assert result["determinism_failures"][0]["differing_fields"] == ["panel.peak"]
+
+
+def test_pinned_callable_kwargs_for_drc_length_ratsnest_and_panel(monkeypatch):
+    import asyncio
+
+    import kcaa.tools.drc_tools as drc_tools
+    import kcaa.tools.pcb_length_tools as length_tools
+    import kcaa.tools.pcb_query_tools as query_tools
+
+    drc_calls = []
+    length_calls = []
+    ratsnest_calls = []
+
+    async def fake_drc(**kwargs):
+        drc_calls.append(kwargs)
+        return {"success": True, "violations": [], "error_count": 0, "warning_count": 0}
+
+    def fake_length(*args, **kwargs):
+        length_calls.append((args, kwargs))
+        return {"success": True, "totals": {}, "nets": []}
+
+    def fake_ratsnest(*args, **kwargs):
+        ratsnest_calls.append((args, kwargs))
+        return {"unconnected_count": 0, "fully_routed": True}
+
+    monkeypatch.setattr(drc_tools, "run_drc_check_impl", fake_drc)
+    monkeypatch.setattr(length_tools, "compute_length_report", fake_length)
+    monkeypatch.setattr(query_tools, "compute_ratsnest", fake_ratsnest)
+
+    drc = asyncio.run(placement_truth._drc_check("board.kicad_pcb"))
+    assert drc["callable"] == "run_drc_check"
+    assert drc_calls == [
+        {
+            "project_path": "board.kicad_pcb",
+            "severity": "all",
+            "schematic_parity": False,
+            "all_track_errors": True,
+            "refill_zones": True,
+            "persist_refill": False,
+        }
+    ]
+    placement_truth._measure_board_length("board.kicad_pcb", None)
+    args, kwargs = length_calls[0]
+    assert args == ("board.kicad_pcb", "board")
+    assert kwargs["names"] is None
+    assert kwargs["options"] == {"pad_to_pad": True, "per_layer": True}
+    assert kwargs["data"] is None
+    ratsnest = placement_truth._measure_ratsnest("board.kicad_pcb")
+    assert ratsnest["callable"] == "get_ratsnest"
+    assert ratsnest_calls == [(("board.kicad_pcb",), {})]
+
+    panel_calls = []
+
+    async def fake_score(path, *, baseline=None, include_indicators=False):
+        panel_calls.append((path, baseline, include_indicators))
+        return {"ok": True}
+
+    monkeypatch.setattr(placement_truth, "_get_tool", lambda name: fake_score)
+    panel = asyncio.run(placement_truth._score_panel("board.kicad_pcb", baseline={"hpwl_mm": 1.0}))
+    assert panel == {"ok": True}
+    assert panel_calls == [("board.kicad_pcb", {"hpwl_mm": 1.0}, True)]
+
+
+@pytest.mark.asyncio
+async def test_plan_refinement_budget_and_rotations_forwarded(tmp_path, monkeypatch):
+    from kcaa.placement.refinement import RefinementConfig, RefinementResult
+
+    monkeypatch.setattr(placement_truth, "_kicad_cli_version", lambda: "10.0.6")
+    _patch_heavy_stages(monkeypatch)
+
+    def fake_legality(*args, **kwargs):
+        del args, kwargs
+        return {"gate_passed": True, "violation_count": 0, "violations": []}
+
+    monkeypatch.setattr(placement_truth, "_legality_record", fake_legality)
+    captured: dict = {}
+
+    class FakePlan:
+        positions = {"U1": (10.0, 20.0), "R1": (30.0, 20.0)}
+        movable = frozenset({"U1", "R1"})
+        refinement = RefinementResult(
+            positions=positions,
+            rotations={"U1": 90.0},
+            objective_before=1.0,
+            objective_after=0.9,
+            actions_attempted=0,
+            actions_accepted=0,
+            actions_rejected=0,
+            accepted_moves=0,
+            accepted_swaps=0,
+            accepted_rotations=0,
+            passes_completed=1,
+            stopped_reason="converged",
+            legality_before={},
+            legality_after={},
+            config=RefinementConfig(time_limit_s=7.5),
+        )
+
+    def fake_plan_placement(data, **kwargs):
+        del data
+        captured["plan_kwargs"] = kwargs
+        return FakePlan()
+
+    def fake_apply(data, positions, *, rotations=None):
+        del data, positions
+        captured["rotations"] = rotations
+
+    async def fake_route(path, options, *, timeout_s=None):
+        del path, options, timeout_s
+        return {
+            "state": "done",
+            "total_overflow": 0.0,
+            "subnets_total": 1,
+            "subnets_done": 1,
+            "per_subnet": [],
+            "result": {"converged": True},
+        }
+
+    monkeypatch.setattr(placement_truth, "plan_placement", fake_plan_placement)
+    monkeypatch.setattr(placement_truth, "apply_positions", fake_apply)
+    monkeypatch.setattr(placement_truth, "_run_global_route", fake_route)
+
+    board_text = """(kicad_pcb
+        (version 20260206)
+        (generator \"pcbnew\")
+        (generator_version \"10.0\")
+        (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal))
+        (gr_rect (start 0 0) (end 40 40)
+            (stroke (width 0.05) (type default)) (layer \"Edge.Cuts\"))
+        (footprint \"Test:U1\"
+            (layer \"F.Cu\") (at 10 20)
+            (property \"Reference\" \"U1\" (at 0 0 0) (layer \"F.SilkS\"))
+            (fp_rect (start -1 -1) (end 1 1)
+                (stroke (width 0.05) (type solid)) (fill none) (layer \"F.CrtYd\"))
+            (pad \"1\" smd rect (at 0 0) (size 0.5 0.5) (layers \"F.Cu\") (net \"N1\"))
+        )
+        (footprint \"Test:R1\"
+            (layer \"F.Cu\") (at 30 20)
+            (property \"Reference\" \"R1\" (at 0 0 0) (layer \"F.SilkS\"))
+            (fp_rect (start -1 -1) (end 1 1)
+                (stroke (width 0.05) (type solid)) (fill none) (layer \"F.CrtYd\"))
+            (pad \"1\" smd rect (at 0 0) (size 0.5 0.5) (layers \"F.Cu\") (net \"N1\"))
+        )
+    )\n"""
+    root, board_file = _make_corpus(tmp_path, board_bytes=board_text.encode("utf-8"))
+    record = await collect_board_record(
+        str(root),
+        board_file,
+        state="auto-placed",
+        project_commit="c" * 40,
+        kicad_cli_version="10.0.6",
+        work_root=str(tmp_path / "work"),
+        refinement_time_limit_s=7.5,
+    )
+    assert captured["plan_kwargs"]["refine"] is True
+    assert captured["plan_kwargs"]["refinement"].time_limit_s == 7.5
+    assert captured["rotations"] == {"U1": 90.0}
+    assert record["placement"]["config"]["time_limit_s"] == 7.5
+    assert record["placement"]["stopped_reason"] == "converged"
+
+
+@pytest.mark.asyncio
+async def test_route_poll_timeout_cancels_and_records_timeout(monkeypatch):
+    calls = []
+
+    async def fake_route(**kwargs):
+        calls.append(("start", kwargs))
+        return {"job_id": "job-1"}
+
+    async def fake_status(job_id):
+        calls.append(("status", job_id))
+        return {
+            "state": "running",
+            "total_overflow": 1.0,
+            "subnets_total": 2,
+            "subnets_done": 0,
+            "per_subnet": [],
+        }
+
+    async def fake_cancel(job_id):
+        calls.append(("cancel", job_id))
+        return {"cancelled": True}
+
+    def fake_get_tool(name):
+        return {
+            "pcb_route_global": fake_route,
+            "get_global_route_status": fake_status,
+            "cancel_global_route": fake_cancel,
+        }[name]
+
+    monkeypatch.setattr(placement_truth, "_get_tool", fake_get_tool)
+    status = await placement_truth._run_global_route(
+        "board.kicad_pcb",
+        {"track_width_mm": 0.2, "clearance_mm": 0.2},
+        timeout_s=0.01,
+    )
+    assert status["state"] == "timeout"
+    assert status["timeout_s"] == 0.01
+    assert "timed out" in status["error"]
+    assert ("cancel", "job-1") in calls
+    routing = placement_truth._routing_record(
+        status,
+        {"track_width_mm": 0.2, "clearance_mm": 0.2},
+        {},
+        timeout_s=0.01,
+    )
+    assert routing["state"] == "timeout"
+    assert routing["timeout_s"] == 0.01
+    assert "timed out" in routing["error"]
+
+
+@pytest.mark.asyncio
+async def test_score_panel_reaches_registered_score_placement_with_indicators(
+    tmp_path, monkeypatch
+):
+    import shutil
+
+    from kcaa.tools import pcb_query_tools
+
+    board = tmp_path / "board.kicad_pcb"
+    shutil.copy(FIXTURE, board)
+    called = []
+
+    async def fake_build_indicators(pcb_path, *, data=None):
+        called.append((pcb_path, data is not None))
+        return {
+            "drc": {"success": True, "error_count": 0, "warning_count": 0},
+            "routing_completion": {"unconnected_count": 0, "fully_routed": True},
+            "copper_quantity": {"via_count": 0, "unrouted_nets": 0},
+            "pairs": {"applicability": "no_pairs", "skew_mm": None, "uncoupled_mm": None},
+        }
+
+    monkeypatch.setattr(pcb_query_tools, "build_indicators", fake_build_indicators)
+    monkeypatch.setattr(placement_truth, "_TOOLS", None)
+    panel = await placement_truth._score_panel(str(board), baseline=None)
+    assert called
+    assert called[0][0] == str(board)
+    assert panel["indicators"]["drc"]["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_auto_placed_route_timeout_records_stopped_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(placement_truth, "_kicad_cli_version", lambda: "10.0.6")
+    _patch_heavy_stages(monkeypatch)
+
+    def fake_legality(*args, **kwargs):
+        del args, kwargs
+        return {"gate_passed": True, "violation_count": 0, "violations": []}
+
+    async def fake_route(path, options, *, timeout_s=None):
+        del path, options
+        return {
+            "state": "timeout",
+            "error": f"global routing timed out after {timeout_s:g}s",
+            "timeout_s": timeout_s,
+            "total_overflow": 0.0,
+            "subnets_total": 1,
+            "subnets_done": 0,
+            "per_subnet": [],
+        }
+
+    monkeypatch.setattr(placement_truth, "_legality_record", fake_legality)
+    monkeypatch.setattr(placement_truth, "_run_global_route", fake_route)
+    board_text = """(kicad_pcb
+        (version 20260206)
+        (generator \"pcbnew\")
+        (generator_version \"10.0\")
+        (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal))
+        (gr_rect (start 0 0) (end 40 40)
+            (stroke (width 0.05) (type default)) (layer \"Edge.Cuts\"))
+        (footprint \"Test:U1\" (layer \"F.Cu\") (at 10 20)
+            (property \"Reference\" \"U1\" (at 0 0 0) (layer \"F.SilkS\"))
+            (fp_rect (start -1 -1) (end 1 1) (stroke (width 0.05) (type solid))
+                (fill none) (layer \"F.CrtYd\"))
+            (pad \"1\" smd rect (at 0 0) (size 0.5 0.5) (layers \"F.Cu\") (net \"N1\"))
+        )
+        (footprint \"Test:R1\" (layer \"F.Cu\") (at 30 20)
+            (property \"Reference\" \"R1\" (at 0 0 0) (layer \"F.SilkS\"))
+            (fp_rect (start -1 -1) (end 1 1) (stroke (width 0.05) (type solid))
+                (fill none) (layer \"F.CrtYd\"))
+            (pad \"1\" smd rect (at 0 0) (size 0.5 0.5) (layers \"F.Cu\") (net \"N1\"))
+        )
+    )\n"""
+    root, board_file = _make_corpus(tmp_path, board_bytes=board_text.encode("utf-8"))
+    record = await collect_board_record(
+        str(root),
+        board_file,
+        state="auto-placed",
+        project_commit="c" * 40,
+        kicad_cli_version="10.0.6",
+        work_root=str(tmp_path / "work"),
+        route_timeout_s=0.5,
+    )
+    assert record["stopped_reason"] == "routing_timeout"
+    assert record["routing"]["state"] == "timeout"
+    assert record["routing"]["timeout_s"] == 0.5
+    assert "timed out" in record["routing"]["error"]
+    assert record["drc"]["post_route"] is None

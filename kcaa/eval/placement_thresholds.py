@@ -20,13 +20,16 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-import hashlib
 import json
 import math
 import os
 from typing import Any
 
-from kcaa.eval.placement_truth import is_reproducible
+from kcaa.eval.placement_truth import (
+    build_corpus_version,
+    corpus_version_from_records,
+    is_reproducible,
+)
 from kcaa.utils import version_manager
 
 THRESHOLD_SCHEMA_VERSION = "b2-threshold-record-v1"
@@ -61,6 +64,21 @@ _VERDICT_ALIASES: dict[str, tuple[str, ...]] = {
         "mutation_negative_control_passed",
     ),
 }
+
+LEGACY_FILL_SENSITIVE_METRICS = frozenset(
+    {
+        "post_route_drc_error_count",
+        "post_route_drc_warning_count",
+        "unrouted_nets",
+        "unconnected_count",
+        "fully_routed",
+        "via_count",
+        "length_mm",
+        "copper_length_mm",
+        "skew_mm",
+        "uncoupled_mm",
+    }
+)
 
 DIAGNOSTIC_ONLY_METRICS = (
     "mean_density",
@@ -151,6 +169,7 @@ def evaluate_adoption(
     verdicts: dict[str, Any] | None,
     *,
     determinism: dict[str, Any] | None = None,
+    mixed_project_commits: bool = False,
 ) -> dict[str, Any]:
     """Apply the §3.5 adoption hook.
 
@@ -179,9 +198,13 @@ def evaluate_adoption(
         determinism_ok = determinism_identical
         if not determinism_ok:
             failed.append("determinism")
+    if mixed_project_commits:
+        failed.append("mixed_project_commit")
     status = "adopted" if not missing and not failed and determinism_ok else "draft"
     if missing:
         reason = "missing_calibration_verdicts"
+    elif mixed_project_commits:
+        reason = "mixed_project_commit"
     elif failed:
         reason = (
             "failed_calibration_verdicts" if failed != ["determinism"] else "determinism_failure"
@@ -196,6 +219,7 @@ def evaluate_adoption(
         "missing": missing,
         "failed": failed,
         "determinism_identical": determinism_identical,
+        "mixed_project_commits": bool(mixed_project_commits),
     }
 
 
@@ -257,7 +281,7 @@ def derive_metric_threshold(
             "threshold": threshold,
             "status": status,
             "reason": reason,
-            "applicability": "measured",
+            "applicability": "measured" if n_null == 0 else "partial",
             "n_measured": len(valid_bool),
             "n_null": n_null,
             "margin_applied": None,
@@ -346,20 +370,18 @@ def derive_metric_threshold(
 
 
 def is_forbidden_calibration_reference(record: dict[str, Any]) -> bool:
-    """Return True when *record* identifies the ``board_mozc_dial`` fixture.
+    """Return True only for the ``board_mozc_dial`` unit-test fixture identity.
 
-    Both signals named by the issue are honoured: the fixture path
-    (``tests/unit/placement/fixtures/board_mozc_dial.kicad_pcb`` / basename
-    ``board_mozc_dial``) and the corpus-identity family ``mozc-dial``.
+    The real corpus board ``google__mozc-devices__mozc-dial__board__main__main.kicad_pcb``
+    (class A, family ``mozc-dial``, routed-reference) is a legitimate class-A
+    reference; only the fixture path/basename is forbidden (plan §3.1).
     """
     identity = record.get("corpus_identity") or {}
     board_file = str(identity.get("board_file") or "").replace("\\", "/").lower()
-    family = str(identity.get("family") or "").strip().lower()
     if FORBIDDEN_FIXTURE_PATH in board_file:
         return True
-    if board_file.endswith("board_mozc_dial.kicad_pcb") or "board_mozc_dial" in board_file:
-        return True
-    return family in ("mozc-dial", "mozc_dial", "board_mozc_dial", "board-mozc-dial")
+    basename = board_file.rsplit("/", 1)[-1]
+    return basename == "board_mozc_dial.kicad_pcb" or "board_mozc_dial" in board_file
 
 
 def _panel_payload(record: dict[str, Any]) -> dict[str, Any]:
@@ -439,43 +461,14 @@ def extract_metric_value(record: dict[str, Any], metric_name: str) -> Any:
     raise KeyError(f"unknown metric: {metric_name}")
 
 
-def _corpus_version_from_records(
-    records: list[dict[str, Any]],
-    snapshot: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    rows: dict[str, dict[str, Any]] = {}
-    for record in records:
-        identity = record.get("corpus_identity") or {}
-        board_file = str(identity.get("board_file") or "")
-        if not board_file:
-            continue
-        rows[board_file] = {
-            "board_file": board_file,
-            "repository": identity.get("repository"),
-            "commit": identity.get("commit"),
-            "sha256": identity.get("sha256"),
-            "tier": identity.get("tier"),
-        }
-    boards = [rows[key] for key in sorted(rows)]
-    version = {
-        "snapshot": copy.deepcopy(snapshot) if snapshot is not None else None,
-        "boards": boards,
-    }
-    payload = json.dumps(version, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    version["version_id"] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    return version
-
-
-def _project_commit_from_records(records: list[dict[str, Any]]) -> str | None:
+def _project_commits_from_records(records: list[dict[str, Any]]) -> list[str]:
     commits = {
         (record.get("run_identity") or {}).get("kcaa_commit")
         for record in records
         if isinstance(record, dict)
     }
     commits.discard(None)
-    if len(commits) == 1:
-        return next(iter(commits))
-    return None
+    return sorted(str(commit) for commit in commits)
 
 
 def _metric_specs(
@@ -513,7 +506,7 @@ def derive_thresholds(
         if is_forbidden_calibration_reference(record):
             identity = record.get("corpus_identity") or {}
             raise ForbiddenCalibrationReferenceError(
-                "board_mozc_dial / mozc-dial is never a calibration reference: "
+                "board_mozc_dial fixture is never a calibration reference: "
                 f"{identity.get('board_file')!r}"
             )
 
@@ -523,6 +516,8 @@ def derive_thresholds(
         if not isinstance(record, dict):
             continue
         identity = record.get("corpus_identity") or {}
+        if record.get("stopped_reason") == "conversion_gap":
+            continue
         cls = identity.get("class")
         tier = identity.get("tier")
         if cls not in PRODUCT_CLASSES or tier != "routed-reference":
@@ -549,16 +544,8 @@ def derive_thresholds(
             continue
         eligible.append(record)
 
-    classes = sorted(
-        {
-            (record.get("corpus_identity") or {}).get("class")
-            for record in eligible
-            if (record.get("corpus_identity") or {}).get("class") in PRODUCT_CLASSES
-        },
-        key=PRODUCT_CLASSES.index,
-    )
     class_payloads: dict[str, Any] = {}
-    for cls in classes:
+    for cls in PRODUCT_CLASSES:
         class_records = [
             record
             for record in eligible
@@ -580,6 +567,12 @@ def derive_thresholds(
             str((record.get("corpus_identity") or {}).get("board_file") or "<unknown>")
             for record in class_records
         ]
+        legacy_boards = [
+            str((record.get("corpus_identity") or {}).get("board_file") or "<unknown>")
+            for record in class_records
+            if (record.get("corpus_identity") or {}).get("legacy_zone_fill_warning")
+        ]
+        legacy_boards.sort()
         metrics: dict[str, Any] = {}
         for spec in specs:
             values = [extract_metric_value(record, spec.name) for record in class_records]
@@ -590,24 +583,47 @@ def derive_thresholds(
                 margin_floor=floor,
             )
             result["metric"] = spec.name
+            result["legacy_fill_reverification"] = bool(
+                legacy_boards and spec.name in LEGACY_FILL_SENSITIVE_METRICS
+            )
             metrics[spec.name] = result
         class_payloads[cls] = {
             "provisional": len(families) < PROVISIONAL_REFERENCE_FAMILY_MIN,
             "reference_n": {"families": len(families), "boards": len(class_records)},
             "reference_families": families,
             "reference_boards": boards,
+            "legacy_zone_fill_boards": legacy_boards,
+            "reason": None if class_records else "no_eligible_reference_records",
             "metrics": metrics,
         }
 
-    adoption = evaluate_adoption(calibration_verdicts, determinism=determinism)
+    project_commits = _project_commits_from_records(records)
+    project_commit_mixed = len(project_commits) > 1
+    adoption = evaluate_adoption(
+        calibration_verdicts,
+        determinism=determinism,
+        mixed_project_commits=project_commit_mixed,
+    )
     if corpus_version is None:
-        snapshot = None
-        for record in records:
-            snapshot = record.get("corpus_snapshot")
-            if snapshot is not None:
-                break
-        corpus_version = _corpus_version_from_records(records, snapshot)
-    commit = project_commit or _project_commit_from_records(records)
+        corpus_version = corpus_version_from_records(records)
+    else:
+        if not isinstance(corpus_version, dict):
+            raise ValueError("corpus_version must be an object carrying snapshot identifiers")
+        snapshot = corpus_version.get("snapshot")
+        if not isinstance(snapshot, dict) or not snapshot:
+            raise ValueError(
+                "corpus_version must carry non-empty snapshot identifiers (never snapshot=null)"
+            )
+        provided_boards = corpus_version.get("boards")
+        if isinstance(provided_boards, list) and provided_boards:
+            corpus_version = build_corpus_version(snapshot, provided_boards)
+        else:
+            corpus_version = corpus_version_from_records(records, snapshot=snapshot)
+    commit = (
+        project_commit
+        if project_commit is not None
+        else (project_commits[0] if len(project_commits) == 1 else None)
+    )
     threshold_record: dict[str, Any] = {
         "schema_version": THRESHOLD_SCHEMA_VERSION,
         "status": adoption["status"],
@@ -616,6 +632,8 @@ def derive_thresholds(
         "margin_floor": floor,
         "corpus_version": copy.deepcopy(corpus_version),
         "project_commit": commit,
+        "project_commit_mixed": project_commit_mixed,
+        "project_commits": project_commits,
         "project_version_id": None,
         "classes": copy.deepcopy(class_payloads),
     }
@@ -633,6 +651,8 @@ def derive_thresholds(
         "deferred_metrics": list(DEFERRED_METRICS),
         "corpus_version": copy.deepcopy(corpus_version),
         "project_commit": commit,
+        "project_commit_mixed": project_commit_mixed,
+        "project_commits": project_commits,
         "project_version_id": None,
         "classes": copy.deepcopy(class_payloads),
         "excluded_non_reproducible": excluded_non_reproducible,
@@ -683,6 +703,13 @@ def persist_threshold_set(
         raise ValueError("artifact names must be plain filenames inside the project directory")
     if record_name == report_name:
         raise ValueError("record_name and report_name must differ")
+    if (
+        threshold_record.get("project_commit_mixed")
+        or derivation_report.get("project_commit_mixed")
+        or len(threshold_record.get("project_commits") or []) > 1
+        or len(derivation_report.get("project_commits") or []) > 1
+    ):
+        raise ValueError("refusing to persist thresholds from a mixed-project-commit record set")
 
     version_id = _next_version_id(project_file)
     record_copy = copy.deepcopy(threshold_record)

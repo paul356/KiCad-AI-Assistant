@@ -24,6 +24,7 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 from kcaa.placement.analytic import apply_positions
@@ -53,7 +54,7 @@ from kcaa.utils.sexp_utils import sym_str as _sym
 SCHEMA_VERSION = "b2-ground-truth-v1"
 PIPELINE_VERSION = "b2-placement-truth-v1"
 
-BOARD_STATES = ("author", "auto-placed")
+BOARD_STATES = ("author", "auto-placed", "conversion_gap")
 PRODUCT_CLASSES = ("A", "B", "C", "D", "E")
 EXCLUDED_CLASS = "qa"
 
@@ -71,6 +72,7 @@ DRC_ARGUMENTS: dict[str, Any] = {
 #: options source so the fallback is never implicit.
 DEFAULT_TRACK_WIDTH_MM = 0.25
 DEFAULT_CLEARANCE_MM = 0.2
+DEFAULT_ROUTE_TIMEOUT_S = 600.0
 
 #: §2.5 instrumentation-boundary gaps recorded on every board.
 BASE_GAPS: tuple[dict[str, str], ...] = (
@@ -117,7 +119,7 @@ _LEGACY_FILL_FAMILIES = (
     "johnnygox17__4ch-rf-fe__",
     "anavitechnology__anavi-flex__",
 )
-_LEGACY_FILL_BOARD_COUNT = 8
+LEGACY_FILL_BOARD_COUNT = 8
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +246,16 @@ def _board_file_for_corpus(corpus_root: str, file_name: str) -> tuple[str | None
     return None, f"boards/{file_name}"
 
 
+def _project_file_for_board(metadata: dict[str, Any], file_name: str) -> str | None:
+    root = metadata["corpus_root"]
+    stem = os.path.splitext(file_name)[0]
+    for sub in ("boards-current", "boards"):
+        candidate = os.path.join(root, sub, f"{stem}.kicad_pro")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def corpus_identity_for_board(
     metadata: dict[str, Any],
     file_name: str,
@@ -301,7 +313,12 @@ def corpus_identity_for_board(
                 "detail": "No manifest entry found for this board file.",
             }
         )
-    return identity, {"gaps": gaps, "has_current": has_current, "source_abs": source_abs}
+    return identity, {
+        "gaps": gaps,
+        "has_current": has_current,
+        "source_abs": source_abs,
+        "project_abs": _project_file_for_board(metadata, file_name),
+    }
 
 
 def _project_commit() -> str | None:
@@ -346,15 +363,7 @@ def _run_identity(
 
 
 def _has_kicad_pro(metadata: dict[str, Any], file_name: str) -> bool:
-    root = metadata["corpus_root"]
-    for sub in ("boards-current", "boards"):
-        candidate = os.path.join(root, sub, os.path.splitext(file_name)[0] + ".kicad_pro")
-        if os.path.isfile(candidate):
-            return True
-        candidate = os.path.join(root, sub, file_name.replace(".kicad_pcb", ".kicad_pro"))
-        if os.path.isfile(candidate):
-            return True
-    return False
+    return _project_file_for_board(metadata, file_name) is not None
 
 
 def _base_gaps() -> list[dict[str, str]]:
@@ -395,6 +404,7 @@ def prepare_working_copy(
     work_dir: str,
     *,
     remove_author_copper: bool,
+    project_source: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Copy *source_pcb* into *work_dir* and optionally strip author copper.
 
@@ -408,12 +418,20 @@ def prepare_working_copy(
     os.makedirs(work_dir, exist_ok=True)
     target = os.path.join(work_dir, "board.kicad_pcb")
     shutil.copy2(source_pcb, target)
+    project_candidates = [project_source] if project_source else []
+    project_candidates.append(os.path.splitext(source_pcb)[0] + ".kicad_pro")
+    source_project = next(
+        (path for path in project_candidates if path and os.path.isfile(path)), None
+    )
+    if source_project:
+        shutil.copy2(source_project, os.path.splitext(target)[0] + ".kicad_pro")
     removed = {"segments": 0, "arcs": 0, "vias": 0, "zones": 0}
     if not remove_author_copper:
         return target, {
             "author_copper_removed": False,
             "removed": removed,
             "method": "author_as_is_preserved",
+            "project_file_copied": source_project is not None,
         }
 
     data = load_pcb(target)
@@ -438,6 +456,7 @@ def prepare_working_copy(
         "author_copper_removed": True,
         "removed": removed,
         "method": "strip_top_level_segment_arc_via_zone_before_placement",
+        "project_file_copied": source_project is not None,
     }
 
 
@@ -567,7 +586,8 @@ async def _drc_check(pcb_path: str) -> dict[str, Any]:
             key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")),
         )
     record: dict[str, Any] = {
-        "callable": "run_drc_check_impl",
+        "callable": "run_drc_check",
+        "implementation": "kcaa.tools.drc_tools.run_drc_check_impl",
         "arguments": dict(DRC_ARGUMENTS),
         "success": bool(raw.get("success")),
         "violation_count": raw.get("violation_count"),
@@ -589,7 +609,8 @@ def _measure_ratsnest(pcb_path: str) -> dict[str, Any]:
 
     raw = compute_ratsnest(pcb_path)
     return {
-        "callable": "compute_ratsnest",
+        "callable": "get_ratsnest",
+        "implementation": "kcaa.tools.pcb_query_tools.compute_ratsnest",
         "unconnected_count": raw.get("unconnected_count"),
         "fully_routed": raw.get("fully_routed"),
     }
@@ -703,6 +724,7 @@ def _measure_pairs(pcb_path: str, data: list[Any] | None = None) -> dict[str, An
 async def _list_zones(pcb_path: str) -> dict[str, Any]:
     raw = await _get_tool("list_zones")(pcb_path, None)
     return {
+        "callable": "list_zones",
         "count": raw.get("count"),
         "copper_pour_count": raw.get("copper_pour_count"),
         "keepout_count": raw.get("keepout_count"),
@@ -773,7 +795,15 @@ def _resolve_route_options(pcb_path: str) -> tuple[dict[str, float], dict[str, A
     return options, source
 
 
-async def _run_global_route(pcb_path: str, options: dict[str, float]) -> dict[str, Any]:
+async def _run_global_route(
+    pcb_path: str,
+    options: dict[str, float],
+    *,
+    timeout_s: float | None = DEFAULT_ROUTE_TIMEOUT_S,
+) -> dict[str, Any]:
+    effective_timeout = DEFAULT_ROUTE_TIMEOUT_S if timeout_s is None else float(timeout_s)
+    if not math.isfinite(effective_timeout) or effective_timeout <= 0.0:
+        raise ValueError(f"route timeout must be a positive finite number, got {timeout_s!r}")
     route_fn = _get_tool("pcb_route_global")
     status_fn = _get_tool("get_global_route_status")
     started = await route_fn(
@@ -786,25 +816,44 @@ async def _run_global_route(pcb_path: str, options: dict[str, float]) -> dict[st
         return {
             "state": "failed",
             "error": started.get("error"),
+            "timeout_s": effective_timeout,
             "total_overflow": None,
             "subnets_total": None,
             "subnets_done": None,
             "per_subnet": [],
         }
     job_id = started.get("job_id")
+    deadline = time.monotonic() + effective_timeout
     while True:
         status = await status_fn(job_id)
         if status.get("error") and "state" not in status:
             return {
                 "state": "failed",
                 "error": status.get("error"),
+                "timeout_s": effective_timeout,
                 "total_overflow": None,
                 "subnets_total": None,
                 "subnets_done": None,
                 "per_subnet": [],
             }
         if status.get("state") in ("done", "failed", "cancelled"):
+            status["timeout_s"] = effective_timeout
             return status
+        if time.monotonic() >= deadline:
+            try:
+                cancel_fn = _get_tool("cancel_global_route")
+                await cancel_fn(job_id)
+            except Exception:  # noqa: BLE001 - timeout reporting must not mask the timeout
+                pass
+            return {
+                "state": "timeout",
+                "error": f"global routing timed out after {effective_timeout:g}s",
+                "timeout_s": effective_timeout,
+                "total_overflow": status.get("total_overflow"),
+                "subnets_total": status.get("subnets_total"),
+                "subnets_done": status.get("subnets_done"),
+                "per_subnet": status.get("per_subnet", []),
+            }
         await asyncio.sleep(0.05)
 
 
@@ -812,6 +861,8 @@ def _routing_record(
     status: dict[str, Any],
     options: dict[str, float],
     options_source: dict[str, Any],
+    *,
+    timeout_s: float = DEFAULT_ROUTE_TIMEOUT_S,
 ) -> dict[str, Any]:
     per_subnet: list[dict[str, Any]] = []
     for entry in status.get("per_subnet", []) or []:
@@ -833,16 +884,21 @@ def _routing_record(
         },
         "options": dict(options),
         "options_source": options_source,
+        "timeout_s": timeout_s,
         "state": status.get("state"),
         "total_overflow": status.get("total_overflow"),
         "subnets_total": status.get("subnets_total"),
         "subnets_done": status.get("subnets_done"),
         "per_subnet": per_subnet,
-        "ratsnest": {"unconnected_count": None, "fully_routed": None},
+        "ratsnest": {
+            "callable": "get_ratsnest",
+            "unconnected_count": None,
+            "fully_routed": None,
+        },
     }
     if isinstance(result, dict):
         record["result_converged"] = result.get("converged")
-    if status.get("state") == "failed":
+    if status.get("state") in ("failed", "timeout"):
         record["error"] = status.get("error")
     return record
 
@@ -885,10 +941,12 @@ def _copper_record(
         error = length_report.get("error")
     copper = {
         "callables": {
-            "length_report": 'compute_length_report(scope="board", options={"pad_to_pad": True, "per_layer": True})',
+            "length_report": "pcb_get_length_report",
+            "length_report_scope": "board",
             "zones": "list_zones",
             "board_info": "get_board_info",
-            "pairs": 'detect_board_pairs + compute_length_report(scope="pair")',
+            "pairs": "pcb_get_length_report",
+            "pairs_scope": "pair",
         },
         "totals": totals,
         "per_net": per_net,
@@ -946,7 +1004,8 @@ def _legality_record(
 
 def _empty_placement(appicability: str) -> dict[str, Any]:
     return {
-        "callable": "plan_placement(refine=True)",
+        "callable": "plan_placement",
+        "apply_callable": "apply_positions",
         "applicability": appicability,
         "config": None,
         "positions_hash": None,
@@ -986,7 +1045,7 @@ def _empty_record(
         "run_identity": run,
         "placement": _empty_placement("not_run"),
         "panel": {
-            "callable": "score_placement(include_indicators=True)",
+            "callable": "score_placement",
             "applicability": "not_run",
             "score_placement": None,
         },
@@ -1002,7 +1061,11 @@ def _empty_record(
             "subnets_total": None,
             "subnets_done": None,
             "per_subnet": None,
-            "ratsnest": {"unconnected_count": None, "fully_routed": None},
+            "ratsnest": {
+                "callable": "get_ratsnest",
+                "unconnected_count": None,
+                "fully_routed": None,
+            },
         },
         "copper": {
             "totals": {
@@ -1072,13 +1135,17 @@ async def _collect_author(
     gaps: list[dict[str, str]],
     *,
     work_root: str | None = None,
+    project_source: str | None = None,
 ) -> dict[str, Any]:
     record = _empty_record(identity, run, stopped_reason="author_as_is")
     record["gaps"] = gaps
     root = metadata["corpus_root"]
     with _working_directory(work_root) as work_dir:
         working_path, preparation = prepare_working_copy(
-            source_abs, work_dir, remove_author_copper=False
+            source_abs,
+            work_dir,
+            remove_author_copper=False,
+            project_source=project_source,
         )
         record["preparation"] = preparation
         # Stage 2 legality, stage 3 panel and stage 6 measurements on the as-is board.
@@ -1093,7 +1160,7 @@ async def _collect_author(
         )
         panel = await _score_panel(working_path, baseline=None)
         record["panel"] = {
-            "callable": "score_placement(include_indicators=True)",
+            "callable": "score_placement",
             "applicability": "author_as_is",
             "arguments": {
                 "baseline": None,
@@ -1109,10 +1176,7 @@ async def _collect_author(
         }
         ratsnest = _measure_ratsnest(working_path)
         record["routing"]["applicability"] = "not_run_author_as_is"
-        record["routing"]["ratsnest"] = {
-            "unconnected_count": ratsnest["unconnected_count"],
-            "fully_routed": ratsnest["fully_routed"],
-        }
+        record["routing"]["ratsnest"] = ratsnest
         length_report = _measure_board_length(working_path, data)
         zones = await _list_zones(working_path)
         info = await _board_info(working_path)
@@ -1131,13 +1195,19 @@ async def _collect_auto_placed(
     gaps: list[dict[str, str]],
     *,
     work_root: str | None = None,
+    project_source: str | None = None,
+    refinement_time_limit_s: float | None = None,
+    route_timeout_s: float | None = None,
 ) -> dict[str, Any]:
     record = _empty_record(identity, run, stopped_reason=None)
     record["gaps"] = gaps
     root = metadata["corpus_root"]
     with _working_directory(work_root) as work_dir:
         working_path, preparation = prepare_working_copy(
-            source_abs, work_dir, remove_author_copper=True
+            source_abs,
+            work_dir,
+            remove_author_copper=True,
+            project_source=project_source,
         )
         record["preparation"] = preparation
         data = load_pcb(working_path)
@@ -1148,7 +1218,11 @@ async def _collect_auto_placed(
         baseline_mapping = baseline.as_dict()
         clearance = resolve_edge_clearance_mm(working_path, None)
 
-        config = RefinementConfig()
+        config = (
+            RefinementConfig(time_limit_s=refinement_time_limit_s)
+            if refinement_time_limit_s is not None
+            else RefinementConfig()
+        )
         plan = plan_placement(
             data,
             refine=True,
@@ -1161,7 +1235,8 @@ async def _collect_auto_placed(
             raise RuntimeError("plan_placement(refine=True) returned no refinement result")
         apply_positions(data, plan.positions, rotations=refinement.rotations)
         record["placement"] = {
-            "callable": "plan_placement(refine=True)+apply_positions",
+            "callable": "plan_placement",
+            "apply_callable": "apply_positions",
             "arguments": {
                 "refine": True,
                 "refinement": config.as_dict(),
@@ -1203,7 +1278,7 @@ async def _collect_auto_placed(
         # Stage 3: placement panel with baseline captured before optimisation.
         panel = await _score_panel(working_path, baseline=baseline_mapping)
         record["panel"] = {
-            "callable": "score_placement(include_indicators=True)",
+            "callable": "score_placement",
             "applicability": "auto-placed",
             "arguments": {
                 "baseline": baseline_mapping,
@@ -1225,21 +1300,27 @@ async def _collect_auto_placed(
 
         # Stage 5: in-repo global routing with resolved options.
         route_options, route_source = _resolve_route_options(working_path)
-        route_status = await _run_global_route(working_path, route_options)
-        routing = _routing_record(route_status, route_options, route_source)
+        effective_timeout = (
+            DEFAULT_ROUTE_TIMEOUT_S if route_timeout_s is None else float(route_timeout_s)
+        )
+        route_status = await _run_global_route(
+            working_path, route_options, timeout_s=effective_timeout
+        )
+        routing = _routing_record(
+            route_status, route_options, route_source, timeout_s=effective_timeout
+        )
         if route_status.get("state") != "done":
             record["routing"] = routing
             record["drc"]["post_route"] = None
-            record["stopped_reason"] = "routing_failed"
+            record["stopped_reason"] = (
+                "routing_timeout" if route_status.get("state") == "timeout" else "routing_failed"
+            )
             record = _sanitize_paths(record, [(work_dir, "<work>"), (root, "<corpus>")])
             return _refresh_reproducible(record)
 
         # Stage 6: completion, copper, post-route DRC, zones and board info.
         ratsnest = _measure_ratsnest(working_path)
-        routing["ratsnest"] = {
-            "unconnected_count": ratsnest["unconnected_count"],
-            "fully_routed": ratsnest["fully_routed"],
-        }
+        routing["ratsnest"] = ratsnest
         record["routing"] = routing
         post_data = load_pcb(working_path)
         record["drc"]["post_route"] = await _drc_check(working_path)
@@ -1261,21 +1342,31 @@ async def collect_board_record(
     project_commit: str | None = None,
     kicad_cli_version: str | None = None,
     work_root: str | None = None,
+    refinement_time_limit_s: float | None = None,
+    route_timeout_s: float | None = None,
 ) -> dict[str, Any]:
-    """Collect one §2.3 record for *file_name* in ``author`` or ``auto-placed`` state."""
+    """Collect one §2.3 record for *file_name* in ``author``, ``auto-placed`` or gap state."""
     if state not in BOARD_STATES:
         raise ValueError(f"state must be one of {BOARD_STATES}, got {state!r}")
     meta = metadata if metadata is not None else load_corpus_metadata(corpus_root)
     identity, board_meta = corpus_identity_for_board(meta, file_name, board_state=state)
     gaps = _base_gaps() + board_meta["gaps"] + _project_gaps(meta, file_name)
-    run = _run_identity(
-        state,
-        project_commit=project_commit,
-        kicad_cli_version=kicad_cli_version,
-    )
     source_abs = board_meta["source_abs"]
+    if state == "author":
+        if identity.get("tier") != "routed-reference":
+            raise ValueError(
+                f"author state requires a routed-reference board, got tier "
+                f"{identity.get('tier')!r} for {file_name}"
+            )
+        if identity.get("class") == EXCLUDED_CLASS:
+            raise ValueError(f"qa board {file_name} is excluded from product classes")
     if not board_meta["has_current"] or source_abs is None:
-        # Conversion gap: record it explicitly, never silently drop the board.
+        # Conversion gap: explicit gap state, never silently dropped or labelled author/auto.
+        run = _run_identity(
+            "conversion_gap",
+            project_commit=project_commit,
+            kicad_cli_version=kicad_cli_version,
+        )
         record = _empty_record(identity, run, stopped_reason="conversion_gap")
         record["gaps"] = gaps
         record["placement"]["applicability"] = "not_run_conversion_gap"
@@ -1286,22 +1377,45 @@ async def collect_board_record(
             "author_copper_removed": False,
             "removed": None,
             "method": "not_run_conversion_gap",
+            "project_file_copied": False,
         }
+        record["corpus_snapshot"] = copy.deepcopy(meta["snapshot"])
         return _refresh_reproducible(record)
-    if state == "author":
-        if identity.get("tier") != "routed-reference":
-            raise ValueError(
-                f"author state requires a routed-reference board, got tier "
-                f"{identity.get('tier')!r} for {file_name}"
-            )
-        if identity.get("class") == EXCLUDED_CLASS:
-            raise ValueError(f"qa board {file_name} is excluded from product classes")
-        return await _collect_author(
-            meta, file_name, source_abs, identity, run, gaps, work_root=work_root
+    if state == "conversion_gap":
+        raise ValueError(
+            f"conversion_gap state requires a missing boards-current copy: {file_name}"
         )
-    return await _collect_auto_placed(
-        meta, file_name, source_abs, identity, run, gaps, work_root=work_root
+    run = _run_identity(
+        state,
+        project_commit=project_commit,
+        kicad_cli_version=kicad_cli_version,
     )
+    if state == "author":
+        record = await _collect_author(
+            meta,
+            file_name,
+            source_abs,
+            identity,
+            run,
+            gaps,
+            work_root=work_root,
+            project_source=board_meta.get("project_abs"),
+        )
+    else:
+        record = await _collect_auto_placed(
+            meta,
+            file_name,
+            source_abs,
+            identity,
+            run,
+            gaps,
+            work_root=work_root,
+            project_source=board_meta.get("project_abs"),
+            refinement_time_limit_s=refinement_time_limit_s,
+            route_timeout_s=route_timeout_s,
+        )
+    record["corpus_snapshot"] = copy.deepcopy(meta["snapshot"])
+    return _refresh_reproducible(record)
 
 
 def _board_matches(token: str, file_name: str, label: dict[str, Any]) -> bool:
@@ -1312,44 +1426,84 @@ def _board_matches(token: str, file_name: str, label: dict[str, Any]) -> bool:
     return token in file_name
 
 
-def _corpus_version(
-    metadata: dict[str, Any],
-    board_files: list[str],
-    records: list[dict[str, Any]] | None = None,
+def build_corpus_version(
+    snapshot: dict[str, Any],
+    board_rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    if records is not None:
-        boards = []
-        for record in records:
-            ci = record.get("corpus_identity") or {}
-            boards.append(
-                {
-                    "board_file": ci.get("board_file"),
-                    "repository": ci.get("repository"),
-                    "commit": ci.get("commit"),
-                    "sha256": ci.get("sha256"),
-                    "tier": ci.get("tier"),
-                }
-            )
-        boards.sort(key=lambda row: str(row.get("board_file") or ""))
-    else:
-        boards = []
-        for file_name in sorted(board_files):
-            identity, _ = corpus_identity_for_board(metadata, file_name)
-            boards.append(
-                {
-                    "board_file": identity.get("board_file"),
-                    "repository": identity.get("repository"),
-                    "commit": identity.get("commit"),
-                    "sha256": identity.get("sha256"),
-                    "tier": identity.get("tier"),
-                }
-            )
+    """Build the deterministic corpus version from snapshot ids and board rows.
+
+    Rows are deduplicated by ``board_file`` and sorted, so record state and
+    record order never change the version for the same corpus selection.
+    """
+    if not isinstance(snapshot, dict) or not snapshot:
+        raise ValueError("corpus snapshot identifiers are required")
+    rows_by_file: dict[str, dict[str, Any]] = {}
+    for row in board_rows:
+        if not isinstance(row, dict):
+            continue
+        board_file = str(row.get("board_file") or "")
+        if not board_file:
+            continue
+        rows_by_file[board_file] = {
+            "board_file": board_file,
+            "repository": row.get("repository"),
+            "commit": row.get("commit"),
+            "sha256": row.get("sha256"),
+            "tier": row.get("tier"),
+        }
+    boards = [rows_by_file[key] for key in sorted(rows_by_file)]
     version = {
-        "snapshot": copy.deepcopy(metadata["snapshot"]),
+        "snapshot": copy.deepcopy(snapshot),
         "boards": boards,
     }
     version["version_id"] = _json_hash({"snapshot": version["snapshot"], "boards": boards})
     return version
+
+
+def _board_version_row(identity: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "board_file": identity.get("board_file"),
+        "repository": identity.get("repository"),
+        "commit": identity.get("commit"),
+        "sha256": identity.get("sha256"),
+        "tier": identity.get("tier"),
+    }
+
+
+def _corpus_version(metadata: dict[str, Any], board_files: list[str]) -> dict[str, Any]:
+    rows = []
+    for file_name in sorted(board_files):
+        identity, _ = corpus_identity_for_board(metadata, file_name)
+        rows.append(_board_version_row(identity))
+    return build_corpus_version(metadata["snapshot"], rows)
+
+
+def corpus_version_from_records(
+    records: list[dict[str, Any]],
+    snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the shared corpus version from records and their embedded snapshot."""
+    snapshots: dict[str, dict[str, Any]] = {}
+    rows: list[dict[str, Any]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        embedded = record.get("corpus_snapshot")
+        if isinstance(embedded, dict) and embedded:
+            snapshots[_json_hash(embedded)] = embedded
+        identity = record.get("corpus_identity") or {}
+        if isinstance(identity, dict) and identity.get("board_file"):
+            rows.append(_board_version_row(identity))
+    if snapshot is None:
+        if not snapshots:
+            raise ValueError(
+                "corpus snapshot identifiers are required (pass corpus_version or records "
+                "carrying corpus_snapshot)"
+            )
+        if len(snapshots) > 1:
+            raise ValueError("records carry conflicting corpus_snapshot identifiers")
+        snapshot = next(iter(snapshots.values()))
+    return build_corpus_version(snapshot, rows)
 
 
 async def collect_corpus(
@@ -1362,6 +1516,8 @@ async def collect_corpus(
     project_commit: str | None = None,
     kicad_cli_version: str | None = None,
     work_root: str | None = None,
+    refinement_time_limit_s: float | None = None,
+    route_timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Collect records for the corpus subset selected by class/board filters.
 
@@ -1390,18 +1546,26 @@ async def collect_corpus(
     for file_name in selected_files:
         identity_probe, board_meta = corpus_identity_for_board(metadata, file_name)
         if not board_meta["has_current"]:
-            gap_state = "auto-placed" if "auto-placed" in states else "author"
-            records.append(
-                await collect_board_record(
-                    corpus_root,
-                    file_name,
-                    state=gap_state,
-                    metadata=metadata,
-                    project_commit=project_commit,
-                    kicad_cli_version=kicad_cli_version,
-                    work_root=work_root,
+            emit_gap = "auto-placed" in states or "conversion_gap" in states
+            if (
+                not emit_gap
+                and "author" in states
+                and identity_probe.get("tier") == "routed-reference"
+                and identity_probe.get("class") != EXCLUDED_CLASS
+            ):
+                emit_gap = True
+            if emit_gap:
+                records.append(
+                    await collect_board_record(
+                        corpus_root,
+                        file_name,
+                        state="conversion_gap",
+                        metadata=metadata,
+                        project_commit=project_commit,
+                        kicad_cli_version=kicad_cli_version,
+                        work_root=work_root,
+                    )
                 )
-            )
             continue
         if "author" in states and identity_probe.get("tier") == "routed-reference":
             if identity_probe.get("class") != EXCLUDED_CLASS:
@@ -1414,6 +1578,8 @@ async def collect_corpus(
                         project_commit=project_commit,
                         kicad_cli_version=kicad_cli_version,
                         work_root=work_root,
+                        refinement_time_limit_s=refinement_time_limit_s,
+                        route_timeout_s=route_timeout_s,
                     )
                 )
         if "auto-placed" in states:
@@ -1428,6 +1594,8 @@ async def collect_corpus(
                     project_commit=project_commit,
                     kicad_cli_version=kicad_cli_version,
                     work_root=work_root,
+                    refinement_time_limit_s=refinement_time_limit_s,
+                    route_timeout_s=route_timeout_s,
                 )
             )
     records.sort(
@@ -1439,7 +1607,7 @@ async def collect_corpus(
     return {
         "schema_version": SCHEMA_VERSION,
         "pipeline_version": PIPELINE_VERSION,
-        "corpus_version": _corpus_version(metadata, selected_files, records),
+        "corpus_version": _corpus_version(metadata, selected_files),
         "records": records,
     }
 
@@ -1565,3 +1733,59 @@ def _value_at_path(value: Any, field: str) -> Any:
             return None
         current = current[part]
     return current
+
+
+def verify_collection(existing_payload: Any, fresh_payload: dict[str, Any]) -> dict[str, Any]:
+    """Compare an existing collection payload against a fresh re-run."""
+    existing_records = (
+        existing_payload.get("records", [])
+        if isinstance(existing_payload, dict)
+        else existing_payload
+    )
+    if not isinstance(existing_records, list):
+        existing_records = []
+    existing = {
+        _record_compare_key(record): record
+        for record in existing_records
+        if isinstance(record, dict)
+    }
+    fresh = {_record_compare_key(record): record for record in fresh_payload.get("records", [])}
+    all_keys = sorted(set(existing) | set(fresh))
+    results: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    for key in all_keys:
+        left = existing.get(key)
+        right = fresh.get(key)
+        if left is None or right is None:
+            entry = {
+                "board_file": key[0],
+                "board_state": key[1],
+                "identical": False,
+                "differing_fields": ["<missing_record>"],
+            }
+        else:
+            comparison = compare_records(left, right)
+            entry = {
+                "board_file": key[0],
+                "board_state": key[1],
+                "identical": comparison["identical"],
+                "differing_fields": comparison["differing_fields"],
+            }
+        results.append(entry)
+        if not entry["identical"]:
+            failures.append(entry)
+    return {
+        "identical": not failures,
+        "record_count": len(all_keys),
+        "compared": results,
+        "determinism_failures": failures,
+    }
+
+
+def _record_compare_key(record: dict[str, Any]) -> tuple[str, str]:
+    identity = record.get("corpus_identity") or {}
+    run = record.get("run_identity") or {}
+    return (
+        str(identity.get("board_file") or ""),
+        str(run.get("board_state") or ""),
+    )

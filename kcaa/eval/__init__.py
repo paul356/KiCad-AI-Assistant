@@ -19,12 +19,15 @@ from kcaa.eval.placement_thresholds import (
 from kcaa.eval.placement_truth import (
     PIPELINE_VERSION,
     SCHEMA_VERSION,
+    build_corpus_version,
     collect_board_record,
     collect_corpus,
     compare_records,
+    corpus_version_from_records,
     is_reproducible,
     load_corpus_metadata,
     prepare_working_copy,
+    verify_collection,
 )
 
 __all__ = [
@@ -34,9 +37,11 @@ __all__ = [
     "ForbiddenCalibrationReferenceError",
     "NonReproducibleRecordError",
     "ThresholdAdoptionError",
+    "build_corpus_version",
     "collect_board_record",
     "collect_corpus",
     "compare_records",
+    "corpus_version_from_records",
     "derive_metric_threshold",
     "derive_thresholds",
     "evaluate_adoption",
@@ -44,4 +49,5 @@ __all__ = [
     "load_corpus_metadata",
     "persist_threshold_set",
     "prepare_working_copy",
+    "verify_collection",
 ]
