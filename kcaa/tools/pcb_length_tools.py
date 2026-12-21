@@ -232,12 +232,15 @@ def _totals(nets: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _settings_context(
     pcb_path: str,
+    *,
+    data: list | None = None,
+    nets: list[str] | None = None,
 ) -> tuple[dict[str, str], dict[str, dict[str, Any]], set[str], dict[str, Any]]:
     """Net→class map, class table, class names, raw net_settings."""
     pro_path = find_project_file(pcb_path)
     settings = (load_net_settings(pro_path) if pro_path is not None else None) or {}
-    nets = board_nets(pcb_path)
-    net_to_class = resolve_net_classes(settings, nets)
+    net_names = nets if nets is not None else board_nets(pcb_path, data=data)
+    net_to_class = resolve_net_classes(settings, net_names)
     classes: dict[str, dict[str, Any]] = {}
     for entry in settings.get("classes", []):
         if isinstance(entry, dict) and isinstance(entry.get("name"), str):
@@ -262,8 +265,9 @@ def _resolve_pairs(
 
     Returns ``([(label, net_p, net_n), ...], None)`` or ``([], error)``.
     """
-    board_names = set(board_nets(pcb_path, data=data))
-    net_to_class, classes, _, _ = _settings_context(pcb_path)
+    board_net_names = board_nets(pcb_path, data=data)
+    board_names = set(board_net_names)
+    net_to_class, classes, _, _ = _settings_context(pcb_path, data=data, nets=board_net_names)
     infos = pair_infos(list(board_names), net_to_class, classes)
 
     pairs: list[tuple[str, str, str]] = []
@@ -311,7 +315,7 @@ def detect_board_pairs(pcb_path: str, *, data: list | None = None) -> list[str]:
     when the pair convention names the sides, otherwise lexicographically.
     """
     net_names = board_nets(pcb_path, data=data)
-    net_to_class, classes, _, _ = _settings_context(pcb_path)
+    net_to_class, classes, _, _ = _settings_context(pcb_path, data=data, nets=net_names)
     infos = pair_infos(list(net_names), net_to_class, classes)
     pairs: dict[frozenset[str], tuple[str, str]] = {}
     for name in net_names:
@@ -378,6 +382,8 @@ def compute_length_report(
     scope: str,
     names: list[str] | None = None,
     options: dict | None = None,
+    *,
+    data: list | None = None,
 ) -> dict[str, Any] | tuple[str, Image]:
     """Measure written copper length for nets and differential pairs.
 
@@ -528,14 +534,15 @@ def compute_length_report(
         }
 
     try:
-        data = load_pcb(pcb_path)
+        if data is None:
+            data = load_pcb(pcb_path)
     except (OSError, ValueError) as exc:
         return {"success": False, "error": f"Cannot read PCB: {exc}"}
 
     net_names = board_nets(pcb_path, data=data)
     pairs: list[tuple[str, str, str]] = []
     if scope == "pair":
-        pairs, error = _resolve_pairs(pcb_path, list(names))
+        pairs, error = _resolve_pairs(pcb_path, list(names), data=data)
         if error is not None:
             return {"success": False, "scope": scope, "error": error}
         selected = [net for _, net_p, net_n in pairs for net in (net_p, net_n)]
@@ -636,7 +643,7 @@ def compute_length_report(
                 "reason": f"Cannot read custom rules: {custom.get('error')}",
             }
         else:
-            net_to_class, _, class_names, _ = _settings_context(pcb_path)
+            net_to_class, _, class_names, _ = _settings_context(pcb_path, data=data, nets=net_names)
             board_names = set(net_names) | class_names
             result["rules"] = _evaluate_rules(
                 nets,

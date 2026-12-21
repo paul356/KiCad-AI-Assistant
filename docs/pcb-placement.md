@@ -634,6 +634,7 @@ Values that can be `null` carry an `applicability` record (§2.5/§3.4):
     "pairs": {
         "applicability": "measured", "skew_mm": 0.2, "uncoupled_mm": 2.8,
         "coupled_ratio": 0.88, "pair_count": 1,
+        "measured_pair_count": 1,
     },
 }
 ```
@@ -653,10 +654,16 @@ Values that can be `null` carry an `applicability` record (§2.5/§3.4):
   length and via count are summed from the report's per-net rows (no length
   math is re-implemented).
 * `pairs` reuses the pair-scope report over the board's detected pairs (the
-  same `pair_infos` detection as `list_nets(pairs=True)`).  The board
-  aggregate is the worst pair (max `skew_mm`, max `uncoupled_mm`, min
-  `coupled_ratio`).  A board with no pairs reports
-  `applicability="no_pairs"` with `null` metrics, never `0`.
+  same `pair_infos` detection as `list_nets(pairs=True)`).  Only pair rows
+  whose two net lengths were actually measured (both nets routed) are
+  aggregated; the block reports the worst measured pair (max `skew_mm`, max
+  `uncoupled_mm`, min `coupled_ratio`).  A board with no detected pairs
+  reports `applicability="no_pairs"` with `null` metrics, never `0`.  A
+  board with detected pairs but none measurable (for example an unrouted
+  placement) reports `applicability="unrouted"` with `null` metrics, never
+  `0`.  When only some pairs are measured, the measured rows are aggregated
+  and `pair_count` (detected pairs) exceeds `measured_pair_count` (measured
+  rows); unrouted rows are never mixed in as `0` values.
 
 Per plan §2.5, the block never invents copper-area, SI-beyond-length/skew/
 delay/impedance, EMC, IR-drop / loop-inductance, thermal or assembly metrics.

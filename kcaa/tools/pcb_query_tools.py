@@ -378,7 +378,7 @@ def compute_ratsnest(
     return result
 
 
-async def build_indicators(pcb_path: str) -> dict[str, Any]:
+async def build_indicators(pcb_path: str, *, data: list | None = None) -> dict[str, Any]:
     """Compute the opt-in deterministic downstream indicators (issue #474).
 
     Reuses the existing in-repo measurement paths: ``run_drc_check_impl``
@@ -387,6 +387,8 @@ async def build_indicators(pcb_path: str) -> dict[str, Any]:
     ``detect_board_pairs``.  These are deterministic evidence only — no
     threshold is applied and no value is fabricated (§2.5).  A failing
     sub-measurement is recorded honestly without failing the placement panel.
+    ``data`` may carry the caller's pre-parsed board tree so the length and
+    pair measurements do not re-read the PCB file.
     """
     from kcaa.tools import drc_tools, pcb_length_tools
 
@@ -443,6 +445,7 @@ async def build_indicators(pcb_path: str) -> dict[str, Any]:
             pcb_path,
             "board",
             options={"pad_to_pad": True, "per_layer": True},
+            data=data,
         )
         if not isinstance(board_report, dict) or not board_report.get("success"):
             error = (
@@ -488,7 +491,7 @@ async def build_indicators(pcb_path: str) -> dict[str, Any]:
 
     pairs: dict[str, Any]
     try:
-        pair_names = pcb_length_tools.detect_board_pairs(pcb_path)
+        pair_names = pcb_length_tools.detect_board_pairs(pcb_path, data=data)
         if not pair_names:
             pairs = {
                 "applicability": "no_pairs",
@@ -496,6 +499,7 @@ async def build_indicators(pcb_path: str) -> dict[str, Any]:
                 "uncoupled_mm": None,
                 "coupled_ratio": None,
                 "pair_count": 0,
+                "measured_pair_count": 0,
             }
         else:
             pair_report = pcb_length_tools.compute_length_report(
@@ -503,6 +507,7 @@ async def build_indicators(pcb_path: str) -> dict[str, Any]:
                 "pair",
                 names=pair_names,
                 options={"pad_to_pad": True},
+                data=data,
             )
             if not isinstance(pair_report, dict) or not pair_report.get("success"):
                 error = (
@@ -512,31 +517,54 @@ async def build_indicators(pcb_path: str) -> dict[str, Any]:
                 )
                 raise ValueError(error)
             pair_rows = pair_report.get("pairs", [])
-            skew_values = [
-                row["skew_mm"]
+            # A pair row is measured only when both written net lengths were
+            # measured.  For an unrouted pair ``pair_skew_from_file`` leaves
+            # skew/lengths null but couple_metrics still returns 0.0 for empty
+            # polylines; exclude those rows so null is never coerced to 0.0.
+            measured_rows = [
+                row
                 for row in pair_rows
-                if isinstance(row.get("skew_mm"), int | float)
-                and not isinstance(row.get("skew_mm"), bool)
+                if isinstance(row.get("length_p_mm"), int | float)
+                and not isinstance(row.get("length_p_mm"), bool)
+                and isinstance(row.get("length_n_mm"), int | float)
+                and not isinstance(row.get("length_n_mm"), bool)
             ]
-            uncoupled_values = [
-                row["uncoupled_mm"]
-                for row in pair_rows
-                if isinstance(row.get("uncoupled_mm"), int | float)
-                and not isinstance(row.get("uncoupled_mm"), bool)
-            ]
-            ratio_values = [
-                row["coupled_ratio"]
-                for row in pair_rows
-                if isinstance(row.get("coupled_ratio"), int | float)
-                and not isinstance(row.get("coupled_ratio"), bool)
-            ]
-            pairs = {
-                "applicability": "measured",
-                "skew_mm": max(skew_values) if skew_values else None,
-                "uncoupled_mm": max(uncoupled_values) if uncoupled_values else None,
-                "coupled_ratio": min(ratio_values) if ratio_values else None,
-                "pair_count": len(pair_rows),
-            }
+            if not measured_rows:
+                pairs = {
+                    "applicability": "unrouted",
+                    "skew_mm": None,
+                    "uncoupled_mm": None,
+                    "coupled_ratio": None,
+                    "pair_count": len(pair_rows),
+                    "measured_pair_count": 0,
+                }
+            else:
+                skew_values = [
+                    row["skew_mm"]
+                    for row in measured_rows
+                    if isinstance(row.get("skew_mm"), int | float)
+                    and not isinstance(row.get("skew_mm"), bool)
+                ]
+                uncoupled_values = [
+                    row["uncoupled_mm"]
+                    for row in measured_rows
+                    if isinstance(row.get("uncoupled_mm"), int | float)
+                    and not isinstance(row.get("uncoupled_mm"), bool)
+                ]
+                ratio_values = [
+                    row["coupled_ratio"]
+                    for row in measured_rows
+                    if isinstance(row.get("coupled_ratio"), int | float)
+                    and not isinstance(row.get("coupled_ratio"), bool)
+                ]
+                pairs = {
+                    "applicability": "measured",
+                    "skew_mm": max(skew_values) if skew_values else None,
+                    "uncoupled_mm": max(uncoupled_values) if uncoupled_values else None,
+                    "coupled_ratio": min(ratio_values) if ratio_values else None,
+                    "pair_count": len(pair_rows),
+                    "measured_pair_count": len(measured_rows),
+                }
     except Exception as exc:  # noqa: BLE001
         pairs = {
             "applicability": "unavailable",
@@ -544,6 +572,7 @@ async def build_indicators(pcb_path: str) -> dict[str, Any]:
             "uncoupled_mm": None,
             "coupled_ratio": None,
             "pair_count": None,
+            "measured_pair_count": None,
             "error": str(exc),
         }
 
@@ -1308,9 +1337,12 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             ``via_length_mm``, ``delay_ps``, ``routed_nets``,
             ``unrouted_nets``, ``applicability``) and ``pairs``
             (``applicability``, ``skew_mm``, ``uncoupled_mm``,
-            ``coupled_ratio``, ``pair_count``; board aggregate is the worst
-            pair — max skew, max uncoupled, min coupled ratio; no pairs gives
-            ``applicability="no_pairs"`` and ``null`` metrics, never 0).
+            ``coupled_ratio``, ``pair_count``, ``measured_pair_count``;
+            board aggregate is the worst measured pair — max skew, max
+            uncoupled, min coupled ratio; no pairs gives
+            ``applicability="no_pairs"``, detected pairs with neither net
+            routed give ``applicability="unrouted"``, and both report
+            ``null`` metrics, never 0).
             A value that can be ``null`` carries applicability per plan §3.4;
             a failed sub-measurement is recorded honestly (``success=False``
             or ``applicability="unavailable"``) without failing the panel.
@@ -1480,7 +1512,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             "legality": legality,
         }
         if include_indicators:
-            report["indicators"] = await build_indicators(pcb_path)
+            report["indicators"] = await build_indicators(pcb_path, data=data)
         return report
 
     @mcp.tool()

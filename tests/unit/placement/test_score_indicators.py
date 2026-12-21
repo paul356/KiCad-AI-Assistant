@@ -100,6 +100,7 @@ _PAIR_KEYS = {
     "uncoupled_mm",
     "coupled_ratio",
     "pair_count",
+    "measured_pair_count",
 }
 
 
@@ -296,7 +297,10 @@ def test_include_indicators_returns_all_blocks_with_applicability(score_placemen
     assert set(copper) == _COPPER_KEYS
     assert copper["applicability"] == "measured"
     assert isinstance(copper["via_count"], int)
-    assert copper["routed_nets"] + copper["unrouted_nets"] >= 0
+    assert isinstance(copper["routed_nets"], int)
+    assert isinstance(copper["unrouted_nets"], int)
+    assert copper["routed_nets"] == 0
+    assert copper["unrouted_nets"] == 3
     assert copper["length_mm"] is not None
 
     pairs = indicators["pairs"]
@@ -306,6 +310,7 @@ def test_include_indicators_returns_all_blocks_with_applicability(score_placemen
     assert pairs["uncoupled_mm"] is None
     assert pairs["coupled_ratio"] is None
     assert pairs["pair_count"] == 0
+    assert pairs["measured_pair_count"] == 0
 
 
 def test_board_with_no_nets_records_tool_values(score_placement, tmp_path):
@@ -344,10 +349,141 @@ def test_pairs_block_measures_detected_pair(score_placement, tmp_path):
     pairs = result["indicators"]["pairs"]
     assert pairs["applicability"] == "measured"
     assert pairs["pair_count"] == 1
+    assert pairs["measured_pair_count"] == 1
     assert pairs["skew_mm"] == pytest.approx(2.0, abs=1e-3)
     # Coupling was measured (width/gap present in the project netclass).
     assert pairs["uncoupled_mm"] is not None
     assert pairs["coupled_ratio"] is not None
+
+
+def _multi_pair_board(tmp_path: Path, *, bases: tuple[str, ...], routed: set[str]) -> str:
+    """Board with detected ``_P``/``_N`` pairs; only ``routed`` bases have copper."""
+    nets = []
+    pads = []
+    for index, base in enumerate(bases):
+        y = index * 5.0
+        nets.append(f'    (net "{base}_P")')
+        nets.append(f'    (net "{base}_N")')
+        for offset, (label, x, dy, side) in enumerate(
+            (
+                ("1", 0, 0.0, "P"),
+                ("2", 10, 0.0, "P"),
+                ("3", 0, 0.4, "N"),
+                ("4", 8, 0.4, "N"),
+            )
+        ):
+            pads.append(
+                f'        (pad "{index * 4 + offset + 1}" smd rect '
+                f'(at {x} {y + dy}) (size 0.5 0.5) (layers "F.Cu") '
+                f'(net "{base}_{side}"))'
+            )
+    pcb = tmp_path / "multi_pair.kicad_pcb"
+    pcb.write_text(
+        f"""(kicad_pcb
+    (version 20260206)
+    (generator "pcbnew")
+    (generator_version "10.0")
+    (general (thickness 1.6))
+    (layers
+        (0 "F.Cu" signal)
+        (31 "B.Cu" signal)
+    )
+{chr(10).join(nets)}
+    (footprint "Test:J1"
+        (layer "F.Cu")
+        (at 0 0)
+        (property "Reference" "J1")
+{chr(10).join(pads)}
+    )
+)
+""",
+        encoding="utf-8",
+    )
+    data = load_pcb(str(pcb))
+    segments = []
+    for index, base in enumerate(bases):
+        if base not in routed:
+            continue
+        y = index * 5.0
+        segments.extend(
+            [
+                OutputSegment(
+                    x1=0.0,
+                    y1=y,
+                    x2=10.0,
+                    y2=y,
+                    width=0.2,
+                    layer="F.Cu",
+                    net=f"{base}_P",
+                ),
+                OutputSegment(
+                    x1=0.0,
+                    y1=y + 0.4,
+                    x2=8.0,
+                    y2=y + 0.4,
+                    width=0.2,
+                    layer="F.Cu",
+                    net=f"{base}_N",
+                ),
+            ]
+        )
+    if segments:
+        data.extend(emit_segment_nodes(segments))
+    save_pcb(str(pcb), data)
+    (tmp_path / "multi_pair.kicad_pro").write_text(
+        json.dumps(
+            {
+                "net_settings": {
+                    "classes": [
+                        {
+                            "name": "Default",
+                            "clearance": 0.2,
+                            "track_width": 0.2,
+                            "diff_pair_width": 0.2,
+                            "diff_pair_gap": 0.2,
+                        }
+                    ],
+                    "netclass_patterns": [],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return str(pcb)
+
+
+def test_pairs_block_unrouted_pair_reports_null_not_zero(score_placement, tmp_path):
+    board = _multi_pair_board(tmp_path, bases=("USB",), routed=set())
+    version_patch, cli_patch = _patch_drc_ok()
+    with version_patch, cli_patch:
+        result = asyncio.run(score_placement(board, include_indicators=True))
+
+    pairs = result["indicators"]["pairs"]
+    assert set(pairs) == _PAIR_KEYS
+    assert pairs["applicability"] == "unrouted"
+    assert pairs["skew_mm"] is None
+    assert pairs["uncoupled_mm"] is None
+    assert pairs["coupled_ratio"] is None
+    assert pairs["pair_count"] == 1
+    assert pairs["measured_pair_count"] == 0
+
+
+def test_pairs_block_mixed_routed_and_unrouted(score_placement, tmp_path):
+    board = _multi_pair_board(tmp_path, bases=("USB", "ETH"), routed={"USB"})
+    version_patch, cli_patch = _patch_drc_ok()
+    with version_patch, cli_patch:
+        result = asyncio.run(score_placement(board, include_indicators=True))
+
+    pairs = result["indicators"]["pairs"]
+    assert set(pairs) == _PAIR_KEYS
+    assert pairs["applicability"] == "measured"
+    assert pairs["pair_count"] == 2
+    assert pairs["measured_pair_count"] == 1
+    assert pairs["skew_mm"] == pytest.approx(2.0, abs=1e-3)
+    # The unrouted ETH row's 0.0 coupling is not mixed in as the minimum.
+    assert pairs["uncoupled_mm"] is not None
+    assert pairs["coupled_ratio"] is not None
+    assert pairs["coupled_ratio"] > 0.0
 
 
 def test_failure_path_records_honestly_without_failing_call(score_placement, monkeypatch):
