@@ -601,6 +601,69 @@ is part of the legality diagnostic, and both are always reported, even when
 weighted value: feed `hpwl_weighted_mm` back as `baseline.hpwl_mm`; on an
 all-default board it equals `hpwl_mm`.
 
+### Deterministic indicator block in `score_placement` (issue #474)
+
+`score_placement(..., include_indicators=True)` adds a top-level `indicators`
+key to the same payload.  The default `False` leaves the report keys/values
+and the work performed byte-for-byte unchanged; `J`, `objective_terms` and
+`objective_basis` are untouched and no new scalar score is introduced.
+
+The block carries deterministic downstream evidence for the plan metric set
+(`docs/plans/placement-eval-b2-plan.md` §3.3), reusing the existing in-repo
+measurement paths rather than duplicating logic.  **No threshold is applied.**
+Values that can be `null` carry an `applicability` record (§2.5/§3.4):
+
+```python
+"indicators": {
+    "drc": {
+        "success": True, "violation_count": 2, "error_count": 1,
+        "warning_count": 0, "exclusion_count": 1,
+        "kicad_version": "10.0.6",
+        "refill_applied": True, "board_written": False,
+    },
+    "routing_completion": {
+        "unconnected_count": 0, "fully_routed": True,
+        "connected_count": 12, "applicability": "measured",
+    },
+    "copper_quantity": {
+        "via_count": 4, "length_mm": 123.4, "copper_length_mm": 130.2,
+        "track_length_mm": 120.0, "arc_length_mm": 3.0,
+        "via_length_mm": 6.4, "delay_ps": 700.0,
+        "routed_nets": 8, "unrouted_nets": 0, "applicability": "measured",
+    },
+    "pairs": {
+        "applicability": "measured", "skew_mm": 0.2, "uncoupled_mm": 2.8,
+        "coupled_ratio": 0.88, "pair_count": 1,
+    },
+}
+```
+
+* `drc` runs `run_drc_check` with the pinned §2.2 stage-4 policy —
+  `severity="all"`, `schematic_parity=False`, `all_track_errors=True`,
+  `refill_zones=True`, `persist_refill=False`, `project_path=<pcb_path>` — and
+  reports counts only (no violations list).  Excluded markers are counted in
+  `exclusion_count`, separated from live `error_count`/`warning_count`; the
+  call is read-only (`board_written` is false in the normal path).
+* `routing_completion` comes from `get_ratsnest` with connected pads;
+  `fully_routed` stays binary and the counts are the tool's values (a board
+  with no nets reports the zero-count/true values the tool produces).
+* `copper_quantity` comes from the board-scope length report with
+  `options={"pad_to_pad": True, "per_layer": True}`: totals for measured
+  length, copper length, delay, routed/unrouted nets; written track/arc/via
+  length and via count are summed from the report's per-net rows (no length
+  math is re-implemented).
+* `pairs` reuses the pair-scope report over the board's detected pairs (the
+  same `pair_infos` detection as `list_nets(pairs=True)`).  The board
+  aggregate is the worst pair (max `skew_mm`, max `uncoupled_mm`, min
+  `coupled_ratio`).  A board with no pairs reports
+  `applicability="no_pairs"` with `null` metrics, never `0`.
+
+Per plan §2.5, the block never invents copper-area, SI-beyond-length/skew/
+delay/impedance, EMC, IR-drop / loop-inductance, thermal or assembly metrics.
+If a sub-measurement fails (for example `kicad-cli` unavailable), it is
+recorded honestly (`{"success": false, "error": ...}` or
+`applicability: "unavailable"`) and the placement metrics are still returned.
+
 ## Lock semantics
 
 * **KiCad `locked` flag** (`(locked yes)`): the footprint is never moved; the

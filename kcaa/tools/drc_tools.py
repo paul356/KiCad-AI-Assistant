@@ -75,6 +75,217 @@ def _flatten_drc_report(report: dict[str, Any]) -> list[dict[str, Any]]:
     return violations
 
 
+async def run_drc_check_impl(
+    project_path: str,
+    severity: str = "default",
+    schematic_parity: bool = False,
+    all_track_errors: bool = False,
+    refill_zones: bool = False,
+    persist_refill: bool = False,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Run KiCad's Design Rule Check (DRC) on a PCB.
+
+    Runs ``kicad-cli pcb drc`` headlessly (no GUI, no IPC socket needed)
+    and returns the violations as structured data. The check is read-only
+    by default: the board is never written unless ``persist_refill=True``.
+
+    Args:
+        project_path: Path to the KiCad project file (.kicad_pro), or to
+            a file inside the project; the board is resolved through
+            ``get_project_files``.
+        severity: Which violations to report: "default" (errors +
+            warnings), "all" (also excluded), "error" (errors only), or
+            "warning" (warnings only).
+        schematic_parity: Also compare the board against the schematic
+            (``--schematic-parity``). Off by default.
+        all_track_errors: Report every error per track instead of only
+            the first one (``--all-track-errors``). Off by default.
+        refill_zones: Refill copper zones before checking
+            (``--refill-zones``). Requires KiCad 10 or later; the refill
+            happens in memory and does not modify the board on disk
+            unless ``persist_refill`` is also set.
+        persist_refill: Refill copper zones and write the refilled board
+            back to disk (``--refill-zones`` + ``--save-board``). Implies
+            ``refill_zones``. Requires KiCad 10 or later; an older CLI
+            gets a structured error instead of a silent no-write. Off by
+            default, which keeps the call strictly read-only.
+        ctx: MCP context for progress reporting.
+
+    Returns:
+        dict with keys: success (bool), violation_count (int),
+        error_count, warning_count, exclusion_count, violations (list of
+        {type, severity, excluded, comment, description, category, layer,
+        pos, items:[{description, x, y, uuid}]}), pcb_file, kicad_version,
+        source, coordinate_units, board_written (bool: this call wrote
+        the board file, whose path is ``pcb_file``), refill_applied
+        (bool: the CLI refilled copper zones). On failure after the
+        version gate: {success: False, error: str, board_written: False,
+        refill_applied: False}. The earlier severity/project/PCB
+        validation failures return {success: False, error: str} without
+        the two new fields.
+    """
+    if severity not in _SEVERITY_FLAGS:
+        return {
+            "success": False,
+            "error": (
+                f"Invalid severity '{severity}'. Must be one of: "
+                f"{', '.join(sorted(_SEVERITY_FLAGS))}"
+            ),
+        }
+    if not os.path.exists(project_path):
+        return {"success": False, "error": f"Project not found: {project_path}"}
+
+    try:
+        files = get_project_files(project_path)
+    except (ValueError, FileNotFoundError) as exc:
+        return {"success": False, "error": str(exc)}
+
+    pcb = files.get("pcb")
+    if not pcb or not os.path.isfile(pcb):
+        return {"success": False, "error": "PCB file not found in project"}
+
+    # --refill-zones only exists in KiCad 10+; gate before doing any work
+    # so an unsupported CLI leaves no temporary files behind.
+    # persist_refill writes the board, so it must never silently degrade.
+    refill_requested = refill_zones or persist_refill
+    if refill_requested:
+        version = get_kicad_version()
+        if not _refill_zones_supported(version):
+            requested_arg = "persist_refill" if persist_refill else "refill_zones"
+            return {
+                "success": False,
+                "error": (
+                    f"{requested_arg} requires KiCad 10 or later (detected: {version or 'unknown'})"
+                ),
+                "board_written": False,
+                "refill_applied": False,
+            }
+
+    if ctx is not None:
+        ctx.info(f"Running DRC (headless kicad-cli) on {pcb}")
+        await ctx.report_progress(10, 100)
+
+    out_path = create_temp_file(suffix=".json", prefix="kcaa_drc_")
+    command = [
+        "pcb",
+        "drc",
+        pcb,
+        "--format",
+        "json",
+        "--output",
+        out_path,
+        *_SEVERITY_FLAGS[severity],
+    ]
+    if schematic_parity:
+        command.append("--schematic-parity")
+    if all_track_errors:
+        command.append("--all-track-errors")
+    if refill_requested:
+        command.append("--refill-zones")
+    if persist_refill:
+        command.append("--save-board")
+
+    # Deliberately omit --exit-code-violations so a board with violations
+    # still exits 0; a nonzero code then signals a real failure.
+    # The tool is read-only by default: upstream JobExportDrc only writes
+    # the board when BOTH --refill-zones and --save-board are set, so
+    # --save-board is passed only for an explicit persist_refill=True.
+    try:
+        try:
+            result = await run_kicad_command_async(
+                command,
+                input_files=[pcb],
+                output_files=[out_path],
+                timeout=300.0,
+            )
+        except KiCadCLIError as exc:
+            return {
+                "success": False,
+                "error": str(exc),
+                "board_written": False,
+                "refill_applied": False,
+            }
+        except Exception as exc:  # noqa: BLE001 — surface CLI/subprocess failures
+            return {
+                "success": False,
+                "error": f"DRC failed: {exc}",
+                "board_written": False,
+                "refill_applied": False,
+            }
+
+        if result.returncode != 0:
+            stderr = (result.stderr or "").strip()
+            return {
+                "success": False,
+                "error": f"kicad-cli pcb drc failed (exit {result.returncode}): {stderr}",
+                "board_written": False,
+                "refill_applied": False,
+            }
+
+        try:
+            with open(out_path, encoding="utf-8") as f:
+                text = f.read()
+        except OSError as exc:
+            return {
+                "success": False,
+                "error": f"Failed to read DRC report: {exc}",
+                "board_written": False,
+                "refill_applied": False,
+            }
+        if not text.strip():
+            return {
+                "success": False,
+                "error": "kicad-cli produced no DRC report",
+                "board_written": False,
+                "refill_applied": False,
+            }
+        try:
+            report = json.loads(text)
+        except json.JSONDecodeError as exc:
+            return {
+                "success": False,
+                "error": f"Failed to read DRC report: {exc}",
+                "board_written": False,
+                "refill_applied": False,
+            }
+    finally:
+        # Always clean up the temp report, including on the error returns above.
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+
+    violations = _flatten_drc_report(report)
+    # Excluded markers keep their underlying severity but must not count as
+    # live errors/warnings; they are tallied separately.
+    error_count = sum(1 for v in violations if v["severity"] == "error" and not v["excluded"])
+    warning_count = sum(1 for v in violations if v["severity"] == "warning" and not v["excluded"])
+    exclusion_count = sum(1 for v in violations if v["excluded"])
+
+    if ctx is not None:
+        await ctx.report_progress(100, 100)
+        ctx.info(
+            f"DRC complete: {error_count} error(s), {warning_count} warning(s), "
+            f"{exclusion_count} excluded"
+        )
+
+    return {
+        "success": True,
+        "violation_count": len(violations),
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "exclusion_count": exclusion_count,
+        "violations": violations,
+        "pcb_file": pcb,
+        "kicad_version": report.get("kicad_version", ""),
+        "source": report.get("source", ""),
+        "coordinate_units": report.get("coordinate_units", "mm"),
+        "board_written": bool(persist_refill),
+        "refill_applied": bool(refill_requested),
+    }
+
+
 def register_drc_tools(mcp: FastMCP) -> None:
     """Register DRC tools with the MCP server.
 
@@ -133,168 +344,15 @@ def register_drc_tools(mcp: FastMCP) -> None:
             validation failures return {success: False, error: str} without
             the two new fields.
         """
-        if severity not in _SEVERITY_FLAGS:
-            return {
-                "success": False,
-                "error": (
-                    f"Invalid severity '{severity}'. Must be one of: "
-                    f"{', '.join(sorted(_SEVERITY_FLAGS))}"
-                ),
-            }
-        if not os.path.exists(project_path):
-            return {"success": False, "error": f"Project not found: {project_path}"}
-
-        try:
-            files = get_project_files(project_path)
-        except (ValueError, FileNotFoundError) as exc:
-            return {"success": False, "error": str(exc)}
-
-        pcb = files.get("pcb")
-        if not pcb or not os.path.isfile(pcb):
-            return {"success": False, "error": "PCB file not found in project"}
-
-        # --refill-zones only exists in KiCad 10+; gate before doing any work
-        # so an unsupported CLI leaves no temporary files behind.
-        # persist_refill writes the board, so it must never silently degrade.
-        refill_requested = refill_zones or persist_refill
-        if refill_requested:
-            version = get_kicad_version()
-            if not _refill_zones_supported(version):
-                requested_arg = "persist_refill" if persist_refill else "refill_zones"
-                return {
-                    "success": False,
-                    "error": (
-                        f"{requested_arg} requires KiCad 10 or later "
-                        f"(detected: {version or 'unknown'})"
-                    ),
-                    "board_written": False,
-                    "refill_applied": False,
-                }
-
-        if ctx is not None:
-            ctx.info(f"Running DRC (headless kicad-cli) on {pcb}")
-            await ctx.report_progress(10, 100)
-
-        out_path = create_temp_file(suffix=".json", prefix="kcaa_drc_")
-        command = [
-            "pcb",
-            "drc",
-            pcb,
-            "--format",
-            "json",
-            "--output",
-            out_path,
-            *_SEVERITY_FLAGS[severity],
-        ]
-        if schematic_parity:
-            command.append("--schematic-parity")
-        if all_track_errors:
-            command.append("--all-track-errors")
-        if refill_requested:
-            command.append("--refill-zones")
-        if persist_refill:
-            command.append("--save-board")
-
-        # Deliberately omit --exit-code-violations so a board with violations
-        # still exits 0; a nonzero code then signals a real failure.
-        # The tool is read-only by default: upstream JobExportDrc only writes
-        # the board when BOTH --refill-zones and --save-board are set, so
-        # --save-board is passed only for an explicit persist_refill=True.
-        try:
-            try:
-                result = await run_kicad_command_async(
-                    command,
-                    input_files=[pcb],
-                    output_files=[out_path],
-                    timeout=300.0,
-                )
-            except KiCadCLIError as exc:
-                return {
-                    "success": False,
-                    "error": str(exc),
-                    "board_written": False,
-                    "refill_applied": False,
-                }
-            except Exception as exc:  # noqa: BLE001 — surface CLI/subprocess failures
-                return {
-                    "success": False,
-                    "error": f"DRC failed: {exc}",
-                    "board_written": False,
-                    "refill_applied": False,
-                }
-
-            if result.returncode != 0:
-                stderr = (result.stderr or "").strip()
-                return {
-                    "success": False,
-                    "error": f"kicad-cli pcb drc failed (exit {result.returncode}): {stderr}",
-                    "board_written": False,
-                    "refill_applied": False,
-                }
-
-            try:
-                with open(out_path, encoding="utf-8") as f:
-                    text = f.read()
-            except OSError as exc:
-                return {
-                    "success": False,
-                    "error": f"Failed to read DRC report: {exc}",
-                    "board_written": False,
-                    "refill_applied": False,
-                }
-            if not text.strip():
-                return {
-                    "success": False,
-                    "error": "kicad-cli produced no DRC report",
-                    "board_written": False,
-                    "refill_applied": False,
-                }
-            try:
-                report = json.loads(text)
-            except json.JSONDecodeError as exc:
-                return {
-                    "success": False,
-                    "error": f"Failed to read DRC report: {exc}",
-                    "board_written": False,
-                    "refill_applied": False,
-                }
-        finally:
-            # Always clean up the temp report, including on the error returns above.
-            try:
-                os.unlink(out_path)
-            except OSError:
-                pass
-
-        violations = _flatten_drc_report(report)
-        # Excluded markers keep their underlying severity but must not count as
-        # live errors/warnings; they are tallied separately.
-        error_count = sum(1 for v in violations if v["severity"] == "error" and not v["excluded"])
-        warning_count = sum(
-            1 for v in violations if v["severity"] == "warning" and not v["excluded"]
+        return await run_drc_check_impl(
+            project_path,
+            severity=severity,
+            schematic_parity=schematic_parity,
+            all_track_errors=all_track_errors,
+            refill_zones=refill_zones,
+            persist_refill=persist_refill,
+            ctx=ctx,
         )
-        exclusion_count = sum(1 for v in violations if v["excluded"])
-
-        if ctx is not None:
-            await ctx.report_progress(100, 100)
-            ctx.info(
-                f"DRC complete: {error_count} error(s), {warning_count} warning(s), "
-                f"{exclusion_count} excluded"
-            )
-
-        return {
-            "success": True,
-            "violation_count": len(violations),
-            "error_count": error_count,
-            "warning_count": warning_count,
-            "exclusion_count": exclusion_count,
-            "violations": violations,
-            "pcb_file": pcb,
-            "kicad_version": report.get("kicad_version", ""),
-            "source": report.get("source", ""),
-            "coordinate_units": report.get("coordinate_units", "mm"),
-            "board_written": bool(persist_refill),
-            "refill_applied": bool(refill_requested),
-        }
 
     @mcp.tool()
     def get_effective_design_rules(project_path: str) -> dict[str, Any]:
