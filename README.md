@@ -396,6 +396,7 @@ kcaa
 | `add_footprints_to_pcb` | Import footprints from footprint libraries onto the board at given positions, assigning every pad's net |
 | `remove_footprints_from_pcb` | Remove footprints from the board by reference designator (batch) |
 | `update_pcb_from_schematic` | Trigger *Update PCB from Schematic* via KiCad IPC |
+| `sync_pcb_from_schematic` | Headless pure-file sync of schematic components+nets into the board (dry-run by default) |
 
 ### PCB Routing
 

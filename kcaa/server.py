@@ -63,6 +63,7 @@ from kcaa.tools.sheet_tools import register_sheet_tools
 from kcaa.tools.skill_tools import register_skill_tools
 from kcaa.tools.symbol_edit_tools import register_symbol_edit_tools
 from kcaa.tools.symbol_tools import register_symbol_tools
+from kcaa.tools.sync_tools import register_sync_tools
 from kcaa.tools.version_tools import register_version_tools
 from kcaa.tools.wire_edit_tools import register_wire_edit_tools
 
@@ -151,6 +152,7 @@ def _register_plugin_profile(mcp: FastMCP) -> None:
     register_pcb_stackup_tools(mcp)
     register_pcb_placement_tools(mcp)
     register_pcb_edit_tools(mcp)
+    register_sync_tools(mcp)
     register_pcb_text_tools(mcp)
     register_pcb_placement_helper_tools(mcp)
     register_placement_helpers(mcp)
@@ -205,6 +207,7 @@ def _register_full_profile(mcp: FastMCP) -> None:
     register_pcb_stackup_tools(mcp)
     register_pcb_placement_tools(mcp)
     register_pcb_edit_tools(mcp)
+    register_sync_tools(mcp)
     register_pcb_text_tools(mcp)
     register_pcb_placement_helper_tools(mcp)
     register_placement_helpers(mcp)
