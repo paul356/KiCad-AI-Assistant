@@ -333,6 +333,15 @@ async def test_author_record_schema_shape_and_no_absolute_paths(tmp_path, monkey
     assert record["copper"]["totals"]["unrouted_nets"] == 0
     assert record["copper"]["zones"]["per_zone"][0]["fill"] is True
     assert record["copper"]["callables"]["length_report"] == "pcb_get_length_report"
+    assert record["copper"]["arguments"]["length_report"] == {
+        "scope": "board",
+        "names": None,
+        "options": {"pad_to_pad": True, "per_layer": True},
+    }
+    assert record["copper"]["arguments"]["pairs"] == {
+        "scope": "pair",
+        "options": {"pad_to_pad": True},
+    }
     assert record["copper"]["board_info"]["segment_count"] == 5
     assert record["copper"]["copper_area_mm2"] is None
 
@@ -460,6 +469,13 @@ def test_time_limit_is_non_reproducible():
         "placement": {"stopped_reason": "time_limit"},
     }
     assert is_reproducible(placement_only) is False
+    routing_timeout = {
+        "stopped_reason": "routing_timeout",
+        "placement": {"stopped_reason": "converged"},
+    }
+    assert is_reproducible(routing_timeout) is False
+    with pytest.raises(ValueError, match="routing_timeout"):
+        require_reproducible(routing_timeout)
     assert is_reproducible(
         {"stopped_reason": "converged", "placement": {"stopped_reason": "max_passes"}}
     )
@@ -1026,3 +1042,4 @@ async def test_auto_placed_route_timeout_records_stopped_state(tmp_path, monkeyp
     assert record["routing"]["timeout_s"] == 0.5
     assert "timed out" in record["routing"]["error"]
     assert record["drc"]["post_route"] is None
+    assert record["reproducible"] is False

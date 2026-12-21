@@ -22,7 +22,7 @@ import math
 import os
 import platform
 import shutil
-import subprocess
+import subprocess  # nosec B404 -- fixed literal git rev-parse HEAD, no user input
 import tempfile
 import time
 from typing import Any
@@ -323,7 +323,7 @@ def corpus_identity_for_board(
 
 def _project_commit() -> str | None:
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # nosec B603 B607 -- fixed literal git command, no user input
             ["git", "rev-parse", "HEAD"],
             check=True,
             capture_output=True,
@@ -844,7 +844,7 @@ async def _run_global_route(
                 cancel_fn = _get_tool("cancel_global_route")
                 await cancel_fn(job_id)
             except Exception:  # noqa: BLE001 - timeout reporting must not mask the timeout
-                pass
+                pass  # nosec B110 -- timeout reporting must not mask the timeout
             return {
                 "state": "timeout",
                 "error": f"global routing timed out after {effective_timeout:g}s",
@@ -947,6 +947,17 @@ def _copper_record(
             "board_info": "get_board_info",
             "pairs": "pcb_get_length_report",
             "pairs_scope": "pair",
+        },
+        "arguments": {
+            "length_report": {
+                "scope": "board",
+                "names": None,
+                "options": {"pad_to_pad": True, "per_layer": True},
+            },
+            "pairs": {
+                "scope": "pair",
+                "options": {"pad_to_pad": True},
+            },
         },
         "totals": totals,
         "per_net": per_net,
@@ -1088,6 +1099,7 @@ def _empty_record(
             },
             "board_info": {"segment_count": None, "via_count": None},
             "pairs": None,
+            "arguments": None,
             "copper_area_mm2": None,
         },
         "preparation": {
@@ -1101,12 +1113,18 @@ def _empty_record(
     }
 
 
+NON_REPRODUCIBLE_STOPPED_REASONS = frozenset({"time_limit", "routing_timeout"})
+
+
 def is_reproducible(record: dict[str, Any]) -> bool:
-    """Return False for a record stopped by the refinement wall-clock budget."""
-    if record.get("stopped_reason") == "time_limit":
+    """Return False for records stopped by a wall-clock budget (refinement or routing)."""
+    if record.get("stopped_reason") in NON_REPRODUCIBLE_STOPPED_REASONS:
         return False
     placement = record.get("placement")
-    if isinstance(placement, dict) and placement.get("stopped_reason") == "time_limit":
+    if (
+        isinstance(placement, dict)
+        and placement.get("stopped_reason") in NON_REPRODUCIBLE_STOPPED_REASONS
+    ):
         return False
     return True
 
@@ -1115,8 +1133,13 @@ def require_reproducible(record: dict[str, Any]) -> None:
     """Raise ``ValueError`` when *record* is not reproducible."""
     if not is_reproducible(record):
         identity = record.get("corpus_identity") or {}
+        stopped = record.get("stopped_reason") or (
+            (record.get("placement") or {}).get("stopped_reason")
+            if isinstance(record.get("placement"), dict)
+            else None
+        )
         raise ValueError(
-            "non-reproducible record (stopped_reason=time_limit): "
+            f"non-reproducible record (stopped_reason={stopped}): "
             f"{identity.get('board_file', '<unknown>')}"
         )
 

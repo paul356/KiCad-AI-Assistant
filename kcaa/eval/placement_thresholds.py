@@ -528,13 +528,15 @@ def derive_thresholds(
             # Auto-placed records are never mixed into the author reference population.
             continue
         if not is_reproducible(record):
+            stopped_reason = record.get("stopped_reason") or (record.get("placement") or {}).get(
+                "stopped_reason"
+            )
             identity_block = {
                 "board_file": identity.get("board_file"),
                 "class": cls,
                 "family": identity.get("family"),
-                "stopped_reason": record.get("stopped_reason")
-                or (record.get("placement") or {}).get("stopped_reason"),
-                "reason": "non_reproducible_time_limit",
+                "stopped_reason": stopped_reason,
+                "reason": f"non_reproducible_{stopped_reason}",
             }
             if strict_reproducibility:
                 raise NonReproducibleRecordError(
