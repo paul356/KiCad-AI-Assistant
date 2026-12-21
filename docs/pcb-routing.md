@@ -291,10 +291,11 @@ the call contains at least one ps item the envelope adds
 `pcb_solve_impedance` answers "what width (or gap) hits this target?".  Both
 are **read-only** with respect to the board, its net classes and its design
 rules: they read the board's declared stackup and never write it.  The
-stackup itself is changed only by the separate `set_stackup_layer` write tool
-(see [Correcting the stackup](#correcting-the-stackup-closed-loop)), and these
-read tools immediately reflect that correction on their next call.  A solved
-dimension is a recommendation for the author.
+stackup itself is changed only by the separate `set_board_layer_count` (layer
+count and roles) and `set_stackup_layer` (existing layer thickness / `er`)
+write tools (see [Correcting the stackup](#correcting-the-stackup-closed-loop)),
+and these read tools immediately reflect that correction on their next call.
+A solved dimension is a recommendation for the author.
 
 ```python
 await pcb_get_impedance(pcb_path="/path/to/board.kicad_pcb",
@@ -442,6 +443,16 @@ netclass values.  The full workflow lives in the `pcb-routing` skill's
 "Writing the answer back" section.
 
 ## Correcting the stackup (closed loop)
+
+Two write tools cover the stackup and are complementary, not overlapping:
+`set_board_layer_count` changes the **copper layer count and layer roles**
+(2/4/6 presets) and keeps both the `(layers ...)` table and the
+`(setup (stackup ...))` block in sync, while `set_stackup_layer` changes the
+**thickness / `er` of an existing layer**.  `set_board_layer_count` defaults
+to `dry_run=True`, creates a standard FR4 stackup when the board has none,
+is a no-op when the target count equals the current count, and refuses to
+remove a layer that still has tracks, arcs, vias, pads or zones referencing
+it (returning the conflicts and leaving the board untouched).
 
 When the board house returns measured dielectric thickness or `er` that
 differ from the design stackup, `set_stackup_layer` edits an existing layer

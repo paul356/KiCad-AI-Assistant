@@ -168,3 +168,109 @@ def test_thickness_edit_changes_the_impedance(
     reported = read_stackup(path)
     assert reported["thickness_mm"] == pytest.approx(0.87)
     assert reported["thickness_source"] == "stackup"
+
+
+def test_board_layer_count_tool_has_dry_run_mutation_policy(stackup_tools):
+    assert "set_board_layer_count" in stackup_tools
+
+    policy = TOOL_POLICIES["set_board_layer_count"]
+    assert policy.kind == "file_mutation"
+    assert policy.path_arg == "pcb_path"
+    assert policy.auto_snapshot is True
+    assert policy.mark_dirty is True
+    assert policy.dry_run_arg == "dry_run"
+
+
+def test_board_layer_count_tool_is_declared_in_the_routing_skill():
+    skill = Path(llm_client.__file__).resolve().parent / "skills" / "pcb-routing.md"
+    meta = llm_client._parse_skill_front_matter(skill.read_text(encoding="utf-8"))
+
+    assert "set_board_layer_count" in (meta.get("tools") or [])
+
+
+def test_board_layer_count_tool_dry_run_is_the_default(stackup_tools, tmp_path):
+    path = _routed_board(tmp_path)
+    before = Path(path).read_bytes()
+    backup = Path(path + ".bak")
+    backup.write_bytes(b"sentinel")
+
+    result = stackup_tools["set_board_layer_count"](path, 4)
+
+    assert result["success"] is True
+    assert result["changed"] is True
+    assert result["dry_run"] is True
+    assert result["backup"] is None
+    assert [layer["name"] for layer in result["layers"]] == [
+        "F.Cu",
+        "In1.Cu",
+        "In2.Cu",
+        "B.Cu",
+    ]
+    assert Path(path).read_bytes() == before
+    assert backup.read_bytes() == b"sentinel"
+
+
+def test_board_layer_count_tool_writes_and_updates_stackup(stackup_tools, tmp_path):
+    path = _routed_board(tmp_path)
+
+    result = stackup_tools["set_board_layer_count"](
+        path, 6, dielectric_thickness_mm=0.2, epsilon_r=4.4, dry_run=False
+    )
+
+    assert result["success"] is True
+    assert result["changed"] is True
+    assert result["dry_run"] is False
+    assert result["backup"] == path + ".bak"
+    assert result["errors"] == []
+    assert [layer["name"] for layer in result["layers"]] == [
+        "F.Cu",
+        "In1.Cu",
+        "In2.Cu",
+        "In3.Cu",
+        "In4.Cu",
+        "B.Cu",
+    ]
+    reported = read_stackup(path)
+    copper = [item for item in reported["layers"] if item["kind"] == "copper"]
+    assert [item["name"] for item in copper] == [
+        "F.Cu",
+        "In1.Cu",
+        "In2.Cu",
+        "In3.Cu",
+        "In4.Cu",
+        "B.Cu",
+    ]
+    dielectrics = [item for item in reported["layers"] if item["kind"] in ("core", "prepreg")]
+    assert len(dielectrics) == 5
+    assert all(item["thickness_mm"] == pytest.approx(0.2) for item in dielectrics)
+    assert all(item["epsilon_r"] == pytest.approx(4.4) for item in dielectrics)
+
+
+def test_board_layer_count_tool_refuses_invalid_count_without_writing(stackup_tools, tmp_path):
+    path = _routed_board(tmp_path)
+    before = Path(path).read_bytes()
+    backup = Path(path + ".bak")
+    backup.write_bytes(b"sentinel")
+
+    result = stackup_tools["set_board_layer_count"](path, 3, dry_run=False)
+
+    assert result["success"] is False
+    assert result["changed"] is False
+    assert result["errors"]
+    assert Path(path).read_bytes() == before
+    assert backup.read_bytes() == b"sentinel"
+
+
+def test_board_layer_count_tool_refuses_removing_used_layer(stackup_tools, tmp_path):
+    path = _routed_board(tmp_path)
+    assert stackup_tools["set_board_layer_count"](path, 4, dry_run=False)["success"]
+    _append(path, emit_segment_nodes([_segment(0.0, 0.0, 5.0, 0.0, layer="In1.Cu")]))
+    before = Path(path).read_bytes()
+
+    result = stackup_tools["set_board_layer_count"](path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert result["changed"] is False
+    assert result["conflicts"]
+    assert any(item["layer"] == "In1.Cu" for item in result["conflicts"])
+    assert Path(path).read_bytes() == before

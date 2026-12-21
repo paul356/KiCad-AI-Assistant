@@ -267,6 +267,13 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         auto_snapshot=True,
         mark_dirty=True,
     ),
+    "set_board_layer_count": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        dry_run_arg="dry_run",
+    ),
     "score_placement": ToolPolicy(kind="query"),
     "suggest_placement_order": ToolPolicy(kind="query"),
     "export_pcb_layer_image": ToolPolicy(kind="query"),

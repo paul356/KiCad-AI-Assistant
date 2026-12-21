@@ -38,43 +38,43 @@ _SEXPDATA_ERRORS = (
     sexpdata.ExpectNothing,
     sexpdata.ExpectSExp,
 )
-_PARSE_ERRORS = (OSError, ValueError, *_SEXPDATA_ERRORS)
+PARSE_ERRORS = (OSError, ValueError, *_SEXPDATA_ERRORS)
 
 # Layer kinds that accept ``epsilon_r``.  ``parse_stackup`` classifies a copper
 # record as ``"copper"``, a typed dielectric as its type, and an untyped
 # dielectric as ``"dielectric"``.
-_DIELECTRIC_KINDS = frozenset({"core", "prepreg", "dielectric"})
+DIELECTRIC_KINDS = frozenset({"core", "prepreg", "dielectric"})
 
 
 @dataclass(frozen=True)
-class _Atom:
+class Atom:
     start: int
     end: int
     text: str
 
 
 @dataclass(frozen=True)
-class _Node:
+class Node:
     start: int
     end: int
-    items: tuple[_Node | _Atom, ...]
+    items: tuple[Node | Atom, ...]
 
 
-def _parse_list(text: str, pos: int) -> tuple[_Node, int]:
+def _parse_list(text: str, pos: int) -> tuple[Node, int]:
     """Parse one list starting at *pos*, returning the node and the next offset."""
     pos = skip_whitespace(text, pos, extra=_BOM)
     if pos >= len(text) or text[pos] != "(":
         raise ValueError(f"expected '(' at offset {pos}")
     start = pos
     pos += 1
-    items: list[_Node | _Atom] = []
+    items: list[Node | Atom] = []
     while True:
         pos = skip_whitespace(text, pos, extra=_BOM)
         if pos >= len(text):
             raise ValueError(f"unterminated list starting at offset {start}")
         char = text[pos]
         if char == ")":
-            return _Node(start, pos + 1, tuple(items)), pos + 1
+            return Node(start, pos + 1, tuple(items)), pos + 1
         if char == "(":
             child, pos = _parse_list(text, pos)
             items.append(child)
@@ -93,10 +93,10 @@ def _parse_list(text: str, pos: int) -> tuple[_Node, int]:
             pos = scan_bare_atom(text, pos, stops="()[]")
             if pos == atom_start:
                 raise ValueError(f"unexpected character {char!r} at offset {pos}")
-        items.append(_Atom(atom_start, pos, text[atom_start:pos]))
+        items.append(Atom(atom_start, pos, text[atom_start:pos]))
 
 
-def _parse_document(text: str) -> _Node:
+def parse_document(text: str) -> Node:
     """Parse the single top-level list and reject trailing content."""
     root, end = _parse_list(text, 0)
     if skip_whitespace(text, end, extra=_BOM) != len(text):
@@ -104,19 +104,19 @@ def _parse_document(text: str) -> _Node:
     return root
 
 
-def _head(node: _Node) -> str | None:
+def head(node: Node) -> str | None:
     first = node.items[0] if node.items else None
-    return first.text if isinstance(first, _Atom) else None
+    return first.text if isinstance(first, Atom) else None
 
 
-def _child(node: _Node, tag: str) -> _Node | None:
+def child(node: Node, tag: str) -> Node | None:
     for item in node.items:
-        if isinstance(item, _Node) and _head(item) == tag:
+        if isinstance(item, Node) and head(item) == tag:
             return item
     return None
 
 
-def _atom_value(atom: _Atom) -> str:
+def atom_value(atom: Atom) -> str:
     """Decode a quoted atom (layer name) with sexpdata, else return it raw."""
     if atom.text.startswith('"'):
         try:
@@ -126,20 +126,20 @@ def _atom_value(atom: _Atom) -> str:
     return atom.text
 
 
-def _find_layers(stackup: _Node, layer_name: str) -> list[_Node]:
+def _find_layers(stackup: Node, layer_name: str) -> list[Node]:
     """Return every ``(layer ...)`` record whose name matches exactly."""
-    matches: list[_Node] = []
+    matches: list[Node] = []
     for item in stackup.items:
-        if not (isinstance(item, _Node) and _head(item) == "layer"):
+        if not (isinstance(item, Node) and head(item) == "layer"):
             continue
-        if len(item.items) < 2 or not isinstance(item.items[1], _Atom):
+        if len(item.items) < 2 or not isinstance(item.items[1], Atom):
             continue
-        if _atom_value(item.items[1]) == layer_name:
+        if atom_value(item.items[1]) == layer_name:
             matches.append(item)
     return matches
 
 
-def _format_number(value: float) -> str:
+def format_number(value: float) -> str:
     """Render *value* as a plain decimal (no exponent), integral values as ints."""
     if float(value).is_integer():
         return str(int(value))
@@ -147,7 +147,7 @@ def _format_number(value: float) -> str:
 
 
 def _field_edit(
-    layer: _Node,
+    layer: Node,
     tag: str,
     value: float,
     *,
@@ -155,19 +155,19 @@ def _field_edit(
     appended: list[str],
 ) -> None:
     """Queue the edit for one ``(tag value)`` field inside *layer*."""
-    field = _child(layer, tag)
+    field = child(layer, tag)
     if field is None:
-        appended.append(f" ({tag} {_format_number(value)})")
+        appended.append(f" ({tag} {format_number(value)})")
         return
-    has_value = len(field.items) >= 2 and isinstance(field.items[1], _Atom)
+    has_value = len(field.items) >= 2 and isinstance(field.items[1], Atom)
     if has_value:
         atom = field.items[1]
-        edits.append((atom.start, atom.end, _format_number(value)))
+        edits.append((atom.start, atom.end, format_number(value)))
     else:
-        edits.append((field.start, field.end, f"({tag} {_format_number(value)})"))
+        edits.append((field.start, field.end, f"({tag} {format_number(value)})"))
 
 
-def _apply_edits(text: str, edits: list[tuple[int, int, str]]) -> str:
+def apply_edits(text: str, edits: list[tuple[int, int, str]]) -> str:
     """Apply non-overlapping span replacements, preserving the rest verbatim."""
     out: list[str] = []
     last = 0
@@ -181,7 +181,7 @@ def _apply_edits(text: str, edits: list[tuple[int, int, str]]) -> str:
     return "".join(out)
 
 
-def _checked_number(
+def checked_number(
     value: float | None,
     name: str,
     minimum: float,
@@ -238,10 +238,10 @@ def set_stackup_layer(
     if thickness_mm is None and epsilon_r is None:
         return {"error": "at least one of thickness_mm or epsilon_r is required"}
 
-    checked_thickness, error = _checked_number(thickness_mm, "thickness_mm", 0.0, exclusive=True)
+    checked_thickness, error = checked_number(thickness_mm, "thickness_mm", 0.0, exclusive=True)
     if error is not None:
         return {"error": error}
-    checked_epsilon, error = _checked_number(epsilon_r, "epsilon_r", 1.0, exclusive=False)
+    checked_epsilon, error = checked_number(epsilon_r, "epsilon_r", 1.0, exclusive=False)
     if error is not None:
         return {"error": error}
 
@@ -257,18 +257,18 @@ def set_stackup_layer(
         return {"error": f"Cannot read PCB: {exc}"}
 
     try:
-        document = _parse_document(text)
+        document = parse_document(text)
     except ValueError as exc:
         return {"error": f"Cannot parse PCB text: {exc}"}
-    setup = _child(document, "setup")
-    stackup_node = _child(setup, "stackup") if setup is not None else None
+    setup = child(document, "setup")
+    stackup_node = child(setup, "stackup") if setup is not None else None
     if stackup_node is None:
         return {"error": "board has no (stackup ...) block; define a stackup in KiCad first"}
 
     try:
         parsed_tree = sexpdata.loads(text.lstrip("\ufeff"))
         stackup = parse_stackup(path, data=parsed_tree)
-    except _PARSE_ERRORS as exc:
+    except PARSE_ERRORS as exc:
         return {"error": f"Cannot read PCB stackup: {exc}"}
     existing = [record for record in stackup.layers if record.name == layer_name]
     if not existing:
@@ -280,7 +280,7 @@ def set_stackup_layer(
                 "stackup; refusing an ambiguous edit"
             )
         }
-    if checked_epsilon is not None and existing[0].kind not in _DIELECTRIC_KINDS:
+    if checked_epsilon is not None and existing[0].kind not in DIELECTRIC_KINDS:
         return {
             "error": (
                 f"epsilon_r applies only to dielectric layers (core/prepreg); "
@@ -310,14 +310,14 @@ def set_stackup_layer(
         insert_at = layer_node.end - 1
         edits.append((insert_at, insert_at, "".join(appended)))
 
-    new_text = _apply_edits(text, edits)
+    new_text = apply_edits(text, edits)
 
     # Validate the intended result through the same parser the readers use
     # before anything touches the disk.
     try:
         new_tree = sexpdata.loads(new_text.lstrip("\ufeff"))
         new_stackup = parse_stackup(path, data=new_tree)
-    except _PARSE_ERRORS as exc:
+    except PARSE_ERRORS as exc:
         return {"error": f"edited stackup would be unreadable: {exc}"}
     record = next((item for item in new_stackup.layers if item.name == layer_name), None)
     if record is None:
@@ -351,3 +351,17 @@ def set_stackup_layer(
         "board_thickness_mm": round(new_stackup.thickness_mm, 6),
         "thickness_source": new_stackup.thickness_source,
     }
+
+
+# Backwards-compatible private aliases for the promoted scanner/edit helpers.
+_PARSE_ERRORS = PARSE_ERRORS
+_DIELECTRIC_KINDS = DIELECTRIC_KINDS
+_Atom = Atom
+_Node = Node
+_parse_document = parse_document
+_head = head
+_child = child
+_atom_value = atom_value
+_format_number = format_number
+_apply_edits = apply_edits
+_checked_number = checked_number

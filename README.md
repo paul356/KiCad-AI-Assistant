@@ -415,6 +415,7 @@ kcaa
 | `pcb_get_impedance` | Read-only closed-form impedance of a trace on one copper layer: Hammerstad-Jensen microstrip, embedded microstrip, IPC-2141A stripline and edge-coupled `Zdiff` from the board's own stackup, with the model's validity range and any out-of-range warning in the response |
 | `pcb_solve_impedance` | Read-only solver: bisect the width for a target `Z0`, or the gap (default) / width for a target `Zdiff`, bracketing inside the model's fit range; an unreachable target reports the reachable span, and no rule or netclass is ever written |
 | `set_stackup_layer` | Format-preserving edit of one existing stackup layer's dielectric `thickness_mm` and/or `epsilon_r`; validates before writing, keeps every other file byte, writes a `.bak` backup only on an actual change (a byte-identical no-op writes nothing and creates no backup), and leaves the derived board thickness and the impedance/length read tools immediately reflecting the corrected stackup |
+| `set_board_layer_count` | Change the board's copper layer count and layer roles to a 2/4/6-layer preset, updating both the `(layers ...)` table and the `(setup (stackup ...))` block together; defaults to `dry_run=True`, creates a standard FR4 stackup when absent, is a no-op for the current count, refuses removal when tracks/vias/pads/zones still use a layer being removed (listing conflicts), and writes atomically with a `.bak` backup |
 
 ### PCB Placement
 

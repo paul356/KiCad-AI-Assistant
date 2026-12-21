@@ -2,7 +2,7 @@
 name: pcb-routing
 priority: 95
 description: "PCB pad-to-pad and differential-pair routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_diff_pair, length measurement and length/skew tuning, impedance (Z0/Zdiff) lookup and width/gap solving, netclass write-back, failure retry"
-tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer]
+tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
 ---
 # PCB routing workflow
 Connect pads belonging to the same net with DRC-clean tracks.
@@ -237,7 +237,13 @@ and let the same readers confirm the result:
    thickness_mm=..., epsilon_r=...)``.  One existing layer per call, at
    least one field required.  Only that record's ``(thickness ...)`` /
    ``(epsilon_r ...)`` values change; every other byte is preserved and a
-   real change is written atomically with a ``.bak`` backup.  The no-op check
+   real change is written atomically with a ``.bak`` backup.  To change the
+   **copper layer count and layer roles** (2/4/6 presets, updating both the
+   ``(layers ...)`` table and ``(setup (stackup ...))`` together), use the
+   separate ``set_board_layer_count(pcb_path, layer_count, ...,
+   dry_run=True)`` tool; it refuses to drop layers that still carry tracks,
+   vias, pads or zones.  The two tools are complementary and non-overlapping.
+   The no-op check
    is byte-level: only when the resulting file bytes are identical does the
    call report ``changed: false``, write nothing and leave the file and any
    existing ``.bak`` untouched; a numerically equal value in a different
