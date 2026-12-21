@@ -15,6 +15,7 @@ be removed.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 import math
 import os
 from typing import Any
@@ -427,21 +428,61 @@ def _walk_nodes(node: Node):
 
 
 def _is_copper_wildcard(name: str) -> bool:
-    # KiCad wildcard copper sets (`*.Cu`, `F&B.Cu`) can cover removed copper;
-    # treat them conservatively so no item is stranded on a disabled layer.
-    return name.endswith(".Cu") and ("*" in name or "&" in name)
+    return name.endswith(".Cu") and any(char in name for char in "*?&")
 
 
-def _removed_layer_hits(names: list[str], removed_layers: set[str]) -> tuple[list[str], list[str]]:
+def _expand_copper_wildcard(name: str, copper_layers: set[str]) -> set[str] | None:
+    """Expand a known KiCad copper wildcard against the board's copper layers.
+
+    ``*.Cu`` expands to every actual copper layer and ``F&B.Cu`` to the front
+    and back copper layers.  Other ``*`` glob tokens expand through the actual
+    copper names; unknown tokens (including other ``&`` forms) return ``None``
+    so callers can fall back to a conservative match.
+    """
+    if name == "F&B.Cu":
+        matches = {"F.Cu", "B.Cu"} & copper_layers
+        return matches or None
+    if not _is_copper_wildcard(name) or "&" in name:
+        return None
+    matches = {layer for layer in copper_layers if fnmatchcase(layer, name)}
+    return matches or None
+
+
+def _removed_layer_hits(
+    names: list[str],
+    removed_layers: set[str],
+    copper_layers: set[str],
+) -> tuple[list[str], list[str]]:
     hits: set[str] = set()
     patterns: set[str] = set()
     for name in names:
         if name in removed_layers:
             hits.add(name)
         elif _is_copper_wildcard(name):
-            hits.update(removed_layers)
-            patterns.add(name)
+            expanded = _expand_copper_wildcard(name, copper_layers)
+            matched = removed_layers if expanded is None else expanded & removed_layers
+            if matched:
+                hits.update(matched)
+                patterns.add(name)
     return sorted(hits), sorted(patterns)
+
+
+def _through_hole_layer_names(
+    names: list[str],
+    removed_layers: set[str],
+    copper_layers: set[str],
+) -> list[str]:
+    """Drop through-hole copper wildcards that still match surviving copper."""
+    surviving = copper_layers - removed_layers
+    filtered: list[str] = []
+    for name in names:
+        expanded = _expand_copper_wildcard(name, copper_layers)
+        if expanded is not None and expanded & surviving:
+            # A wildcard such as `*.Cu` adapts to the remaining copper layers
+            # instead of stranding a through-hole pad on a disabled one.
+            continue
+        filtered.append(name)
+    return filtered
 
 
 def _conflict_entry(
@@ -477,6 +518,7 @@ def _subtree_layer_names(node: Node) -> list[str]:
 def _footprint_descendant_conflicts(
     footprint: Node,
     removed_layers: set[str],
+    copper_layers: set[str],
     parent_uuid: str | None,
 ) -> list[dict[str, Any]]:
     conflicts: list[dict[str, Any]] = []
@@ -488,7 +530,7 @@ def _footprint_descendant_conflicts(
             child_head = head(child_node)
             if child_head == "zone":
                 names = _subtree_layer_names(child_node)
-                hits, patterns = _removed_layer_hits(names, removed_layers)
+                hits, patterns = _removed_layer_hits(names, removed_layers, copper_layers)
                 if hits:
                     conflicts.append(
                         _conflict_entry(
@@ -502,12 +544,9 @@ def _footprint_descendant_conflicts(
                 continue
             names = _direct_child_layer_names(child_node)
             if child_head == "pad" and child(child_node, "drill") is not None:
-                # Through-hole pads use `*.Cu`; removing inner layers leaves
-                # them on the remaining copper layers instead of stranding
-                # them on a disabled one.
-                names = [name for name in names if name not in ("*.Cu", "*.Mask")]
+                names = _through_hole_layer_names(names, removed_layers, copper_layers)
             if names:
-                hits, patterns = _removed_layer_hits(names, removed_layers)
+                hits, patterns = _removed_layer_hits(names, removed_layers, copper_layers)
                 if hits:
                     conflicts.append(
                         _conflict_entry(
@@ -524,7 +563,11 @@ def _footprint_descendant_conflicts(
     return conflicts
 
 
-def _conflicts(document: Node, removed_layers: set[str]) -> list[dict[str, Any]]:
+def _conflicts(
+    document: Node,
+    removed_layers: set[str],
+    copper_layers: set[str],
+) -> list[dict[str, Any]]:
     conflicts: list[dict[str, Any]] = []
     for item in document.items[1:]:
         if not isinstance(item, Node):
@@ -532,13 +575,13 @@ def _conflicts(document: Node, removed_layers: set[str]) -> list[dict[str, Any]]
         item_head = head(item)
         if item_head == "zone":
             names = _subtree_layer_names(item)
-            hits, patterns = _removed_layer_hits(names, removed_layers)
+            hits, patterns = _removed_layer_hits(names, removed_layers, copper_layers)
             if hits:
                 conflicts.append(_conflict_entry(item, kind="zone", hits=hits, patterns=patterns))
             continue
         names = _direct_child_layer_names(item)
         if names:
-            hits, patterns = _removed_layer_hits(names, removed_layers)
+            hits, patterns = _removed_layer_hits(names, removed_layers, copper_layers)
             if hits:
                 conflicts.append(
                     _conflict_entry(
@@ -550,7 +593,9 @@ def _conflicts(document: Node, removed_layers: set[str]) -> list[dict[str, Any]]
                 )
         if item_head == "footprint":
             conflicts.extend(
-                _footprint_descendant_conflicts(item, removed_layers, _node_uuid(item))
+                _footprint_descendant_conflicts(
+                    item, removed_layers, copper_layers, _node_uuid(item)
+                )
             )
     return conflicts
 
@@ -891,7 +936,7 @@ def set_board_layer_count(
     added_names = [name for name in target_names if name not in current_names]
 
     if removed_names:
-        conflicts = _conflicts(document, set(removed_names))
+        conflicts = _conflicts(document, set(removed_names), set(current_names))
         if conflicts:
             message = (
                 "cannot remove copper layer(s) "

@@ -551,8 +551,70 @@ def test_removal_guard_allows_through_hole_wildcard_pads(tmp_path):
     assert '"*.Cu"' in text
 
 
-@pytest.mark.parametrize("layers_text", ['"*.Cu" "*.Mask"', '"F&B.Cu" "F.Mask"'])
-def test_removal_guard_refuses_wildcard_copper_pad(tmp_path, layers_text):
+@pytest.mark.parametrize(
+    ("current_count", "target_count", "removed_names"),
+    [
+        (4, 2, ["In1.Cu", "In2.Cu"]),
+        (6, 4, ["In3.Cu", "In4.Cu"]),
+    ],
+)
+def test_removal_guard_allows_fb_copper_for_inner_layer_removal(
+    tmp_path, current_count, target_count, removed_names
+):
+    extra = (
+        "\t(gr_line\n"
+        "\t\t(start 1 1)\n"
+        "\t\t(end 2 2)\n"
+        "\t\t(stroke (width 0.1) (type default))\n"
+        '\t\t(layer "F&B.Cu")\n'
+        '\t\t(uuid "gr-fb")\n'
+        "\t)\n"
+        '\t(footprint "Test:FB"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(uuid "fp-fb")\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) '
+        '(layers "F&B.Cu") (net "N1") (uuid "pad-fb"))\n'
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, current_count, extra=extra, name="fb_wildcard")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, target_count, dry_run=False)
+
+    _assert_preset(path, target_count, result)
+    assert result["removed_layer_names"] == removed_names
+    assert "conflicts" not in result
+    assert _read_bytes(path) != before
+    text = Path(path).read_text(encoding="utf-8")
+    assert text.count('"F&B.Cu"') == 2
+
+
+def test_removal_guard_refuses_star_copper_wildcard_graphics(tmp_path):
+    extra = (
+        "\t(gr_line\n"
+        "\t\t(start 1 1)\n"
+        "\t\t(end 2 2)\n"
+        "\t\t(stroke (width 0.1) (type default))\n"
+        '\t\t(layer "*.Cu")\n'
+        '\t\t(uuid "gr-star")\n'
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, 4, extra=extra, name="star_graphic")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == "gr-star")
+    assert conflict["type"] == "gr_line"
+    assert conflict["layer"] == "In1.Cu"
+    assert conflict["layers"] == ["In1.Cu", "In2.Cu"]
+    assert conflict["layer_patterns"] == ["*.Cu"]
+
+
+def test_removal_guard_refuses_wildcard_copper_pad(tmp_path):
     extra = (
         '\t(footprint "Test:WILDCARD"\n'
         '\t\t(layer "F.Cu")\n'
@@ -561,7 +623,7 @@ def test_removal_guard_refuses_wildcard_copper_pad(tmp_path, layers_text):
         '\t\t(pad "1" thru_hole circle\n'
         "\t\t\t(at 0 0)\n"
         "\t\t\t(size 0.5 0.5)\n"
-        f"\t\t\t(layers {layers_text})\n"
+        '\t\t\t(layers "*.Cu" "*.Mask")\n'
         '\t\t\t(uuid "pad-wildcard")\n'
         "\t\t)\n"
         "\t)\n"
@@ -577,7 +639,55 @@ def test_removal_guard_refuses_wildcard_copper_pad(tmp_path, layers_text):
     assert conflict["type"] == "pad"
     assert conflict["layer"] == "In1.Cu"
     assert set(conflict["layers"]) == {"In1.Cu", "In2.Cu"}
-    assert conflict["layer_patterns"]
+    assert conflict["layer_patterns"] == ["*.Cu"]
+
+
+def test_removal_guard_conservatively_refuses_unknown_copper_wildcard(tmp_path):
+    extra = (
+        '\t(footprint "Test:UNKNOWN"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(uuid "fp-unknown")\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) '
+        '(layers "X*.Cu") (net "N1") (uuid "pad-unknown"))\n'
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, 4, extra=extra, name="unknown_wildcard")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == "pad-unknown")
+    assert conflict["type"] == "pad"
+    assert conflict["layer"] == "In1.Cu"
+    assert conflict["layers"] == ["In1.Cu", "In2.Cu"]
+    assert conflict["layer_patterns"] == ["X*.Cu"]
+
+
+def test_removal_guard_refuses_through_hole_pad_with_inner_only_wildcard(tmp_path):
+    extra = (
+        '\t(footprint "Test:THTINNER"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(uuid "fp-tht-inner")\n'
+        '\t\t(pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) '
+        '(layers "In*.Cu") (net "N1") (uuid "pad-tht-inner"))\n'
+        "\t)\n"
+    )
+    path = _write_board(tmp_path, 4, extra=extra, name="tht_inner_wildcard")
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 2, dry_run=False)
+
+    assert result["success"] is False
+    assert _read_bytes(path) == before
+    conflict = next(item for item in result["conflicts"] if item["uuid"] == "pad-tht-inner")
+    assert conflict["type"] == "pad"
+    assert conflict["layer"] == "In1.Cu"
+    assert conflict["layers"] == ["In1.Cu", "In2.Cu"]
+    assert conflict["layer_patterns"] == ["In*.Cu"]
 
 
 def test_removal_guard_refuses_top_level_layers_field(tmp_path):
