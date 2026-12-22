@@ -418,6 +418,7 @@ QUERY_CATEGORY: dict[str, str] = {
     "get_symbol_group": "symbol_groups",
     "score_symbol_group": "symbol_groups",
     "list_zones": "pcb_zones",
+    "list_pcb_checkpoints": "pcb_checkpoints",
 }
 
 # Per-mutation categories that become stale.
@@ -481,6 +482,14 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "rotate_symbol_group": {"symbol_inventory", "symbol_groups", "placement"},
     "add_zone": {"pcb_zones"},
     "delete_zone": {"pcb_zones"},
+    "pcb_clear_affected_nets": {"pcb_nets", "pcb_inventory"},
+    "restore_pcb_checkpoint": {
+        "pcb_inventory",
+        "pcb_nets",
+        "pcb_placement",
+        "pcb_properties",
+        "pcb_zones",
+    },
 }
 
 # Token-efficient annotation prefix.

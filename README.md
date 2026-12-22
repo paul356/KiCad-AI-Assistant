@@ -406,6 +406,7 @@ kcaa
 | `pcb_route_plan` | Read-only coarse route plan (Stage A congestion map + Stage B subnet decomposition/negotiation): returns a `plan_id` and an LLM-readable report with millimetre guide anchor chains, layer sequences, via points, costs, unroutable reasons and congestion hotspots; writes nothing |
 | `pcb_route_execute` | Execute selected subnets of a route plan through PNS (Stage C only), with optional selector and per-subnet anchor overrides; no automatic retry/rework, atomic per-subnet writes, stale-plan and external-conflict refusal |
 | `pcb_review_routing` | Read-only routing review report: DRC groups with net/reference attribution, unconnected ratsnest pairs, length/skew rule failures, per-net state and optional overlay PNG; never writes the board or reworks automatically |
+| `pcb_clear_affected_nets` | Report or remove copper owned by moved footprints' pad nets: read-only by default (`dry_run=True`), reports per-net track/arc/via counts, layers, bounds and connectivity (`connected: null` + `connectivity_error` if the check fails); explicit `dry_run=False` deletes only those nets' segments/arcs/vias while other nets, footprints and all zones stay byte-identical, with board lock, atomic write and `.bak`; no automatic replan |
 | `pcb_add_vias` | Add one or more through-hole vias in a single write, pre-checked against netclass and clearance rules |
 | `pcb_delete_tracks` | Delete track segments and arcs matched by their endpoint coordinates |
 | `pcb_delete_vias` | Delete vias matched by their (x, y) position |
@@ -436,7 +437,9 @@ kcaa
 | `cancel_placement_job` | Request cancellation of an analytic-placement job |
 
 See [the placement objective guide](docs/pcb-placement.md) for the objective
-terms, the smooth surrogate, legalization guarantees and lock semantics.
+terms, the smooth surrogate, legalization guarantees and lock semantics, and
+[the PCB agent workflow guide](docs/pcb-workflow.md) for the explicit
+plan → review → cleanup/checkpoint outer loop and stop criteria.
 
 ### PCB Groups
 
@@ -480,6 +483,9 @@ terms, the smooth surrogate, legalization guarantees and lock semantics.
 | `save_project_version` | Save a project version archive (schematic+PCB+project file) |
 | `list_project_versions` | List saved project version archives |
 | `restore_project_version` | Restore project files together to a saved archive |
+| `save_pcb_checkpoint` | Save a lightweight byte-exact board checkpoint bound to the current SHA-256 (optional label/note/iteration); stored in the bounded user-data checkpoint directory, never inside the project/repository |
+| `list_pcb_checkpoints` | List saved board checkpoints newest-first with time, label, note, iteration, hash and id; read-only for the board |
+| `restore_pcb_checkpoint` | Restore one board checkpoint's exact bytes after validating id/archive/content hash, keeping the current board in `.bak`; atomic and explicit—no automatic best-round choice |
 | `generate_pcb_thumbnail` | Render a PCB thumbnail image |
 | `export_pcb_layer_image` | Render the board — or a single copper layer — as an image returned to the model; writes a PNG file only when `output_dir` is given |
 

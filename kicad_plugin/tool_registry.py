@@ -590,6 +590,23 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "refill_zones": ToolPolicy(kind="ipc_action"),
     "update_pcb_from_schematic": ToolPolicy(kind="ipc_action"),
     "reload_kicad": ToolPolicy(kind="ui_refresh", clear_dirty_paths_arg="paths"),
+    # PCB workflow tools (affected-net cleanup and board checkpoints)
+    # Cleanup defaults to dry_run=True; only explicit dry_run=False writes,
+    # so the plugin's snapshot/dirty side effects follow the same flag.
+    "pcb_clear_affected_nets": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        dry_run_arg="dry_run",
+    ),
+    "save_pcb_checkpoint": ToolPolicy(kind="versioning", path_arg="pcb_path"),
+    "list_pcb_checkpoints": ToolPolicy(kind="query"),
+    "restore_pcb_checkpoint": ToolPolicy(
+        kind="versioning",
+        path_arg="pcb_path",
+        mark_dirty=True,
+    ),
     # Version tools
     "save_project_version": ToolPolicy(
         kind="versioning",

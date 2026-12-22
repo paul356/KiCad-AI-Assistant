@@ -400,6 +400,7 @@ kcaa
 | `pcb_route_plan` | 只读粗布规划（Stage A 拥塞图 + Stage B 子网分解/协商）：返回 `plan_id` 与面向 LLM 的报告，含毫米级引导锚点链、层序列、换层点、代价、不可布原因与拥塞热点；不写盘 |
 | `pcb_route_execute` | 按计划执行选定子网的 PNS 细化布线（仅 Stage C），支持网/子网选择器与逐子网锚点覆盖；不做自动重试/返工，仅原子写入成功子网，拒绝失效计划与外部冲突 |
 | `pcb_review_routing` | 只读布线评审报告：按类型分组的 DRC（含网络/位号归并）、未连接飞线对、长度/skew 规则违例、每网状态和可选叠加图 PNG；不写板、不自动返工 |
+| `pcb_clear_affected_nets` | 报告或清理被移动封装焊盘所属网络的铜箔：默认只读（`dry_run=True`）列出每网走线/圆弧/过孔数量、层、坐标范围与连通性；显式 `dry_run=False` 时仅删除这些网络的 segment/arc/via，其它网络、封装和所有 zone 字节保持不变，沿用板级锁、原子写与 `.bak`，不自动重新规划 |
 | `pcb_add_vias` | 一次写入添加一个或多个通孔过孔，写入前按网络类和间距规则校验 |
 | `pcb_delete_tracks` | 按端点坐标删除走线段和圆弧 |
 | `pcb_delete_vias` | 按 (x, y) 坐标删除过孔 |
@@ -430,7 +431,8 @@ kcaa
 | `cancel_placement_job` | 请求取消后台解析摆放任务 |
 
 目标函数、平滑代理、合法化保证与锁定语义见
-[摆放目标指南](docs/pcb-placement.md)。
+[摆放目标指南](docs/pcb-placement.md)。显式的"摆放方案 → 评审 → 清理/检查点"外循环与停止判据见
+[PCB 智能体工作流指南](docs/pcb-workflow.md)。
 
 ### PCB 分组
 
@@ -474,6 +476,9 @@ kcaa
 | `save_project_version` | 保存项目版本归档（原理图+PCB+项目文件） |
 | `list_project_versions` | 列出已保存的项目版本归档 |
 | `restore_project_version` | 将项目文件一起恢复到已保存的归档 |
+| `save_pcb_checkpoint` | 保存绑定当前 SHA-256 的轻量、字节精确的板级检查点（可选 label/note/iteration）；存于有界的用户数据检查点目录，不污染项目/仓库 |
+| `list_pcb_checkpoints` | 按时间倒序列出已保存的板级检查点（时间、label、note、iteration、hash、id）；不修改板文件 |
+| `restore_pcb_checkpoint` | 校验 id/归档/内容 hash 后按检查点精确恢复板文件，并把当前板保存为 `.bak`；原子写且始终显式调用，不自动挑选最优轮次 |
 | `generate_pcb_thumbnail` | 渲染 PCB 缩略图 |
 | `export_pcb_layer_image` | 将整板或单个铜层渲染为图片返回给模型，仅在传入 `output_dir` 时才写出 PNG 文件 |
 
