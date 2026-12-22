@@ -16,6 +16,7 @@ import time
 
 import pytest
 
+from kcaa.router.path_postprocess import OutputSegment
 from kcaa.router.router import RouteResult
 from kcaa.utils.cancellation import RouteCancelled
 
@@ -64,7 +65,7 @@ async def _tick() -> None:
     await asyncio.sleep(0.01)
 
 
-async def _call(tools, board, ref_a="R1", dry_run=True):
+async def _call(tools, board, ref_a="R1", dry_run=True, **kwargs):
     return await tools["pcb_route_pad_to_pad"](
         pcb_path=board,
         ref_a=ref_a,
@@ -75,6 +76,28 @@ async def _call(tools, board, ref_a="R1", dry_run=True):
         ctx=None,
         algorithm="astar",
         dry_run=dry_run,
+        **kwargs,
+    )
+
+
+def _connected_result() -> RouteResult:
+    """A fake route that actually joins R1.1 (9.5, 20) to C1.1 (20, 30.5)."""
+    return RouteResult(
+        segments=[
+            OutputSegment(
+                x1=9.5,
+                y1=20.0,
+                x2=20.0,
+                y2=30.5,
+                width=0.25,
+                layer="F.Cu",
+                net="VCC",
+            )
+        ],
+        start=(9.5, 20.0),
+        end=(20.0, 30.5),
+        layers_used=["F.Cu"],
+        algorithm="pns",
     )
 
 
@@ -388,21 +411,85 @@ def test_second_same_board_route_after_write_is_not_stale(monkeypatch, tools, bo
     """The stale-snapshot token is captured after acquiring the lock: the
     first route's write must not make the queued second route look stale."""
 
+    calls: list[int] = []
+
     def writer(req, *, cancel=None):
-        time.sleep(0.15 if req.ref_a == "first" else 0.01)
-        return RouteResult()
+        time.sleep(0.15 if not calls else 0.01)
+        calls.append(1)
+        return _connected_result()
 
     _patch(monkeypatch, writer)
 
     async def scenario():
-        first = asyncio.create_task(_call(tools, board_copy, ref_a="first", dry_run=False))
+        first = asyncio.create_task(
+            _call(
+                tools,
+                board_copy,
+                dry_run=False,
+                allow_redundant=True,
+                allow_same_net_contact=True,
+            )
+        )
         await asyncio.sleep(0.02)
-        second = asyncio.create_task(_call(tools, board_copy, ref_a="second", dry_run=False))
+        second = asyncio.create_task(
+            _call(
+                tools,
+                board_copy,
+                dry_run=False,
+                allow_redundant=True,
+                allow_same_net_contact=True,
+            )
+        )
         return await asyncio.gather(first, second)
 
     first, second = (_payload(raw) for raw in asyncio.run(scenario()))
     assert "error" not in first
     assert "error" not in second
+
+
+def test_concurrent_route_second_call_rechecks_connectivity_under_lock(
+    monkeypatch, tools, board_copy
+):
+    """The connectivity pre-check runs after the per-board lock is held:
+    a call queued behind a write must see the new copper and reject as
+    already_connected instead of routing and writing a duplicate."""
+    from kcaa.tools.pcb_routing_tools import _segment_fields
+    from kcaa.utils.pcb_sexp_utils import load_pcb
+
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def writer(req, *, cancel=None):
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        if calls == 1:
+            time.sleep(0.15)
+        return _connected_result()
+
+    _patch(monkeypatch, writer)
+
+    async def scenario():
+        first = asyncio.create_task(_call(tools, board_copy, dry_run=False))
+        await asyncio.sleep(0.02)
+        second = asyncio.create_task(_call(tools, board_copy, dry_run=False))
+        return await asyncio.gather(first, second)
+
+    first, second = (_payload(raw) for raw in asyncio.run(scenario()))
+    results = [first, second]
+    successes = [r for r in results if "error" not in r]
+    rejected = [r for r in results if r.get("reason") == "already_connected"]
+    assert len(successes) == 1, results
+    assert len(rejected) == 1, results
+    assert rejected[0]["written"] is False
+    assert rejected[0]["backup_path"] is None
+    assert calls == 1
+
+    before = load_pcb(_FIXTURE)
+    after = load_pcb(board_copy)
+    before_segments = sum(1 for node in before if _segment_fields(node) is not None)
+    after_segments = sum(1 for node in after if _segment_fields(node) is not None)
+    assert after_segments == before_segments + 1
 
 
 def test_cancelled_queued_worker_releases_lock(monkeypatch, tools, tmp_path):
@@ -540,6 +627,14 @@ def test_identity_hash_runs_off_event_loop(monkeypatch, tools, tmp_path):
     # ``save_pcb`` copies the (large) file for its .bak and fsyncs; that is
     # already documented as a write-path stall and is not under test here.
     monkeypatch.setattr(routing_tools, "save_pcb", lambda path, data: None)
+    # The board bytes are deliberately not a real PCB: skip the connectivity
+    # checks whose job is to parse them (this test is about fingerprinting).
+    monkeypatch.setattr(
+        routing_tools,
+        "copper_components",
+        lambda path, net, data=None: [frozenset({("F.Cu", 0.0, 0.0)})],
+    )
+    monkeypatch.setattr(routing_tools, "pads_connected", lambda *args, **kwargs: True)
 
     async def scenario():
         loop_ident = threading.get_ident()
@@ -555,7 +650,7 @@ def test_identity_hash_runs_off_event_loop(monkeypatch, tools, tmp_path):
                 last = now
 
         tick = asyncio.create_task(ticker())
-        raw = await asyncio.wait_for(_call(tools, board, dry_run=False), 5.0)
+        raw = await asyncio.wait_for(_call(tools, board, dry_run=False, allow_redundant=True), 5.0)
         stop.set()
         await asyncio.wait_for(tick, 1.0)
         return loop_ident, raw, gaps
@@ -632,7 +727,7 @@ def test_identity_hash_does_not_wait_for_saturated_default_executor(monkeypatch,
     monkeypatch.setattr(routing_tools, "_to_thread", selective_to_thread)
 
     def fake(req, *, cancel=None):
-        return RouteResult()
+        return _connected_result()
 
     _patch(monkeypatch, fake)
 
@@ -787,7 +882,7 @@ def test_no_await_between_final_check_and_save(monkeypatch, tools, board_copy):
     monkeypatch.setattr(routing_tools, "_board_identity", hooked_identity)
 
     def fake(req, *, cancel=None):
-        return RouteResult()
+        return _connected_result()
 
     _patch(monkeypatch, fake)
 
