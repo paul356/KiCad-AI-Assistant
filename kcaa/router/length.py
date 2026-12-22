@@ -2021,15 +2021,26 @@ def _via_contact_shapes(
     layers: tuple[str, ...],
     copper_layers: list[str],
 ) -> list[tuple[str, Any]]:
-    """A via's annular copper: one disc per copper layer it spans."""
+    """A via's annular copper: one disc per copper layer it spans.
+
+    A through via is stored as ``(layers "F.Cu" "B.Cu")`` on any layer count,
+    so declared endpoint layers expand to the contiguous copper span between
+    them in stack order — the same rule as :meth:`_NetGraph._add_via`.
+    """
     radius = max(float(diameter), 0.0) / 2.0
     disc = _ShapelyPoint(float(x), float(y)).buffer(max(radius, 1e-9), quad_segs=16)
-    names: list[str] = []
-    for layer in layers:
-        if layer == "*.Cu":
-            names.extend(copper_layers or ["F.Cu", "B.Cu"])
+    if "*.Cu" in layers:
+        names = list(copper_layers) or ["F.Cu", "B.Cu"]
+    elif copper_layers:
+        via_layers = [layer for layer in layers if layer in copper_layers and layer.endswith(".Cu")]
+        if len(via_layers) >= 2:
+            lo = copper_layers.index(via_layers[0])
+            hi = copper_layers.index(via_layers[-1])
+            names = copper_layers[min(lo, hi) : max(lo, hi) + 1]
         else:
-            names.append(layer)
+            names = via_layers
+    else:
+        names = [layer for layer in layers if layer.endswith(".Cu")]
     out: list[tuple[str, Any]] = []
     seen: set[str] = set()
     for name in names:

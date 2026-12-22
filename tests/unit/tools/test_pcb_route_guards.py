@@ -17,7 +17,7 @@ import pytest
 
 from kcaa.router.length import pads_connected
 from kcaa.router.pair import PairRouteResult
-from kcaa.router.path_postprocess import OutputSegment
+from kcaa.router.path_postprocess import OutputSegment, OutputVia
 from kcaa.router.router import RouteResult
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 
@@ -69,18 +69,26 @@ _PRO = {
 }
 
 
-def _fp(ref: str, x: float, y: float, pads: list[tuple[str, float, float, str, float]]) -> str:
-    """One footprint with SMD F.Cu pads at local (dx, dy)."""
+def _fp(
+    ref: str,
+    x: float,
+    y: float,
+    pads: list[tuple[str, float, float, str, float]],
+    *,
+    pad_layer: str = "F.Cu",
+) -> str:
+    """One footprint with SMD pads at local (dx, dy)."""
     lines = [
         '\t(footprint "Test:FP"',
         '\t\t(layer "F.Cu")',
         f"\t\t(at {x} {y} 0)",
         f'\t\t(property "Reference" "{ref}")',
     ]
+    pad_layers = f'"{pad_layer}"' + (' "F.Mask"' if pad_layer == "F.Cu" else "")
     for number, dx, dy, net, size in pads:
         lines.append(
             f'\t\t(pad "{number}" smd rect (at {dx} {dy}) '
-            f'(size {size} {size}) (layers "F.Cu" "F.Mask") (net "{net}"))'
+            f'(size {size} {size}) (layers {pad_layers}) (net "{net}"))'
         )
     lines.append("\t)")
     return "\n".join(lines) + "\n"
@@ -126,6 +134,8 @@ def _board(
     extras="",
     nets=("VCC",),
     outline=None,
+    copper_layers=("F.Cu", "B.Cu"),
+    stackup="",
 ):
     """Write a minimal synthetic board (and matching .kicad_pro)."""
     net_lines = "".join(f'\t(net "{net}")\n' for net in nets)
@@ -136,17 +146,22 @@ def _board(
             f"\t(gr_rect (start {x0} {y0}) (end {x1} {y1}) "
             '(stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))\n'
         )
+    if tuple(copper_layers) == ("F.Cu", "B.Cu"):
+        layer_lines = '\t\t(0 "F.Cu" signal)\n\t\t(31 "B.Cu" signal)\n'
+    else:
+        layer_ids = {"F.Cu": 0, "In1.Cu": 4, "In2.Cu": 6, "B.Cu": 2}
+        layer_lines = "".join(
+            f'\t\t({layer_ids[layer]} "{layer}" signal)\n' for layer in copper_layers
+        )
+    setup = f"\t(setup\n\t\t(stackup\n{stackup}\t\t)\n\t)\n" if stackup else ""
     text = (
         "(kicad_pcb\n"
         "\t(version 20260206)\n"
         '\t(generator "pcbnew")\n'
         '\t(generator_version "10.0")\n'
         "\t(general (thickness 1.6))\n"
-        "\t(layers\n"
-        '\t\t(0 "F.Cu" signal)\n'
-        '\t\t(31 "B.Cu" signal)\n'
-        '\t\t(44 "Edge.Cuts" user)\n'
-        "\t)\n" + net_lines + "".join(footprints) + extras + edge + ")\n"
+        "\t(layers\n" + layer_lines + '\t\t(44 "Edge.Cuts" user)\n'
+        "\t)\n" + setup + net_lines + "".join(footprints) + extras + edge + ")\n"
     )
     path = tmp_path / f"{name}.kicad_pcb"
     path.write_text(text, encoding="utf-8")
@@ -160,6 +175,18 @@ def _board(
     return str(path)
 
 
+_COPPER_4L = ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+_STACKUP_4L = (
+    '\t\t\t(layer "F.Cu" (type "copper") (thickness 0.035))\n'
+    '\t\t\t(layer "dielectric 1" (type "prepreg") (thickness 0.4) (epsilon_r 4.3))\n'
+    '\t\t\t(layer "In1.Cu" (type "copper") (thickness 0.035))\n'
+    '\t\t\t(layer "dielectric 2" (type "core") (thickness 0.4) (epsilon_r 4.5))\n'
+    '\t\t\t(layer "In2.Cu" (type "copper") (thickness 0.035))\n'
+    '\t\t\t(layer "dielectric 3" (type "prepreg") (thickness 0.6) (epsilon_r 4.3))\n'
+    '\t\t\t(layer "B.Cu" (type "copper") (thickness 0.035))\n'
+)
+
+
 def _two_pad_board(tmp_path, *, name, extras="", pos_a=(0, 0), pos_b=(10, 0)):
     return _board(
         tmp_path,
@@ -169,6 +196,22 @@ def _two_pad_board(tmp_path, *, name, extras="", pos_a=(0, 0), pos_b=(10, 0)):
             _fp("B1", pos_b[0], pos_b[1], [("1", 0, 0, "VCC", 0.5)]),
         ],
         extras=extras,
+    )
+
+
+def _four_layer_board(tmp_path, *, name, extras="", footprints=None):
+    if footprints is None:
+        footprints = [
+            _fp("A1", 0, 0, [("1", 0, 0, "VCC", 0.5)]),
+            _fp("B1", 10, 0, [("1", 0, 0, "VCC", 0.5)]),
+        ]
+    return _board(
+        tmp_path,
+        name=name,
+        footprints=footprints,
+        extras=extras,
+        copper_layers=_COPPER_4L,
+        stackup=_STACKUP_4L,
     )
 
 
@@ -279,8 +322,19 @@ def _install_pair_route(monkeypatch, result: PairRouteResult) -> None:
     )
 
 
-def _seg(x1, y1, x2, y2, net="VCC") -> OutputSegment:
-    return OutputSegment(x1=x1, y1=y1, x2=x2, y2=y2, width=0.2, layer="F.Cu", net=net)
+def _seg(x1, y1, x2, y2, net="VCC", layer="F.Cu") -> OutputSegment:
+    return OutputSegment(x1=x1, y1=y1, x2=x2, y2=y2, width=0.2, layer=layer, net=net)
+
+
+def _via_result(x, y, net="VCC") -> OutputVia:
+    return OutputVia(
+        x=x,
+        y=y,
+        diameter=0.8,
+        drill=0.4,
+        layers=("F.Cu", "B.Cu"),
+        net=net,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +538,126 @@ class TestSameNetContact:
         assert _sha(board) == before
         assert not os.path.exists(board + ".bak")
 
+    def test_inner_layer_segment_touching_through_via_rejected(self, tools, tmp_path, monkeypatch):
+        board = _four_layer_board(
+            tmp_path,
+            name="contact_via_inner_segment",
+            extras=_via(5, 0),
+        )
+        _install_single_route(
+            monkeypatch,
+            _single_route(
+                [
+                    _seg(0, 0, 0, 4),
+                    _seg(0, 4, 10, 4),
+                    _seg(10, 4, 10, 0),
+                    _seg(4, 0, 6, 0, layer="In1.Cu"),
+                ]
+            ),
+        )
+        before = _sha(board)
+
+        result = _pad_call(tools, board, dry_run=False)
+
+        assert result["reason"] == "same_net_contact"
+        inner_hits = [
+            collision
+            for collision in result["collisions"]
+            if collision["kind"] == "via" and collision["layer"] == "In1.Cu"
+        ]
+        assert inner_hits
+        assert inner_hits[0]["net"] == "VCC"
+        assert inner_hits[0]["x"] == pytest.approx(5.0, abs=0.05)
+        assert inner_hits[0]["y"] == pytest.approx(0.0, abs=0.05)
+        assert _sha(board) == before
+        assert not os.path.exists(board + ".bak")
+
+        forced = _pad_call(tools, board, dry_run=False, allow_same_net_contact=True)
+        assert "error" not in forced
+        assert forced["backup_path"] is not None
+        assert _sha(board) != before
+
+    def test_new_through_via_touching_inner_layer_track_rejected(
+        self, tools, tmp_path, monkeypatch
+    ):
+        board = _four_layer_board(
+            tmp_path,
+            name="contact_new_via_inner_track",
+            extras=_segment(4, 0, 6, 0, layer="In1.Cu"),
+        )
+        _install_single_route(
+            monkeypatch,
+            _single_route(
+                [
+                    _seg(0, 0, 0, 4),
+                    _seg(0, 4, 10, 4),
+                    _seg(10, 4, 10, 0),
+                ],
+                vias=[_via_result(5, 0)],
+            ),
+        )
+        before = _sha(board)
+
+        result = _pad_call(tools, board, dry_run=False)
+
+        assert result["reason"] == "same_net_contact"
+        inner_hits = [
+            collision
+            for collision in result["collisions"]
+            if collision["kind"] == "track" and collision["layer"] == "In1.Cu"
+        ]
+        assert inner_hits
+        assert inner_hits[0]["net"] == "VCC"
+        assert inner_hits[0]["x"] == pytest.approx(5.0, abs=0.05)
+        assert inner_hits[0]["y"] == pytest.approx(0.0, abs=0.05)
+        assert _sha(board) == before
+        assert not os.path.exists(board + ".bak")
+
+        forced = _pad_call(tools, board, dry_run=False, allow_same_net_contact=True)
+        assert "error" not in forced
+        assert _sha(board) != before
+
+    def test_new_through_via_touching_inner_layer_pad_rejected(self, tools, tmp_path, monkeypatch):
+        board = _four_layer_board(
+            tmp_path,
+            name="contact_new_via_inner_pad",
+            footprints=[
+                _fp("A1", 0, 0, [("1", 0, 0, "VCC", 0.5)]),
+                _fp("C1", 5, 0, [("1", 0, 0, "VCC", 0.8)], pad_layer="In1.Cu"),
+                _fp("B1", 10, 0, [("1", 0, 0, "VCC", 0.5)]),
+            ],
+        )
+        _install_single_route(
+            monkeypatch,
+            _single_route(
+                [
+                    _seg(0, 0, 0, 4),
+                    _seg(0, 4, 10, 4),
+                    _seg(10, 4, 10, 0),
+                ],
+                vias=[_via_result(5, 0)],
+            ),
+        )
+        before = _sha(board)
+
+        result = _pad_call(tools, board, dry_run=False)
+
+        assert result["reason"] == "same_net_contact"
+        inner_hits = [
+            collision
+            for collision in result["collisions"]
+            if collision["kind"] == "pad" and collision["layer"] == "In1.Cu"
+        ]
+        assert inner_hits
+        assert inner_hits[0]["ref"] == "C1"
+        assert inner_hits[0]["pad"] == "1"
+        assert _sha(board) == before
+        assert not os.path.exists(board + ".bak")
+
+        forced = _pad_call(tools, board, dry_run=False, allow_same_net_contact=True)
+        assert "error" not in forced
+        assert _sha(board) != before
+
     def test_non_endpoint_pad_contact_reported(self, tools, tmp_path, monkeypatch):
         board = _board(
             tmp_path,
@@ -554,6 +728,24 @@ class TestSameNetContact:
 
         assert "error" not in result
         assert _sha(board) != before
+
+
+class TestViaSpanExpansion:
+    def test_via_contact_shapes_expand_to_contiguous_inner_copper(self):
+        from kcaa.router.length import _via_contact_shapes
+
+        copper = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+
+        def layers_names(via_layers, stack=copper):
+            return [layer for layer, _shape in _via_contact_shapes(0, 0, 0.8, via_layers, stack)]
+
+        assert layers_names(("F.Cu", "B.Cu")) == copper
+        assert layers_names(("B.Cu", "F.Cu")) == copper
+        assert layers_names(("F.Cu", "In1.Cu")) == ["F.Cu", "In1.Cu"]
+        assert layers_names(("In1.Cu", "In2.Cu")) == ["In1.Cu", "In2.Cu"]
+        assert layers_names(("*.Cu",)) == copper
+        assert layers_names(("F.Cu", "*.Cu", "B.Cu")) == copper
+        assert layers_names(("F.Cu", "B.Cu"), ["F.Cu", "B.Cu"]) == ["F.Cu", "B.Cu"]
 
 
 # ---------------------------------------------------------------------------
