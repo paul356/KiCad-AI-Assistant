@@ -115,7 +115,9 @@ result = await pcb_route_execute(
 * `overrides` is keyed by `subnet_id` from the plan report.  `skip: true`
   skips the subnet.  Supplying `waypoints` (same anchor schema as
   `pcb_route_pad_to_pad`; via entries carry layer transitions) replaces
-  the plan guide for that subnet; `layer_hint` and `via_pairs` refine the
+  the plan guide for that subnet; report `subnets[].anchors` entries can
+  be passed back directly (their informational `layer` / `from_layer`
+  keys are accepted and ignored); `layer_hint` and `via_pairs` refine the
   layer order / allowed transitions.  Subnets without overrides use the
   plan guide translated into the router's `waypoints` chain (a soft anchor
   at every interior region node, plus a via anchor at each layer change;
@@ -127,7 +129,7 @@ result = await pcb_route_execute(
   * plan-guide routes must stay inside the guide's region cells, checked
     on the routed centreline with a `pitch/4` band on each side (normal
     45-degree corner rounding is allowed; a whole-cell offset is rejected).
-    Overrides replace this plan-guide corridor check.
+    Supplying `waypoints` replaces this plan-guide corridor check.
   * every emitted via is checked with `kcaa/router/via_check.py` before it
     is written.
   * waypoint violations, corridor exits, via-check rejections and router

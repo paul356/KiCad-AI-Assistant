@@ -29,7 +29,9 @@ from tests.unit.router.test_global_route import _write_oversubscribed
 from tests.unit.router.test_steiner_rsmt import _write_steiner_board
 
 _TESTS_DIR = Path(__file__).resolve().parents[2]
+_TOOL_FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 _INTEGRATION_FIXTURE = _TESTS_DIR / "integration" / "fixtures" / "test_routing_board.kicad_pcb"
+_ADJACENT_FIXTURE = _TOOL_FIXTURE_DIR / "global_route_adjacent.kicad_pcb"
 
 
 class _MockMCP:
@@ -57,6 +59,13 @@ def tools():
 def board_copy(tmp_path) -> str:
     dst = tmp_path / "board.kicad_pcb"
     shutil.copy(_INTEGRATION_FIXTURE, dst)
+    shutil.copy(_INTEGRATION_FIXTURE.with_suffix(".kicad_pro"), dst.with_suffix(".kicad_pro"))
+    return str(dst)
+
+
+def _adjacent_board(tmp_path) -> str:
+    dst = tmp_path / "adjacent.kicad_pcb"
+    shutil.copy(_ADJACENT_FIXTURE, dst)
     shutil.copy(_INTEGRATION_FIXTURE.with_suffix(".kicad_pro"), dst.with_suffix(".kicad_pro"))
     return str(dst)
 
@@ -384,6 +393,21 @@ def test_plan_is_read_only_and_reports_mm_anchors_layers_vias_and_hotspots(board
     assert set(with_map["congestion_map"]["layers"]) == {"F.Cu", "In1.Cu", "In2.Cu", "B.Cu"}
 
 
+def test_plan_reports_missing_and_malformed_board(tools, tmp_path):
+    missing = str(tmp_path / "missing.kicad_pcb")
+    missing_result = asyncio.run(tools["pcb_route_plan"](missing, options=_options()))
+    assert "error" in missing_result
+    assert "plan_id" not in missing_result
+    assert "Cannot read PCB" in missing_result["error"]
+
+    malformed = tmp_path / "malformed.kicad_pcb"
+    malformed.write_text("(kicad_pcb (version", encoding="utf-8")
+    malformed_result = asyncio.run(tools["pcb_route_plan"](str(malformed), options=_options()))
+    assert "error" in malformed_result
+    assert "plan_id" not in malformed_result
+    assert "Cannot read PCB" in malformed_result["error"]
+
+
 def test_plan_is_independent_of_net_input_order(board_copy):
     first = _plan(
         board_copy,
@@ -576,6 +600,37 @@ def test_modifying_board_after_plan_makes_execute_refuse_stale(monkeypatch, tool
     assert result["results"] == []
     assert Path(board_copy).read_bytes() == external_bytes
     assert not Path(board_copy + ".bak").exists()
+
+
+def test_execute_accepts_plan_report_anchor_entries_as_override(monkeypatch, tools, board_copy):
+    plan = _plan(board_copy, nets=None, options=_options(max_iterations=1))
+    gnd_entry = next(entry for entry in plan["subnets"] if entry["net"] == "GND")
+    report_anchors = gnd_entry["anchors"]
+    assert any(anchor["kind"] == "via" and "from_layer" in anchor for anchor in report_anchors)
+    assert any(anchor["kind"] == "waypoint" and "layer" in anchor for anchor in report_anchors)
+    requests: list = []
+
+    def fake_route(req, data=None, *, cancel=None):
+        requests.append(req)
+        return _fake_route_follow(req, data)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+    _allow_vias(monkeypatch)
+    result = _execute(
+        tools,
+        plan["plan_id"],
+        board_copy,
+        selector={"subnet_ids": [gnd_entry["subnet_id"]]},
+        overrides={gnd_entry["subnet_id"]: {"waypoints": report_anchors}},
+    )
+    assert result["success"] is True
+    assert result["written"] is True
+    assert len(requests) == 1
+    requested = requests[0].waypoints
+    assert [(item["kind"], item["pos"], item.get("to_layer")) for item in requested] == [
+        (anchor["kind"], anchor["pos"], anchor.get("to_layer")) for anchor in report_anchors
+    ]
+    assert all("layer" not in item and "from_layer" not in item for item in requested)
 
 
 def test_execute_override_anchor_chain_is_followed(monkeypatch, tools, board_copy):
@@ -866,6 +921,41 @@ def test_execute_postcheck_failure_restores_board_and_backup(monkeypatch, tools,
     assert not Path(board_copy + ".bak").exists()
 
 
+def test_execute_postcheck_restore_failure_reports_partial_write(monkeypatch, tools, board_copy):
+    plan = _plan(board_copy, nets=None, options=_options(max_iterations=1))
+    vcc_id = next(entry["subnet_id"] for entry in plan["subnets"] if entry["net"] == "VCC")
+    before_bytes = Path(board_copy).read_bytes()
+
+    def fake_route(req, data=None, *, cancel=None):
+        return _fake_route_follow(req, data)
+
+    def failing_restore(path, payload):
+        raise OSError("simulated disk full during restore")
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+    monkeypatch.setattr(routing_tools, "points_connected", lambda *args, **kwargs: False)
+    monkeypatch.setattr(routing_tools, "_atomic_write_bytes", failing_restore)
+    _allow_vias(monkeypatch)
+    result = _execute(tools, plan["plan_id"], board_copy, selector={"nets": ["VCC"]})
+    assert result["success"] is False
+    assert result["written"] is True
+    assert result["written_subnets"] == []
+    assert result["failed_subnets"] == [vcc_id]
+    assert result["backup_path"] == board_copy + ".bak"
+    record = result["results"][0]
+    assert record["status"] == "postcheck-failed"
+    assert record["subnet_id"] == vcc_id
+    assert record["restored"] is False
+    assert record["partial_write"] is True
+    assert "board could not be restored" in record["reason"]
+    assert "simulated disk full during restore" in record["reason"]
+    assert record["warning"] and board_copy + ".bak" in record["warning"]
+    assert record["backup_path"] == board_copy + ".bak"
+    after_bytes = Path(board_copy).read_bytes()
+    assert after_bytes != before_bytes
+    assert Path(board_copy + ".bak").read_bytes() == before_bytes
+
+
 def test_execute_cancellation_rolls_back_board_and_restores_bak(monkeypatch, tools, board_copy):
     plan = _plan(board_copy, nets=None, options=_options(max_iterations=1))
     subnets = sorted(plan["subnets"], key=lambda entry: entry["net"])
@@ -1115,3 +1205,49 @@ def test_internal_batch_route_helper_reports_failure(monkeypatch, board_copy):
     assert status["state"] == "failed"
     assert "unknown net" in status["error"]
     assert status["phase"] == "assign"
+
+
+def test_real_plan_execute_routes_selected_subnet_and_preserves_other_copper(tools, board_copy):
+    plan = _plan(board_copy, nets=None, options=_options(max_iterations=1))
+    subnets = {entry["net"]: entry for entry in plan["subnets"]}
+    before = load_pcb(board_copy)
+    before_vcc_segments = _segments_for_net(before, "VCC")
+    before_gnd_copper = _copper_nodes_for_net(before, "GND")
+    before_bytes = Path(board_copy).read_bytes()
+    result = _execute(
+        tools,
+        plan["plan_id"],
+        board_copy,
+        selector={"subnet_ids": [subnets["VCC"]["subnet_id"]]},
+    )
+    assert result["success"] is True, result
+    assert result["written"] is True
+    assert result["written_subnets"] == [subnets["VCC"]["subnet_id"]]
+    assert result["failed_subnets"] == []
+    record = result["results"][0]
+    assert record["status"] == "written"
+    assert record["segments"]
+    assert Path(board_copy + ".bak").read_bytes() == before_bytes
+    after = load_pcb(board_copy)
+    assert len(_segments_for_net(after, "VCC")) > len(before_vcc_segments)
+    assert _copper_nodes_for_net(after, "GND") == before_gnd_copper
+
+
+def test_internal_batch_route_helper_real_stage_c_writes_copper(tmp_path):
+    board = _adjacent_board(tmp_path)
+    before = load_pcb(board)
+    assert _segments_for_net(before, "ADJ") == []
+    status = asyncio.run(
+        routing_tools.run_pcb_route_batch(
+            board,
+            nets=["ADJ"],
+            dry_run=False,
+            options=_options(max_iterations=1),
+        )
+    )
+    assert status["state"] == "done", status
+    assert status["phase"] == "refine"
+    entries = [entry for entry in status["per_subnet"] if entry["net"] == "ADJ"]
+    assert entries and entries[0]["status"] == "refined", entries
+    assert _segments_for_net(load_pcb(board), "ADJ")
+    assert Path(board + ".bak").exists()

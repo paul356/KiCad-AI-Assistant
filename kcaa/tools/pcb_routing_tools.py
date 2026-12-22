@@ -995,7 +995,7 @@ async def run_pcb_route_batch(
         try:
             await future
         except Exception:  # noqa: BLE001 - timeout reporting must not mask the timeout
-            pass
+            pass  # nosec B110 -- timeout reporting must not mask the timeout
         payload = _batch_route_status_payload(job)
         payload["state"] = "timeout"
         payload["error"] = f"global routing timed out after {timeout_s:g}s"
@@ -1257,7 +1257,10 @@ def _build_route_plan_sync(
     max_hotspots: int,
     cancel: CancelToken,
 ) -> dict[str, Any]:
-    tree, identity = _load_with_identity_sync(pcb_path)
+    try:
+        tree, identity = _load_with_identity_sync(pcb_path)
+    except (OSError, ValueError) as exc:
+        return {"error": f"Cannot read PCB: {exc}"}
     if identity is None:
         return {"error": f"could not read board {pcb_path!r}"}
     map_options = {
@@ -1397,10 +1400,19 @@ def _normalize_route_overrides(plan: _RoutePlan, raw: Any) -> dict[str, dict[str
                 label = f"override waypoints[{index}] for {subnet_id!r}"
                 if not isinstance(waypoint, dict):
                     raise ValueError(f"{label} must be a dict")
-                unknown_w = sorted(set(waypoint) - {"kind", "pos", "tol_mm", "to_layer"})
+                unknown_w = sorted(
+                    set(waypoint) - {"kind", "pos", "tol_mm", "to_layer", "layer", "from_layer"}
+                )
                 if unknown_w:
                     names = ", ".join(repr(key) for key in unknown_w)
                     raise ValueError(f"unknown anchor key(s) in {label}: {names}")
+                for layer_key in ("layer", "from_layer"):
+                    if layer_key in waypoint:
+                        layer_value = waypoint[layer_key]
+                        if layer_value is not None and (
+                            not isinstance(layer_value, str) or not layer_value
+                        ):
+                            raise ValueError(f"{label} {layer_key!r} must be a layer name")
                 kind = waypoint.get("kind")
                 if kind not in ("waypoint", "via"):
                     raise ValueError(
@@ -1898,7 +1910,7 @@ def _execute_route_plan_sync(
                     "board changed externally during route execution; refusing to write"
                 ),
             )
-            if commit["written"]:
+            if commit["written"] and commit["error"] is None:
                 new_identity = _board_identity(pcb_path)
                 if new_identity is None:
                     raise RuntimeError("failed to fingerprint the board after writing")
@@ -1926,6 +1938,26 @@ def _execute_route_plan_sync(
                         backup_path=commit["backup_path"],
                     )
                 )
+            elif commit["written"]:
+                # Validation failed and restoring the pre-call bytes raised
+                # OSError: the board remains in the written state.  Report it
+                # as a failed partial write, not as a written subnet.
+                new_identity = _board_identity(pcb_path)
+                if new_identity is not None:
+                    expected_identity = new_identity
+                committed_any = True
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "postcheck-failed",
+                        reason=commit["error"] or "post-write validation failed",
+                        warning=commit["warning"],
+                        backup_path=commit["backup_path"],
+                        restored=False,
+                        partial_write=True,
+                    )
+                )
+                failed_ids.append(sid)
             elif commit["restored"]:
                 results.append(
                     _execution_result_stub(
@@ -4766,7 +4798,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
           ``waypoints`` (a ``pcb_route_pad_to_pad``-style anchor chain:
           ``{"kind": "waypoint", "pos": [x, y], "tol_mm"?}`` or
           ``{"kind": "via", "pos": [x, y], "to_layer", "tol_mm"?}``;
-          supplying it replaces the plan guide for that subnet),
+          supplying it replaces the plan guide for that subnet; report
+          ``anchors`` entries are accepted directly, with their report-only
+          ``layer`` / ``from_layer`` keys ignored),
           ``layer_hint`` (preferred layer) and ``via_pairs`` (allowed
           ``[from_layer, to_layer]`` transitions).  Unknown keys, unknown
           subnet ids, unknown anchor kinds and invalid values are rejected
@@ -4887,7 +4921,15 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "written": False,
                 "results": [],
             }
-        assert selected is not None
+        if selected is None:
+            return {
+                "success": False,
+                "error": "selector matched no subnets in the plan",
+                "reason": "invalid_argument",
+                "plan_id": plan_id,
+                "written": False,
+                "results": [],
+            }
         selected_ids = [entry["subnet_id"] for entry in selected]
 
         lock = route_lock_for(plan.pcb_path)
