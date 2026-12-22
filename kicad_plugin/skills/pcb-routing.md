@@ -1,7 +1,7 @@
 ---
 name: pcb-routing
 priority: 95
-description: "PCB pad-to-pad, point-to-point repair and differential-pair routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_points, pcb_route_diff_pair, length measurement and length/skew tuning, impedance (Z0/Zdiff) lookup and width/gap solving, netclass write-back, failure retry"
+description: "PCB routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_points, pcb_route_diff_pair; length/skew tuning, impedance (Z0/Zdiff) lookup/solve, netclass write-back, retries"
 tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_points, pcb_route_global, pcb_route_drc_loop, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
 ---
 # PCB routing workflow
