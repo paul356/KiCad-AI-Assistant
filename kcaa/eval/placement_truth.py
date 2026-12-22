@@ -13,7 +13,6 @@ before a record is returned.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import copy
 import hashlib
@@ -24,7 +23,6 @@ import platform
 import shutil
 import subprocess  # nosec B404 -- fixed literal git rev-parse HEAD, no user input
 import tempfile
-import time
 from typing import Any
 
 from kcaa.placement.analytic import apply_positions
@@ -44,6 +42,7 @@ from kcaa.placement.objective import (
 from kcaa.placement.planner import plan_placement
 from kcaa.placement.refinement import RefinementConfig
 from kcaa.tools.pcb_placement_helpers import board_net_names
+from kcaa.tools.pcb_routing_tools import run_pcb_route_batch
 from kcaa.utils.file_utils import get_project_files
 from kcaa.utils.pcb_design_rules import (
     _KICAD_DEFAULT_DESIGN_RULES,
@@ -810,57 +809,18 @@ async def _run_global_route(
     effective_timeout = DEFAULT_ROUTE_TIMEOUT_S if timeout_s is None else float(timeout_s)
     if not math.isfinite(effective_timeout) or effective_timeout <= 0.0:
         raise ValueError(f"route timeout must be a positive finite number, got {timeout_s!r}")
-    route_fn = _get_tool("pcb_route_global")
-    status_fn = _get_tool("get_global_route_status")
-    started = await route_fn(
-        pcb_path=pcb_path,
+    # The public global-route tool is retired (#486); the evaluation
+    # pipeline reuses the internal Stage A/B/C helper directly and keeps
+    # the same terminal status-dict shape.
+    status = await run_pcb_route_batch(
+        pcb_path,
         nets=None,
         dry_run=False,
         options=options,
+        timeout_s=effective_timeout,
     )
-    if "error" in started:
-        return {
-            "state": "failed",
-            "error": started.get("error"),
-            "timeout_s": effective_timeout,
-            "total_overflow": None,
-            "subnets_total": None,
-            "subnets_done": None,
-            "per_subnet": [],
-        }
-    job_id = started.get("job_id")
-    deadline = time.monotonic() + effective_timeout
-    while True:
-        status = await status_fn(job_id)
-        if status.get("error") and "state" not in status:
-            return {
-                "state": "failed",
-                "error": status.get("error"),
-                "timeout_s": effective_timeout,
-                "total_overflow": None,
-                "subnets_total": None,
-                "subnets_done": None,
-                "per_subnet": [],
-            }
-        if status.get("state") in ("done", "failed", "cancelled"):
-            status["timeout_s"] = effective_timeout
-            return status
-        if time.monotonic() >= deadline:
-            try:
-                cancel_fn = _get_tool("cancel_global_route")
-                await cancel_fn(job_id)
-            except Exception:  # noqa: BLE001 - timeout reporting must not mask the timeout
-                pass  # nosec B110 -- timeout reporting must not mask the timeout
-            return {
-                "state": "timeout",
-                "error": f"global routing timed out after {effective_timeout:g}s",
-                "timeout_s": effective_timeout,
-                "total_overflow": status.get("total_overflow"),
-                "subnets_total": status.get("subnets_total"),
-                "subnets_done": status.get("subnets_done"),
-                "per_subnet": status.get("per_subnet", []),
-            }
-        await asyncio.sleep(0.05)
+    status["timeout_s"] = effective_timeout
+    return status
 
 
 def _routing_record(

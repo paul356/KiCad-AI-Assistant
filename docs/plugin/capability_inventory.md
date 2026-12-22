@@ -92,14 +92,15 @@ Empty-only deletion refuses to remove a library that still holds definitions. On
 
 ---
 
-### 1.1.1 Global routing surface
+### 1.1.1 Agent-guided batch routing surface
 
-The batch global-routing tools — `pcb_route_global`,
-`get_global_route_status` and `cancel_global_route` — are part of the PCB
-routing surface, not the schematic/symbol inventory counted above.  Their
-contract (phases `map`/`assign`/`refine`, dry-run, corridor enforcement,
-`unrouted-in-guide`, via checking and cancellation rollback) is documented
-in `README.md` and `docs/pcb-routing.md`.
+The route planning and detail execution tools — `pcb_route_plan` (read-only
+Stage A/B report) and `pcb_route_execute` (Stage C per-subnet execution) —
+are part of the PCB routing surface, not the schematic/symbol inventory
+counted above.  Their contract (plan handle, millimetre anchor report,
+selector/overrides, corridor and via checks, atomic writes, stale-plan
+refusal and independent DRC review) is documented in `README.md` and
+`docs/pcb-routing.md`.
 
 ### 1.2 Defer — valid tools outside the plugin profile (1 tool)
 

@@ -490,21 +490,11 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         auto_snapshot=True,
         mark_dirty=True,
     ),
-    # Global routing is asynchronous: the snapshot is the pre-job board,
-    # taken before the tool returns.  The background worker may write the
-    # board after this call; that later write is not reflected in this
-    # snapshot, so the plugin must treat the result as potentially dirty
-    # even though the job_id has only just been returned.
-    "pcb_route_global": ToolPolicy(
-        kind="file_mutation",
-        path_arg="pcb_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-        dry_run_arg="dry_run",
-    ),
-    "get_global_route_status": ToolPolicy(kind="query"),
-    "cancel_global_route": ToolPolicy(kind="query"),
-    "pcb_route_drc_loop": ToolPolicy(
+    # Coarse route planning is read-only (Stage A/B report only, no write);
+    # detail execution writes selected subnets atomically under the route
+    # lock, so the plugin snapshots the board before and marks it dirty.
+    "pcb_route_plan": ToolPolicy(kind="query"),
+    "pcb_route_execute": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
         auto_snapshot=True,

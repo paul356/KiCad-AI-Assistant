@@ -6,38 +6,76 @@ with an obstacle-avoiding track; the default ``"shove"`` strategy
 anchored endpoints pinned) when a detour alone cannot clear the
 corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
 
-## Global routing (batch)
+## Coarse route plan and agent-guided detail routing
 
-`pcb_route_global` plans and optionally writes a whole batch:
+Batch routing follows an explicit agent-owned loop:
 
-1. **map** — the coarse per-layer congestion map from the region graph.
-2. **assign** — each two-pin subnet gets a negotiated region guide.
-3. **refine** — each guide is translated into the router's `waypoints`
-   chain (a soft anchor at every interior region node, plus a via anchor at
-   each layer change; `tol_mm = pitch / 4`) and routed with the existing PNS
-   engine.  The routed centreline is also checked against the guide's region
-   cells with a `pitch/4` band on each side, matching the soft-anchor
-   tolerance and allowing normal 45-degree corner rounding.  At the default
-   1 mm pitch the accepted corridor is therefore roughly 1.5 cells wide; a
-   whole-cell offset is four times the band and is rejected.  This is a
-   geometric centreline audit, not a DRC-verified clearance result.  Any
-   waypoint, final-leg, via-site or region-check violation invalidates that
-   subnet's assignment and re-assigns it with a raised present cost on the
-   offending regions and carried-over history, up to `guide_retry_limit`
-   re-assignments (default `2`).  If the budget is exhausted, the subnet is
-   reported as `unrouted-in-guide` and the other subnets' committed copper
-   is kept.  An out-of-corridor path is never reported as a successful
-   in-guide route.
-4. Every emitted via is checked with `kcaa/router/via_check.py` before it is
-   written; a rejected subnet does not commit and its violations are
-   surfaced in the per-subnet record.
+> **plan report → LLM adjustment → detail execute → independent DRC review**
+
+The engine stays deterministic.  There is no automatic DRC→rework loop and
+no internal automatic re-negotiation, corridor retry or rework in the
+detail executor; the agent reviews the plan report, adjusts anchors/layers
+or skips subnets, executes the selected subset, and reviews DRC separately
+with `run_drc_check`.  Manual single-net primitives (`pcb_route_pad_to_pad`,
+`pcb_route_diff_pair`) and the localized repair primitive (`pcb_route_points`)
+remain available alongside this flow.
+
+### Stage A/B: `pcb_route_plan`
+
+`pcb_route_plan` is read-only: it builds the per-layer congestion map
+(Stage A), decomposes each selected net into two-pin subnets and negotiates
+a coarse region guide per subnet (Stage B).  It writes nothing — the board
+bytes and mtime are unchanged and no `.bak` is created.
+
+```python
+plan = await pcb_route_plan(
+    pcb_path="/path/to/board.kicad_pcb",
+    nets=None,              # every net with >= 2 pads; or explicit names
+    options={
+        "track_width_mm": 0.25,   # required
+        "clearance_mm": 0.2,      # required
+        "pitch_mm": 1.0,
+        "max_iterations": 30,
+    },
+    include_congestion_map=False,  # opt-in raw Stage-A payload
+    max_hotspots=5,
+)
+```
+
+Required `options`: `track_width_mm` and `clearance_mm`.  Optional
+board-stable Stage A/B knobs: `pitch_mm`, `via_diameter_mm`,
+`via_penalty_mm`, `history_growth`, `max_iterations`, `pres_fac_init`,
+`pres_fac_mult` and `pres_fac_cap`.  Unknown keys or invalid values return
+`{"error": ...}`; no new dependencies and no `kicad-cli` are required.
+
+The result carries an opaque `plan_id` bound to the board file fingerprint,
+the validated options and the current assignment state, plus a
+self-contained LLM-readable report:
+
+* `summary`: `iterations`, `converged`, `total_overflow`, `assigned` /
+  `unassigned` counts, `all_routed`, selected `nets`, grid `pitch_mm` /
+  `origin_mm` / `layers`, and `hotspots` — the top overflow edges with
+  `layer`, region grid coordinates `region.a` / `region.b`, millimetre
+  midpoint `mm`, `overflow`, `usage` and `capacity`.
+* `subnets`: per assigned subnet — `subnet_id`, `net`, `from` / `to`
+  (`ref.pad`, or a synthetic Steiner branch point with `xy`), millimetre
+  `anchors` (the guide anchor chain: soft `waypoint` entries with `pos`
+  and `layer`, via entries with `from_layer`/`to_layer` and `pos`,
+  `tol_mm = pitch / 4`), `layer_sequence` (ordered layer runs along the
+  guide), `via_points` (millimetre via positions and layers), and `cost`.
+* `unrouted`: per unassigned subnet — `subnet_id`, `net`, `from` / `to`
+  and a structured `reason`.
+
+The report is deterministic: the input order of `nets` does not affect the
+result.  The raw Stage-A `congestion_map` is omitted by default and only
+included under `"congestion_map"` when `include_congestion_map=True`.
 
 Multi-pin nets are decomposed into two-pin subnets by a capacity-aware
 rectilinear Steiner tree before assignment: an exact Hanan-grid search for
 nets of up to four pads, a bounded Hanan-grid Prim heuristic above that,
 with a Kruskal-MST fallback whenever the Steiner tree is not cheaper (so the
 decomposition never costs more than the old MST-only one).  Steiner branch
-points are internal synthetic pads: a dry-run payload may therefore show a
+points are internal synthetic pads: a plan entry may therefore show a
 subnet endpoint whose `ref` is the reserved `#steiner` name, with its
 position in `xy` (and `pad` as `x,y`).  A branch point is a single-layer
 object: the decomposition picks one copper layer for it, so every incident
@@ -47,211 +85,99 @@ coordinate to the PNS router as a virtual endpoint, so each leg starts or
 ends exactly at the branch point and the written copper meets there as a
 real junction; real-pad endpoints keep the normal pad lookup.
 
-```python
-start = await pcb_route_global(
-    pcb_path="/path/to/board.kicad_pcb",
-    nets=None,              # every net with >= 2 pads
-    dry_run=True,           # stages A+B only; writes nothing
-    options={
-        "track_width_mm": 0.25,   # required
-        "clearance_mm": 0.2,      # required
-        "pitch_mm": 1.0,
-        "max_iterations": 30,
-        "guide_retry_limit": 2,
-    },
-)
-status = await get_global_route_status(start["job_id"])
-```
+### Stage C: `pcb_route_execute`
 
-`dry_run=True` is the default and writes nothing (no reload/save, no `.bak`,
-board mtime unchanged).  `dry_run=False` runs Stage C and writes the refined
-copper subnet by subnet, re-reading the board between subnets.
-
-`get_global_route_status` returns `state` (`queued`, `running`, `done`,
-`cancelled`, `failed`), `phase` (`map`, `assign`, `refine`), `iteration`,
-`total_overflow`, `subnets_done` / `subnets_total`, `cancel_requested`,
-`per_subnet` and (on done) the full result.  Per-subnet statuses are `routed` (dry-run assignment),
-`pending-refine`, `refined`, `unrouted`, `unrouted-in-guide`,
-`via-violation` or `route-failure`.  During assignment `subnets_done`
-counts subnets with a currently committed guide (it saturates after the
-first iteration; use `iteration` and `total_overflow` to watch
-negotiation); during refinement it counts finalized subnets.
-
-The result keeps two distinct flags: `converged` means total edge overflow
-reached zero; `all_routed` means no subnet ended in `unrouted`.  A job can be
-`converged` while a subnet is still unrouted (for example, a sealed target).
-
-The plugin snapshots the board before `pcb_route_global` returns.  The
-background worker may write the board after that snapshot; the snapshot is
-the pre-job state, and later job writes are not reflected in it.
-
-`cancel_global_route` sets the existing cancellation token.  Cancellation
-during assignment or refinement restores the exact pre-job board bytes and
-removes the `.bak` this job created; the terminal state is `cancelled`.  If
-an external writer changed the board first, the job ends `failed`, leaves
-that save and its backup untouched, and reports the conflict instead of
-rolling over it.
-
-## DRC-driven routing feedback loop
-
-`pcb_route_drc_loop` is the deterministic outer loop for batch routing:
-one synchronous call runs the initial global route (Stage A/B/C), checks
-DRC headlessly with `kicad-cli`, and reworks copper-class violations
-until the board is clean, the rework budget is exhausted, cancellation is
-requested, or an error/conflict stops it.  It lives in
-`kcaa/tools/pcb_routing_tools.py` and reuses the shared headless DRC
-helper from `kcaa/tools/drc_tools.py`.
+`pcb_route_execute` runs Stage C only for a selected subset of the plan:
 
 ```python
-result = await pcb_route_drc_loop(
+result = await pcb_route_execute(
+    plan_id=plan["plan_id"],
     pcb_path="/path/to/board.kicad_pcb",
-    nets=None,              # all nets with >= 2 pads; or explicit names
-    options={
-        "track_width_mm": 0.25,   # required
-        "clearance_mm": 0.2,      # required
-        # same optional keys as pcb_route_global:
-        # pitch_mm, via_diameter_mm, via_penalty_mm, history_growth,
-        # max_iterations, pres_fac_init, pres_fac_mult, pres_fac_cap,
-        # guide_retry_limit
+    selector={"nets": ["VCC"]},          # optional net/subnet subset
+    overrides={                          # optional, keyed by subnet_id
+        "<subnet_id>": {
+            "waypoints": [
+                {"kind": "waypoint", "pos": [30.5, 30.5], "tol_mm": 0.25},
+                {"kind": "via", "pos": [40.5, 30.5], "to_layer": "B.Cu"},
+            ],
+            "layer_hint": "F.Cu",        # optional
+            "via_pairs": [["F.Cu", "B.Cu"]],  # optional layer order
+        },
+        # {"skip": True} skips a subnet
     },
-    max_rework_rounds=2,    # default: rework rounds after the initial route
-    max_seconds=600.0,      # default: wall-clock checkpoint between rework rounds
-    on_exhausted="best",    # "best" (default) | "last" | "initial"
 )
 ```
 
-Returned fields:
+* `selector` restricts execution by `nets` and/or `subnet_ids`
+  (intersection when both are given); unknown names/ids or an empty match
+  is rejected.  With `None`, every plan subnet is selected in canonical
+  order.
+* `overrides` is keyed by `subnet_id` from the plan report.  `skip: true`
+  skips the subnet.  Supplying `waypoints` (same anchor schema as
+  `pcb_route_pad_to_pad`; via entries carry layer transitions) replaces
+  the plan guide for that subnet; report `subnets[].anchors` entries can
+  be passed back directly (their informational `layer` / `from_layer`
+  keys are accepted and ignored); `layer_hint` and `via_pairs` refine the
+  layer order / allowed transitions.  Subnets without overrides use the
+  plan guide translated into the router's `waypoints` chain (a soft anchor
+  at every interior region node, plus a via anchor at each layer change;
+  `tol_mm = pitch / 4`).  Unknown override keys, unknown subnet ids,
+  unknown anchor kinds and invalid values return
+  `{"error", "reason": "invalid_argument", ...}` without writing.
+* Each selected subnet is handed to the PNS engine **once**.  There is no
+  automatic `guide_retry_limit` re-negotiation and no rework loop:
+  * plan-guide routes must stay inside the guide's region cells, checked
+    on the routed centreline with a `pitch/4` band on each side (normal
+    45-degree corner rounding is allowed; a whole-cell offset is rejected).
+    Supplying `waypoints` replaces this plan-guide corridor check.
+  * every emitted via is checked with `kcaa/router/via_check.py` before it
+    is written.
+  * waypoint violations, corridor exits, via-check rejections and router
+    `RouteFailure`s are returned per subnet with structured evidence —
+    `status`, `reason`, `violated_waypoints`, `outside_point` and the
+    `route` geometry (segments/arcs/vias) — and write no copper.  Other
+    selected subnets still run (report-and-continue) so the agent can
+    decide whether to change anchors, retry, or replan.
+* Each successful subnet is committed atomically in order: per-board
+  single-writer route lock, pre-write board identity check, `.bak` backup,
+  and post-write copper-island / endpoint connectivity validation (a
+  failure restores the pre-write bytes and `.bak` state through the same
+  `_commit_board_with_postcheck` interface used by the manual routing
+  tools).  Unselected subnets and existing copper (apart from tracks the
+  PNS shove explicitly displaces) stay untouched.  The response carries
+  per-subnet `status` (`written`, `rolled-back`, `skipped`, `unrouted`,
+  `route-failure`, `waypoint-violation`, `corridor-violation`,
+  `via-violation`, `postcheck-failed`, `write-failed`,
+  `external-conflict`, `not-attempted`), written segments/vias and failure
+  evidence.
 
-| field | meaning |
-| --- | --- |
-| `pcb_path` | board path passed to the call |
-| `drc_clean` | `True` iff the final classified copper-violation list is empty |
-| `halted_reason` | `clean`, `max_rounds`, `cancelled`, or `error` |
-| `halted_detail` | optional diagnosis: `round_budget`, `time_budget`, `no_actionable_violations`, `kicad_cli_unavailable`, `external_conflict`, … |
-| `rounds` | rework-round records; each has `round` (1-based), `violations_before`, `violations_after`, `reworked_nets`, `rework_scope` (`"subnet"` or `"net"`), `rework_scope_reason`, `retained_copper` (counts and node evidence for copper kept on reworked nets), `failed_nets`, `restored_nets`, and optional `deleted_tracks` / `deleted_vias` / `pres_fac_used` / `reworked_subnets` / restore counts. The initial route does not occupy a round entry. |
-| `remaining_violations` | classified copper violations of the **finally selected state** (kept on error/cancellation once a classification is known; `[]` when `clean`); each entry carries a `nets` list |
-| `selected_round` | `0` = initial routed state, `k` = state after rework round `k`; `None` when stopped by cancellation/error before final selection |
-| `max_rework_rounds` | effective rework-round limit from the call arguments |
-| `max_seconds` | effective wall-clock checkpoint budget from the call arguments |
-| `elapsed_seconds` | non-negative wall time of the call from before `kicad-cli` preflight and route-lock wait through the loop worker (`time.monotonic()`) |
-| `initial_route` | optional summary present only when the initial route ran (including outer fallback returns): `selected_nets`, `subnets`, `unrouted`, `iterations`, `converged`, `all_routed` |
-| `backup_path` | latest `.bak` written by the loop, or `None` if it wrote nothing |
-| `error` | message when `halted_reason == "error"`, otherwise `None` |
+Plan lifecycle and re-entrancy:
 
-`net_selection` matches `pcb_route_global`: `nets=None` routes every net
-with at least two pads, and explicit `nets` are routed as given.  The
-same writer discipline applies — `.bak` backup, atomic write, per-board
-route lock, and no overwrite of an external writer's save.
+* The plan records the board fingerprint at planning time.  Any external
+  modification (or a write outside this plan) makes it stale; execute
+  refuses with `reason: "stale_plan"` and writes nothing.
+* After a completed execute, the plan fingerprint advances to the new
+  board identity and written subnets are marked executed.  Remaining
+  subnets can later be executed with the same `plan_id` against the
+  evolving board as long as no external edit intervenes.  Selecting an
+  already-executed subnet returns `status: "skipped"` with
+  `reason: "already_executed"` (no duplicate copper); failed subnets stay
+  retryable, possibly with new overrides.  Plans expire after one hour.
+* Cancellation rolls back the whole execute call to its pre-call board
+  bytes and `.bak` state (the worker stops at its next checkpoint and
+  returns `cancelled: True`).  If an external writer changed the board,
+  that save and its backup are never overwritten or rolled back; execution
+  stops with `reason: "external_conflict"` and reports the per-subnet
+  results obtained so far.
 
-### Convergence semantics
+### Independent review
 
-* **`clean`** — an eligible state has no classified copper violations;
-  that state is always selected, `drc_clean=True`,
-  `remaining_violations=[]`.
-* **`max_rounds`** — the round/time budget is exhausted without a clean
-  eligible state; `drc_clean=False` and `on_exhausted` chooses which
-  restorable state is written back.  Its classified violations become
-  `remaining_violations` and `selected_round` identifies it.
-  `halted_detail` distinguishes the round budget (`round_budget`), the
-  `max_seconds` budget (`time_budget`), and a non-empty violation list
-  with no reroutable net names (`no_actionable_violations`, e.g.
-  violations without a parseable net).
-* **`cancelled`** — cancellation (task/session close) was observed; the
-  current round is rolled back (see below).
-* **`error`** — preflight, DRC, routing, or external-conflict failure;
-  `error` explains it.  A missing/unusable `kicad-cli` is detected before
-  any lock or write and returns `error` naming `kicad-cli` — never a
-  silent clean result.
-
-### Classification boundary
-
-Only live (not `excluded`) copper/route violation types are actionable:
-
-`shorting_items`, `clearance`, `track_width`, `track_dangling`,
-`via_diameter`, `via_hole`, `via_dangling`, `hole_clearance`,
-`tracks_crossing`, `unconnected_items`.
-
-All other types — silkscreen (`silk_*`, `silk_over_copper`), board
-edge/outline (`board_edge_clearance`, `outline*`, `malformed_outline`),
-library (`lib_*`), footprint, courtyard, padstack, schematic parity,
-zones, and text — are ignored: they never trigger rework, never affect
-`drc_clean`, and never appear in `remaining_violations`.  Net names come
-from the first `[<name>]` token in each item description (for example
-`Track [VCC] on F.Cu`); `<no net>`, `<invalid>` and empty tokens are
-ignored and the original case is preserved.
-
-### Rework strategy
-
-Each rework round (at most `max_rework_rounds`, default `2`):
-
-1. Snapshot the round-start board bytes and `.bak` bytes.
-2. Attribute the classified violation geometry to the canonical Stage-B
-   subnet/branch of the offending net.  When attribution is reliable,
-   remove only that branch's `(segment ...)`, `(arc ...)` and `(via ...)`
-   copper and run Stage A/B/C only for the selected subnet(s)
-   (`rework_scope: "subnet"`); the same net's other clean branches and all
-   other nets' copper, footprints, and zones stay untouched, and the
-   round records `retained_copper` counts/node evidence.  Only when
-   attribution cannot be done reliably does the round fall back to
-   removing all copper of the offending nets (`rework_scope: "net"`) and
-   recording the reason in `rework_scope_reason`.
-3. Raise the Stage-B initial present-sharing factor for round `n` to
-   `min(pres_fac_cap, base_pres_fac_init * pres_fac_mult ** n)` (base and
-   multiplier from `options` or their defaults), carry the previous
-   Stage-B `history` forward, and run Stage A/B/C for the selected
-   nets/subnets.
-4. If a net's re-route fails or a previously routed net becomes
-   unrouted / copper-less, restore that net's copper from the round-start
-   snapshot before DRC and keep the round ineligible for final selection;
-   no previously routed net is left copper-less in the written-back board.
-5. Re-run headless DRC, classify again, and record
-   `violations_before` / `violations_after` in the round entry.
-
-### Best-round retention and exhaustion
-
-The initial routed state (`selected_round=0`) and every completed rework
-round (`selected_round=k`) are restorable with their classified
-copper-violation counts.  When the loop stops at `max_rounds` without a
-clean eligible state, `on_exhausted` selects the board state to write back:
-
-* `"best"` (default) — fewest remaining classified violations; ties select
-  the earlier round (the initial routed state can win and is restored).
-* `"last"` — last eligible completed round state, still subject to the
-  no-empty-net rule for previously routed nets.
-* `"initial"` — the initial routed state (round 0).
-
-A clean eligible state is always selected regardless of `on_exhausted`;
-`drc_clean=True` only when the selected state has zero classified
-violations, and `remaining_violations` always matches that selected state.
-`max_seconds` remains only a checkpoint between rework rounds.
-
-`max_seconds` is a wall-clock checkpoint budget, not a hard deadline for
-the whole call: elapsed time is checked before each rework round starts.
-Once it reaches `max_seconds`, no further rework round starts and the call
-returns `halted_reason="max_rounds"`, `halted_detail="time_budget"` after
-applying the `on_exhausted` selection above.  It never interrupts the
-initial route or initial DRC, nor a rework round already in progress;
-those are bounded by the route's `max_iterations` (default `30`) and the
-headless DRC subprocess timeout (300 s), so wall time can exceed
-`max_seconds` by that work.  The reported `elapsed_seconds` starts before
-`kicad-cli` preflight and the route-lock wait, so it spans the full worker
-call (argument validation errors return only `{"error": ...}`).
-Placement is never modified — no footprint is moved, swapped, or added,
-and no layout optimization runs.
-
-### Cancellation, rollback, and external writes
-
-The loop runs on a worker thread under the per-board lock.  On
-cancellation or an in-round error the board is restored to the exact
-round-start bytes and the `.bak` is restored or removed to its
-round-start state; earlier completed rounds are kept, not rolled back
-across the whole job.  Each write/commit and round boundary checks the
-board fingerprint: if an external writer changed the board, the loop
-stops with `halted_reason="error"`, does not overwrite or roll back that
-save, leaves the external save and any backup untouched, and reports the
-board change together with whether a `.bak` backup actually exists and
-its path.  Without `kicad-cli`, the call fails
-before taking the lock or touching the board.
+After execution, review independently with `run_drc_check` (plus
+`get_ratsnest` / `list_tracks` / `pcb_get_length_report` as needed).  DRC
+classification and any rework decisions belong to the agent's outer loop:
+replan with `pcb_route_plan`, adjust anchors with `pcb_route_execute`
+overrides, or delete/repair copper with `pcb_delete_tracks`,
+`pcb_delete_vias`, `pcb_route_pad_to_pad` or `pcb_route_points`.
 
 ## Measuring copper length
 
@@ -1057,8 +983,7 @@ which segment to delete and which route to take:
 3. Call `pcb_route_points` between the dangling break endpoints, pads,
    vias or arbitrary points on existing same-net copper.  Endpoint
    validation and the connectivity/contact guards run automatically.
-4. Optionally verify with `run_drc_check` / `pcb_route_drc_loop` and
-   close the loop.
+4. Review independently with `run_drc_check` and iterate on any findings.
 
 ## Connectivity guards
 
