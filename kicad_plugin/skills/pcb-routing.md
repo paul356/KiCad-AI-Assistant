@@ -59,13 +59,19 @@ connectivity guards by default (also for ``dry_run=True``).
   already routed: confirm with ``get_ratsnest`` / ``list_tracks`` and do
   not blindly pass ``allow_redundant=True``.  Only use
   ``allow_redundant=True`` when an intentional parallel/redundant route
-  is really wanted.
+  is really wanted.  For a net that the pre-check found already
+  connected, ``allow_redundant=True`` also exempts that net from the
+  same-net contact guard for this call (so a direct existing track can
+  be rerouted with ``allow_redundant=True`` alone).
 - ``reason="same_net_contact"``: the new copper would touch existing
   same-net copper (track/arc/via/pad) away from the endpoint pads.
-  ``collision`` gives the actual ``kind``, ``layer`` and ``location``.
-  Change the path, layer, or rip up the existing same-net copper with
-  ``pcb_delete_tracks``; only pass ``allow_same_net_contact=True`` for an
-  intentional branch or merge onto existing copper.
+  ``collision`` gives the actual ``kind``, ``layer`` and ``location``
+  (any via involvement is reported as ``kind="via"``; through vias are
+  checked on all board copper layers).  Change the path, layer, or rip
+  up the existing same-net copper with ``pcb_delete_tracks``; only pass
+  ``allow_same_net_contact=True`` for an intentional branch or merge
+  onto existing copper.  On a net that was *not* already connected,
+  ``allow_redundant=True`` alone does not bypass this guard.
 - ``reason="connectivity_regression"``: the post-write connectivity /
   endpoint-attachment check failed and the tool rolled the board back to
   its pre-write bytes (and restored the previous ``.bak`` state).  Read

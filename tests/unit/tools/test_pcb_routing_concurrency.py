@@ -447,6 +447,51 @@ def test_second_same_board_route_after_write_is_not_stale(monkeypatch, tools, bo
     assert "error" not in second
 
 
+def test_concurrent_route_second_call_rechecks_connectivity_under_lock(
+    monkeypatch, tools, board_copy
+):
+    """The connectivity pre-check runs after the per-board lock is held:
+    a call queued behind a write must see the new copper and reject as
+    already_connected instead of routing and writing a duplicate."""
+    from kcaa.tools.pcb_routing_tools import _segment_fields
+    from kcaa.utils.pcb_sexp_utils import load_pcb
+
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def writer(req, *, cancel=None):
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        if calls == 1:
+            time.sleep(0.15)
+        return _connected_result()
+
+    _patch(monkeypatch, writer)
+
+    async def scenario():
+        first = asyncio.create_task(_call(tools, board_copy, dry_run=False))
+        await asyncio.sleep(0.02)
+        second = asyncio.create_task(_call(tools, board_copy, dry_run=False))
+        return await asyncio.gather(first, second)
+
+    first, second = (_payload(raw) for raw in asyncio.run(scenario()))
+    results = [first, second]
+    successes = [r for r in results if "error" not in r]
+    rejected = [r for r in results if r.get("reason") == "already_connected"]
+    assert len(successes) == 1, results
+    assert len(rejected) == 1, results
+    assert rejected[0]["written"] is False
+    assert rejected[0]["backup_path"] is None
+    assert calls == 1
+
+    before = load_pcb(_FIXTURE)
+    after = load_pcb(board_copy)
+    before_segments = sum(1 for node in before if _segment_fields(node) is not None)
+    after_segments = sum(1 for node in after if _segment_fields(node) is not None)
+    assert after_segments == before_segments + 1
+
+
 def test_cancelled_queued_worker_releases_lock(monkeypatch, tools, tmp_path):
     """A route cancelled while its worker is still queued must not leak the
     per-board lock, and the queued worker must stop at its first checkpoint."""

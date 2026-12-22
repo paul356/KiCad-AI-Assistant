@@ -97,7 +97,7 @@ from kcaa.router.router import (
     connect_with_via,
 )
 from kcaa.router.via_check import ProposedVia, check_vias
-from kcaa.router.world_model import build_world_model
+from kcaa.router.world_model import _oriented_rect, build_world_model
 from kcaa.tools.drc_tools import run_drc_headless
 from kcaa.tools.pcb_length_tools import _resolve_pairs
 from kcaa.tools.render_board_tools import _validate_region, estimate_image_token_cost
@@ -3002,7 +3002,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             dry_run=dry_run,
         )
 
-        if not allow_redundant:
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
+        acquired = False
+        try:
+            await _acquire_route_lock(lock)
+            acquired = True
+            redundant_nets: set[str] = set()
             precheck_data = await _load_board_for_check(pcb_path)
             if precheck_data is not None and pads_connected(
                 pcb_path,
@@ -3011,15 +3018,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 (ref_b, pad_b),
                 data=precheck_data,
             ):
-                return _already_connected_payload(net, ref_a, pad_a, ref_b, pad_b)
-
-        lock = route_lock_for(pcb_path)
-        cancel = CancelToken()
-        owner = _RouteLockOwner(lock)
-        acquired = False
-        try:
-            await _acquire_route_lock(lock)
-            acquired = True
+                if not allow_redundant:
+                    return _already_connected_payload(net, ref_a, pad_a, ref_b, pad_b)
+                redundant_nets.add(net)
             # Snapshot identity only after the per-board lock is held: an
             # earlier route on this board may have written while we waited.
             identity = await _identify_board(pcb_path)
@@ -3056,7 +3057,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             #      creates the .bak or mutates the file.
             backup_path: str | None = None
             net_endpoints = [(net, {(ref_a, pad_a), (ref_b, pad_b)})]
-            if dry_run:
+            if dry_run and not allow_same_net_contact and net not in redundant_nets:
                 contact_data = await _load_board_for_check(pcb_path)
                 if contact_data is not None:
                     contact = _same_net_contact_payload(
@@ -3084,7 +3085,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 data, digest = await _load_with_identity(pcb_path)
                 if digest != identity:
                     return {"error": "board changed during routing; nothing written"}
-                if not allow_same_net_contact:
+                if not allow_same_net_contact and net not in redundant_nets:
                     contact = _same_net_contact_payload(
                         pcb_path,
                         data,
@@ -3399,7 +3400,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             waypoints=list(waypoints or []),
         )
 
-        if not allow_redundant:
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
+        acquired = False
+        try:
+            await _acquire_route_lock(lock)
+            acquired = True
+            redundant_nets: set[str] = set()
             precheck_data = await _load_board_for_check(pcb_path)
             if precheck_data is not None:
                 try:
@@ -3418,21 +3426,15 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                             (end_pad.ref, end_pad.number),
                             data=precheck_data,
                         ):
-                            return _already_connected_payload(
-                                net,
-                                start_pad.ref,
-                                start_pad.number,
-                                end_pad.ref,
-                                end_pad.number,
-                            )
-
-        lock = route_lock_for(pcb_path)
-        cancel = CancelToken()
-        owner = _RouteLockOwner(lock)
-        acquired = False
-        try:
-            await _acquire_route_lock(lock)
-            acquired = True
+                            if not allow_redundant:
+                                return _already_connected_payload(
+                                    net,
+                                    start_pad.ref,
+                                    start_pad.number,
+                                    end_pad.ref,
+                                    end_pad.number,
+                                )
+                            redundant_nets.add(net)
             identity = await _identify_board(pcb_path)
             try:
                 route_future = asyncio.ensure_future(
@@ -3448,7 +3450,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 return rendered
 
             backup_path: str | None = None
-            if dry_run:
+            if dry_run and not allow_same_net_contact and redundant_nets != {net_p, net_n}:
                 dry_data = await _load_board_for_check(pcb_path)
                 if dry_data is not None:
                     try:
@@ -3456,6 +3458,22 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     except PairRouteFailure:
                         pass
                     else:
+                        dry_endpoints = [
+                            (
+                                net_p,
+                                {
+                                    (p_start.ref, p_start.number),
+                                    (p_end.ref, p_end.number),
+                                },
+                            ),
+                            (
+                                net_n,
+                                {
+                                    (n_start.ref, n_start.number),
+                                    (n_end.ref, n_end.number),
+                                },
+                            ),
+                        ]
                         contact = _same_net_contact_payload(
                             pcb_path,
                             dry_data,
@@ -3463,20 +3481,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                             arcs=result.arcs,
                             vias=result.vias,
                             net_endpoints=[
-                                (
-                                    net_p,
-                                    {
-                                        (p_start.ref, p_start.number),
-                                        (p_end.ref, p_end.number),
-                                    },
-                                ),
-                                (
-                                    net_n,
-                                    {
-                                        (n_start.ref, n_start.number),
-                                        (n_end.ref, n_end.number),
-                                    },
-                                ),
+                                entry for entry in dry_endpoints if entry[0] not in redundant_nets
                             ],
                         )
                         if contact is not None:
@@ -3508,7 +3513,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                         segments=result.segments,
                         arcs=result.arcs,
                         vias=result.vias,
-                        net_endpoints=net_endpoints,
+                        net_endpoints=[
+                            entry for entry in net_endpoints if entry[0] not in redundant_nets
+                        ],
                     )
                     if contact is not None:
                         return contact
@@ -7019,45 +7026,79 @@ def _already_connected_payload(
     }
 
 
+def _via_contact_layers(declared: Sequence[str], copper_layers: Sequence[str]) -> frozenset[str]:
+    """Copper layers a via's barrel occupies on this board.
+
+    A through via declares the outer copper layers (``F.Cu``/``B.Cu``) and
+    spans the whole copper stack; a blind/buried via keeps its explicit
+    layer set.  This mirrors ``_NetGraph._add_via`` for through vias,
+    scoped to the same-net contact guard.
+    """
+    declared_set = {layer for layer in declared if layer}
+    stack = list(copper_layers)
+    if not declared_set:
+        return frozenset(stack)
+    if {"F.Cu", "B.Cu"}.issubset(declared_set) or "*.Cu" in declared_set:
+        return frozenset(stack) if stack else frozenset(declared_set)
+    if not stack:
+        return frozenset(declared_set)
+    return frozenset(layer for layer in declared_set if layer in stack) or frozenset(declared_set)
+
+
+def _segment_contact_shape(x1: float, y1: float, x2: float, y2: float, width: float) -> Any:
+    """Flat-ended track rectangle matching ``world_model._segment_obstacle``."""
+    half = width / 2.0
+    if x1 == x2:
+        return box(x1 - half, min(y1, y2), x1 + half, max(y1, y2))
+    if y1 == y2:
+        return box(min(x1, x2), y1 - half, max(x1, x2), y1 + half)
+    return _oriented_rect(x1, y1, x2, y2, width)
+
+
 def _new_copper_shapes(
     segments: Sequence[OutputSegment],
     arcs: Sequence[OutputArc],
     vias: Sequence[OutputVia],
-) -> list[tuple[str, str, Any]]:
-    """New route copper as ``(net, layer, shapely shape)``.
+    copper_layers: Sequence[str],
+) -> list[tuple[str, str, str, Any]]:
+    """New route copper as ``(net, layer, kind, shapely shape)``.
 
-    Tracks and arcs use the same round-capped centreline buffer as the
-    world model, and vias their real diameter circle, so the same-net
-    contact check compares like with like.
+    Straight segments use the same flat-ended rectangle as
+    ``world_model._segment_obstacle``; arcs use the same sampled
+    round-buffered polyline as ``world_model._arc_obstacle``; vias use
+    their real diameter circle on every copper layer their barrel spans.
     """
-    shapes: list[tuple[str, str, Any]] = []
+    shapes: list[tuple[str, str, str, Any]] = []
     for seg in segments:
         if seg.width <= 0:
             continue
-        line = LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])
-        shapes.append((seg.net, seg.layer, line.buffer(seg.width / 2.0, cap_style="round")))
+        shape = _segment_contact_shape(seg.x1, seg.y1, seg.x2, seg.y2, seg.width)
+        shapes.append((seg.net, seg.layer, "track", shape))
     for arc in arcs:
         if arc.width <= 0:
             continue
         try:
             center = ArcSeg(start=arc.start, mid=arc.mid, end=arc.end, radius=0.0).center()
             radius = math.hypot(arc.start[0] - center[0], arc.start[1] - center[1])
-            if radius >= 1e-9:
-                points = ArcSeg(
-                    start=arc.start, mid=arc.mid, end=arc.end, radius=radius
-                ).as_polyline(n=16)
-            else:
-                points = [arc.start, arc.mid, arc.end]
+            if radius < 1e-9:
+                continue
+            points = ArcSeg(start=arc.start, mid=arc.mid, end=arc.end, radius=radius).as_polyline(
+                n=16
+            )
         except (ValueError, ZeroDivisionError):
-            points = [arc.start, arc.mid, arc.end]
+            continue
+        if len(points) < 2:
+            continue
         line = LineString(points)
-        shapes.append((arc.net, arc.layer, line.buffer(arc.width / 2.0, cap_style="round")))
+        shapes.append(
+            (arc.net, arc.layer, "track", line.buffer(arc.width / 2.0, cap_style="round"))
+        )
     for via in vias:
         if via.diameter <= 0:
             continue
         circle = Point(via.x, via.y).buffer(via.diameter / 2.0)
-        for layer in via.layers:
-            shapes.append((via.net, layer, circle))
+        for layer in _via_contact_layers(via.layers, copper_layers):
+            shapes.append((via.net, layer, "via", circle))
     return shapes
 
 
@@ -7078,13 +7119,39 @@ def _same_net_contact_payload(
     A filled zone is not in the world model (it is connectivity, not an
     obstacle), matching the routing rules.
     """
-    new_shapes = _new_copper_shapes(segments, arcs, vias)
-    if not new_shapes:
+    if not net_endpoints:
         return None
     geom = _build_geometry(pcb_path, data)
+    new_shapes = _new_copper_shapes(segments, arcs, vias, geom.copper_layers)
+    if not new_shapes:
+        return None
     model = build_world_model(pcb_path, data=data)
+    via_layers_by_key: dict[tuple[str, float, float], frozenset[str]] = {}
+    for net_vias in geom.vias.values():
+        for via in net_vias:
+            via_layers_by_key[(via.net, round(via.x, 6), round(via.y, 6))] = _via_contact_layers(
+                via.layers, geom.copper_layers
+            )
+
+    def _obstacle_layers(obs: Any) -> frozenset[str]:
+        if obs.kind != "via":
+            return obs.layers
+        key = (
+            obs.net or "",
+            round(float(obs.shape.centroid.x), 6),
+            round(float(obs.shape.centroid.y), 6),
+        )
+        found = via_layers_by_key.get(key)
+        if found is not None:
+            return found
+        return _via_contact_layers(tuple(obs.layers), geom.copper_layers)
+
     for net, endpoints in net_endpoints:
-        net_shapes = [(layer, shape) for shape_net, layer, shape in new_shapes if shape_net == net]
+        net_shapes = [
+            (layer, new_kind, shape)
+            for shape_net, layer, new_kind, shape in new_shapes
+            if shape_net == net
+        ]
         if not net_shapes:
             continue
         exempt_pads: list[tuple[frozenset[str], Any]] = []
@@ -7101,7 +7168,7 @@ def _same_net_contact_payload(
             and not (obs.kind == "pad" and (obs.ref, obs.name) in endpoints)
         ]
         hits: list[tuple[str, float, float, str]] = []
-        for layer, raw_shape in net_shapes:
+        for layer, new_kind, raw_shape in net_shapes:
             shape = raw_shape
             for pad_layers, copper in exempt_pads:
                 if layer in pad_layers:
@@ -7111,7 +7178,7 @@ def _same_net_contact_payload(
             if shape.is_empty:
                 continue
             for obs in obstacles:
-                if layer not in obs.layers:
+                if layer not in _obstacle_layers(obs):
                     continue
                 if not shape.intersects(obs.shape):
                     continue
@@ -7119,7 +7186,20 @@ def _same_net_contact_payload(
                 if intersection.is_empty:
                     continue
                 point = intersection.representative_point()
-                hits.append((obs.kind, round(float(point.x), 4), round(float(point.y), 4), layer))
+                if obs.kind == "via" or new_kind == "via":
+                    report_kind = "via"
+                elif obs.kind == "pad":
+                    report_kind = "pad"
+                else:
+                    report_kind = "track"
+                hits.append(
+                    (
+                        report_kind,
+                        round(float(point.x), 4),
+                        round(float(point.y), 4),
+                        layer,
+                    )
+                )
         if not hits:
             continue
         kind, x, y, layer = min(hits)

@@ -15,7 +15,7 @@ import os
 import pytest
 
 from kcaa.router.length import pads_connected
-from kcaa.router.path_postprocess import OutputSegment
+from kcaa.router.path_postprocess import OutputSegment, OutputVia
 from kcaa.router.router import RouteResult
 from kcaa.utils.net_settings import set_net_class_in_pro
 
@@ -79,10 +79,17 @@ def _segment(
     )
 
 
-def _via(x: float, y: float, net: str, *, size: float = 0.8, drill: float = 0.4) -> str:
-    return (
-        f'\t(via (at {x} {y}) (size {size}) (drill {drill}) (layers "F.Cu" "B.Cu") (net "{net}"))'
-    )
+def _via(
+    x: float,
+    y: float,
+    net: str,
+    *,
+    size: float = 0.8,
+    drill: float = 0.4,
+    layers: tuple[str, ...] = ("F.Cu", "B.Cu"),
+) -> str:
+    layer_text = " ".join(f'"{layer}"' for layer in layers)
+    return f'\t(via (at {x} {y}) (size {size}) (drill {drill}) (layers {layer_text}) (net "{net}"))'
 
 
 def _zone(net: str, points: list[tuple[float, float]], layer: str = "F.Cu") -> str:
@@ -99,9 +106,15 @@ def _board(
     body: list[str],
     name: str = "board",
     edge: tuple[float, float, float, float] = (20.0, 20.0, 70.0, 60.0),
+    copper_layers: list[str] | None = None,
 ) -> str:
     net_lines = "\n".join(f'\t(net "{net}")' for net in dict.fromkeys(nets))
     x0, y0, x1, y1 = edge
+    layer_ids = {"F.Cu": 0, "In1.Cu": 1, "In2.Cu": 2, "B.Cu": 31}
+    stack = copper_layers or ["F.Cu", "B.Cu"]
+    layer_lines = "\n".join(
+        f'\t\t({layer_ids.get(layer, index)} "{layer}" signal)' for index, layer in enumerate(stack)
+    )
     text = (
         "(kicad_pcb\n"
         "\t(version 20260206)\n"
@@ -109,8 +122,7 @@ def _board(
         '\t(generator_version "10.0")\n'
         "\t(general (thickness 1.6))\n"
         "\t(layers\n"
-        '\t\t(0 "F.Cu" signal)\n'
-        '\t\t(31 "B.Cu" signal)\n'
+        f"{layer_lines}\n"
         '\t\t(44 "Edge.Cuts" user)\n'
         "\t)\n"
         f"{net_lines}\n" + "\n".join(body) + "\n"
@@ -171,9 +183,21 @@ def _two_pad_body(
     ]
 
 
-def _pad_board(tmp_path, *, extra: list[str] = (), name: str = "pad") -> str:
+def _pad_board(
+    tmp_path,
+    *,
+    extra: list[str] = (),
+    name: str = "pad",
+    copper_layers: list[str] | None = None,
+) -> str:
     nets = ["N"]
-    return _board(tmp_path, nets=nets, body=_two_pad_body() + list(extra), name=name)
+    return _board(
+        tmp_path,
+        nets=nets,
+        body=_two_pad_body() + list(extra),
+        name=name,
+        copper_layers=copper_layers,
+    )
 
 
 def _pair_body() -> list[str]:
@@ -366,6 +390,38 @@ class TestAlreadyConnectedPrecheck:
         assert _bytes(board) != before
         assert pads_connected(board, "N", ("A", "1"), ("B", "1")) is True
 
+    def test_allow_redundant_direct_track_writes_without_contact_flag(self, tools, tmp_path):
+        board = _pad_board(
+            tmp_path,
+            extra=[_segment(30.0, 30.0, 60.0, 30.0, "N")],
+            name="redundant_direct",
+        )
+        before = _bytes(board)
+
+        result = _call_pad(tools, board, allow_redundant=True)
+
+        assert "error" not in result, result
+        assert "reason" not in result
+        assert result["backup_path"] is not None
+        assert _bytes(board) != before
+        assert pads_connected(board, "N", ("A", "1"), ("B", "1")) is True
+
+    def test_allow_redundant_direct_track_dry_run_skips_contact_guard(self, tools, tmp_path):
+        board = _pad_board(
+            tmp_path,
+            extra=[_segment(30.0, 30.0, 60.0, 30.0, "N")],
+            name="redundant_direct_dry",
+        )
+        before = _bytes(board)
+
+        result = _call_pad(tools, board, allow_redundant=True, dry_run=True)
+
+        assert "error" not in result, result
+        assert "reason" not in result
+        assert result["dry_run"] is True
+        assert _bytes(board) == before
+        assert not os.path.exists(board + ".bak")
+
 
 # ---------------------------------------------------------------------------
 # pad_to_pad: unconnected normal route + post-write validation
@@ -494,6 +550,21 @@ class TestSameNetContactGuard:
         assert "reason" not in allowed
         assert _bytes(board) != before
 
+    def test_unconnected_net_with_only_allow_redundant_still_rejects_contact(self, tools, tmp_path):
+        board = _pad_board(
+            tmp_path,
+            extra=[_segment(45.0, 25.0, 45.0, 35.0, "N")],
+            name="unconnected_redundant_contact",
+        )
+        before = _bytes(board)
+
+        result = _call_pad(tools, board, allow_redundant=True)
+
+        assert result["reason"] == "same_net_contact"
+        assert result["collision"]["kind"] == "track"
+        assert _bytes(board) == before
+        assert not os.path.exists(board + ".bak")
+
     def test_via_collision_is_reported_as_via(self, tools, tmp_path):
         board = _pad_board(
             tmp_path,
@@ -557,6 +628,206 @@ class TestSameNetContactGuard:
 # ---------------------------------------------------------------------------
 
 
+class TestFourLayerSameNetContact:
+    """Through-via barrels must be checked on every copper layer."""
+
+    def test_new_through_via_hits_existing_inner_track(self, tools, tmp_path, monkeypatch):
+        board = _pad_board(
+            tmp_path,
+            extra=[_segment(40.0, 30.0, 50.0, 30.0, "N", layer="In1.Cu")],
+            name="four_layer_new_via",
+            copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+        )
+        before = _bytes(board)
+        result_obj = RouteResult(
+            segments=[
+                OutputSegment(30.0, 30.0, 45.0, 30.0, 0.2, "F.Cu", "N"),
+                OutputSegment(45.0, 30.0, 60.0, 30.0, 0.2, "F.Cu", "N"),
+            ],
+            vias=[
+                OutputVia(
+                    x=45.0,
+                    y=30.0,
+                    diameter=0.8,
+                    drill=0.4,
+                    layers=("F.Cu", "B.Cu"),
+                    net="N",
+                )
+            ],
+            start=(30.0, 30.0),
+            end=(60.0, 30.0),
+            layers_used=["F.Cu"],
+            algorithm="pns",
+        )
+        from kcaa.tools import pcb_routing_tools as routing_tools
+
+        monkeypatch.setattr(
+            routing_tools,
+            "auto_route_pair",
+            lambda req, *, cancel=None: result_obj,
+        )
+
+        result = _call_pad(tools, board)
+
+        assert result["reason"] == "same_net_contact"
+        assert result["collision"]["kind"] == "via"
+        assert result["collision"]["layer"] == "In1.Cu"
+        x, y = result["collision"]["location"]
+        assert abs(x - 45.0) <= 0.5
+        assert abs(y - 30.0) <= 0.5
+        assert _bytes(board) == before
+        assert not os.path.exists(board + ".bak")
+
+        allowed = _call_pad(tools, board, allow_same_net_contact=True)
+        assert "error" not in allowed, allowed
+        assert "reason" not in allowed
+        assert _bytes(board) != before
+        assert pads_connected(board, "N", ("A", "1"), ("B", "1")) is True
+
+    def test_new_inner_track_hits_existing_through_via(self, tools, tmp_path, monkeypatch):
+        through_pads = [
+            _footprint("A", 30.0, 30.0, [_pad("1", 0.0, 0.0, "N", layers='"*.Cu"')]),
+            _footprint("B", 60.0, 30.0, [_pad("1", 0.0, 0.0, "N", layers='"*.Cu"')]),
+        ]
+        board = _board(
+            tmp_path,
+            nets=["N"],
+            body=through_pads + [_via(45.0, 30.0, "N")],
+            name="four_layer_inner_track",
+            copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+        )
+        before = _bytes(board)
+        result_obj = RouteResult(
+            segments=[OutputSegment(30.0, 30.0, 60.0, 30.0, 0.2, "In1.Cu", "N")],
+            start=(30.0, 30.0),
+            end=(60.0, 30.0),
+            layers_used=["In1.Cu"],
+            algorithm="pns",
+        )
+        from kcaa.tools import pcb_routing_tools as routing_tools
+
+        monkeypatch.setattr(
+            routing_tools,
+            "auto_route_pair",
+            lambda req, *, cancel=None: result_obj,
+        )
+
+        result = _call_pad(tools, board)
+
+        assert result["reason"] == "same_net_contact"
+        assert result["collision"]["kind"] == "via"
+        assert result["collision"]["layer"] == "In1.Cu"
+        x, y = result["collision"]["location"]
+        assert abs(x - 45.0) <= 0.5
+        assert abs(y - 30.0) <= 0.5
+        assert _bytes(board) == before
+        assert not os.path.exists(board + ".bak")
+
+        allowed = _call_pad(tools, board, allow_same_net_contact=True)
+        assert "error" not in allowed, allowed
+        assert "reason" not in allowed
+        assert _bytes(board) != before
+        assert pads_connected(board, "N", ("A", "1"), ("B", "1")) is True
+
+    def test_segment_end_geometry_matches_world_model(self, tmp_path):
+        """Flat track ends touch exactly at the endpoint and leave a real gap open."""
+        from kcaa.tools import pcb_routing_tools as routing_tools
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        touching = _pad_board(
+            tmp_path,
+            extra=[_segment(40.0, 30.0, 50.0, 30.0, "N")],
+            name="endpoint_touch",
+        )
+        data = load_pcb(touching)
+        result = routing_tools._same_net_contact_payload(
+            touching,
+            data,
+            segments=[OutputSegment(30.0, 30.0, 40.0, 30.0, 0.2, "F.Cu", "N")],
+            arcs=[],
+            vias=[],
+            net_endpoints=[("N", {("A", "1"), ("B", "1")})],
+        )
+        assert result is not None
+        assert result["reason"] == "same_net_contact"
+        assert result["collision"]["kind"] == "track"
+        assert result["collision"]["layer"] == "F.Cu"
+        assert abs(result["collision"]["location"][0] - 40.0) <= 0.5
+        assert abs(result["collision"]["location"][1] - 30.0) <= 0.5
+
+        gapped = _pad_board(
+            tmp_path,
+            extra=[_segment(40.05, 30.0, 50.0, 30.0, "N")],
+            name="endpoint_gap",
+        )
+        gap_result = routing_tools._same_net_contact_payload(
+            gapped,
+            load_pcb(gapped),
+            segments=[OutputSegment(30.0, 30.0, 40.0, 30.0, 0.2, "F.Cu", "N")],
+            arcs=[],
+            vias=[],
+            net_endpoints=[("N", {("A", "1"), ("B", "1")})],
+        )
+        assert gap_result is None
+
+    def test_blind_via_keeps_its_explicit_layer_set(self, tmp_path):
+        from kcaa.tools import pcb_routing_tools as routing_tools
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        board = _pad_board(
+            tmp_path,
+            extra=[_segment(40.0, 30.0, 50.0, 30.0, "N", layer="In1.Cu")],
+            name="blind_via_inner",
+            copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+        )
+        assert (
+            routing_tools._same_net_contact_payload(
+                board,
+                load_pcb(board),
+                segments=[],
+                arcs=[],
+                vias=[
+                    OutputVia(
+                        x=45.0,
+                        y=30.0,
+                        diameter=0.8,
+                        drill=0.4,
+                        layers=("F.Cu", "In1.Cu"),
+                        net="N",
+                    )
+                ],
+                net_endpoints=[("N", {("A", "1"), ("B", "1")})],
+            )
+            is not None
+        )
+        inner_only = _pad_board(
+            tmp_path,
+            extra=[_segment(40.0, 30.0, 50.0, 30.0, "N", layer="In2.Cu")],
+            name="blind_via_in2",
+            copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+        )
+        assert (
+            routing_tools._same_net_contact_payload(
+                inner_only,
+                load_pcb(inner_only),
+                segments=[],
+                arcs=[],
+                vias=[
+                    OutputVia(
+                        x=45.0,
+                        y=30.0,
+                        diameter=0.8,
+                        drill=0.4,
+                        layers=("F.Cu", "In1.Cu"),
+                        net="N",
+                    )
+                ],
+                net_endpoints=[("N", {("A", "1"), ("B", "1")})],
+            )
+            is None
+        )
+
+
 class TestDiffPairGates:
     def test_unconnected_pair_writes_and_validates(self, tools, tmp_path):
         board = _pair_board(tmp_path, name="pair_ok")
@@ -600,6 +871,33 @@ class TestDiffPairGates:
         assert "error" not in allowed
         assert "reason" not in allowed
         assert _bytes(board) != before
+
+    @pytest.mark.parametrize(
+        "net,y_pad",
+        [
+            ("USB_P", -1.6),
+            ("USB_N", 1.6),
+        ],
+    )
+    def test_member_direct_track_allow_redundant_alone_writes(self, tools, tmp_path, net, y_pad):
+        board = _pair_board(
+            tmp_path,
+            extra=[_segment(0.0, y_pad, 20.0, y_pad, net)],
+            name=f"pair_direct_{net}",
+        )
+        before = _bytes(board)
+
+        rejected = _call_pair(tools, board)
+        assert rejected["reason"] == "already_connected"
+        assert rejected["net"] == net
+        assert _bytes(board) == before
+
+        result = _call_pair(tools, board, allow_redundant=True)
+        assert "error" not in result, result
+        assert "reason" not in result
+        assert _bytes(board) != before
+        assert pads_connected(board, "USB_P", ("J1", "1"), ("J2", "1")) is True
+        assert pads_connected(board, "USB_N", ("J1", "2"), ("J2", "2")) is True
 
     def test_same_net_contact_rejected_then_opt_in(self, tools, tmp_path):
         board = _pair_board(
