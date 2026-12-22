@@ -144,16 +144,20 @@ def _node_list_str(node: list[Any], tag: str) -> list[str]:
     return []
 
 
+def _net_declaration_name(node: list[Any]) -> str:
+    """Return the non-empty name of a ``(net <code> "<name>")`` form."""
+    for value in node[1:]:
+        if isinstance(value, str):
+            name = _sym(value)
+            if name:
+                return name
+    return ""
+
+
 def _node_net_name(node: list[Any]) -> str:
     for sub in node:
-        if not (isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "net"):
-            continue
-        for value in sub[1:]:
-            if isinstance(value, str):
-                name = _sym(value)
-                if name:
-                    return name
-        return ""
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "net":
+            return _net_declaration_name(sub)
     return ""
 
 
@@ -185,7 +189,7 @@ def _collect_board_context(
                 if pad_uuid and ref:
                     ref_by_uuid[pad_uuid] = ref
         elif tag == "net":
-            name = _node_net_name(item)
+            name = _net_declaration_name(item)
             if name:
                 net_names.add(name)
         elif tag in ("segment", "arc", "via", "zone"):
@@ -320,19 +324,22 @@ def _filter_drc_violations(
 
 def _public_violation(violation: dict[str, Any]) -> dict[str, Any]:
     return {
-        key: violation[key]
-        for key in (
-            "type",
-            "severity",
-            "category",
-            "layer",
-            "description",
-            "position",
-            "bbox",
-            "nets",
-            "refs",
-            "items",
-        )
+        **{
+            key: violation[key]
+            for key in (
+                "type",
+                "severity",
+                "category",
+                "layer",
+                "description",
+                "position",
+                "bbox",
+                "nets",
+                "refs",
+                "items",
+            )
+        },
+        "excluded": bool(violation.get("_excluded", False)),
     }
 
 
@@ -394,21 +401,13 @@ def _build_drc_block(
         raw_violations = []
     normalized = _normalize_drc_violations(raw_violations, board_net_names, board_refs, ref_by_uuid)
     filtered = _filter_drc_violations(normalized, selected_nets)
-    public = [_public_violation(violation) for violation in filtered]
-    excluded_flags = [violation["_excluded"] for violation in filtered]
+    exclusion_count = sum(1 for violation in filtered if violation["_excluded"])
+    included = [violation for violation in filtered if not violation["_excluded"]]
+    public = [_public_violation(violation) for violation in included]
 
     total_count = len(public)
-    error_count = sum(
-        1
-        for violation, excluded in zip(public, excluded_flags)
-        if violation["severity"] == "error" and not excluded
-    )
-    warning_count = sum(
-        1
-        for violation, excluded in zip(public, excluded_flags)
-        if violation["severity"] == "warning" and not excluded
-    )
-    exclusion_count = sum(1 for excluded in excluded_flags if excluded)
+    error_count = sum(1 for violation in public if violation["severity"] == "error")
+    warning_count = sum(1 for violation in public if violation["severity"] == "warning")
 
     by_type_counter: dict[str, int] = {}
     non_copper_counter: dict[str, int] = {}
@@ -476,6 +475,20 @@ def _length_violation_sort_key(violation: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _rules_unavailable_error(report: Any, scope: str) -> str | None:
+    """Return an error when a length report's custom-rule summary is unusable."""
+    if not isinstance(report, dict):
+        return f"custom rules unavailable: {scope} length report is not a dict"
+    rules = report.get("rules")
+    if isinstance(rules, dict) and rules.get("available") is True:
+        return None
+    if isinstance(rules, dict):
+        reason = rules.get("reason") or rules.get("error") or "unknown error"
+    else:
+        reason = "length report has no rules summary"
+    return f"custom rules unavailable: {reason}"
+
+
 def _build_length_block(
     pcb_path: str,
     data: list[Any],
@@ -508,6 +521,10 @@ def _build_length_block(
             else "length report returned an image"
         )
         empty_block["error"] = error
+        return empty_block, {}
+    board_rules_error = _rules_unavailable_error(board_report, "board")
+    if board_rules_error is not None:
+        empty_block["error"] = board_rules_error
         return empty_block, {}
 
     nets_rows = board_report.get("nets") or []
@@ -545,12 +562,11 @@ def _build_length_block(
 
     skew_violations: list[dict[str, Any]] = []
     evaluated_pairs = 0
-    pair_error: str | None = None
     try:
         pair_names = detect_board_pairs(pcb_path, data=data)
     except Exception as exc:  # noqa: BLE001
-        pair_names = []
-        pair_error = str(exc)
+        empty_block["error"] = f"pair detection failed: {exc}"
+        return empty_block, {}
     if pair_names:
         try:
             pair_report = compute_length_report(
@@ -568,97 +584,105 @@ def _build_length_block(
                 if isinstance(pair_report, dict)
                 else "pair length report failed"
             )
-            pair_error = str(error)
-        else:
-            custom = get_custom_rules_from_file(pcb_path)
-            rules = (
-                custom.get("rules", []) or []
-                if isinstance(custom, dict) and custom.get("success")
-                else []
+            empty_block["error"] = f"pair length report failed: {error}"
+            return empty_block, {}
+        pair_rules_error = _rules_unavailable_error(pair_report, "pair")
+        if pair_rules_error is not None:
+            empty_block["error"] = pair_rules_error
+            return empty_block, {}
+        custom = get_custom_rules_from_file(pcb_path)
+        if not isinstance(custom, dict) or not custom.get("success"):
+            reason = (
+                custom.get("error", "unknown error")
+                if isinstance(custom, dict)
+                else "unknown error"
             )
-            try:
-                sorted_nets = sorted(net_names)
-                net_to_class, _classes, class_names, _settings = _settings_context(
-                    pcb_path, data=data, nets=sorted_nets
-                )
-                board_names = set(sorted_nets) | class_names
-            except Exception:  # noqa: BLE001
-                net_to_class, class_names, board_names = {}, set(), set(net_names)
-            for row in pair_report.get("pairs") or []:
-                if not isinstance(row, dict):
+            empty_block["error"] = f"custom rules unavailable: {reason}"
+            return empty_block, {}
+        rules = custom.get("rules", []) or []
+        try:
+            sorted_nets = sorted(net_names)
+            net_to_class, _classes, class_names, _settings = _settings_context(
+                pcb_path, data=data, nets=sorted_nets
+            )
+            board_names = set(sorted_nets) | class_names
+        except Exception:  # noqa: BLE001
+            net_to_class, class_names, board_names = {}, set(), set(net_names)
+        for row in pair_report.get("pairs") or []:
+            if not isinstance(row, dict):
+                continue
+            pair_nets = row.get("nets") or []
+            if not isinstance(pair_nets, list) or len(pair_nets) != 2:
+                continue
+            net_p, net_n = pair_nets[0], pair_nets[1]
+            pair_label = row.get("name") or f"{net_p}/{net_n}"
+            skew_actual = _to_float(row.get("skew_mm"))
+            pair_has_skew_check = False
+            for rule in rules:
+                if not isinstance(rule, dict):
                     continue
-                pair_nets = row.get("nets") or []
-                if not isinstance(pair_nets, list) or len(pair_nets) != 2:
-                    continue
-                net_p, net_n = pair_nets[0], pair_nets[1]
-                pair_label = row.get("name") or f"{net_p}/{net_n}"
-                skew_actual = _to_float(row.get("skew_mm"))
-                pair_has_skew_check = False
-                for rule in rules:
-                    if not isinstance(rule, dict):
-                        continue
-                    condition = rule.get("condition")
-                    if not (
-                        _rule_applies(
-                            condition,
-                            net_p,
-                            net_to_class.get(net_p)
-                            or ("Default" if "Default" in class_names else None),
-                            board_names,
-                        )
-                        or _rule_applies(
-                            condition,
-                            net_n,
-                            net_to_class.get(net_n)
-                            or ("Default" if "Default" in class_names else None),
-                            board_names,
-                        )
-                    ):
-                        continue
-                    for constraint in rule.get("constraints", []) or []:
-                        if not isinstance(constraint, dict) or constraint.get("type") != "skew":
-                            continue
-                        if skew_actual is None:
-                            continue
-                        bounds: list[tuple[str, float]] = []
-                        for bound in ("min", "max"):
-                            limit = _to_float(constraint.get(bound))
-                            if limit is not None:
-                                bounds.append((bound, limit))
-                        if not bounds:
-                            continue
-                        pair_has_skew_check = True
-                        for bound, limit in bounds:
-                            failed = skew_actual < limit if bound == "min" else skew_actual > limit
-                            if not failed:
-                                continue
-                            detail = {
-                                "rule": rule.get("name"),
-                                "severity": rule.get("severity", "error"),
-                                "condition": condition,
-                                "constraint": "skew",
-                                "bound": bound,
-                                "limit_mm": limit,
-                                "actual_mm": skew_actual,
-                                _VERDICT_KEY: False,
-                                "pair": pair_label,
-                                "nets": [net_p, net_n],
-                            }
-                            skew_violations.append(
-                                {
-                                    "kind": "skew",
-                                    "net": None,
-                                    "pair": [net_p, net_n],
-                                    "rule": rule.get("name"),
-                                    "actual": skew_actual,
-                                    "limit": limit,
-                                    "detail": detail,
-                                }
-                            )
-                if pair_has_skew_check and (
-                    selected_nets is None or net_p in selected_nets or net_n in selected_nets
+                condition = rule.get("condition")
+                if not (
+                    _rule_applies(
+                        condition,
+                        net_p,
+                        net_to_class.get(net_p)
+                        or ("Default" if "Default" in class_names else None),
+                        board_names,
+                    )
+                    or _rule_applies(
+                        condition,
+                        net_n,
+                        net_to_class.get(net_n)
+                        or ("Default" if "Default" in class_names else None),
+                        board_names,
+                    )
                 ):
-                    evaluated_pairs += 1
+                    continue
+                for constraint in rule.get("constraints", []) or []:
+                    if not isinstance(constraint, dict) or constraint.get("type") != "skew":
+                        continue
+                    if skew_actual is None:
+                        continue
+                    bounds: list[tuple[str, float]] = []
+                    for bound in ("min", "max"):
+                        limit = _to_float(constraint.get(bound))
+                        if limit is not None:
+                            bounds.append((bound, limit))
+                    if not bounds:
+                        continue
+                    pair_has_skew_check = True
+                    for bound, limit in bounds:
+                        failed = skew_actual < limit if bound == "min" else skew_actual > limit
+                        if not failed:
+                            continue
+                        detail = {
+                            "rule": rule.get("name"),
+                            "severity": rule.get("severity", "error"),
+                            "condition": condition,
+                            "constraint": "skew",
+                            "bound": bound,
+                            "limit_mm": limit,
+                            "actual_mm": skew_actual,
+                            _VERDICT_KEY: False,
+                            "pair": pair_label,
+                            "nets": [net_p, net_n],
+                        }
+                        skew_violations.append(
+                            {
+                                "kind": "skew",
+                                "net": None,
+                                "pair": [net_p, net_n],
+                                "rule": rule.get("name"),
+                                "actual": skew_actual,
+                                "limit": limit,
+                                "detail": detail,
+                            }
+                        )
+            if pair_has_skew_check and (
+                selected_nets is None or net_p in selected_nets or net_n in selected_nets
+            ):
+                evaluated_pairs += 1
 
     violations = length_violations + skew_violations
     if selected_nets is not None:
@@ -691,7 +715,7 @@ def _build_length_block(
     ]
     block = {
         "available": True,
-        "error": pair_error,
+        "error": None,
         "violations": violations,
         "nets_over": nets_over,
         "pairs_over": pairs_over,
@@ -1210,14 +1234,25 @@ def register_review_tools(mcp: FastMCP) -> None:
         (``pass is False``) become length/skew violations; a board without a
         rule declares nothing.  DRC copper-related types are listed in
         :data:`COPPER_DRC_TYPES`; every other type counts as non-copper.
-        ``clean`` is true only when DRC succeeded and the filtered report has
-        no DRC violations, no unconnected pads and no length/skew violations.
+        Excluded DRC findings are counted only in ``drc.exclusion_count``:
+        they are omitted from groups and all violation counts, and every
+        reported violation carries ``"excluded": false``.  ``clean`` is true
+        only when the filter matched (or was absent), DRC succeeded, the
+        length/rule source was available, and the filtered report has no
+        DRC violations, no unconnected pads and no length/skew violations.
         A DRC failure keeps the report usable with ``drc.available`` /
-        ``drc.success`` false and ``clean`` false.
+        ``drc.success`` false and ``clean`` false.  A failed length report,
+        pair detection failure or unreadable/unparseable ``.kicad_dru``
+        keeps ``length.available`` false with ``length.error`` set and
+        ``clean`` false.
 
-        ``nets`` limits DRC groups, connectivity, length results, net
-        summaries and summary counts to the selected nets; unknown names are
-        listed in ``unmatched_nets``.  With ``include_image=True`` an SVG-free
+        ``nets=None`` and ``nets=[]`` report the whole board.  Any other
+        non-empty list limits DRC groups, connectivity, length results, net
+        summaries and summary counts to the matched nets; unmatched names
+        are listed in ``unmatched_nets``.  When a non-empty list matches
+        none of the board's nets, ``summary.filter_matched`` is false and
+        ``clean`` is false (empty sections and no vacuous pass); partial
+        matches report normally.  With ``include_image=True`` an SVG-free
         PNG overlay (DRC errors red, warnings amber, ratsnest green,
         length/skew magenta/purple) is returned as ``(json_text, Image)``;
         a rendering failure returns the JSON dict with ``render.rendered``
@@ -1238,7 +1273,7 @@ def register_review_tools(mcp: FastMCP) -> None:
             The fixed routing review schema (``success``, ``pcb_path``,
             ``nets_filter``, ``unmatched_nets``, ``clean``, ``summary``,
             ``drc``, ``connectivity``, ``length``, ``net_summary``,
-            ``render``).
+            ``render``).  ``summary.filter_matched`` is always present.
         """
         del ctx
         data, error = _load_board_for_review(pcb_path)
@@ -1252,9 +1287,9 @@ def register_review_tools(mcp: FastMCP) -> None:
         selected_nets: set[str] | None = None
         nets_filter: list[str] | None = None
         unmatched_nets: list[str] = []
-        if nets is not None:
+        filter_matched = True
+        if nets:
             nets_filter = []
-            unmatched_nets = []
             for name in nets:
                 if not isinstance(name, str):
                     continue
@@ -1264,6 +1299,7 @@ def register_review_tools(mcp: FastMCP) -> None:
                 elif name not in unmatched_nets:
                     unmatched_nets.append(name)
             selected_nets = set(nets_filter)
+            filter_matched = bool(nets_filter)
 
         drc_raw: dict[str, Any] | None
         drc_error: str | None = None
@@ -1334,7 +1370,9 @@ def register_review_tools(mcp: FastMCP) -> None:
         )
         unconnected_count = connectivity["unconnected_count"]
         clean = bool(
-            drc_block["success"]
+            filter_matched
+            and drc_block["success"]
+            and length_block["available"]
             and drc_counts["total"] == 0
             and unconnected_count == 0
             and not length_block["violations"]
@@ -1342,6 +1380,7 @@ def register_review_tools(mcp: FastMCP) -> None:
         summary = {
             "clean": clean,
             "pass": clean,
+            "filter_matched": filter_matched,
             "drc_available": drc_block["available"],
             "drc_violation_count": drc_counts["total"],
             "drc_error_count": drc_counts["error"],

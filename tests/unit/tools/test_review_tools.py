@@ -364,18 +364,18 @@ class TestRoutingDrcMerge:
         assert drc["success"] is True
         assert drc["error"] is None
         assert drc["kicad_version"] == "10.0.8"
-        assert drc["total_count"] == 5
+        assert drc["total_count"] == 4
         assert drc["error_count"] == 2
         assert drc["warning_count"] == 2
         assert drc["exclusion_count"] == 1
         assert drc["by_type"] == {
-            "clearance": 2,
+            "clearance": 1,
             "courtyard_overlap": 1,
             "silk_overlap": 1,
             "track_width": 1,
         }
         assert drc["by_category"] == {
-            "violations": 5,
+            "violations": 4,
             "unconnected_items": 0,
             "schematic_parity": 0,
         }
@@ -383,12 +383,11 @@ class TestRoutingDrcMerge:
 
         groups = {group["type"]: group for group in drc["groups"]}
         assert len(drc["groups"]) == 4
-        assert groups["clearance"]["count"] == 2
+        assert groups["clearance"]["count"] == 1
         assert groups["clearance"]["severity"] == "error"
         assert groups["clearance"]["category"] == "violations"
         clearance_violations = groups["clearance"]["violations"]
-        assert clearance_violations[0]["description"] == "Clearance violation"
-        assert clearance_violations[1]["description"] == "Excluded clearance"
+        assert [v["description"] for v in clearance_violations] == ["Clearance violation"]
 
         first = clearance_violations[0]
         assert set(first) == {
@@ -402,7 +401,9 @@ class TestRoutingDrcMerge:
             "nets",
             "refs",
             "items",
+            "excluded",
         }
+        assert first["excluded"] is False
         assert first["nets"] == ["N1"]
         assert first["refs"] == ["R1"]
         assert first["position"] == {"x": 0.0, "y": 0.0}
@@ -435,18 +436,126 @@ class TestRoutingDrcMerge:
         assert courtyard["nets"] == []
         assert courtyard["refs"] == ["R1"]
 
-        excluded = clearance_violations[1]
-        assert excluded["position"] is None
-        assert excluded["bbox"] is None
-
         summary = result["summary"]
-        assert summary["drc_violation_count"] == 5
+        assert summary["drc_violation_count"] == 4
         assert summary["drc_error_count"] == 2
         assert summary["drc_warning_count"] == 2
-        assert summary["copper_violation_count"] == 3
+        assert summary["copper_violation_count"] == 2
         assert summary["non_copper_violation_count"] == 2
+        assert summary["filter_matched"] is True
         assert summary["affected_nets"] == ["N1", "N2"]
         assert summary["affected_refs"] == ["R1", "R2"]
+
+    def test_only_excluded_drc_finding_is_not_counted_and_stays_clean(
+        self, tools, tmp_path, monkeypatch
+    ):
+        board = _write_clean_routing_board(tmp_path, "excluded_clearance.kicad_pcb")
+        excluded = {
+            "type": "clearance",
+            "severity": "error",
+            "excluded": True,
+            "category": "violations",
+            "layer": "F.Cu",
+            "description": "Excluded clearance",
+            "pos": None,
+            "items": [
+                {
+                    "description": "Pad 1 [N1] of R1 on F.Cu",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "uuid": "clean-pad-1",
+                }
+            ],
+        }
+        _patch_routing_drc(monkeypatch, _drc_result([excluded]))
+
+        result = _run(tools["pcb_review_routing"](pcb_path=str(board)))
+
+        assert result["success"] is True
+        drc = result["drc"]
+        assert drc["total_count"] == 0
+        assert drc["exclusion_count"] == 1
+        assert drc["error_count"] == 0
+        assert drc["warning_count"] == 0
+        assert drc["groups"] == []
+        assert drc["by_type"] == {}
+        assert drc["by_category"] == {
+            "violations": 0,
+            "unconnected_items": 0,
+            "schematic_parity": 0,
+        }
+        assert drc["non_copper_counts"] == {}
+        summary = result["summary"]
+        assert summary["drc_violation_count"] == 0
+        assert summary["drc_error_count"] == 0
+        assert summary["drc_warning_count"] == 0
+        assert summary["copper_violation_count"] == 0
+        assert summary["non_copper_violation_count"] == 0
+        assert summary["affected_nets"] == []
+        assert summary["affected_refs"] == []
+        assert result["net_summary"]["N1"]["drc_violation_count"] == 0
+        assert result["clean"] is True
+        assert summary["pass"] is True
+
+    def test_excluded_unconnected_drc_not_in_drc_unconnected_by_net(
+        self, tools, tmp_path, monkeypatch
+    ):
+        board = _write_clean_routing_board(tmp_path, "excluded_unconnected.kicad_pcb")
+        excluded = {
+            "type": "unconnected_items",
+            "severity": "error",
+            "excluded": True,
+            "category": "unconnected_items",
+            "layer": "",
+            "description": "Excluded unconnected",
+            "pos": None,
+            "items": [
+                {
+                    "description": "Pad 2 [N1] of R1 on F.Cu",
+                    "x": 10.0,
+                    "y": 0.0,
+                    "uuid": "clean-pad-2",
+                }
+            ],
+        }
+        _patch_routing_drc(monkeypatch, _drc_result([excluded]))
+
+        result = _run(tools["pcb_review_routing"](pcb_path=str(board)))
+
+        assert result["drc"]["total_count"] == 0
+        assert result["drc"]["exclusion_count"] == 1
+        assert result["drc"]["by_category"]["unconnected_items"] == 0
+        assert result["connectivity"]["drc_unconnected_count"] == 0
+        assert result["connectivity"]["drc_unconnected_by_net"] == {}
+        assert result["clean"] is True
+
+    def test_ref_of_description_fallback_when_uuid_unresolved(self, tools, tmp_path, monkeypatch):
+        board = _write_clean_routing_board(tmp_path, "ref_fallback.kicad_pcb")
+        violation = {
+            "type": "clearance",
+            "severity": "error",
+            "excluded": False,
+            "category": "violations",
+            "layer": "F.Cu",
+            "description": "Clearance violation",
+            "pos": None,
+            "items": [
+                {
+                    "description": "Pad 1 [N1] of R1 on F.Cu",
+                    "x": 1.0,
+                    "y": 2.0,
+                    "uuid": "unknown-uuid",
+                }
+            ],
+        }
+        _patch_routing_drc(monkeypatch, _drc_result([violation]))
+
+        result = _run(tools["pcb_review_routing"](pcb_path=str(board)))
+
+        reported = result["drc"]["groups"][0]["violations"][0]
+        assert reported["refs"] == ["R1"]
+        assert reported["nets"] == ["N1"]
+        assert reported["items"][0]["ref"] == "R1"
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +689,7 @@ class TestRoutingCleanAndFilters:
         assert result["clean"] is True
         assert result["summary"]["clean"] is True
         assert result["summary"]["pass"] is True
+        assert result["summary"]["filter_matched"] is True
         assert result["summary"]["drc_available"] is True
         assert result["summary"]["drc_violation_count"] == 0
         assert result["summary"]["unconnected_count"] == 0
@@ -643,9 +753,106 @@ class TestRoutingCleanAndFilters:
         assert set(result["net_summary"]) == {"N1"}
         assert result["summary"]["unconnected_count"] == 0
         assert result["summary"]["unconnected_net_count"] == 0
+        assert result["summary"]["filter_matched"] is True
         assert result["summary"]["affected_nets"] == ["N1"]
         assert result["summary"]["affected_refs"] == ["R1"]
         assert result["clean"] is False
+
+    def test_nets_empty_list_reports_whole_board(self, tools, tmp_path, monkeypatch):
+        board = _write_routing_board(tmp_path, "whole_board.kicad_pcb")
+        _patch_routing_drc(monkeypatch, _drc_result(_drc_merge_violations()))
+
+        whole = _run(tools["pcb_review_routing"](pcb_path=str(board)))
+        empty = _run(tools["pcb_review_routing"](pcb_path=str(board), nets=[]))
+
+        assert empty["nets_filter"] is None
+        assert empty["unmatched_nets"] == []
+        assert empty["summary"]["filter_matched"] is True
+        assert empty["drc"] == whole["drc"]
+        assert empty["connectivity"] == whole["connectivity"]
+        assert empty["length"]["violations"] == whole["length"]["violations"]
+        assert empty["net_summary"] == whole["net_summary"]
+        assert empty["clean"] == whole["clean"]
+        assert empty["clean"] is False
+
+    def test_all_unknown_nets_not_vacuously_clean(self, tools, tmp_path, monkeypatch):
+        board = _write_routing_board(tmp_path, "unknown_nets.kicad_pcb")
+        _patch_routing_drc(monkeypatch, _drc_result(_drc_merge_violations()))
+
+        result = _run(
+            tools["pcb_review_routing"](
+                pcb_path=str(board),
+                nets=["BOGUS", "MISSING"],
+            )
+        )
+
+        assert result["success"] is True
+        assert result["nets_filter"] == []
+        assert result["unmatched_nets"] == ["BOGUS", "MISSING"]
+        summary = result["summary"]
+        assert summary["filter_matched"] is False
+        assert result["clean"] is False
+        assert summary["pass"] is False
+        assert result["drc"]["total_count"] == 0
+        assert result["drc"]["groups"] == []
+        assert result["drc"]["by_type"] == {}
+        assert result["drc"]["by_category"] == {
+            "violations": 0,
+            "unconnected_items": 0,
+            "schematic_parity": 0,
+        }
+        assert result["connectivity"]["by_net"] == {}
+        assert result["connectivity"]["unconnected_count"] == 0
+        assert result["connectivity"]["drc_unconnected_by_net"] == {}
+        assert result["length"]["violations"] == []
+        assert result["net_summary"] == {}
+        assert summary["affected_nets"] == []
+        assert summary["affected_refs"] == []
+
+    def test_top_level_net_declaration_collected_and_filtered(self, tools, tmp_path, monkeypatch):
+        board = _write_clean_routing_board(tmp_path, "floatnet.kicad_pcb")
+        text = board.read_text(encoding="utf-8").replace(
+            '(net 1 "N1")',
+            '(net 1 "N1")\n\t(net 2 "FLOATNET")',
+        )
+        board.write_text(text, encoding="utf-8")
+        violation = {
+            "type": "clearance",
+            "severity": "error",
+            "excluded": False,
+            "category": "violations",
+            "layer": "F.Cu",
+            "description": "Clearance violation",
+            "pos": None,
+            "items": [
+                {
+                    "description": "Track [FLOATNET] on F.Cu",
+                    "x": 3.0,
+                    "y": 4.0,
+                    "uuid": "unknown-track",
+                }
+            ],
+        }
+        _patch_routing_drc(monkeypatch, _drc_result([violation]))
+
+        whole = _run(tools["pcb_review_routing"](pcb_path=str(board)))
+        assert "FLOATNET" in whole["net_summary"]
+
+        filtered = _run(
+            tools["pcb_review_routing"](
+                pcb_path=str(board),
+                nets=["FLOATNET"],
+            )
+        )
+
+        assert filtered["nets_filter"] == ["FLOATNET"]
+        assert filtered["unmatched_nets"] == []
+        assert filtered["summary"]["filter_matched"] is True
+        assert filtered["clean"] is False
+        assert filtered["drc"]["total_count"] == 1
+        assert set(filtered["net_summary"]) == {"FLOATNET"}
+        assert filtered["net_summary"]["FLOATNET"]["drc_violation_count"] == 1
+        assert filtered["summary"]["affected_nets"] == ["FLOATNET"]
 
     def test_drc_unavailable_still_returns_other_blocks(self, tools, tmp_path, monkeypatch):
         board = _write_routing_board(tmp_path)
@@ -753,6 +960,85 @@ class TestRoutingLengthAndSkew:
         assert result["summary"]["length_violation_count"] == 0
         assert result["summary"]["skew_violation_count"] == 0
 
+    def test_corrupt_dru_marks_length_unavailable_and_not_clean(
+        self, tools, tmp_path, monkeypatch, isolated_project_search
+    ):
+        board = _write_clean_routing_board(tmp_path, "corrupt_rules.kicad_pcb")
+        board.with_suffix(".kicad_dru").write_text(
+            '(version 1)\n(rule "Broken"\n',
+            encoding="utf-8",
+        )
+        _patch_routing_drc(monkeypatch, _drc_result([]))
+
+        result = _run(tools["pcb_review_routing"](pcb_path=str(board)))
+
+        assert result["success"] is True
+        length = result["length"]
+        assert length["available"] is False
+        assert length["error"] is not None
+        assert "custom rules unavailable" in length["error"]
+        assert length["violations"] == []
+        assert length["nets_over"] == []
+        assert length["pairs_over"] == []
+        assert length["evaluated_nets"] == 0
+        assert length["evaluated_pairs"] == 0
+        summary = result["summary"]
+        assert summary["length_violation_count"] == 0
+        assert summary["skew_violation_count"] == 0
+        assert result["clean"] is False
+        assert summary["pass"] is False
+        assert result["drc"]["available"] is True
+        assert result["connectivity"]["fully_routed"] is True
+        assert set(result["net_summary"]) == {"N1"}
+        assert result["render"]["rendered"] is False
+
+    def test_pair_custom_rules_failure_marks_length_unavailable(
+        self, tools, tmp_path, monkeypatch, isolated_project_search
+    ):
+        board = _write_pair_board(tmp_path, "pair_rules_fail.kicad_pcb")
+        _patch_routing_drc(monkeypatch, _drc_result([]))
+        monkeypatch.setattr(
+            review_tools,
+            "get_custom_rules_from_file",
+            lambda pcb_path: {"success": False, "error": "pair custom boom"},
+        )
+
+        result = _run(tools["pcb_review_routing"](pcb_path=str(board)))
+
+        length = result["length"]
+        assert length["available"] is False
+        assert length["error"] is not None
+        assert "custom rules unavailable" in length["error"]
+        assert "pair custom boom" in length["error"]
+        assert length["violations"] == []
+        assert result["clean"] is False
+        assert result["summary"]["pass"] is False
+
+    def test_length_report_exception_marks_length_unavailable(self, tools, tmp_path, monkeypatch):
+        board = _write_clean_routing_board(tmp_path, "length_boom.kicad_pcb")
+        _patch_routing_drc(monkeypatch, _drc_result([]))
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("length report exploded")
+
+        monkeypatch.setattr(review_tools, "compute_length_report", _boom)
+
+        result = _run(tools["pcb_review_routing"](pcb_path=str(board)))
+
+        assert result["success"] is True
+        length = result["length"]
+        assert length["available"] is False
+        assert length["error"] is not None
+        assert "length report exploded" in length["error"]
+        assert length["violations"] == []
+        assert result["summary"]["length_violation_count"] == 0
+        assert result["summary"]["skew_violation_count"] == 0
+        assert result["clean"] is False
+        assert result["summary"]["pass"] is False
+        assert result["drc"]["available"] is True
+        assert result["connectivity"]["fully_routed"] is True
+        assert set(result["net_summary"]) == {"N1"}
+
 
 # ---------------------------------------------------------------------------
 # Rendering and read-only behaviour
@@ -780,6 +1066,32 @@ class TestRoutingRenderingAndReadOnly:
         assert payload["success"] is True
         assert payload["render"]["rendered"] is True
         expected = out_dir / "review_routing_clean.png"
+        assert payload["render"]["output_path"] == str(expected)
+        assert payload["render"]["reason"] is None
+        assert expected.is_file()
+        assert expected.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        assert isinstance(raw[1], Image)
+        assert raw[1].data[:8] == b"\x89PNG\r\n\x1a\n"
+
+    def test_render_with_drc_violation_and_ratsnest(self, tools, tmp_path, monkeypatch):
+        board = _write_routing_board(tmp_path, "issues.kicad_pcb")
+        _patch_routing_drc(monkeypatch, _drc_result(_drc_merge_violations()))
+        out_dir = tmp_path / "issue_renders"
+
+        raw = _run(
+            tools["pcb_review_routing"](
+                pcb_path=str(board),
+                include_image=True,
+                output_dir=str(out_dir),
+            )
+        )
+
+        assert isinstance(raw, tuple)
+        payload = json.loads(raw[0])
+        assert payload["drc"]["groups"]
+        assert payload["connectivity"]["unconnected_count"] > 0
+        assert payload["render"]["rendered"] is True
+        expected = out_dir / "review_routing_issues.png"
         assert payload["render"]["output_path"] == str(expected)
         assert payload["render"]["reason"] is None
         assert expected.is_file()
@@ -1012,6 +1324,33 @@ class TestPlacementReview:
             "hotspots",
         ):
             assert key in failed
+
+    def test_placement_violation_overlay_render(self, tools, tmp_path, monkeypatch):
+        _patch_indicators_drc(monkeypatch)
+        out_dir = tmp_path / "violation_renders"
+
+        raw = _run(
+            tools["pcb_review_placement"](
+                pcb_path=str(VIOLATION_PLACEMENT_BOARD),
+                top_n=2,
+                include_image=True,
+                output_dir=str(out_dir),
+            )
+        )
+
+        assert isinstance(raw, tuple)
+        payload = json.loads(raw[0])
+        assert payload["violations"]
+        assert payload["blocking_violations"]
+        assert payload["diagnostic_violations"]
+        assert payload["render"]["rendered"] is True
+        expected = out_dir / "review_placement_board_mozc_dial.png"
+        assert payload["render"]["output_path"] == str(expected)
+        assert payload["render"]["reason"] is None
+        assert expected.is_file()
+        assert expected.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        assert isinstance(raw[1], Image)
+        assert raw[1].data[:8] == b"\x89PNG\r\n\x1a\n"
 
     def test_placement_read_only_and_no_files_without_include_image(
         self, tools, tmp_path, monkeypatch
