@@ -1,7 +1,7 @@
 ---
 name: pcb-routing
 priority: 95
-description: "PCB routing: plan/execute, pad-to-pad, points, diff-pair, ratsnest, layer image; plan → adjust → execute → DRC review; length/skew tuning, impedance lookup/solve"
+description: "PCB routing: plan/execute, pad-to-pad, points, diff-pair, ratsnest, layer image, length/skew tuning, impedance"
 tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_points, pcb_route_plan, pcb_route_execute, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_review_routing, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
 ---
 # PCB routing workflow

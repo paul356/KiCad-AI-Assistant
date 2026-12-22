@@ -1,7 +1,7 @@
 ---
 name: pcb-workflow
 priority: 70
-description: "Agent-driven PCB iteration playbook: placement plan/review/apply, coarse route plan/execute, routing review, affected-net copper cleanup, explicit checkpoints and stop criteria"
+description: "Agent PCB loop: placement plan/review/apply, route plan/execute, review, affected-net cleanup, checkpoints"
 tools: [pcb_clear_affected_nets, save_pcb_checkpoint, list_pcb_checkpoints, restore_pcb_checkpoint]
 ---
 # PCB agent outer loop (review-driven, no automatic loop)
@@ -57,7 +57,8 @@ or starts an automatic placement-routing loop.
    - **Change placement:** if a footprint move makes old copper stale, call
      **pcb_clear_affected_nets(pcb_path, refs=[...], dry_run=True)** to list
      the moved footprints' pad nets, per-net copper counts/layers/bounds and
-     connectivity.  Review that report, then call the same tool with
+     connectivity (`connected: null` plus `connectivity_error` if the check
+     fails).  Review that report, then call the same tool with
      `dry_run=False` to remove only those affected nets' segments/arcs/vias
      (other nets, footprints and all zones stay byte-identical).  Return to
      step 1 with **pcb_plan_placement** / **pcb_apply_placement_plan**, then

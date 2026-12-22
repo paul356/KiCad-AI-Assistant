@@ -205,6 +205,7 @@ class TestAffectedNetCleanup:
         assert by_net["N1"]["pad_count"] >= 2
         assert by_net["N1"]["connected"] is True
         assert by_net["N1"]["unconnected_pads"] == []
+        assert by_net["N1"]["connectivity_error"] is None
         assert by_net["N2"]["segments"] == 0
         assert by_net["N2"]["arcs"] == 1
         assert by_net["N2"]["vias"] == 0
@@ -219,6 +220,27 @@ class TestAffectedNetCleanup:
         }
         assert len(result["would_delete"]["objects"]) == 3
         assert _snapshot(board_path) == (before_bytes, before_mtime)
+        assert not _backup(board_path).exists()
+
+    def test_connectivity_error_is_unknown_not_disconnected(
+        self, workflow_tools, board_path, monkeypatch
+    ):
+        def _boom(*args, **kwargs):
+            raise RuntimeError("connectivity graph unavailable")
+
+        monkeypatch.setattr(pcb_workflow_tools, "pads_connected", _boom)
+        before = _snapshot(board_path)
+        result = _run(
+            workflow_tools["pcb_clear_affected_nets"](pcb_path=str(board_path), refs=["R1"])
+        )
+
+        assert result["success"] is True
+        by_net = {entry["net"]: entry for entry in result["affected_nets"]}
+        for net in ("N1", "N2"):
+            assert by_net[net]["connected"] is None
+            assert by_net[net]["unconnected_pads"] == []
+            assert "connectivity graph unavailable" in by_net[net]["connectivity_error"]
+        assert _snapshot(board_path) == before
         assert not _backup(board_path).exists()
 
     def test_execute_removes_only_affected_nets_and_keeps_other_bytes(

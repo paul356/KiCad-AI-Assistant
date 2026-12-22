@@ -276,20 +276,28 @@ def _all_pad_ids_by_net(data: list[Any]) -> dict[str, list[tuple[str, str]]]:
 
 def _net_connectivity(
     pcb_path: str, data: list[Any], net: str, pad_ids: list[tuple[str, str]]
-) -> tuple[bool, list[dict[str, str]]]:
+) -> tuple[bool | None, list[dict[str, str]], str | None]:
+    """Check pad-to-pad connectivity for one net.
+
+    Returns ``(connected, unconnected_pads, connectivity_error)``.  When
+    the shared router connectivity graph raises, ``connected`` is ``None``
+    (unknown, not disconnected evidence), ``unconnected_pads`` is empty and
+    ``connectivity_error`` explains the failure.
+    """
     if len(pad_ids) <= 1:
-        return True, []
+        return True, [], None
     first = pad_ids[0]
     unconnected: list[dict[str, str]] = []
     for other in pad_ids[1:]:
         try:
             connected = pads_connected(pcb_path, net, first, other, data=data)
-        except Exception as exc:  # noqa: BLE001 - report failure instead of aborting
-            log.warning("Connectivity check failed for net %r: %s", net, exc)
-            connected = False
+        except Exception as exc:  # noqa: BLE001 - report failure as unknown connectivity
+            message = f"{type(exc).__name__}: {exc}"
+            log.warning("Connectivity check failed for net %r: %s", net, message)
+            return None, [], message
         if not connected:
             unconnected.append({"ref": other[0], "pad": other[1]})
-    return not unconnected, unconnected
+    return not unconnected, unconnected, None
 
 
 def _validate_refs_arg(refs: Any) -> tuple[list[str] | None, str | None]:
@@ -409,7 +417,7 @@ def _analyze_board(pcb_path: str, refs: list[str]) -> tuple[dict[str, Any] | Non
                 "max_y": round(max(ys), 6),
             }
         pad_ids = all_pads.get(net, [])
-        connected, unconnected = _net_connectivity(pcb_path, data, net, pad_ids)
+        connected, unconnected, connectivity_error = _net_connectivity(pcb_path, data, net, pad_ids)
         net_reports.append(
             {
                 "net": net,
@@ -424,6 +432,7 @@ def _analyze_board(pcb_path: str, refs: list[str]) -> tuple[dict[str, Any] | Non
                 "pad_count": len(pad_ids),
                 "connected": connected,
                 "unconnected_pads": unconnected,
+                "connectivity_error": connectivity_error,
                 "objects": combined,
             }
         )
@@ -459,6 +468,9 @@ def register_pcb_workflow_tools(mcp: FastMCP) -> None:
         the given footprints' pads and, per affected net, its segment/arc/via
         counts, layer/coordinate summary, pad count and whether the net is
         currently connected (reusing the shared router connectivity graph).
+        If that check raises, ``connected`` is ``None`` and
+        ``connectivity_error`` carries the failure message instead of
+        reporting the net as disconnected.
 
         Only an explicit ``dry_run=False`` removes that net set's top-level
         ``(segment ...)``, ``(arc ...)`` and ``(via ...)`` records.  Other

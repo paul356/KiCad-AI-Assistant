@@ -64,7 +64,9 @@ nets connected to the listed moved footprints' pads.
   - `footprints`: each reference's pad entries and pad nets;
   - `affected_nets`: per net, `tracks`/`segments`, `arcs`, `vias`, sorted
     `layers`/`layer_counts`, coordinate `bounds`, `pad_count`, `connected`
-    (shared router connectivity graph) and `unconnected_pads`;
+    (shared router connectivity graph), `unconnected_pads` and
+    `connectivity_error` (`connected: null` with an error message when the
+    check fails, never a false disconnected verdict);
   - `counts`: total segments/arcs/vias that would be removed.
 * **Execution (`dry_run=False`)** removes only those affected nets'
   top-level `(segment ...)`, `(arc ...)` and `(via ...)` records.  Other
