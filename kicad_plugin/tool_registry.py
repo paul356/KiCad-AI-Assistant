@@ -289,9 +289,12 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         dry_run_arg="dry_run",
     ),
     "pcb_plan_placement": ToolPolicy(kind="query"),
-    # The board path lives in the server-side plan record, not the call
-    # arguments, so there is no path_arg to snapshot and dirty-mark here.
-    "pcb_apply_placement_plan": ToolPolicy(kind="file_mutation"),
+    "pcb_apply_placement_plan": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
     "get_placement_job_status": ToolPolicy(kind="query"),
     "cancel_placement_job": ToolPolicy(kind="query"),
     "set_footprint_position": ToolPolicy(

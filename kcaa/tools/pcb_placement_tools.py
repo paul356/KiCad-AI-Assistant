@@ -11,6 +11,7 @@ import contextlib
 from dataclasses import dataclass, field
 import logging
 import math
+import os
 import threading
 import time
 from typing import Any
@@ -431,6 +432,29 @@ def _plan_now() -> float:
     return time.time()
 
 
+def _canonical_board_path(pcb_path: str) -> str:
+    """Return the canonical path used for plan identity and plugin tracking."""
+    return os.path.realpath(os.path.abspath(pcb_path))
+
+
+def _legality_payload_from_findings(
+    violations: list[dict[str, Any]],
+    *,
+    gate_passed: bool,
+    edge_clearance_mm: float,
+    outline_mode: str,
+) -> dict[str, Any]:
+    """Build the public legality payload from structured violation dicts."""
+    payload = [dict(entry) for entry in violations]
+    return {
+        "gate_passed": bool(gate_passed),
+        "violations": payload,
+        "violation_count": len(payload),
+        "edge_clearance_mm": edge_clearance_mm,
+        "outline_mode": outline_mode,
+    }
+
+
 @dataclass
 class _PlacementPlan:
     """One reviewable placement proposal created by ``pcb_plan_placement``."""
@@ -438,7 +462,8 @@ class _PlacementPlan:
     plan_id: str
     pcb_path: str
     identity: tuple[int, str] | None
-    moves: tuple[dict[str, Any], ...]
+    positions: dict[str, tuple[float, float]]
+    rotations: dict[str, float]
     movable: frozenset[str]
     clearance: float
     weights: ObjectiveWeights
@@ -1376,8 +1401,11 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         is built with the shared pipeline (``kcaa.placement.planner``): the
         same objective, legalizer, hard legality gate and optional discrete
         refinement as the placement job.  It is never applied implicitly;
-        pass the returned opaque ``plan_id`` to ``pcb_apply_placement_plan``
-        (optionally with a subset ``refs`` and per-footprint ``overrides``).
+        pass the returned opaque ``plan_id`` and the returned canonical
+        ``pcb_path`` to ``pcb_apply_placement_plan`` (optionally with a
+        subset ``refs`` and per-footprint ``overrides``).  The read is
+        serialized with the per-board lock; a busy board returns
+        ``reason: "board_busy"``.
 
         ``moves`` contains exactly one entry for every footprint in the
         plan's movable set, sorted by ``reference``.  Locked footprints (the
@@ -1393,7 +1421,10 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         A blocking hard-gate finding (``courtyard_overlap``,
         ``outline_violation``, ``keepout_violation`` or ``opening_violation``
         on a movable footprint) refuses to create a plan and returns
-        ``reason: "legality_failed"`` with ``violations`` and ``legality``.
+        ``reason: "legality_failed"`` with ``violations`` and the same-shaped
+        ``legality`` payload.  ``PlacementLegalizationError`` refusals always
+        include ``legality`` too (with ``gate_passed: False`` and an empty
+        violation list when the legalizer has no structured finding).
         ``edge_clearance`` findings are diagnostic only.  The plan is bound
         to the board's content fingerprint; if the file changes while it is
         being read the call returns ``reason: "conflict"`` and creates no
@@ -1417,20 +1448,26 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             "expires_at", "parameters", "moves", "movable_count",
             "moved_count", "max_displacement_mm", "objective_before",
             "objective_after", "terms_before", "terms_after", "metrics_before",
-            "metrics_after", "legality", "refinement"}``.  Each move is
+            "metrics_after", "legality", "refinement"}``.  ``pcb_path`` is
+            the canonical board path.  Each move is
             ``{"reference", "from": {"x_mm", "y_mm", "rotation_deg"}, "to":
             {...same...}, "moved"}`` with coordinates rounded to four
-            decimals.  A refused plan returns ``{"error", "reason":
-            "legality_failed"|"conflict", ...}`` and an opaque id is not
-            created.
+            decimals for reporting only.  The stored plan keeps the exact
+            final positions and rotations (four-decimal rounding is never
+            fed back into apply).  A refused plan returns ``{"error",
+            "reason": "legality_failed"|"conflict"|"board_busy", ...}`` and
+            an opaque id is not created.
         """
         if not 1 <= iterations <= 500:
             return {"error": f"iterations must be between 1 and 500, got {iterations}"}
+        if not isinstance(pcb_path, str) or not pcb_path:
+            return {"error": "pcb_path must be a non-empty path string"}
+        board_path = _canonical_board_path(pcb_path)
 
         resolved_override: float | None = None
         if edge_clearance_mm is not None:
             try:
-                resolved_override = resolve_edge_clearance_mm(pcb_path, edge_clearance_mm)
+                resolved_override = resolve_edge_clearance_mm(board_path, edge_clearance_mm)
             except ValueError as exc:
                 return {"error": str(exc)}
 
@@ -1446,152 +1483,170 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             return {"error": "locked_refs must be a list of non-empty references"}
         locked = tuple(sorted(set(locked_refs or ())))
 
-        expected_identity = _board_identity(pcb_path)
-        data = load_pcb(pcb_path)
-        if _board_identity(pcb_path) != expected_identity:
-            return {
-                "error": (
-                    f"Board {pcb_path!r} changed while the placement plan was reading it; "
-                    "no plan created. Retry against the current board."
-                ),
-                "reason": "conflict",
-            }
-
-        net_weights = net_weights_for_board(pcb_path, board_net_names(data), weights_used)
-        baseline = ObjectiveBaseline.from_board(data, net_weights)
-        objective = PlacementObjective(weights_used, baseline, net_weights=net_weights)
-        before = objective.evaluate(data)
-
-        clearance = resolve_edge_clearance_mm(pcb_path, edge_clearance_mm)
         try:
-            plan = plan_placement(
-                data,
-                iterations=iterations,
-                weights=weights_used,
-                locked_refs=locked,
-                net_weights=net_weights,
-                refine=refine,
-                edge_clearance_mm=clearance,
-            )
-        except PlacementLegalizationError as exc:
-            return {
-                "error": str(exc),
-                "reason": "legality_failed",
-                "violations": list(exc.violations),
-            }
-        except ValueError as exc:
-            return {"error": str(exc)}
+            with _board_lock(board_path):
+                expected_identity = _board_identity(board_path)
+                data = load_pcb(board_path)
+                if _board_identity(board_path) != expected_identity:
+                    return {
+                        "error": (
+                            f"Board {board_path!r} changed while the placement plan was "
+                            "reading it; no plan created. Retry against the current board."
+                        ),
+                        "reason": "conflict",
+                    }
 
-        refinement = getattr(plan, "refinement", None)
-        refinement_rotations = refinement.rotations if refinement is not None else None
-        gate_violations = measure_violations(
-            data,
-            plan.positions,
-            edge_clearance_mm=clearance,
-            movable=plan.movable,
-            rotations=refinement_rotations,
-        )
-        blocking = hard_gate(gate_violations, plan.movable)
-        legality = legality_payload(
-            gate_violations,
-            gate_passed=not blocking,
-            edge_clearance_mm=clearance,
-            outline_mode=outline_geometry(data).mode,
-        )
-        if blocking:
-            details = "; ".join(
-                f"{violation.reference} {violation.rule} {violation.value:.6g}"
-                for violation in blocking
-            )
-            return {
-                "error": f"Hard legality gate failed: {details}",
-                "reason": "legality_failed",
-                "violations": [violation.to_dict() for violation in blocking],
-                "legality": legality,
-            }
+                net_weights = net_weights_for_board(board_path, board_net_names(data), weights_used)
+                baseline = ObjectiveBaseline.from_board(data, net_weights)
+                objective = PlacementObjective(weights_used, baseline, net_weights=net_weights)
+                before = objective.evaluate(data)
 
-        moves: list[dict[str, Any]] = []
-        for ref in sorted(plan.movable):
-            node = find_footprint(data, ref)
-            fx, fy, fr = get_fp_at(node)
-            tx, ty = plan.positions.get(ref, (fx, fy))
-            tr = (
-                refinement_rotations[ref]
-                if refinement_rotations is not None and ref in refinement_rotations
-                else fr
-            )
-            from_pos = {
-                "x_mm": round(fx, 4),
-                "y_mm": round(fy, 4),
-                "rotation_deg": round(fr, 4),
-            }
-            to_pos = {
-                "x_mm": round(tx, 4),
-                "y_mm": round(ty, 4),
-                "rotation_deg": round(tr, 4),
-            }
-            moves.append(
-                {
-                    "reference": ref,
-                    "from": from_pos,
-                    "to": to_pos,
-                    "moved": from_pos != to_pos,
+                clearance = resolve_edge_clearance_mm(board_path, edge_clearance_mm)
+                try:
+                    plan = plan_placement(
+                        data,
+                        iterations=iterations,
+                        weights=weights_used,
+                        locked_refs=locked,
+                        net_weights=net_weights,
+                        refine=refine,
+                        edge_clearance_mm=clearance,
+                    )
+                except PlacementLegalizationError as exc:
+                    violations = [dict(entry) for entry in exc.violations]
+                    return {
+                        "error": str(exc),
+                        "reason": "legality_failed",
+                        "violations": violations,
+                        "legality": _legality_payload_from_findings(
+                            violations,
+                            gate_passed=False,
+                            edge_clearance_mm=clearance,
+                            outline_mode=outline_geometry(data).mode,
+                        ),
+                    }
+                except ValueError as exc:
+                    return {"error": str(exc)}
+
+                refinement = getattr(plan, "refinement", None)
+                refinement_rotations = refinement.rotations if refinement is not None else None
+                gate_violations = measure_violations(
+                    data,
+                    plan.positions,
+                    edge_clearance_mm=clearance,
+                    movable=plan.movable,
+                    rotations=refinement_rotations,
+                )
+                blocking = hard_gate(gate_violations, plan.movable)
+                legality = legality_payload(
+                    gate_violations,
+                    gate_passed=not blocking,
+                    edge_clearance_mm=clearance,
+                    outline_mode=outline_geometry(data).mode,
+                )
+                if blocking:
+                    details = "; ".join(
+                        f"{violation.reference} {violation.rule} {violation.value:.6g}"
+                        for violation in blocking
+                    )
+                    return {
+                        "error": f"Hard legality gate failed: {details}",
+                        "reason": "legality_failed",
+                        "violations": [violation.to_dict() for violation in blocking],
+                        "legality": legality,
+                    }
+
+                moves: list[dict[str, Any]] = []
+                target_positions: dict[str, tuple[float, float]] = {}
+                target_rotations: dict[str, float] = {}
+                for ref in sorted(plan.movable):
+                    node = find_footprint(data, ref)
+                    fx, fy, fr = get_fp_at(node)
+                    tx, ty = plan.positions.get(ref, (fx, fy))
+                    tr = (
+                        refinement_rotations[ref]
+                        if refinement_rotations is not None and ref in refinement_rotations
+                        else fr
+                    )
+                    tx, ty, tr = float(tx), float(ty), float(tr)
+                    target_positions[ref] = (tx, ty)
+                    target_rotations[ref] = tr
+                    from_pos = {
+                        "x_mm": round(fx, 4),
+                        "y_mm": round(fy, 4),
+                        "rotation_deg": round(fr, 4),
+                    }
+                    to_pos = {
+                        "x_mm": round(tx, 4),
+                        "y_mm": round(ty, 4),
+                        "rotation_deg": round(tr, 4),
+                    }
+                    moves.append(
+                        {
+                            "reference": ref,
+                            "from": from_pos,
+                            "to": to_pos,
+                            "moved": (fx, fy, fr) != (tx, ty, tr),
+                        }
+                    )
+
+                apply_positions(data, plan.positions, rotations=refinement_rotations)
+                after = objective.evaluate(data)
+
+                created_at = _plan_now()
+                plan_id = uuid.uuid4().hex
+                record = _PlacementPlan(
+                    plan_id=plan_id,
+                    pcb_path=board_path,
+                    identity=expected_identity,
+                    positions=target_positions,
+                    rotations=target_rotations,
+                    movable=frozenset(plan.movable),
+                    clearance=clearance,
+                    weights=weights_used,
+                    iterations=iterations,
+                    locked_refs=locked,
+                    refine=refine,
+                    edge_clearance_mm=resolved_override,
+                    created_at=created_at,
+                )
+                with _PLACEMENT_PLANS_LOCK:
+                    _PLACEMENT_PLANS[plan_id] = record
+                _prune_placement_plans(created_at)
+
+                return {
+                    "success": True,
+                    "plan_id": plan_id,
+                    "pcb_path": board_path,
+                    "created_at": created_at,
+                    "expires_at": created_at + _PLACEMENT_PLAN_TTL_SECONDS,
+                    "parameters": {
+                        "weights": weights_used.as_dict(),
+                        "iterations": iterations,
+                        "locked_refs": list(locked),
+                        "refine": bool(refine),
+                        "edge_clearance_mm": resolved_override,
+                    },
+                    "moves": moves,
+                    "movable_count": len(plan.movable),
+                    "moved_count": sum(1 for move in moves if move["moved"]),
+                    "max_displacement_mm": round(plan.legalization.max_displacement_mm, 3),
+                    "objective_before": None if before.j is None else round(before.j, 6),
+                    "objective_after": None if after.j is None else round(after.j, 6),
+                    "terms_before": _objective_terms(before),
+                    "terms_after": _objective_terms(after),
+                    "metrics_before": _objective_metrics(before),
+                    "metrics_after": _objective_metrics(after),
+                    "legality": legality,
+                    "refinement": None if refinement is None else refinement.as_dict(),
                 }
-            )
-
-        apply_positions(data, plan.positions, rotations=refinement_rotations)
-        after = objective.evaluate(data)
-
-        created_at = _plan_now()
-        plan_id = uuid.uuid4().hex
-        record = _PlacementPlan(
-            plan_id=plan_id,
-            pcb_path=pcb_path,
-            identity=expected_identity,
-            moves=tuple(moves),
-            movable=frozenset(plan.movable),
-            clearance=clearance,
-            weights=weights_used,
-            iterations=iterations,
-            locked_refs=locked,
-            refine=refine,
-            edge_clearance_mm=resolved_override,
-            created_at=created_at,
-        )
-        with _PLACEMENT_PLANS_LOCK:
-            _PLACEMENT_PLANS[plan_id] = record
-        _prune_placement_plans(created_at)
-
-        return {
-            "success": True,
-            "plan_id": plan_id,
-            "pcb_path": pcb_path,
-            "created_at": created_at,
-            "expires_at": created_at + _PLACEMENT_PLAN_TTL_SECONDS,
-            "parameters": {
-                "weights": weights_used.as_dict(),
-                "iterations": iterations,
-                "locked_refs": list(locked),
-                "refine": bool(refine),
-                "edge_clearance_mm": resolved_override,
-            },
-            "moves": moves,
-            "movable_count": len(plan.movable),
-            "moved_count": sum(1 for move in moves if move["moved"]),
-            "max_displacement_mm": round(plan.legalization.max_displacement_mm, 3),
-            "objective_before": None if before.j is None else round(before.j, 6),
-            "objective_after": None if after.j is None else round(after.j, 6),
-            "terms_before": _objective_terms(before),
-            "terms_after": _objective_terms(after),
-            "metrics_before": _objective_metrics(before),
-            "metrics_after": _objective_metrics(after),
-            "legality": legality,
-            "refinement": None if refinement is None else refinement.as_dict(),
-        }
+        except _BoardBusyError as exc:
+            return {"error": str(exc), "reason": "board_busy"}
 
     @mcp.tool()
     async def pcb_apply_placement_plan(
         plan_id: str,
+        pcb_path: str,
         *,
         refs: list[str] | None = None,
         overrides: list[dict[str, Any]] | None = None,
@@ -1603,21 +1658,33 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         current: plans live for one hour, are consumed by the first
         successful apply, and are refused as ``stale_plan`` if the board file
         changed since the plan was created.  Failed applies (invalid
-        arguments, hard-gate refusal, stale/busy/conflict) do not consume the
-        plan, so a corrected retry is allowed.
+        arguments, hard-gate refusal, stale/busy/conflict/write failure) do
+        not consume the plan, so a corrected retry is allowed.
+
+        ``pcb_path`` is required and must name the same board the plan was
+        created for: both sides are compared after
+        ``os.path.realpath(os.path.abspath(...))`` normalization; a mismatch
+        returns ``reason: "invalid_argument"`` without writing.  Pass the
+        canonical ``pcb_path`` returned by ``pcb_plan_placement``.  The path
+        is also the plugin framework's source for pre-call snapshots and
+        dirty tracking.
 
         ``refs=None`` applies every movable footprint in the plan; a list
         applies only those references (each must belong to the plan's
         movable set; unknown, non-movable or duplicate entries return
-        ``invalid_argument``).  Unselected footprints keep their current
-        board position and rotation byte-for-byte.
+        ``invalid_argument``).  A plan with no movable footprints is a valid
+        read-only proposal (``moves: []``) and returns ``invalid_argument``
+        here because there is nothing to apply.  Unselected footprints keep
+        their current board position and rotation byte-for-byte.
 
         ``overrides`` entries are ``{"reference", "x_mm"?, "y_mm"?,
         "rotation_deg"?}``: each needs at least one of the three coordinate
-        keys, every value must be a finite real number (``bool``, NaN, Inf
-        and strings are rejected), and the reference must be among the
-        applied refs.  Omitted coordinate keys take the plan's ``to`` value,
-        not the board's current value.
+        keys, every value must be a finite real number (``bool``, NaN, Inf,
+        oversized ints and strings are rejected), and the reference must be
+        among the applied refs.  Omitted coordinate keys take the plan's
+        exact stored target, not the rounded report ``to`` value or the
+        board's current value.  The applied write uses exact floats; only
+        the JSON report fields ``from``/``to`` are rounded to four decimals.
 
         Before writing, the hard legality gate is re-run on the FINAL
         positions and rotations of exactly the applied references, with the
@@ -1633,10 +1700,15 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         Error payloads use ``{"error", "reason"}`` with ``reason`` one of
         ``plan_not_found``, ``plan_expired``, ``plan_consumed``,
         ``stale_plan``, ``invalid_argument``, ``legality_failed``,
-        ``board_busy`` or ``conflict``.
+        ``board_busy``, ``conflict`` or ``write_failed``.  Concurrent applies
+        of the same plan serialize on the board lock: the second normally
+        observes ``plan_consumed``; ``stale_plan`` or ``conflict`` happen
+        only when the board file changes externally.
 
         Args:
             plan_id: Opaque id returned by ``pcb_plan_placement``.
+            pcb_path: Board path returned by ``pcb_plan_placement``; must
+                canonicalize to the plan's board.
             refs: Optional subset of movable references to apply.
             overrides: Optional per-reference position/rotation edits.
             ctx: MCP context (unused).
@@ -1646,7 +1718,9 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             "applied": [{"reference", "from", "to"}], "applied_count",
             "objective_before", "objective_after", "terms_before",
             "terms_after", "metrics_before", "metrics_after", "legality",
-            "backup_path", "dry_run": False}``.
+            "backup_path", "dry_run": False}``.  ``from``/``to`` in
+            ``applied`` are four-decimal report approximations of the exact
+            values written to the board.
         """
         with _PLACEMENT_PLANS_LOCK:
             record = _PLACEMENT_PLANS.get(plan_id)
@@ -1667,6 +1741,19 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                 return {
                     "error": f"Placement plan {plan_id!r} has already been applied.",
                     "reason": "plan_consumed",
+                }
+            if not isinstance(pcb_path, str) or not pcb_path:
+                return {
+                    "error": "pcb_path must be a non-empty path string",
+                    "reason": "invalid_argument",
+                }
+            if _canonical_board_path(pcb_path) != _canonical_board_path(record.pcb_path):
+                return {
+                    "error": (
+                        f"pcb_path {pcb_path!r} does not match the board this placement "
+                        f"plan was created for ({record.pcb_path!r}); nothing written."
+                    ),
+                    "reason": "invalid_argument",
                 }
             record.in_use += 1
 
@@ -1701,7 +1788,6 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                     def _invalid(message: str) -> dict[str, Any]:
                         return {"error": message, "reason": "invalid_argument"}
 
-                    moves_by_ref = {move["reference"]: move for move in record.moves}
                     if refs is None:
                         applied_refs = sorted(record.movable)
                     else:
@@ -1757,26 +1843,35 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                                 if key not in entry:
                                     continue
                                 value = entry[key]
-                                if (
-                                    isinstance(value, bool)
-                                    or not isinstance(value, int | float)
-                                    or not math.isfinite(float(value))
-                                ):
+                                if isinstance(value, bool) or not isinstance(value, int | float):
                                     return _invalid(
                                         f"override {key} for {ref!r} must be a finite "
                                         f"number, got {value!r}"
                                     )
-                                cleaned[key] = float(value)
+                                try:
+                                    numeric = float(value)
+                                except (OverflowError, ValueError, TypeError):
+                                    return _invalid(
+                                        f"override {key} for {ref!r} must be a finite "
+                                        f"number, got {value!r}"
+                                    )
+                                if not math.isfinite(numeric):
+                                    return _invalid(
+                                        f"override {key} for {ref!r} must be a finite "
+                                        f"number, got {value!r}"
+                                    )
+                                cleaned[key] = numeric
                             override_map[ref] = cleaned
 
                     final: dict[str, tuple[float, float, float]] = {}
                     for ref in applied_refs:
-                        to_pos = moves_by_ref[ref]["to"]
+                        target_x, target_y = record.positions[ref]
+                        target_rot = record.rotations[ref]
                         override = override_map.get(ref, {})
                         final[ref] = (
-                            override.get("x_mm", to_pos["x_mm"]),
-                            override.get("y_mm", to_pos["y_mm"]),
-                            override.get("rotation_deg", to_pos["rotation_deg"]),
+                            override.get("x_mm", target_x),
+                            override.get("y_mm", target_y),
+                            override.get("rotation_deg", target_rot),
                         )
                     final_positions = {ref: (value[0], value[1]) for ref, value in final.items()}
                     final_rotations = {ref: value[2] for ref, value in final.items()}
@@ -1830,9 +1925,9 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                                     "rotation_deg": round(fr, 4),
                                 },
                                 "to": {
-                                    "x_mm": tx,
-                                    "y_mm": ty,
-                                    "rotation_deg": tr,
+                                    "x_mm": round(tx, 4),
+                                    "y_mm": round(ty, 4),
+                                    "rotation_deg": round(tr, 4),
                                 },
                             }
                         )

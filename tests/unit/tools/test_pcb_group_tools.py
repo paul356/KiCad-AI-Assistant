@@ -123,7 +123,7 @@ def placement_run(tmp_path_factory) -> tuple[str, dict]:
     """One analytic-placement run on a fixture copy: (board path, job status)."""
     dest = tmp_path_factory.mktemp("placed") / "placed.kicad_pcb"
     shutil.copy(FIXTURE_PCB, dest)
-    status = _run_placement_job(str(dest), iterations=10)
+    status = _run_placement_job(str(dest), iterations=10, dry_run=False)
     assert status["state"] == "done", status
     return str(dest), status
 

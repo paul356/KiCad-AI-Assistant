@@ -46,31 +46,41 @@ review or edit a subset of footprints, then apply it once.
    locked_refs?, *, refine=True, edge_clearance_mm?)** runs the same shared
    solver/legalizer/refinement and hard legality gate as the job, but never
    writes the board (content, mtime and backups unchanged).  It returns
-   ``plan_id`` (bound to the board fingerprint, TTL 1 hour, single-use),
-   ``created_at``/``expires_at``, ``parameters`` and ``moves`` — one entry per
-   movable footprint, sorted by reference: ``{reference, from: {x_mm, y_mm,
-   rotation_deg}, to: {...}, moved}`` (unchanged movable footprints are listed
-   with ``moved: False``).  Locked/fixed footprints and those without a
-   courtyard are omitted from ``moves`` but still count in the objective and
-   legality checks.  The payload also carries ``objective_before/after``,
-   ``terms_before/after``, ``metrics_before/after``, ``movable_count``,
-   ``moved_count``, ``max_displacement_mm``, ``legality`` and ``refinement``.
+   canonical ``pcb_path``, ``plan_id`` (bound to the board fingerprint, TTL
+   1 hour, single-use), ``created_at``/``expires_at``, ``parameters`` and
+   ``moves`` — one entry per movable footprint, sorted by reference:
+   ``{reference, from: {x_mm, y_mm, rotation_deg}, to: {...}, moved}``
+   (unchanged movable footprints are listed with ``moved: False``).  Reported
+   coordinates are four-decimal approximations; the stored plan keeps exact
+   final positions and rotations.  Locked/fixed footprints and those without
+   a courtyard are omitted from ``moves`` but still count in the objective
+   and legality checks.  The payload also carries
+   ``objective_before/after``, ``terms_before/after``,
+   ``metrics_before/after``, ``movable_count``, ``moved_count``,
+   ``max_displacement_mm``, ``legality`` and ``refinement``.  A plan with no
+   movable footprints succeeds with ``moves: []``.
 2. **Review/adjust** — compare the moves and objective, then choose either a
    full apply, a subset ``refs``, or per-footprint ``overrides``
    (``[{reference, x_mm?, y_mm?, rotation_deg?}]``; omitted coordinate keys
-   take the plan's ``to`` value, not the board's current value).
-3. **Apply** — **pcb_apply_placement_plan(plan_id, *, refs?, overrides?)**
-   validates the request, re-runs the hard legality gate on the final
-   positions of the applied refs, checks the board fingerprint, writes once
-   atomically with a ``.bak`` backup and consumes the plan.  Unselected
-   footprints keep their existing position and orientation untouched;
-   ``refs=None`` applies every movable footprint in the plan.
+   take the plan's exact stored target, not the rounded report ``to`` or the
+   board's current value).
+3. **Apply** — **pcb_apply_placement_plan(plan_id, pcb_path, *, refs?,
+   overrides?)** must receive the exact ``pcb_path`` returned by the plan
+   (mismatched paths return ``invalid_argument``).  It validates the
+   request, re-runs the hard legality gate on the final exact positions of
+   the applied refs, checks the board fingerprint, writes once atomically
+   with a ``.bak`` backup and consumes the plan.  Unselected footprints keep
+   their existing position and orientation untouched; ``refs=None`` applies
+   every movable footprint in the plan (a zero-movable plan returns
+   ``invalid_argument``).
 4. **Errors** — payloads are ``{error, reason}``: ``plan_not_found``,
    ``plan_expired`` (older than TTL), ``plan_consumed`` (already applied),
    ``stale_plan`` (board changed after planning), ``invalid_argument``,
    ``legality_failed`` (with structured ``violations`` and ``legality``),
-   ``board_busy`` or ``conflict``.  Failed applies do not consume the plan;
-   a stale/expired plan must be regenerated with ``pcb_plan_placement``.
+   ``board_busy``, ``conflict`` or ``write_failed``.  Failed applies do not
+   consume the plan; a stale/expired plan must be regenerated with
+   ``pcb_plan_placement``.  Plan and apply both take the per-board lock;
+   a busy board returns ``board_busy``.
 
 ## Automatic placement (analytic job, legacy single-call path)
 
@@ -104,8 +114,9 @@ the legacy automatic write.
    worker thread: solve → legalize → (skipped) write.  ``dry_run`` now
    defaults to ``True`` (read-only: content and mtime unchanged, no ``.bak``);
    pass ``dry_run=False`` explicitly for the legacy automatic write.  Prefer
-   ``pcb_plan_placement`` → review/adjust → ``pcb_apply_placement_plan`` when
-   you want to inspect or edit individual moves first.  ``weights``
+   ``pcb_plan_placement`` → review/adjust → ``pcb_apply_placement_plan``
+   (passing back the plan's ``pcb_path``) when you want to inspect or edit
+   individual moves first.  ``weights``
    (``hpwl``/``density``/``decap``, default 1.0/0.3/0.2, plus optional
    ``netclass_power``/``netclass_high_speed``/``netclass_differential``/
    ``netclass_default`` per-net HPWL overrides), ``iterations``
@@ -128,9 +139,10 @@ the legacy automatic write.
    confirm the on-disk result; a dry run leaves the board untouched, so the
    job's reported metrics are the comparison.
 7. **Write once the hard legality gate passes** — use
-   ``pcb_plan_placement`` → ``pcb_apply_placement_plan`` for the primary
-   write flow, or dispatch the legacy ``start_placement_job(...,
-   dry_run=False)`` explicitly: a blocking violation (``courtyard_overlap``,
+   ``pcb_plan_placement`` → ``pcb_apply_placement_plan(plan_id, pcb_path,
+   ...)`` for the primary write flow, or dispatch the legacy
+   ``start_placement_job(..., dry_run=False)`` explicitly: a blocking
+   violation (``courtyard_overlap``,
    ``outline_violation``, ``keepout_violation`` or ``opening_violation``)
    refuses the write and returns structured ``violations``.  Report the
    before/after J comparison and any ``violations`` to the user, but do not

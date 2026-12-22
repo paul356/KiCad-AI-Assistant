@@ -450,7 +450,9 @@ def test_cancel_mid_run_leaves_board_byte_identical(placement_tools, board_path:
     before_mtime = board_path.stat().st_mtime_ns
 
     async def scenario() -> tuple[dict, int]:
-        start = await placement_tools["start_placement_job"](str(board_path), iterations=500)
+        start = await placement_tools["start_placement_job"](
+            str(board_path), iterations=500, dry_run=False
+        )
         running = await _wait_iteration(placement_tools, start["job_id"], 1)
         assert running["state"] == "running", running
         iteration_at_cancel = running["iteration"]
@@ -606,7 +608,9 @@ def _cancel_after(
     before = board_path.read_bytes()
 
     async def scenario() -> dict:
-        start = await placement_tools["start_placement_job"](str(board_path), iterations=5)
+        start = await placement_tools["start_placement_job"](
+            str(board_path), iterations=5, dry_run=False
+        )
         holder["job_id"] = start["job_id"]
         ready.set()
         return await _wait_terminal(placement_tools, start["job_id"], timeout=30.0)

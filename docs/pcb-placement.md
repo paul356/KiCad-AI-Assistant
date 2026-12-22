@@ -740,7 +740,10 @@ pcb_plan_placement(
 * **Read-only**: the board is loaded with `load_pcb` only; content, mtime
   and backups are unchanged.  The file fingerprint (`_board_identity`, size
   + SHA-256) is captured before and after the load; a change while reading
-  returns `{"error": ..., "reason": "conflict"}` and creates no plan.
+  returns `{"error": ..., "reason": "conflict"}` and creates no plan.  The
+  read is serialized with the per-board `_board_lock`; a busy board returns
+  `{"error": ..., "reason": "board_busy"}` after
+  `BOARD_LOCK_TIMEOUT_S`.
 * **Shared pipeline**: `plan_placement` with the same `iterations`,
   `weights`, `locked_refs`, `refine` (`RefinementConfig`) and resolved
   `edge_clearance_mm` as the job.  `before = objective.evaluate(data)` uses
@@ -755,9 +758,12 @@ pcb_plan_placement(
   `opening_violation` on a movable footprint) refuse to create a plan and
   return `{"error": "Hard legality gate failed: ...", "reason":
   "legality_failed", "violations": [...], "legality": {...}}`.
+  `PlacementLegalizationError` refusals from the shared legalizer also
+  return `legality` with the same five keys (`gate_passed: False`, an empty
+  `violations` list when the legalizer has no structured finding).
   `edge_clearance` is diagnostic only and never blocks.
 * **Result**: `success: True`, `plan_id` (opaque uuid hex bound to the board
-  fingerprint and request parameters), `pcb_path`, `created_at`,
+  fingerprint and request parameters), canonical `pcb_path`, `created_at`,
   `expires_at` (Unix seconds), `parameters` (`weights`, `iterations`,
   `locked_refs`, `refine`, `edge_clearance_mm`), `moves`,
   `movable_count`, `moved_count`, `max_displacement_mm`,
@@ -767,55 +773,73 @@ pcb_plan_placement(
 * **`moves`**: exactly one entry per footprint in the plan's movable set,
   sorted by `reference`:
   `{"reference", "from": {"x_mm", "y_mm", "rotation_deg"}, "to": {...},
-  "moved"}` with coordinates rounded to four decimals.  Locked footprints
-  (KiCad `locked` flag or `locked_refs`), tier-1/2 anchors and footprints
-  without courtyard geometry are **omitted** from `moves` (they still
-  contribute to the objective and legality checks).  Unchanged movable
-  footprints are listed with `moved: False` (`from == to`).  `from` is the
-  current board position; `to` is the final planned position plus the
-  refinement rotation (or the current rotation when refinement is off).
-  `moved_count` counts entries with `moved: True` (including refinement-only
-  rotations); the legalizer's internal `moved` diagnostic counts anchor
-  moves before refinement.
+  "moved"}` with coordinates rounded to four decimals **for reporting
+  only**.  The stored `_PlacementPlan` keeps exact final `positions` and
+  `rotations`; four-decimal values are never fed back into apply.  Locked
+  footprints (KiCad `locked` flag or `locked_refs`), tier-1/2 anchors and
+  footprints without courtyard geometry are **omitted** from `moves` (they
+  still contribute to the objective and legality checks).  Unchanged
+  movable footprints are listed with `moved: False` (`from == to`).  `from`
+  is the current board position; `to` is the final planned position plus
+  the refinement rotation (or the current exact rotation when refinement is
+  off).  `moved` compares the exact positions/rotations; `moved_count`
+  counts entries with `moved: True` (including refinement-only rotations);
+  the legalizer's internal `moved` diagnostic counts anchor moves before
+  refinement.
 
 ### `pcb_apply_placement_plan`
 
 ```python
 pcb_apply_placement_plan(
     plan_id: str,
+    pcb_path: str,
     *,
     refs: list[str] | None = None,
     overrides: list[dict[str, Any]] | None = None,
 ) -> dict
 ```
 
+* `pcb_path` is required and must be the canonical `pcb_path` returned by
+  `pcb_plan_placement` (pass it straight back).  Both the argument and the
+  plan record are normalized with `os.path.realpath(os.path.abspath(...))`
+  and compared; an empty/mismatched value returns `invalid_argument`
+  without writing.  The argument is also the plugin framework's path source
+  for pre-call snapshots and dirty tracking.
 * `refs=None` applies every movable footprint in the plan.  A list applies
   only those references; each must belong to the plan's movable set, and
   unknown, non-movable or duplicate entries (as well as an empty list) return
-  `invalid_argument` without writing.
+  `invalid_argument` without writing.  A plan with no movable footprints is
+  a valid read-only plan (`moves: []`) and returns `invalid_argument` on
+  apply because there is nothing to apply.
 * `overrides` is `[{"reference", "x_mm"?, "y_mm"?, "rotation_deg"?}, ...]`.
   Every entry needs at least one coordinate/rotation field, its `reference`
   must be among the applied refs, and every value must be a finite real
-  number (`bool`, NaN, Inf and strings are rejected).  Unknown fields and
-  duplicate overrides return `invalid_argument`.  Omitted fields keep the
-  plan's `to` value (not the board's current value).
+  number (`bool`, NaN, Inf, oversized ints and strings are rejected).
+  Unknown fields and duplicate overrides return `invalid_argument`.
+  Omitted fields keep the plan's **exact stored target** (not the
+  four-decimal report `to` value or the board's current value).
 * Unselected footprints keep their existing position and orientation
   byte-for-byte; locked/fixed footprints never appear in `moves` and cannot
   be applied.
 * **Validation order**: look up the plan (exists / not expired / not
-  consumed) → take the per-board lock (`_board_lock`) → load the board and
-  compare its fingerprint against the plan (`stale_plan` if different) →
-  validate `refs`/`overrides` → build each selected reference's final
-  `(x, y, rotation)` → re-run `measure_violations` + `hard_gate` on the
-  **final** positions of the applied refs, with the plan's clearance and
-  final rotations → on a blocking finding return `legality_failed` with
-  `violations` and `legality` (board untouched, plan not consumed) →
-  record `before` → `apply_positions` → record `after` → re-check the board
-  fingerprint immediately before `save_pcb` (`conflict` if it changed) →
-  atomic write with `.bak` → mark the plan consumed.
+  consumed) → verify the canonical `pcb_path` matches the plan →
+  take the per-board lock (`_board_lock`) → re-check consumed → compare the
+  board fingerprint against the plan (`stale_plan` if different) → load the
+  board and re-check the fingerprint (`conflict` if it changed) → validate
+  `refs`/`overrides` → build each selected reference's final
+  `(x, y, rotation)` from exact plan targets plus overrides → re-run
+  `measure_violations` + `hard_gate` on the **final** positions of the
+  applied refs, with the plan's clearance and final rotations → on a
+  blocking finding return `legality_failed` with `violations` and
+  `legality` (board untouched, plan not consumed) → record `before` →
+  `apply_positions` → record `after` → re-check the board fingerprint
+  immediately before `save_pcb` (`conflict` if it changed) → atomic write
+  with `.bak` (`write_failed` on `OSError`, plan not consumed) → mark the
+  plan consumed.
 * **Success result**: `success: True`, `plan_id`, `pcb_path`, `applied`
-  (`[{reference, from, to}]` sorted by reference, reflecting overrides),
-  `applied_count`, `objective_before`/`objective_after`,
+  (`[{reference, from, to}]` sorted by reference, reflecting overrides;
+  `from`/`to` are four-decimal report approximations of the exact values
+  written), `applied_count`, `objective_before`/`objective_after`,
   `terms_before`/`terms_after`, `metrics_before`/`metrics_after`,
   `legality`, `backup_path` (`save_pcb` return value) and `dry_run: False`.
 
@@ -838,14 +862,17 @@ All apply errors use `{"error": "<message>", "reason": "<code>"}`:
 | `plan_expired` | The plan is older than the 1-hour TTL; create a new plan. |
 | `plan_consumed` | The plan was already applied successfully. |
 | `stale_plan` | The board file fingerprint differs from the plan's record; nothing written. Create a new plan. |
-| `invalid_argument` | Bad `refs` or `overrides`; nothing written. |
+| `invalid_argument` | Bad `pcb_path` (empty or not the plan's canonical board), bad `refs`/`overrides`, or a plan with no movable footprints; nothing written. |
 | `legality_failed` | Final positions fail the hard gate; carries `violations` and `legality`; nothing written, plan not consumed. |
-| `board_busy` | Another operation holds the board lock; retry later. |
+| `board_busy` | Another operation holds the board lock (apply and `pcb_plan_placement` returns this when locked); retry later. |
 | `conflict` | The board fingerprint changed during the apply after it was loaded; nothing written. |
+| `write_failed` | `save_pcb` raised `OSError`; nothing was consumed, no backup was completed. |
 
-Concurrent applies of the same plan are serialized by the board lock; only
-one can write, and the other observes `plan_consumed`, `stale_plan` or
-`conflict`.  The plan lock is never held while waiting for the board lock.
+Concurrent applies of the same plan are serialized by the board lock; the
+second normally observes `plan_consumed` once the first has marked the plan
+consumed.  `stale_plan` or `conflict` can only happen when the board file
+changes externally during the race.  The plan lock is never held while
+waiting for the board lock.
 
 ## Background job
 
