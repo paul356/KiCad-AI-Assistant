@@ -912,32 +912,26 @@ async def test_plan_refinement_budget_and_rotations_forwarded(tmp_path, monkeypa
 async def test_route_poll_timeout_cancels_and_records_timeout(monkeypatch):
     calls = []
 
-    async def fake_route(**kwargs):
-        calls.append(("start", kwargs))
-        return {"job_id": "job-1"}
-
-    async def fake_status(job_id):
-        calls.append(("status", job_id))
+    async def fake_batch(pcb_path, *, nets=None, dry_run=False, options=None, timeout_s=None):
+        calls.append(
+            {
+                "pcb_path": pcb_path,
+                "nets": nets,
+                "dry_run": dry_run,
+                "options": options,
+                "timeout_s": timeout_s,
+            }
+        )
         return {
-            "state": "running",
+            "state": "timeout",
+            "error": f"global routing timed out after {timeout_s:g}s",
             "total_overflow": 1.0,
             "subnets_total": 2,
             "subnets_done": 0,
             "per_subnet": [],
         }
 
-    async def fake_cancel(job_id):
-        calls.append(("cancel", job_id))
-        return {"cancelled": True}
-
-    def fake_get_tool(name):
-        return {
-            "pcb_route_global": fake_route,
-            "get_global_route_status": fake_status,
-            "cancel_global_route": fake_cancel,
-        }[name]
-
-    monkeypatch.setattr(placement_truth, "_get_tool", fake_get_tool)
+    monkeypatch.setattr(placement_truth, "run_pcb_route_batch", fake_batch)
     status = await placement_truth._run_global_route(
         "board.kicad_pcb",
         {"track_width_mm": 0.2, "clearance_mm": 0.2},
@@ -946,7 +940,15 @@ async def test_route_poll_timeout_cancels_and_records_timeout(monkeypatch):
     assert status["state"] == "timeout"
     assert status["timeout_s"] == 0.01
     assert "timed out" in status["error"]
-    assert ("cancel", "job-1") in calls
+    assert calls == [
+        {
+            "pcb_path": "board.kicad_pcb",
+            "nets": None,
+            "dry_run": False,
+            "options": {"track_width_mm": 0.2, "clearance_mm": 0.2},
+            "timeout_s": 0.01,
+        }
+    ]
     routing = placement_truth._routing_record(
         status,
         {"track_width_mm": 0.2, "clearance_mm": 0.2},

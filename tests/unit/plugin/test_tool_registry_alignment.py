@@ -360,16 +360,18 @@ def test_run_drc_check_has_intended_policy() -> None:
     assert policy.dry_run_arg is None
 
 
-def test_global_route_tools_have_intended_policies() -> None:
-    """The new async global-routing tools must have explicit plugin policies."""
+def test_route_plan_and_execute_have_intended_policies() -> None:
+    """The agent-guided route plan/execute tools must have explicit policies."""
     from kicad_plugin.tool_registry import TOOL_POLICIES
 
-    route = TOOL_POLICIES["pcb_route_global"]
-    assert route.kind == "file_mutation"
-    assert route.path_arg == "pcb_path"
-    assert route.auto_snapshot is True
-    assert route.mark_dirty is True
-    assert route.dry_run_arg == "dry_run"
+    plan = TOOL_POLICIES["pcb_route_plan"]
+    assert plan.kind == "query"
+    assert plan.auto_snapshot is False
+    assert plan.mark_dirty is False
 
-    assert TOOL_POLICIES["get_global_route_status"].kind == "query"
-    assert TOOL_POLICIES["cancel_global_route"].kind == "query"
+    execute = TOOL_POLICIES["pcb_route_execute"]
+    assert execute.kind == "file_mutation"
+    assert execute.path_arg == "pcb_path"
+    assert execute.auto_snapshot is True
+    assert execute.mark_dirty is True
+    assert execute.dry_run_arg is None
