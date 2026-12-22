@@ -273,8 +273,11 @@ def register_sync_tools(mcp: FastMCP) -> None:
         - **writes** the ``Sheetfile`` / ``Sheetname`` / ``path`` sheet
           association properties so the footprint links back to its
           schematic sheet (root-sheet scope: ``Sheetfile`` = the schematic
-          file name, ``Sheetname`` = the project stem when a sibling
-          ``.kicad_pro`` exists else ``"Root"``, ``path`` = ``"/"``);
+          file name, ``Sheetname`` = the owning project's stem from the
+          shared ``project_name`` resolver — the same-directory
+          ``.kicad_pro`` (preferring a stem match), else the nearest
+          enclosing ancestor project, else standalone ``"Root"``;
+          ``path`` = ``"/"``);
         - **skips** power/flag symbols (``#``-prefixed references such as
           ``#PWR01``) and hierarchical sheet symbols (``type == "sheet"``
           pseudo-components), which have no board footprint to place or
