@@ -22,6 +22,7 @@ from kcaa.router.length import (
     copper_component_count,
     measure_board,
     measure_net,
+    pads_connected,
     parse_stackup,
     read_stackup,
 )
@@ -700,6 +701,78 @@ class TestCopperWidthTouches:
         assert result["length_mm"] == pytest.approx(expected, abs=1e-6)
         assert result["unrouted"] is False
         assert result["unconnected_pads"] == []
+
+
+class TestPadsConnected:
+    """Public connectivity query used by the routing pre-checks."""
+
+    def test_direct_track_connects_true_and_bare_pads_false(self, tmp_path):
+        path = _two_pad_board(tmp_path)
+        assert pads_connected(path, "N1", ("A", "1"), ("B", "1")) is False
+        _append(path, emit_segment_nodes([_segment(0.0, 0.0, 10.0, 0.0)]))
+        assert pads_connected(path, "N1", ("A", "1"), ("B", "1")) is True
+        assert pads_connected(path, "N1", ("A", "1"), ("A", "1")) is True
+
+    def test_multi_hop_through_a_third_pad(self, tmp_path):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("M", "1", 5.0, 5.0, "N1", "F.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "F.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="multihop")
+        _append(
+            path,
+            emit_segment_nodes(
+                [
+                    _segment(0.0, 0.0, 5.0, 5.0),
+                    _segment(5.0, 5.0, 10.0, 0.0),
+                ]
+            ),
+        )
+        assert pads_connected(path, "N1", ("A", "1"), ("B", "1")) is True
+
+    def test_pour_connects_pads_and_unfilled_zone_does_not(self):
+        from pathlib import Path
+
+        fixtures = Path(__file__).parent / "fixtures"
+        assert (
+            pads_connected(
+                str(fixtures / "zone_pour_only.kicad_pcb"),
+                "/12VIN_LIM",
+                ("Q101", "3"),
+                ("F101", "1"),
+            )
+            is True
+        )
+        assert (
+            pads_connected(
+                str(fixtures / "zone_unfilled.kicad_pcb"),
+                "/12VIN_LIM",
+                ("Q101", "3"),
+                ("F101", "1"),
+            )
+            is False
+        )
+
+    def test_thru_hole_multilayer_pads_through_a_via(self, tmp_path):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "*.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "*.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="tht")
+        via = OutputVia(x=5.0, y=0.0, diameter=0.6, drill=0.3, layers=("F.Cu", "B.Cu"), net="N1")
+        _append(
+            path,
+            emit_segment_nodes([_segment(0.0, 0.0, 5.0, 0.0, layer="F.Cu")])
+            + emit_via_nodes([via])
+            + emit_segment_nodes([_segment(5.0, 0.0, 10.0, 0.0, layer="B.Cu")]),
+        )
+        assert pads_connected(path, "N1", ("A", "1"), ("B", "1")) is True
+
+    def test_pad_not_on_the_net_is_false(self, tmp_path):
+        path = _two_pad_board(tmp_path)
+        assert pads_connected(path, "N1", ("A", "1"), ("B", "2")) is False
+        assert pads_connected(path, "N2", ("A", "1"), ("B", "1")) is False
 
 
 class TestPadToPadPieces:

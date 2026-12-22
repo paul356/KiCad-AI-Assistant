@@ -47,6 +47,33 @@ Connect pads belonging to the same net with DRC-clean tracks.
 5. Optionally add or delete vias with ``pcb_add_vias`` / ``pcb_delete_vias``
    after routing (e.g. ground stitching).
 
+## Connectivity guards and retries
+
+Both ``pcb_route_pad_to_pad`` and ``pcb_route_diff_pair`` run
+connectivity guards by default (also for ``dry_run=True``).
+
+- ``reason="already_connected"``: the endpoint pads are already
+  electrically connected on the net (direct track, through another pad,
+  or through a filled zone/pour).  For ``pcb_route_diff_pair``, ``net``
+  names the already-connected member.  Usually this means the net is
+  already routed: confirm with ``get_ratsnest`` / ``list_tracks`` and do
+  not blindly pass ``allow_redundant=True``.  Only use
+  ``allow_redundant=True`` when an intentional parallel/redundant route
+  is really wanted.
+- ``reason="same_net_contact"``: the new copper would touch existing
+  same-net copper (track/arc/via/pad) away from the endpoint pads.
+  ``collision`` gives the actual ``kind``, ``layer`` and ``location``.
+  Change the path, layer, or rip up the existing same-net copper with
+  ``pcb_delete_tracks``; only pass ``allow_same_net_contact=True`` for an
+  intentional branch or merge onto existing copper.
+- ``reason="connectivity_regression"``: the post-write connectivity /
+  endpoint-attachment check failed and the tool rolled the board back to
+  its pre-write bytes (and restored the previous ``.bak`` state).  Read
+  ``error`` and re-inspect the board before retrying; do not treat the
+  call as written unless ``written`` is true.
+- The opt-in flags are strict booleans: pass ``true``/``false``, never
+  strings or numbers.
+
 ## Rip-up and reroute
 
 When an existing route is blocked or wrong, use this closed loop —

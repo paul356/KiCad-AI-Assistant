@@ -97,6 +97,7 @@ __all__ = [
     "couple_metrics",
     "pair_anchors",
     "pair_skew_from_file",
+    "resolve_pair_pads",
     "route_diff_pair",
 ]
 
@@ -427,6 +428,17 @@ def _partner_pad(data: list, ref: str, other_net: str, near: tuple[float, float]
             "differential-pair station needs both nets on the same footprint."
         )
     return best
+
+
+def resolve_pair_pads(data: list, req: PairRouteRequest) -> tuple[_Pad, _Pad, _Pad, _Pad]:
+    """Public wrapper for resolving the four pair endpoint pads.
+
+    Returns ``(p_start, p_end, n_start, n_end)``; each pad exposes ``ref``,
+    ``number``, ``x``, ``y``, ``net`` and ``layers``.  Raises
+    :class:`PairRouteFailure` with the same messages as routing when a pad
+    or its partner is missing or on the wrong net.
+    """
+    return _resolve_pads(data, req)
 
 
 def _resolve_pads(data: list, req: PairRouteRequest) -> tuple[_Pad, _Pad, _Pad, _Pad]:

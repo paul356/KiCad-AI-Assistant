@@ -40,7 +40,7 @@ import uuid
 from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
 import sexpdata
-from shapely.geometry import Point, box
+from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
 
 from kcaa.router.congestion import DEFAULT_PITCH_MM, _positive_float, build_congestion_map
@@ -57,6 +57,8 @@ from kcaa.router.global_route import (
 )
 from kcaa.router.length import (
     CopperSegment,
+    _build_geometry,
+    _pad_copper,
     board_nets,
     copper_components,
     measure_net,
@@ -64,6 +66,7 @@ from kcaa.router.length import (
     net_polylines,
     net_segments,
     pad_to_pad_segments,
+    pads_connected,
     parse_stackup,
 )
 from kcaa.router.meander import (
@@ -75,10 +78,12 @@ from kcaa.router.meander import (
     segment_can_host_meander,
 )
 from kcaa.router.pair import (
+    PairRouteFailure,
     PairRouteRequest,
     couple_metrics,
     pair_anchors,
     pair_skew_from_file,
+    resolve_pair_pads,
     route_diff_pair,
 )
 from kcaa.router.path_postprocess import OutputArc, OutputSegment, OutputVia
@@ -92,6 +97,7 @@ from kcaa.router.router import (
     connect_with_via,
 )
 from kcaa.router.via_check import ProposedVia, check_vias
+from kcaa.router.world_model import build_world_model
 from kcaa.tools.drc_tools import run_drc_headless
 from kcaa.tools.pcb_length_tools import _resolve_pairs
 from kcaa.tools.render_board_tools import _validate_region, estimate_image_token_cost
@@ -109,6 +115,12 @@ from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
+
+# Stable rejection reasons for the pre-routing / post-routing connectivity
+# guards.  Callers branch on these instead of parsing the human message.
+REASON_ALREADY_CONNECTED = "already_connected"
+REASON_SAME_NET_CONTACT = "same_net_contact"
+REASON_CONNECTIVITY_REGRESSION = "connectivity_regression"
 
 # Board I/O (load + fingerprint) must not queue behind long routing jobs in
 # the asyncio default executor.  Four slots allow four concurrent board I/O
@@ -2773,6 +2785,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         waypoints: list[dict] | None = None,
         dry_run: bool = False,
         options: dict | None = None,
+        allow_redundant: bool = False,
+        allow_same_net_contact: bool = False,
     ) -> tuple[str, Image] | str:
         """Connect two pads with an obstacle-avoiding track, optionally across layers.
 
@@ -2845,7 +2859,22 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 writing anything to the PCB file (no reload, no .bak;
                 the file stays byte-identical).  Route renders fire only
                 when enabled (``KICAD_MCP_RENDER_ROUTE_PNG=1``; default
-                off) — in memory, nothing written to disk.
+                off) — in memory, nothing written to disk.  The
+                connectivity guards still run: an ``already_connected``
+                or ``same_net_contact`` rejection writes nothing.
+            allow_redundant: If ``False`` (default), refuse to route when
+                the two endpoint pads are already electrically connected
+                on ``net`` (direct track, multi-hop through another pad,
+                or a filled zone/pour) and return ``reason:
+                "already_connected"``.  ``True`` skips that pre-check
+                and restores the old force-reroute behavior.  Must be a
+                bool.
+            allow_same_net_contact: If ``False`` (default), refuse to
+                write new copper that touches existing same-net copper
+                (track, arc, via or pad) away from the endpoint pads and
+                return ``reason: "same_net_contact"`` with a
+                ``collision`` record.  ``True`` allows intentional
+                branches/merges onto existing copper.  Must be a bool.
 
             options: Optional dict of advanced options, all optional:
                 ``via_pairs``: tuple of ``(from_layer, to_layer)`` pairs;
@@ -2909,6 +2938,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             ``KICAD_MCP_RENDER_ROUTE_PNG=1`` (a text-only model gets no
             render regardless).
 
+            Connectivity guards: both rejection payloads carry
+            ``error``, ``reason``, ``net``, ``written: false`` and
+            ``backup_path: null``; a same-net contact rejection also
+            carries ``collision: {kind, layer, location: [x, y]}``.  A
+            failed post-write connectivity/attachment check restores the
+            pre-write board and returns ``reason: "connectivity_regression"``
+            with ``written``, ``restored``, ``backup_path`` and
+            ``warning``.  A successful write response keeps its original
+            shape (no ``reason`` key).
+
             VLM flow: preview with ``dry_run=True``, then commit the
             same request with ``dry_run=False``.
 
@@ -2929,6 +2968,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             — same convention as ``export_pcb_layer_image``.  When the
             render is unavailable the result is the bare JSON text.
         """
+        if not isinstance(allow_redundant, bool):
+            return {"error": "allow_redundant must be a bool"}
+        if not isinstance(allow_same_net_contact, bool):
+            return {"error": "allow_same_net_contact must be a bool"}
         via_pairs: tuple[tuple[str, str], ...] = (("F.Cu", "B.Cu"),)
         turn_penalty = 0.3
         layer_hint: str | None = None
@@ -2958,6 +3001,17 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             waypoints=waypoints,
             dry_run=dry_run,
         )
+
+        if not allow_redundant:
+            precheck_data = await _load_board_for_check(pcb_path)
+            if precheck_data is not None and pads_connected(
+                pcb_path,
+                net,
+                (ref_a, pad_a),
+                (ref_b, pad_b),
+                data=precheck_data,
+            ):
+                return _already_connected_payload(net, ref_a, pad_a, ref_b, pad_b)
 
         lock = route_lock_for(pcb_path)
         cancel = CancelToken()
@@ -3001,6 +3055,20 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             #      (auto_route_pair already parsed the board) and never
             #      creates the .bak or mutates the file.
             backup_path: str | None = None
+            net_endpoints = [(net, {(ref_a, pad_a), (ref_b, pad_b)})]
+            if dry_run:
+                contact_data = await _load_board_for_check(pcb_path)
+                if contact_data is not None:
+                    contact = _same_net_contact_payload(
+                        pcb_path,
+                        contact_data,
+                        segments=result.segments,
+                        arcs=result.arcs,
+                        vias=result.vias,
+                        net_endpoints=net_endpoints,
+                    )
+                    if contact is not None:
+                        return contact
             if not dry_run:
                 # The route was computed against the snapshot read at
                 # request start.  Refuse to write if the file changed
@@ -3016,6 +3084,18 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 data, digest = await _load_with_identity(pcb_path)
                 if digest != identity:
                     return {"error": "board changed during routing; nothing written"}
+                if not allow_same_net_contact:
+                    contact = _same_net_contact_payload(
+                        pcb_path,
+                        data,
+                        segments=result.segments,
+                        arcs=result.arcs,
+                        vias=result.vias,
+                        net_endpoints=net_endpoints,
+                    )
+                    if contact is not None:
+                        return contact
+                before_islands = {net: copper_components(pcb_path, net, data=data)}
                 for seg in result.segments:
                     data.append(_segment_to_sexp(seg))
                 for arc in result.arcs:
@@ -3027,16 +3107,54 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 # segments (same width/layer/net).  Never touches the file
                 # under dry_run (short-circuited above).
                 _apply_shoved_tracks(data, result.moved_pairs)
-                # Final check on the event-loop thread, in the same
-                # await-free segment as save_pcb: another coroutine on this
-                # loop cannot interleave a write after this hash.  Cross-
-                # process writers still have the hash-to-save window below.
-                if _board_identity(pcb_path) != identity:
-                    return {"error": "board changed during routing; nothing written"}
-                try:
-                    backup_path = save_pcb(pcb_path, data)
-                except OSError as exc:
-                    return {"error": f"Failed to write PCB file: {exc}"}
+                # ``_commit_board_with_postcheck`` runs its final identity
+                # check on this thread with no await before ``save_pcb``:
+                # another coroutine on the loop cannot interleave a write
+                # after that hash.  Cross-process writers still have the
+                # hash-to-save window.
+                validation_failed = False
+
+                def _validate_route() -> tuple[bool, str]:
+                    nonlocal validation_failed
+                    try:
+                        errors: list[str] = []
+                        split = _connectivity_error(
+                            before_islands[net],
+                            copper_components(pcb_path, net),
+                            net,
+                        )
+                        if split is not None:
+                            errors.append(split)
+                        if not pads_connected(pcb_path, net, (ref_a, pad_a), (ref_b, pad_b)):
+                            errors.append(
+                                "post-write connectivity check failed: net "
+                                f"{net!r} endpoints {ref_a}/{pad_a} and "
+                                f"{ref_b}/{pad_b} are not connected"
+                            )
+                    except Exception:
+                        validation_failed = True
+                        raise
+                    if errors:
+                        validation_failed = True
+                        return False, "; ".join(errors)
+                    return True, ""
+
+                commit = _commit_board_with_postcheck(pcb_path, data, identity, _validate_route)
+                if validation_failed:
+                    return {
+                        "error": commit["error"] or "post-write connectivity check failed",
+                        "reason": REASON_CONNECTIVITY_REGRESSION,
+                        "written": commit["written"],
+                        "restored": commit["restored"],
+                        "backup_path": commit["backup_path"],
+                        "warning": commit["warning"],
+                    }
+                if commit["error"] is not None:
+                    error = commit["error"]
+                    if error == "board changed during tuning; nothing written":
+                        error = "board changed during routing; nothing written"
+                    return {"error": error}
+                backup_path = commit["backup_path"]
 
             resp = {
                 "segment_count": len(result.segments),
@@ -3132,6 +3250,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         waypoints: list[dict] | None = None,
         dry_run: bool = False,
         options: dict | None = None,
+        allow_redundant: bool = False,
+        allow_same_net_contact: bool = False,
     ) -> tuple[str, Image] | str:
         """Route a differential pair as one corridor with two coupled traces.
 
@@ -3202,9 +3322,23 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 reported and skipped) or ``{"kind": "via", "pos": [x, y],
                 "to_layer": "B.Cu"}`` (paired vias at that station).
             dry_run: Route and return geometry/metrics/render without
-                writing; the board stays byte-identical.
+                writing; the board stays byte-identical.  The connectivity
+                guards still run: an ``already_connected`` or
+                ``same_net_contact`` rejection writes nothing.
             options: Optional dict (``max_uncoupled_mm``, ``via_gap``,
                 ``layer_hint``).
+            allow_redundant: If ``False`` (default), refuse to route when
+                either member net (``net_p`` or ``net_n``) already has its
+                two endpoint pads connected, returning ``reason:
+                "already_connected"`` with the offending ``net``.  ``True``
+                skips that pre-check and restores force-rerouting.  Must be
+                a bool.
+            allow_same_net_contact: If ``False`` (default), refuse to write
+                new copper that touches existing same-net copper (track,
+                arc, via or pad) away from the pair's endpoint pads and
+                return ``reason: "same_net_contact"`` with a ``collision``
+                record.  ``True`` allows intentional branches/merges.  Must
+                be a bool.
 
         Returns:
             JSON text plus (when rendering is enabled) a PNG image block,
@@ -3216,7 +3350,21 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             carries ``error`` (plus ``failed_path`` when the router has
             one) and the same render convention.  The board either gains
             the complete pair or is byte-identical.
+
+            Connectivity guards: an ``already_connected`` rejection names
+            the offending member ``net``; a ``same_net_contact`` rejection
+            names the ``net`` and carries ``collision: {kind, layer,
+            location: [x, y]}``.  Both carry ``written: false`` and
+            ``backup_path: null``.  A failed post-write connectivity /
+            attachment check restores the pre-write board and returns
+            ``reason: "connectivity_regression"`` with ``written``,
+            ``restored``, ``backup_path`` and ``warning``.  A successful
+            write keeps its original response shape (no ``reason`` key).
         """
+        if not isinstance(allow_redundant, bool):
+            return {"error": "allow_redundant must be a bool"}
+        if not isinstance(allow_same_net_contact, bool):
+            return {"error": "allow_same_net_contact must be a bool"}
         del ctx  # synchronous routing worker; no progress reporting
         opts: dict[str, Any] = {
             "max_uncoupled_mm": None,
@@ -3251,6 +3399,33 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             waypoints=list(waypoints or []),
         )
 
+        if not allow_redundant:
+            precheck_data = await _load_board_for_check(pcb_path)
+            if precheck_data is not None:
+                try:
+                    p_start, p_end, n_start, n_end = resolve_pair_pads(precheck_data, req)
+                except PairRouteFailure:
+                    pass
+                else:
+                    for net, start_pad, end_pad in (
+                        (net_p, p_start, p_end),
+                        (net_n, n_start, n_end),
+                    ):
+                        if pads_connected(
+                            pcb_path,
+                            net,
+                            (start_pad.ref, start_pad.number),
+                            (end_pad.ref, end_pad.number),
+                            data=precheck_data,
+                        ):
+                            return _already_connected_payload(
+                                net,
+                                start_pad.ref,
+                                start_pad.number,
+                                end_pad.ref,
+                                end_pad.number,
+                            )
+
         lock = route_lock_for(pcb_path)
         cancel = CancelToken()
         owner = _RouteLockOwner(lock)
@@ -3273,12 +3448,73 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 return rendered
 
             backup_path: str | None = None
+            if dry_run:
+                dry_data = await _load_board_for_check(pcb_path)
+                if dry_data is not None:
+                    try:
+                        p_start, p_end, n_start, n_end = resolve_pair_pads(dry_data, req)
+                    except PairRouteFailure:
+                        pass
+                    else:
+                        contact = _same_net_contact_payload(
+                            pcb_path,
+                            dry_data,
+                            segments=result.segments,
+                            arcs=result.arcs,
+                            vias=result.vias,
+                            net_endpoints=[
+                                (
+                                    net_p,
+                                    {
+                                        (p_start.ref, p_start.number),
+                                        (p_end.ref, p_end.number),
+                                    },
+                                ),
+                                (
+                                    net_n,
+                                    {
+                                        (n_start.ref, n_start.number),
+                                        (n_end.ref, n_end.number),
+                                    },
+                                ),
+                            ],
+                        )
+                        if contact is not None:
+                            return contact
             if not dry_run:
                 if await _identify_board(pcb_path) != identity:
                     return {"error": "board changed during routing; nothing written"}
                 data, digest = await _load_with_identity(pcb_path)
                 if digest != identity:
                     return {"error": "board changed during routing; nothing written"}
+                try:
+                    p_start, p_end, n_start, n_end = resolve_pair_pads(data, req)
+                except PairRouteFailure as exc:
+                    return {"error": str(exc)}
+                net_endpoints = [
+                    (
+                        net_p,
+                        {(p_start.ref, p_start.number), (p_end.ref, p_end.number)},
+                    ),
+                    (
+                        net_n,
+                        {(n_start.ref, n_start.number), (n_end.ref, n_end.number)},
+                    ),
+                ]
+                if not allow_same_net_contact:
+                    contact = _same_net_contact_payload(
+                        pcb_path,
+                        data,
+                        segments=result.segments,
+                        arcs=result.arcs,
+                        vias=result.vias,
+                        net_endpoints=net_endpoints,
+                    )
+                    if contact is not None:
+                        return contact
+                before_islands = {
+                    net: copper_components(pcb_path, net, data=data) for net in (net_p, net_n)
+                }
                 for seg in result.segments:
                     data.append(_segment_to_sexp(seg))
                 for arc in result.arcs:
@@ -3286,12 +3522,61 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 for via in result.vias:
                     data.append(_via_to_sexp(via))
                 _apply_shoved_tracks(data, result.moved_pairs)
-                if _board_identity(pcb_path) != identity:
-                    return {"error": "board changed during routing; nothing written"}
-                try:
-                    backup_path = save_pcb(pcb_path, data)
-                except OSError as exc:
-                    return {"error": f"Failed to write PCB file: {exc}"}
+                # ``_commit_board_with_postcheck`` performs the synchronous
+                # final identity check immediately before save_pcb.
+                validation_failed = False
+
+                def _validate_pair() -> tuple[bool, str]:
+                    nonlocal validation_failed
+                    try:
+                        errors: list[str] = []
+                        for net, start_pad, end_pad in (
+                            (net_p, p_start, p_end),
+                            (net_n, n_start, n_end),
+                        ):
+                            split = _connectivity_error(
+                                before_islands[net],
+                                copper_components(pcb_path, net),
+                                net,
+                            )
+                            if split is not None:
+                                errors.append(split)
+                            if not pads_connected(
+                                pcb_path,
+                                net,
+                                (start_pad.ref, start_pad.number),
+                                (end_pad.ref, end_pad.number),
+                            ):
+                                errors.append(
+                                    "post-write connectivity check failed: net "
+                                    f"{net!r} endpoints {start_pad.ref}/"
+                                    f"{start_pad.number} and {end_pad.ref}/"
+                                    f"{end_pad.number} are not connected"
+                                )
+                    except Exception:
+                        validation_failed = True
+                        raise
+                    if errors:
+                        validation_failed = True
+                        return False, "; ".join(errors)
+                    return True, ""
+
+                commit = _commit_board_with_postcheck(pcb_path, data, identity, _validate_pair)
+                if validation_failed:
+                    return {
+                        "error": commit["error"] or "post-write connectivity check failed",
+                        "reason": REASON_CONNECTIVITY_REGRESSION,
+                        "written": commit["written"],
+                        "restored": commit["restored"],
+                        "backup_path": commit["backup_path"],
+                        "warning": commit["warning"],
+                    }
+                if commit["error"] is not None:
+                    error = commit["error"]
+                    if error == "board changed during tuning; nothing written":
+                        error = "board changed during routing; nothing written"
+                    return {"error": error}
+                backup_path = commit["backup_path"]
 
             resp = {
                 "pair": {"p": net_p, "n": net_n},
@@ -6702,6 +6987,155 @@ def _skew_with_lock(
         return _skew_sync(pcb_path, items, style, amplitude, spacing, max_uncoupled, cancel)
     finally:
         owner.worker_finished()
+
+
+async def _load_board_for_check(pcb_path: str) -> list | None:
+    """Best-effort parsed board for a pre-routing or dry-run guard.
+
+    Runs in the board-I/O pool so a large board does not block the event
+    loop.  A read failure returns ``None``: the normal routing path then
+    reports the missing/unreadable board with its existing error shape.
+    """
+    loop = asyncio.get_running_loop()
+    try:
+        return await loop.run_in_executor(_BOARD_IO_EXECUTOR, load_pcb, pcb_path)
+    except Exception:  # noqa: BLE001 - fall back to the normal error path
+        return None
+
+
+def _already_connected_payload(
+    net: str, ref_a: str, pad_a: str, ref_b: str, pad_b: str
+) -> dict[str, Any]:
+    """Structured rejection for a route whose endpoints already connect."""
+    return {
+        "error": (
+            f"net {net!r} endpoints {ref_a}/{pad_a} \u2194 {ref_b}/{pad_b} "
+            "already connected; pass allow_redundant=True to route anyway"
+        ),
+        "reason": REASON_ALREADY_CONNECTED,
+        "net": net,
+        "written": False,
+        "backup_path": None,
+    }
+
+
+def _new_copper_shapes(
+    segments: Sequence[OutputSegment],
+    arcs: Sequence[OutputArc],
+    vias: Sequence[OutputVia],
+) -> list[tuple[str, str, Any]]:
+    """New route copper as ``(net, layer, shapely shape)``.
+
+    Tracks and arcs use the same round-capped centreline buffer as the
+    world model, and vias their real diameter circle, so the same-net
+    contact check compares like with like.
+    """
+    shapes: list[tuple[str, str, Any]] = []
+    for seg in segments:
+        if seg.width <= 0:
+            continue
+        line = LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])
+        shapes.append((seg.net, seg.layer, line.buffer(seg.width / 2.0, cap_style="round")))
+    for arc in arcs:
+        if arc.width <= 0:
+            continue
+        try:
+            center = ArcSeg(start=arc.start, mid=arc.mid, end=arc.end, radius=0.0).center()
+            radius = math.hypot(arc.start[0] - center[0], arc.start[1] - center[1])
+            if radius >= 1e-9:
+                points = ArcSeg(
+                    start=arc.start, mid=arc.mid, end=arc.end, radius=radius
+                ).as_polyline(n=16)
+            else:
+                points = [arc.start, arc.mid, arc.end]
+        except (ValueError, ZeroDivisionError):
+            points = [arc.start, arc.mid, arc.end]
+        line = LineString(points)
+        shapes.append((arc.net, arc.layer, line.buffer(arc.width / 2.0, cap_style="round")))
+    for via in vias:
+        if via.diameter <= 0:
+            continue
+        circle = Point(via.x, via.y).buffer(via.diameter / 2.0)
+        for layer in via.layers:
+            shapes.append((via.net, layer, circle))
+    return shapes
+
+
+def _same_net_contact_payload(
+    pcb_path: str,
+    data: list,
+    *,
+    segments: Sequence[OutputSegment],
+    arcs: Sequence[OutputArc],
+    vias: Sequence[OutputVia],
+    net_endpoints: Sequence[tuple[str, set[tuple[str, str]]]],
+) -> dict[str, Any] | None:
+    """Reject new copper that touches existing same-net copper off-endpoint.
+
+    The endpoint pad copper (given per net as ``(ref, pad_number)`` pairs)
+    is subtracted from the new copper and the endpoint pad obstacles are
+    skipped, so only contact away from the route's own pads is a collision.
+    A filled zone is not in the world model (it is connectivity, not an
+    obstacle), matching the routing rules.
+    """
+    new_shapes = _new_copper_shapes(segments, arcs, vias)
+    if not new_shapes:
+        return None
+    geom = _build_geometry(pcb_path, data)
+    model = build_world_model(pcb_path, data=data)
+    for net, endpoints in net_endpoints:
+        net_shapes = [(layer, shape) for shape_net, layer, shape in new_shapes if shape_net == net]
+        if not net_shapes:
+            continue
+        exempt_pads: list[tuple[frozenset[str], Any]] = []
+        for pad in geom.pads.get(net, ()):
+            if (pad.ref, pad.number) in endpoints:
+                copper = _pad_copper(pad)
+                if copper is not None and not copper.is_empty:
+                    exempt_pads.append((pad.layers, copper))
+        obstacles = [
+            obs
+            for obs in model.obstacles
+            if obs.net == net
+            and obs.kind in ("track", "via", "pad")
+            and not (obs.kind == "pad" and (obs.ref, obs.name) in endpoints)
+        ]
+        hits: list[tuple[str, float, float, str]] = []
+        for layer, raw_shape in net_shapes:
+            shape = raw_shape
+            for pad_layers, copper in exempt_pads:
+                if layer in pad_layers:
+                    shape = shape.difference(copper)
+                    if shape.is_empty:
+                        break
+            if shape.is_empty:
+                continue
+            for obs in obstacles:
+                if layer not in obs.layers:
+                    continue
+                if not shape.intersects(obs.shape):
+                    continue
+                intersection = shape.intersection(obs.shape)
+                if intersection.is_empty:
+                    continue
+                point = intersection.representative_point()
+                hits.append((obs.kind, round(float(point.x), 4), round(float(point.y), 4), layer))
+        if not hits:
+            continue
+        kind, x, y, layer = min(hits)
+        return {
+            "error": (
+                f"net {net!r} new copper touches existing same-net {kind} "
+                f"at ({x:.4f}, {y:.4f}) on {layer}; pass "
+                "allow_same_net_contact=True for an intentional branch/merge"
+            ),
+            "reason": REASON_SAME_NET_CONTACT,
+            "net": net,
+            "collision": {"kind": kind, "layer": layer, "location": [x, y]},
+            "written": False,
+            "backup_path": None,
+        }
+    return None
 
 
 def _connectivity_error(

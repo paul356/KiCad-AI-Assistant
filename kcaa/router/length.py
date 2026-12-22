@@ -140,6 +140,7 @@ __all__ = [
     "net_polylines",
     "net_segments",
     "pad_to_pad_segments",
+    "pads_connected",
     "parse_stackup",
     "pour_connected_pads",
     "read_stackup",
@@ -1901,6 +1902,50 @@ def copper_components(
 def copper_component_count(pcb_path: str, net: str, *, data: list[Any] | None = None) -> int:
     """Number of disjoint copper islands of *net*."""
     return len(copper_components(pcb_path, net, data=data))
+
+
+def pads_connected(
+    pcb_path: str,
+    net: str,
+    pad_a: tuple[str, str],
+    pad_b: tuple[str, str],
+    *,
+    data: list[Any] | None = None,
+) -> bool:
+    """True when two pads of *net* are electrically connected.
+
+    ``pad_a``/``pad_b`` are ``(reference, pad_number)`` pairs.  Connectivity
+    uses the same copper graph as :func:`measure_net` (track/arc/via/pad
+    joins by half-width) plus the pour-bridging rule from :func:`measure_net`
+    and :func:`pour_connected_pads`: a filled zone on the net joins every
+    pad whose copper it overlaps and every copper point it covers.  A pad
+    that is missing from *net* (or not present at all) is not connected.
+    """
+    geom = _build_geometry(pcb_path, data)
+    graph = _NetGraph(geom.stackup, geom.copper_layers)
+    pads = geom.pads.get(net, [])
+    graph.add_copper(
+        geom.segments.get(net, []),
+        geom.arcs.get(net, []),
+        geom.vias.get(net, []),
+        geom.stackup.thickness_mm,
+        pads=pads,
+    )
+    graph.add_pads(pads)
+    graph.add_pours(geom.pours.get(net, []))
+
+    def _node_of(pad_id: tuple[str, str]) -> int | None:
+        for pad, nodes in graph.pads:
+            if (pad.ref, pad.number) == pad_id and nodes:
+                return nodes[0]
+        return None
+
+    node_a = _node_of(pad_a)
+    node_b = _node_of(pad_b)
+    if node_a is None or node_b is None:
+        return False
+    dsu = graph.connectivity()
+    return dsu.find(node_a) == dsu.find(node_b)
 
 
 def pad_to_pad_segments(

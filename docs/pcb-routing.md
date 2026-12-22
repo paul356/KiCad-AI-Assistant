@@ -836,6 +836,53 @@ backup is reported the same way.  When the board itself is restored,
 `written` is `false`; `warning` is absent unless a backup operation had to
 be reported.
 
+## Connectivity guards
+
+Both `pcb_route_pad_to_pad` and `pcb_route_diff_pair` run three
+connectivity guards by default.  They also run for `dry_run=True`: a
+rejected preview never writes the board or creates a `.bak`.
+
+Before routing, the tool checks whether the requested endpoint pads are
+already electrically connected on the net — by a direct track, by
+multi-hop copper through a third pad, or through a filled zone/pour
+(`pads_connected`, the same graph/pour rule as length measurement).  If
+they are, the call is refused with `reason: "already_connected"`, the
+offending `net`, `written: false` and `backup_path: null`.  For
+`pcb_route_diff_pair`, either member net (`net_p` or `net_n`) being
+already connected refuses the whole pair and the message/`net` names
+which one.  Pass `allow_redundant=True` to skip this pre-check and force
+a redundant reroute.
+
+After the route is computed and before writing, the tool rejects new
+copper (`segments` / `arcs` / `vias` from this route) that touches
+existing copper of the **same net** (track, arc, via or pad) anywhere
+outside the route's endpoint pads.  This catches accidental same-net
+loops/parallel copper that DRC normally does not flag.  A hit returns
+`reason: "same_net_contact"`, the `net`, and
+`collision: {"kind": "track" | "via" | "pad", "layer": "...",
+"location": [x, y]}`; the layer and point come from the actual
+intersection.  For a differential pair the two nets are checked against
+their own same-net copper.  Pass `allow_same_net_contact=True` only for
+an intentional branch or merge onto existing copper.
+
+After a real write, the board is re-read and validated before success
+is reported: each affected net's copper islands must not increase and no
+pre-write island may split (the same partition rule as length tuning),
+and the two endpoint pads must now be connected on each net (also with
+`allow_redundant=True`, a route that still fails to attach its endpoints
+is rejected).  A failed post-write check restores the exact pre-call
+board bytes and the pre-existing `.bak` state (a `.bak` the call created
+is removed; an existing `.bak` is left byte-identical).  The failure
+returns `reason: "connectivity_regression"` with `written`, `restored`,
+`backup_path` and `warning`, and `error` carries the underlying
+connectivity message.  Successful writes keep their original response
+shape with no `reason` key.
+
+Both opt-in parameters are top-level keyword arguments, default `false`,
+and must be JSON booleans; a non-boolean value (for example `"yes"` or
+`1`) is rejected with `allow_redundant must be a bool` /
+`allow_same_net_contact must be a bool` before anything runs.
+
 ## Single-layer routing
 
 ```python
