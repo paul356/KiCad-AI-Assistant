@@ -314,7 +314,9 @@ class TestWrite:
         assert _fp_at(after["C1"]) == c1_before_at
         assert _fp_name(after["C1"]) == c1_before_name
 
-    def test_sheet_link_properties_written(self, tools, board_with_table, schematic, monkeypatch):
+    def test_sheet_link_properties_written(
+        self, tools, board_with_table, schematic, monkeypatch, isolated_project_search
+    ):
         _patch_netlist(monkeypatch)
         _sync(tools, schematic, board_with_table, dry_run=False)
         refs = _refs(board_with_table)
@@ -612,23 +614,33 @@ class TestSheetLinkMapping:
         assert by_name["Power Supply"]["sheet_file"] == "multi_sheet_sub1.kicad_sch"
         assert by_name["Amplifier"]["sheet_file"] == "multi_sheet_sub2.kicad_sch"
 
-    def test_sheet_link_values_project_present_vs_absent(self, tmp_path):
+    def test_sheet_link_values_project_present_vs_absent(self, tmp_path, isolated_project_search):
         from kcaa.tools.sync_tools import _sheet_link_values
 
         schematic = tmp_path / "demo.kicad_sch"
         schematic.write_text("(kicad_sch (version 20231120))", encoding="utf-8")
 
-        # No sibling .kicad_pro: standalone export names the root "Root".
+        # No project anywhere above: standalone export names the root "Root".
         assert _sheet_link_values(str(schematic)) == {
             "Sheetfile": "demo.kicad_sch",
             "Sheetname": "Root",
             "path": "/",
         }
 
-        # A sibling <stem>.kicad_pro switches to the project-stem name.
+        # An owning project switches to the project-stem name, and the
+        # shared resolver also walks upward for a sheet in a subdirectory.
         (tmp_path / "demo.kicad_pro").write_text("{}\n", encoding="utf-8")
         assert _sheet_link_values(str(schematic)) == {
             "Sheetfile": "demo.kicad_sch",
+            "Sheetname": "demo",
+            "path": "/",
+        }
+        nested_dir = tmp_path / "hardware"
+        nested_dir.mkdir()
+        nested = nested_dir / "main_bus.kicad_sch"
+        nested.write_text("(kicad_sch (version 20231120))", encoding="utf-8")
+        assert _sheet_link_values(str(nested)) == {
+            "Sheetfile": "main_bus.kicad_sch",
             "Sheetname": "demo",
             "path": "/",
         }

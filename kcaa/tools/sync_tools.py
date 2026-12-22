@@ -30,6 +30,7 @@ from kcaa.utils.pcb_footprint_utils import (
 )
 from kcaa.utils.pcb_library_utils import parse_kicad_mod
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+from kcaa.utils.project_resolution import project_name
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 # Placement grid for freshly added footprints: a deterministic vertical
@@ -148,10 +149,13 @@ def _sheet_link_values(schematic_path: str) -> dict[str, str]:
     Values follow ``kicad-cli sch export netlist`` (10.0.6) for a root-sheet
     symbol, with one deliberate departure for ``Sheetfile``:
 
-    - ``Sheetname`` — the project name when the schematic has a sibling
-      project file ``<schematic_stem>.kicad_pro`` (``kicad-cli`` emits the
-      project stem, e.g. ``"demo"``, in that mode), otherwise ``"Root"`` for
-      a standalone schematic with no project file.
+    - ``Sheetname`` — the owning project's stem, resolved through the shared
+      ``project_name`` helper: the ``.kicad_pro`` in the schematic's
+      directory when present (preferring the stem-matching project), else
+      the project declared in the nearest enclosing ancestor directory, or
+      ``None`` when the schematic belongs to no project — in which case the
+      export's standalone ``"Root"`` name is used (``kicad-cli`` emits the
+      project stem, e.g. ``"demo"``, in project mode).
     - ``Sheetfile`` — the schematic file name (``os.path.basename``).
       Standalone KiCad emits a cwd-relative path in project-less mode,
       while project mode emits this basename; sync always uses the
@@ -165,11 +169,10 @@ def _sheet_link_values(schematic_path: str) -> dict[str, str]:
     ``Sheetfile`` = the sheet symbol's ``sheet_file``, ``Sheetname`` =
     ``sheet_name``, and ``path`` = ``"/<root uuid>/<sheet symbol uuid>"``.
     """
-    stem = os.path.splitext(schematic_path)[0]
-    has_project = os.path.isfile(stem + ".kicad_pro")
+    project = project_name(schematic_path)
     return {
         "Sheetfile": os.path.basename(schematic_path),
-        "Sheetname": os.path.basename(stem) if has_project else "Root",
+        "Sheetname": project or "Root",
         "path": "/",
     }
 
