@@ -861,11 +861,13 @@ loops/parallel copper that DRC normally does not flag.  New track
 rectangles use the world model's flat-ended track geometry, and through
 vias are checked on every copper layer of the board (blind/buried vias
 on their explicit layers).  A hit returns `reason: "same_net_contact"`,
-the `net`, and `collision: {"kind": "track" | "via" | "pad", "layer":
-"...", "location": [x, y]}`; the layer and point come from the actual
-intersection (a collision involving a via is reported as `"via"`).  For
-a differential pair the two nets are checked against their own
-same-net copper.
+the `net`, and `collision: {"kind": "track" | "via" | "pad", "layer": "...",
+"location": [x, y]}`; the layer and point come from the actual
+intersection.  `collision.kind` is `"via"` whenever either side is a
+via, while the error text still names the actual new and existing
+kinds (for example, `new via touches existing same-net track` or `new
+track touches existing same-net via`).  For a differential pair the two
+nets are checked against their own same-net copper.
 
 The two opt-ins compose as follows: when `allow_redundant=True` is
 passed and a net is found already connected by the pre-check, that net

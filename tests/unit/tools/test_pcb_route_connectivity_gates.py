@@ -15,6 +15,7 @@ import os
 import pytest
 
 from kcaa.router.length import pads_connected
+from kcaa.router.pair import PairRouteResult
 from kcaa.router.path_postprocess import OutputSegment, OutputVia
 from kcaa.router.router import RouteResult
 from kcaa.utils.net_settings import set_net_class_in_pro
@@ -672,6 +673,8 @@ class TestFourLayerSameNetContact:
         assert result["reason"] == "same_net_contact"
         assert result["collision"]["kind"] == "via"
         assert result["collision"]["layer"] == "In1.Cu"
+        assert "new via touches existing same-net track" in result["error"]
+        assert "(collision kind: via)" in result["error"]
         x, y = result["collision"]["location"]
         assert abs(x - 45.0) <= 0.5
         assert abs(y - 30.0) <= 0.5
@@ -717,6 +720,8 @@ class TestFourLayerSameNetContact:
         assert result["reason"] == "same_net_contact"
         assert result["collision"]["kind"] == "via"
         assert result["collision"]["layer"] == "In1.Cu"
+        assert "new track touches existing same-net via" in result["error"]
+        assert "(collision kind: via)" in result["error"]
         x, y = result["collision"]["location"]
         assert abs(x - 45.0) <= 0.5
         assert abs(y - 30.0) <= 0.5
@@ -879,22 +884,46 @@ class TestDiffPairGates:
             ("USB_N", 1.6),
         ],
     )
-    def test_member_direct_track_allow_redundant_alone_writes(self, tools, tmp_path, net, y_pad):
+    def test_member_direct_track_allow_redundant_alone_writes(
+        self, tools, tmp_path, monkeypatch, net, y_pad
+    ):
         board = _pair_board(
             tmp_path,
             extra=[_segment(0.0, y_pad, 20.0, y_pad, net)],
             name=f"pair_direct_{net}",
         )
         before = _bytes(board)
+        fake_calls: list[int] = []
+
+        def fake_pair(req, *, cancel=None):
+            fake_calls.append(1)
+            return PairRouteResult(
+                segments=[
+                    OutputSegment(0.0, -1.6, 20.0, -1.6, 0.2, "F.Cu", "USB_P"),
+                    OutputSegment(0.0, 1.6, 20.0, 1.6, 0.2, "F.Cu", "USB_N"),
+                ],
+                layers_used=["F.Cu"],
+                width=0.2,
+                gap=0.2,
+                via_gap=0.2,
+                length_p_mm=20.0,
+                length_n_mm=20.0,
+            )
+
+        from kcaa.tools import pcb_routing_tools as routing_tools
+
+        monkeypatch.setattr(routing_tools, "route_diff_pair", fake_pair)
 
         rejected = _call_pair(tools, board)
         assert rejected["reason"] == "already_connected"
         assert rejected["net"] == net
         assert _bytes(board) == before
+        assert fake_calls == []
 
         result = _call_pair(tools, board, allow_redundant=True)
         assert "error" not in result, result
         assert "reason" not in result
+        assert fake_calls == [1]
         assert _bytes(board) != before
         assert pads_connected(board, "USB_P", ("J1", "1"), ("J2", "1")) is True
         assert pads_connected(board, "USB_N", ("J1", "2"), ("J2", "2")) is True

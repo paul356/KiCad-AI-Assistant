@@ -7167,7 +7167,7 @@ def _same_net_contact_payload(
             and obs.kind in ("track", "via", "pad")
             and not (obs.kind == "pad" and (obs.ref, obs.name) in endpoints)
         ]
-        hits: list[tuple[str, float, float, str]] = []
+        hits: list[tuple[str, float, float, str, str, str]] = []
         for layer, new_kind, raw_shape in net_shapes:
             shape = raw_shape
             for pad_layers, copper in exempt_pads:
@@ -7198,15 +7198,18 @@ def _same_net_contact_payload(
                         round(float(point.x), 4),
                         round(float(point.y), 4),
                         layer,
+                        new_kind,
+                        obs.kind,
                     )
                 )
         if not hits:
             continue
-        kind, x, y, layer = min(hits)
+        kind, x, y, layer, new_kind, obstacle_kind = min(hits)
         return {
             "error": (
-                f"net {net!r} new copper touches existing same-net {kind} "
-                f"at ({x:.4f}, {y:.4f}) on {layer}; pass "
+                f"net {net!r} new {new_kind} touches existing same-net "
+                f"{obstacle_kind} at ({x:.4f}, {y:.4f}) on {layer} "
+                f"(collision kind: {kind}); pass "
                 "allow_same_net_contact=True for an intentional branch/merge"
             ),
             "reason": REASON_SAME_NET_CONTACT,

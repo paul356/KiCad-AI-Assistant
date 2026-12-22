@@ -66,7 +66,8 @@ connectivity guards by default (also for ``dry_run=True``).
 - ``reason="same_net_contact"``: the new copper would touch existing
   same-net copper (track/arc/via/pad) away from the endpoint pads.
   ``collision`` gives the actual ``kind``, ``layer`` and ``location``
-  (any via involvement is reported as ``kind="via"``; through vias are
+  (any via involvement is reported as ``kind="via"``, while the error
+  text names the actual new and existing copper kinds; through vias are
   checked on all board copper layers).  Change the path, layer, or rip
   up the existing same-net copper with ``pcb_delete_tracks``; only pass
   ``allow_same_net_contact=True`` for an intentional branch or merge
