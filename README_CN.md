@@ -399,6 +399,7 @@ kcaa
 | `pcb_route_points` | 在同一网络的既有铜（焊盘、走线/圆弧、过孔）上任意两点间布线以进行局部修补；校验端点、将走线/圆弧内部端点切分为真实顶点，并沿用连通性与同网接触校验 |
 | `pcb_route_plan` | 只读粗布规划（Stage A 拥塞图 + Stage B 子网分解/协商）：返回 `plan_id` 与面向 LLM 的报告，含毫米级引导锚点链、层序列、换层点、代价、不可布原因与拥塞热点；不写盘 |
 | `pcb_route_execute` | 按计划执行选定子网的 PNS 细化布线（仅 Stage C），支持网/子网选择器与逐子网锚点覆盖；不做自动重试/返工，仅原子写入成功子网，拒绝失效计划与外部冲突 |
+| `pcb_review_routing` | 只读布线评审报告：按类型分组的 DRC（含网络/位号归并）、未连接飞线对、长度/skew 规则违例、每网状态和可选叠加图 PNG；不写板、不自动返工 |
 | `pcb_add_vias` | 一次写入添加一个或多个通孔过孔，写入前按网络类和间距规则校验 |
 | `pcb_delete_tracks` | 按端点坐标删除走线段和圆弧 |
 | `pcb_delete_vias` | 按 (x, y) 坐标删除过孔 |
@@ -423,6 +424,7 @@ kcaa
 | `start_placement_job` | 启动后台解析摆放任务（全局求解 + 硬合法性闸：真实板框内含、keepout 与开孔）；默认 `dry_run=True`（只读）；闸失败时不写盘并返回结构化违规；报告摆放前后的同一目标函数值 |
 | `pcb_plan_placement` | 计算只读、可审阅的摆放方案，返回逐封装 `from`/`to` 位移、目标对比与合法性载荷、绑定板文件指纹的 `plan_id`、规范化 `pcb_path` 与精确内部目标（TTL 1 小时、单次消费），不修改板文件；plan/apply 共用板级锁 |
 | `pcb_apply_placement_plan` | 按 `pcb_path` 应用已审阅方案（全部可移动封装或 `refs` 子集）并支持逐封装 `overrides`；在最终精确位置重跑硬合法性闸，拒绝非法/过期/已消费/占用方案或写入失败，指纹校验通过后原子写盘并生成 `.bak` |
+| `pcb_review_placement` | 只读摆放评审报告：复用 `score_placement` 的指标/indicators，附排序后的 blocking/diagnostic 合法性违例、HPWL/密度热点与可选叠加图 PNG；不写板、不自动返工 |
 | `find_free_pcb_area` | 搜索板上不与已有封装重叠、不侵入 keepout 且位于真实板框内的空闲区域 |
 | `get_placement_job_status` | 查询后台解析摆放任务状态 |
 | `cancel_placement_job` | 请求取消后台解析摆放任务 |

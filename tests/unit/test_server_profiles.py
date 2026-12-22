@@ -94,7 +94,7 @@ def test_plugin_profile_exposes_file_only_analysis_and_validation_tools():
     names = _tool_names("plugin")
     assert "validate_project" in names
     assert "identify_circuit_patterns" in names
-    assert len(names) == 156
+    assert len(names) == 158
     # kicad-cli / KiCad-Python dependent tools stay out of the plugin profile.
     for tool in (
         "analyze_bom",
@@ -110,7 +110,7 @@ def test_full_profile_tool_set_is_plugin_plus_kicad_cli_dependent_tools():
     """The full profile equals the plugin set plus the documented extras."""
     plugin_names = _tool_names("plugin")
     full_names = _tool_names("full")
-    assert len(full_names) == 161
+    assert len(full_names) == 163
     assert full_names - plugin_names == {
         "analyze_bom",
         "export_bom_csv",

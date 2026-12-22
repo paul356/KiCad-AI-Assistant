@@ -2,9 +2,16 @@
 name: pcb-placement
 priority: 60
 description: "Footprint positioning, overlap check, group align/distribute operations, editable placement plan/apply flow, analytic placement job, placement scoring, placement-order suggestion and free-area search"
-tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, move_footprint_group, add_footprints_to_pcb, remove_footprints_from_pcb, suggest_placement_order, score_placement, pcb_plan_placement, pcb_apply_placement_plan, start_placement_job, get_placement_job_status, cancel_placement_job, find_free_pcb_area, run_placement_gate]
+tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, move_footprint_group, add_footprints_to_pcb, remove_footprints_from_pcb, suggest_placement_order, score_placement, pcb_review_placement, pcb_plan_placement, pcb_apply_placement_plan, start_placement_job, get_placement_job_status, cancel_placement_job, find_free_pcb_area, run_placement_gate]
 ---
 # PCB placement workflow
+**Review before deciding the next step:** call `pcb_review_placement` for a
+read-only placement report reusing the `score_placement` objective, metrics
+and indicators plus sorted legality violations (blocking vs diagnostic),
+HPWL contributor hotspots and density hotspot.  It never writes the board or
+creates a `.bak`, never calls `run_placement_gate`, and performs no automatic
+rework — use it to decide which explicit placement tool or gate call to make
+next.
 - Before placing, call **get_board_info** + **list_footprints** to understand
   the current layout.
 - Use **get_footprint_bbox** (batch: `references` list) to get the courtyard

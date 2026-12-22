@@ -405,6 +405,7 @@ kcaa
 | `pcb_route_points` | Route between arbitrary points on a net's existing copper (pads, tracks/arcs, vias) for localized repair; validates endpoints, internally splits mid-segment/arc endpoints into real vertices, and applies the same connectivity/contact guards |
 | `pcb_route_plan` | Read-only coarse route plan (Stage A congestion map + Stage B subnet decomposition/negotiation): returns a `plan_id` and an LLM-readable report with millimetre guide anchor chains, layer sequences, via points, costs, unroutable reasons and congestion hotspots; writes nothing |
 | `pcb_route_execute` | Execute selected subnets of a route plan through PNS (Stage C only), with optional selector and per-subnet anchor overrides; no automatic retry/rework, atomic per-subnet writes, stale-plan and external-conflict refusal |
+| `pcb_review_routing` | Read-only routing review report: DRC groups with net/reference attribution, unconnected ratsnest pairs, length/skew rule failures, per-net state and optional overlay PNG; never writes the board or reworks automatically |
 | `pcb_add_vias` | Add one or more through-hole vias in a single write, pre-checked against netclass and clearance rules |
 | `pcb_delete_tracks` | Delete track segments and arcs matched by their endpoint coordinates |
 | `pcb_delete_vias` | Delete vias matched by their (x, y) position |
@@ -429,6 +430,7 @@ kcaa
 | `start_placement_job` | Start a background analytic-placement job (global solve + hard legality gate: true-outline containment, keepouts and openings); defaults to `dry_run=True` (read-only); a gate failure writes nothing and reports structured violations; reports the shared placement objective before and after |
 | `pcb_plan_placement` | Compute a read-only, reviewable placement proposal with per-footprint `from`/`to` moves, objective comparison and legality payload; returns a fingerprint-bound `plan_id`, canonical `pcb_path` and exact stored targets (1 h TTL, single-use) without touching the board; plan/apply share the board lock |
 | `pcb_apply_placement_plan` | Apply a reviewed plan to its canonical `pcb_path` (all movable footprints or a `refs` subset) with optional per-footprint `overrides`; re-runs the hard legality gate on the final exact positions, refuses invalid/stale/expired/consumed/busy plans or write failures, and writes atomically with `.bak` after a board-fingerprint check |
+| `pcb_review_placement` | Read-only placement review report mirroring `score_placement` metrics/indicators with sorted blocking/diagnostic legality violations, HPWL/density hotspots and optional overlay PNG; never writes the board or auto-reworks |
 | `find_free_pcb_area` | Find an area free of existing footprints, keepouts and outside the true board outline |
 | `get_placement_job_status` | Poll a background analytic-placement job |
 | `cancel_placement_job` | Request cancellation of an analytic-placement job |
