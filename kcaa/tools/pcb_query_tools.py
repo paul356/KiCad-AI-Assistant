@@ -584,6 +584,100 @@ async def build_indicators(pcb_path: str, *, data: list | None = None) -> dict[s
     }
 
 
+async def _build_placement_report(
+    pcb_path: str,
+    baseline: dict[str, float | None] | None = None,
+    weights: dict[str, float | None] | None = None,
+    *,
+    edge_clearance_mm: float | None = None,
+    include_indicators: bool = False,
+) -> dict[str, Any]:
+    """Build the placement score report shared by ``score_placement`` and review."""
+    clearance = resolve_edge_clearance_mm(pcb_path, edge_clearance_mm)
+    data = load_pcb(pcb_path)
+
+    hpwl_value = hpwl_mm(data)
+    density = peak_density(data)
+    decap_value = decap_proximity_mm(data)
+    contributors = worst_contributors(data)
+
+    # Diagnostic only: these findings never enter J or objective_basis.
+    geometry = outline_geometry(data)
+    violations = measure_violations(
+        data,
+        {},
+        edge_clearance_mm=clearance,
+    )
+    legality = legality_payload(
+        violations,
+        # Score gate semantics: any reference can fail the gate.
+        gate_passed=not any(violation.rule in BLOCKING_RULES for violation in violations),
+        edge_clearance_mm=clearance,
+        outline_mode=geometry.mode,
+    )
+
+    weights_used = ObjectiveWeights.from_mapping(weights)
+    net_names = board_net_names(data)
+    net_weights = net_weights_for_board(pcb_path, net_names, weights_used)
+    netclass_hpwl = netclass_report_for_board(pcb_path, net_names, weights_used)
+    weighted_hpwl_value = hpwl_weighted_mm(data, net_weights)
+    baseline_used: ObjectiveBaseline | None = None
+    objective: float | None = None
+    objective_terms: dict[str, float | None] = {
+        "hpwl": None,
+        "density": None,
+        "decap": None,
+    }
+    effective_weight_sum: float | None = None
+    if baseline is not None:
+        baseline_used = ObjectiveBaseline.from_mapping(baseline)
+        evaluated = PlacementObjective(
+            weights_used, baseline_used, net_weights=net_weights
+        ).evaluate(data)
+        objective = None if evaluated.j is None else round(evaluated.j, 6)
+        objective_terms = {
+            "hpwl": evaluated.hpwl_term,
+            "density": evaluated.density_term,
+            "decap": evaluated.decap_term,
+        }
+        effective_weight_sum = evaluated.effective_weight_sum
+
+    report = {
+        "hpwl_mm": round(hpwl_value, 2),
+        "hpwl_weighted_mm": round(weighted_hpwl_value, 2),
+        "netclass_hpwl": netclass_hpwl,
+        "congestion": {
+            "peak_density": round(density.peak, 6),
+            "mean_density": round(density.mean, 6),
+            "peak_component_count": density.peak_component_count,
+            "hotspot_x": round(density.hotspot_x, 2),
+            "hotspot_y": round(density.hotspot_y, 2),
+            "grid_size_mm": density.grid_size_mm,
+        },
+        "decap_proximity_mm": None if decap_value is None else round(decap_value, 2),
+        "worst_contributors": [
+            {
+                "reference": contributor.reference,
+                "avg_displacement_mm": round(contributor.avg_displacement_mm, 2),
+            }
+            for contributor in contributors
+        ],
+        "objective": objective,
+        "objective_terms": objective_terms,
+        "objective_basis": {
+            "baseline": baseline_used.as_dict() if baseline_used is not None else None,
+            "weights": weights_used.as_dict(),
+            "effective_weight_sum": effective_weight_sum,
+            "baseline_supplied": baseline is not None,
+            "netclass_hpwl": netclass_hpwl,
+        },
+        "legality": legality,
+    }
+    if include_indicators:
+        report["indicators"] = await build_indicators(pcb_path, data=data)
+    return report
+
+
 def register_pcb_query_tools(mcp: FastMCP) -> None:
     """Register PCB board read/query tools with the MCP server."""
 
@@ -1431,89 +1525,13 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                 zero, or *edge_clearance_mm* is not a non-negative finite
                 number.
         """
-        clearance = resolve_edge_clearance_mm(pcb_path, edge_clearance_mm)
-        data = load_pcb(pcb_path)
-
-        hpwl_value = hpwl_mm(data)
-        density = peak_density(data)
-        decap_value = decap_proximity_mm(data)
-        contributors = worst_contributors(data)
-
-        # Diagnostic only: these findings never enter J or objective_basis.
-        geometry = outline_geometry(data)
-        violations = measure_violations(
-            data,
-            {},
-            edge_clearance_mm=clearance,
+        return await _build_placement_report(
+            pcb_path,
+            baseline,
+            weights,
+            edge_clearance_mm=edge_clearance_mm,
+            include_indicators=include_indicators,
         )
-        legality = legality_payload(
-            violations,
-            # Score gate semantics: any reference can fail the gate.
-            gate_passed=not any(violation.rule in BLOCKING_RULES for violation in violations),
-            edge_clearance_mm=clearance,
-            outline_mode=geometry.mode,
-        )
-
-        weights_used = ObjectiveWeights.from_mapping(weights)
-        net_names = board_net_names(data)
-        net_weights = net_weights_for_board(pcb_path, net_names, weights_used)
-        netclass_hpwl = netclass_report_for_board(pcb_path, net_names, weights_used)
-        weighted_hpwl_value = hpwl_weighted_mm(data, net_weights)
-        baseline_used: ObjectiveBaseline | None = None
-        objective: float | None = None
-        objective_terms: dict[str, float | None] = {
-            "hpwl": None,
-            "density": None,
-            "decap": None,
-        }
-        effective_weight_sum: float | None = None
-        if baseline is not None:
-            baseline_used = ObjectiveBaseline.from_mapping(baseline)
-            evaluated = PlacementObjective(
-                weights_used, baseline_used, net_weights=net_weights
-            ).evaluate(data)
-            objective = None if evaluated.j is None else round(evaluated.j, 6)
-            objective_terms = {
-                "hpwl": evaluated.hpwl_term,
-                "density": evaluated.density_term,
-                "decap": evaluated.decap_term,
-            }
-            effective_weight_sum = evaluated.effective_weight_sum
-
-        report = {
-            "hpwl_mm": round(hpwl_value, 2),
-            "hpwl_weighted_mm": round(weighted_hpwl_value, 2),
-            "netclass_hpwl": netclass_hpwl,
-            "congestion": {
-                "peak_density": round(density.peak, 6),
-                "mean_density": round(density.mean, 6),
-                "peak_component_count": density.peak_component_count,
-                "hotspot_x": round(density.hotspot_x, 2),
-                "hotspot_y": round(density.hotspot_y, 2),
-                "grid_size_mm": density.grid_size_mm,
-            },
-            "decap_proximity_mm": None if decap_value is None else round(decap_value, 2),
-            "worst_contributors": [
-                {
-                    "reference": contributor.reference,
-                    "avg_displacement_mm": round(contributor.avg_displacement_mm, 2),
-                }
-                for contributor in contributors
-            ],
-            "objective": objective,
-            "objective_terms": objective_terms,
-            "objective_basis": {
-                "baseline": baseline_used.as_dict() if baseline_used is not None else None,
-                "weights": weights_used.as_dict(),
-                "effective_weight_sum": effective_weight_sum,
-                "baseline_supplied": baseline is not None,
-                "netclass_hpwl": netclass_hpwl,
-            },
-            "legality": legality,
-        }
-        if include_indicators:
-            report["indicators"] = await build_indicators(pcb_path, data=data)
-        return report
 
     @mcp.tool()
     async def suggest_placement_order(

@@ -2,12 +2,18 @@
 name: pcb-routing
 priority: 95
 description: "PCB routing: plan/execute, pad-to-pad, points, diff-pair, ratsnest, layer image; plan → adjust → execute → DRC review; length/skew tuning, impedance lookup/solve"
-tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_points, pcb_route_plan, pcb_route_execute, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
+tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_points, pcb_route_plan, pcb_route_execute, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_review_routing, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
 ---
 # PCB routing workflow
 Connect pads belonging to the same net with DRC-clean tracks.
 
 > **If the active model is not a vision model, do NOT call export_pcb_layer_image.**
+
+**Review before deciding the next step:** call `pcb_review_routing` for a
+read-only report covering DRC (grouped with net/reference attribution),
+unconnected ratsnest pairs, length/skew rule failures and per-net state.
+It never writes the board or creates a `.bak`, and it performs no automatic
+rework — use its evidence to decide which explicit routing tool to call next.
 
 1. Call **get_ratsnest** to list the real unrouted pads (world
    coordinates, net names).  Each unconnected pad yields one directed

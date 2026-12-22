@@ -56,6 +56,7 @@ from kcaa.tools.placement_gate_tools import register_placement_gate_tools
 from kcaa.tools.placement_helpers import register_placement_helpers
 from kcaa.tools.project_tools import register_project_tools
 from kcaa.tools.render_board_tools import register_render_board_tools
+from kcaa.tools.review_tools import register_review_tools
 from kcaa.tools.schematic_group_tools import register_schematic_group_tools
 from kcaa.tools.sheet_tools import register_sheet_tools
 from kcaa.tools.skill_tools import register_skill_tools
@@ -152,6 +153,7 @@ def _register_plugin_profile(mcp: FastMCP) -> None:
     register_pcb_text_tools(mcp)
     register_pcb_placement_helper_tools(mcp)
     register_placement_helpers(mcp)
+    register_review_tools(mcp)
     # B3 agent review gate tool: run_placement_gate
     register_placement_gate_tools(mcp)
     register_pcb_group_tools(mcp)
@@ -204,6 +206,7 @@ def _register_full_profile(mcp: FastMCP) -> None:
     register_pcb_text_tools(mcp)
     register_pcb_placement_helper_tools(mcp)
     register_placement_helpers(mcp)
+    register_review_tools(mcp)
     # B3 agent review gate tool: run_placement_gate
     register_placement_gate_tools(mcp)
     register_pcb_group_tools(mcp)

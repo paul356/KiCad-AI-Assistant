@@ -17,6 +17,84 @@ placement job started by `start_placement_job` reports the same `J` before and
 after.
 Neither path has a private copy of a metric.
 
+## Read-only placement review report (`pcb_review_placement`)
+
+`pcb_review_placement(pcb_path, *, top_n=5, edge_clearance_mm=None, weights=None, baseline=None, include_image=False, output_dir=None, ctx=None)`
+is the read-only report an LLM reviews before deciding the next placement
+step.  It reuses `score_placement`'s calculation through the shared
+`kcaa.tools.pcb_query_tools._build_placement_report` helper, always
+including the deterministic indicators block, and adds sorted legality
+violations and hotspot summaries.  It never writes the board, never creates
+a `.bak`, never acquires the board lock, performs no automatic rework and
+never calls `run_placement_gate` — the B3 gate remains an independent tool.
+
+### Parameters and validation
+
+| Parameter | Meaning |
+| --- | --- |
+| `pcb_path` | Path to the `.kicad_pcb` file.  Missing, unreadable or non-PCB input returns `{"success": False, "error": ...}`. |
+| `top_n` | Number of HPWL contributor hotspots to keep, integer `1..20`.  A bool, non-integer or out-of-range value raises `ValueError`. |
+| `edge_clearance_mm` | Optional tier-1 anchor edge-clearance diagnostic limit, validated exactly as in `score_placement` (invalid values raise `ValueError`). |
+| `weights` / `baseline` | Optional objective weights and baseline, passed unchanged to the shared score calculation; invalid mappings raise `ValueError` as in `score_placement`. |
+| `include_image` | When `True`, a successful render returns `(json_text, Image)`; default `False` returns the report dict only. |
+| `output_dir` | Only effective with `include_image=True`: write the overlay as `review_placement_<board_stem>.png` and report it in `render.output_path`.  With `include_image=False` no file is created. |
+| `ctx` | MCP context (unused). |
+
+### Reused calculations and report fields
+
+* `objective`, `objective_terms`, `objective_basis`, `legality`, and the
+  `indicators` block are exactly the values `score_placement(pcb_path,
+  baseline=..., weights=..., edge_clearance_mm=...,
+  include_indicators=True)` returns for the same inputs.
+* `metrics` echoes the score metrics: `hpwl_mm`, `hpwl_weighted_mm`,
+  `peak_density`, `mean_density`, `decap_proximity_mm`, `grid_size_mm`,
+  `hotspot_x`, `hotspot_y`.
+* Top-level `violations` is `legality.violations` sorted by `(reference,
+  rule, value)`.  `blocking_violations` keeps the entries whose rule is one
+  of the four blocking rules (`courtyard_overlap`, `outline_violation`,
+  `keepout_violation`, `opening_violation`) and `diagnostic_violations`
+  holds the remaining findings such as `edge_clearance`.  `legality` itself
+  is preserved unchanged, including its original `gate_passed` value.
+* `hotspots.hpwl_contributors` is `worst_contributors(data, limit=top_n)`
+  in the score report's `{reference, avg_displacement_mm}` shape;
+  `hotspots.density` echoes the score density hotspot as
+  `{peak_density, mean_density, x, y, grid_size_mm}`.
+* `clean` is `true` exactly when `legality.violation_count == 0`.  On a
+  clean board `violations`, `blocking_violations` and
+  `diagnostic_violations` are all `[]` and every key is present.
+
+### Returned schema (success)
+
+| Field | Description |
+| --- | --- |
+| `success` | `true` on a reported board. |
+| `pcb_path` | The requested board path. |
+| `clean` | `legality.violation_count == 0`. |
+| `objective` | Current `J` (or `null` without a baseline / contributing terms). |
+| `objective_terms` | Unrounded normalized `hpwl`, `density`, `decap` terms. |
+| `objective_basis` | Baseline, weights, effective weight sum, baseline flag and `netclass_hpwl`. |
+| `metrics` | The eight echoing score metrics listed above. |
+| `indicators` | Always present `drc`, `routing_completion`, `copper_quantity`, `pairs` block from `score_placement(include_indicators=True)`. |
+| `legality` | `gate_passed`, `violations`, `violation_count`, `edge_clearance_mm`, `outline_mode`. |
+| `violations` | Sorted legality violation entries. |
+| `blocking_violations` | Subset with a blocking rule. |
+| `diagnostic_violations` | Non-blocking findings (e.g. `edge_clearance`). |
+| `hotspots` | `hpwl_contributors` (truncated to `top_n`) and `density`. |
+| `render` | `rendered`, `output_path`, `reason`; with `include_image=False` it is always `{"rendered": False, "output_path": None, "reason": None}`. |
+
+### Optional overlay image
+
+With `include_image=True` the board is rendered using the existing board
+renderer (same palette, `render_locked` serialization and read-only board
+access) with violation footprint courtyards marked at their `location`
+(red = blocking, amber = diagnostic, labeled `ref: rule`, using the
+footprint courtyard box when available) and the density hotspot cell boxed
+in cyan (dashed).  Success returns `(json.dumps(report), Image)` and sets
+`render.rendered=True`; a render failure returns the report dict with
+`render.rendered=False`, `render.output_path=None` and `render.reason` set,
+keeping every other field intact.  The PNG is written only when
+`output_dir` is provided.
+
 ## The objective
 
 ```text

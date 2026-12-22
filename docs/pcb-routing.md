@@ -6,6 +6,127 @@ with an obstacle-avoiding track; the default ``"shove"`` strategy
 anchored endpoints pinned) when a detour alone cannot clear the
 corridor.  It is exposed through the `pcb_route_pad_to_pad` MCP tool.
 
+## Read-only routing review report (`pcb_review_routing`)
+
+`pcb_review_routing(pcb_path, nets=None, include_image=False, output_dir=None, ctx=None)`
+is the read-only evidence report an LLM reviews before deciding the next
+step.  It aggregates DRC, ratsnest connectivity, copper-length/skew rule
+findings and per-net state; it never writes the board, never creates a
+`.bak`, never acquires the board/routing write lock and performs no
+automatic rework.  Use the explicit editing/routing tools afterwards if the
+review calls for a change.
+
+### Parameters
+
+| Parameter | Meaning |
+| --- | --- |
+| `pcb_path` | Path to the `.kicad_pcb` file.  Missing, unreadable or non-PCB input returns `{"success": False, "error": ...}`. |
+| `nets` | Optional list of net names.  When given, DRC entries/groups, connectivity, length/skew findings, `net_summary` and summary counts describe only these nets; an unknown name is listed in `unmatched_nets` and the known names still filter normally.  `None` reports the whole board. |
+| `include_image` | When `True`, a successful render returns `(json_text, Image)` (a PNG overlay).  Default `False` returns the report dict only. |
+| `output_dir` | Only effective with `include_image=True`: also write the PNG as `review_routing_<board_stem>.png` in this directory and report its path in `render.output_path`.  With `include_image=False` no file is created. |
+| `ctx` | MCP context (unused). |
+
+### Data sources and attribution
+
+* **DRC** — `kcaa.tools.drc_tools.run_drc_headless(pcb_path, severity="all",
+  all_track_errors=True)` is called synchronously in a worker thread and its
+  flattened violations are reused unchanged.  A DRC failure still returns a
+  report: `drc.available` and `drc.success` are `false`, `drc.error` explains
+  why, counts/groups are empty, the remaining blocks are still computed and
+  `clean` is `false`.
+* **Connectivity** — `compute_ratsnest(pcb_path)` reports unconnected pad
+  pairs.  `connectivity.by_net` groups them per net as
+  `{"count": int, "pairs": [{"from": {"ref","pad","x","y"}, "to": ...}]}`.
+  DRC items in the `unconnected_items` category are tallied separately in
+  `drc_unconnected_count` and `drc_unconnected_by_net` (never merged into the
+  ratsnest counts).
+* **Length / skew** — `compute_length_report` board scope with
+  `options={"with_rules": True}` supplies per-net lengths and `length`
+  checks.  When `detect_board_pairs` finds differential pairs,
+  `compute_length_report(..., scope="pair")` measures pair skew and the
+  board's `.kicad_dru` rules (read through `get_custom_rules_from_file`) are
+  evaluated against the measured `skew_mm`.  Only checks whose verdict is
+  `pass is False` become entries in `length.violations`; a board or net with
+  no applicable rule produces no entry.  `kind="length"` entries identify the
+  offending `net`, `kind="skew"` entries identify the `pair` (`[net_p,
+  net_n]`); `detail` carries the evaluated check/pair metadata.  A length
+  block has `available`, `error`, `violations`, `nets_over` (nets failing a
+  length rule), `pairs_over` (pairs failing a skew rule), `evaluated_nets`
+  (selected nets with at least one applicable `length` check) and
+  `evaluated_pairs` (selected pairs with at least one applied skew check on a
+  measured skew).
+* **Net summary** — `net_summary[net]` counts top-level `segment`/`arc`/
+  `via` nodes on the board tree, the sorted set of layers used by those
+  tracks/arcs/vias, DRC violation count and counts by type, ratsnest
+  unconnected count, length/skew rule violation count and `length_mm` from
+  the board length report (`null` when unrouted or pour-only).
+
+DRC grouping and attribution fields are stable:
+
+* `nets` comes from `[net name]` tokens in DRC item descriptions, checked
+  against the net names present in the board tree.
+* `refs` comes from item `uuid` lookup in the board tree (footprint `uuid` →
+  Reference; pad `uuid` → its footprint Reference); when that does not
+  resolve, descriptions matching `of <ref>` or `Footprint <ref>` are used
+  and checked against board references.  Unresolved nets/references stay
+  empty arrays — nothing is invented.
+* `position` is the violation-level `pos` when present, otherwise the first
+  item coordinate, otherwise `null`.  `bbox` is the min/max box over all item
+  coordinates (`null` when no item has coordinates; a single point is a
+  degenerate box).
+* `drc.groups` groups violations by `(type, severity, category)`, sorted by
+  that key, with each group's `violations` sorted deterministically by
+  `(y, x, uuid/description)`.
+* Copper classification is by DRC `type` only: `copper_violation_count`
+  counts types in the module constant `COPPER_DRC_TYPES` (`clearance`,
+  `copper_clearance`, `copper_edge_clearance`, `copper_sliver`,
+  `hole_clearance`, `hole_to_hole`, `isolated_copper`, `pad_clearance`,
+  `shorting_items`, `starved_thermal`, `track_dangling`, `track_in_pad`,
+  `track_length`, `track_width`, `tracks_crossing`, `unconnected_items`,
+  `via_dangling`, `via_diameter`, `via_hole_clearance`,
+  `via_hole_larger_than_pad`, `via_hole_to_hole`).  Every other type
+  (silkscreen, courtyard, edge, library/footprint, schematic parity, …)
+  counts as non-copper and appears in `drc.non_copper_counts`.
+
+### `clean` semantics
+
+`clean` (also echoed as `summary.pass`) is `true` only when DRC succeeded
+and the filtered report contains zero DRC violations, zero ratsnest
+unconnected pads and zero length/skew violations.  It is always `false`
+when DRC is unavailable.  On a clean board the problem collections are empty
+while all keys remain present (`drc.groups: []`, `drc.by_type: {}`,
+`drc.non_copper_counts: {}`, `connectivity.by_net: {}`,
+`length.violations: []`, `summary.affected_nets: []`,
+`summary.affected_refs: []`, ...).
+
+### Returned schema (success)
+
+| Field | Description |
+| --- | --- |
+| `success` | `true` on a reported board. |
+| `pcb_path` | The requested board path. |
+| `nets_filter` | `null` for whole-board reports, else the known requested nets. |
+| `unmatched_nets` | Requested names not found on the board. |
+| `clean` | See above. |
+| `summary` | `clean`, `pass`, `drc_available`, `drc_violation_count`, `drc_error_count`, `drc_warning_count`, `copper_violation_count`, `non_copper_violation_count`, `unconnected_count`, `unconnected_net_count`, `length_violation_count`, `skew_violation_count`, `affected_nets`, `affected_refs`.  Error/warning counts exclude excluded findings; `affected_nets`/`affected_refs` are the sorted unions of filtered DRC, ratsnest and length/skew involvement. |
+| `drc` | `available`, `success`, `error`, `kicad_version`, `total_count`, `error_count`, `warning_count`, `exclusion_count`, `by_type`, `by_category` (`violations`, `unconnected_items`, `schematic_parity`), `non_copper_counts`, `groups` (`{type, severity, category, count, violations}`). |
+| `connectivity` | `fully_routed`, `unconnected_count`, `by_net`, `drc_unconnected_count`, `drc_unconnected_by_net`. |
+| `length` | `available`, `error`, `violations` (`{kind, net, pair, rule, actual, limit, detail}`), `nets_over`, `pairs_over`, `evaluated_nets`, `evaluated_pairs`. |
+| `net_summary` | Per net: `segments`, `arcs`, `vias`, `layers`, `drc_violation_count`, `drc_by_type`, `unconnected_count`, `length_violations`, `length_mm`. |
+| `render` | `rendered`, `output_path`, `reason`.  With `include_image=False` this is always `{"rendered": False, "output_path": None, "reason": None}` and no file is written. |
+
+### Optional overlay image
+
+With `include_image=True` the renderer reuses the board renderer (same
+palette and `render_locked` serialization, no board lock) and draws DRC
+positions/boxes (red = error, amber = warning), unconnected ratsnest
+endpoints/lines (green), and locatable length/skew net pad centroids
+(magenta = length, purple = skew).  On success the tool returns
+`(json.dumps(report), Image)`; `render.rendered` is `true`.  A render
+exception returns the report dict with `render.rendered=False`,
+`render.output_path=None` and `render.reason` set, without failing the
+review.  The PNG is only written on disk when `output_dir` is supplied.
+
 ## Coarse route plan and agent-guided detail routing
 
 Batch routing follows an explicit agent-owned loop:
