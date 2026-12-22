@@ -128,13 +128,29 @@ result = await pcb_route_drc_loop(
     options={"track_width_mm": 0.25, "clearance_mm": 0.2},
     max_rework_rounds=2,   # default
     max_seconds=600.0,     # default
+    on_exhausted="best",   # default: "best" | "last" | "initial"
 )
 ```
 
 - `halted_reason` is `clean` / `max_rounds` / `cancelled` / `error`;
-  `drc_clean` is true only for `clean`.  `rounds` lists each rework round
-  (`violations_before`, `violations_after`, `reworked_nets`), and
-  `remaining_violations` keeps the last classified copper violations.
+  `drc_clean` is true only when the finally selected state is clean.
+  `rounds` lists each rework round (`violations_before`,
+  `violations_after`, `reworked_nets`, `rework_scope`, `retained_copper`,
+  `failed_nets`, `restored_nets`), and `remaining_violations` matches the
+  selected state identified by `selected_round` (`0` = initial routed
+  state, `k` = after round `k`).
+- **Best-round retention:** each state is restorable.  On exhaustion,
+  `on_exhausted` picks the written-back state: `"best"` (fewest classified
+  violations, tie → earlier round; default), `"last"` (last eligible
+  completed round), or `"initial"` (initial routed state).  A clean state
+  is always selected and cannot be displaced.
+- **Narrower rework:** violations are attributed geometrically to a
+  subnet/branch; only that branch is stripped and re-routed
+  (`rework_scope="subnet"`, same net's clean branches kept and recorded in
+  `retained_copper`).  If attribution is unreliable the round falls back
+  to full-net rework (`rework_scope="net"` plus `rework_scope_reason`).
+  Failed re-routes restore that net's copper from the round-start state;
+  no previously routed net is left copper-less or unrouted.
 - Only copper/route violation types count (`shorting_items`, `clearance`,
   `track_width`, `track_dangling`, `via_diameter`, `via_hole`,
   `via_dangling`, `hole_clearance`, `tracks_crossing`,

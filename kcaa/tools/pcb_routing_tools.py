@@ -43,7 +43,7 @@ import sexpdata
 from shapely.geometry import Point, box
 from shapely.ops import unary_union
 
-from kcaa.router.congestion import _positive_float, build_congestion_map
+from kcaa.router.congestion import DEFAULT_PITCH_MM, _positive_float, build_congestion_map
 from kcaa.router.global_route import (
     DEFAULT_PRES_FAC_CAP,
     DEFAULT_PRES_FAC_INIT,
@@ -1038,6 +1038,8 @@ _COPPER_VIOLATION_TYPES = frozenset(
 
 _NET_BRACKET_RE = re.compile(r"\[([^\[\]]+)\]")
 _IGNORED_NET_TOKENS = frozenset({"<no net>", "<invalid>", ""})
+_ON_EXHAUSTED_POLICIES = frozenset({"best", "last", "initial"})
+_COPPER_NODE_KINDS = frozenset({"segment", "arc", "via"})
 
 
 def _violation_nets(violation: dict[str, Any]) -> list[str]:
@@ -1255,6 +1257,646 @@ def _delete_copper_for_nets_sync(
     return new_identity, deleted_tracks, deleted_vias, backup_path
 
 
+def _copper_node_kind(node: Any) -> str | None:
+    """Return the copper-node kind (``segment``/``arc``/``via``) or ``None``."""
+    if not isinstance(node, list) or not node or not isinstance(node[0], sexpdata.Symbol):
+        return None
+    kind = str(node[0])
+    return kind if kind in _COPPER_NODE_KINDS else None
+
+
+def _node_xy_pair(node: list, tag: str) -> tuple[float, float] | None:
+    """Parse a ``(tag X Y)`` child of a board copper node."""
+    sub = _find_sub(node, tag)
+    if sub is None or len(sub) < 3:
+        return None
+    try:
+        return (float(sub[1]), float(sub[2]))
+    except (TypeError, ValueError):
+        return None
+
+
+def _node_layer(node: list) -> str | None:
+    """Parse a copper node's ``(layer "...")`` child, if present."""
+    sub = _find_sub(node, "layer")
+    if sub is None or len(sub) < 2:
+        return None
+    return _sym(sub[1])
+
+
+def _node_uuid(node: list) -> str | None:
+    """Parse a copper node's ``(uuid "...")`` child, if present."""
+    sub = _find_sub(node, "uuid")
+    if sub is None or len(sub) < 2 or not isinstance(sub[1], str):
+        return None
+    return _sym(sub[1])
+
+
+def _copper_node_geometry(node: Any) -> dict[str, Any] | None:
+    """Geometry of a top-level ``segment``/``arc``/``via`` node.
+
+    Returns ``None`` for non-copper nodes, nodes without a net, and
+    malformed coordinate fields.  ``lines`` holds point-to-point chords used
+    for point-distance tests (arcs are approximated by start-mid-end);
+    ``samples`` holds representative points used for corridor tests.
+    """
+    kind = _copper_node_kind(node)
+    if kind is None:
+        return None
+    net = _node_net_name(node)
+    if net is None:
+        return None
+    geometry: dict[str, Any] = {
+        "kind": kind,
+        "net": net,
+        "uuid": _node_uuid(node),
+        "layer": None,
+        "lines": [],
+        "samples": [],
+    }
+    if kind == "segment":
+        start = _node_xy_pair(node, "start")
+        end = _node_xy_pair(node, "end")
+        if start is None or end is None:
+            return None
+        geometry["layer"] = _node_layer(node)
+        geometry["start"] = start
+        geometry["end"] = end
+        geometry["samples"] = [
+            start,
+            ((start[0] + end[0]) / 2.0, (start[1] + end[1]) / 2.0),
+            end,
+        ]
+        geometry["lines"] = [(start, end)]
+    elif kind == "arc":
+        start = _node_xy_pair(node, "start")
+        mid = _node_xy_pair(node, "mid")
+        end = _node_xy_pair(node, "end")
+        if start is None or mid is None or end is None:
+            return None
+        geometry["layer"] = _node_layer(node)
+        geometry["start"] = start
+        geometry["mid"] = mid
+        geometry["end"] = end
+        geometry["samples"] = [start, mid, end]
+        geometry["lines"] = [(start, mid), (mid, end)]
+    else:
+        at = _node_xy_pair(node, "at")
+        if at is None:
+            return None
+        geometry["at"] = at
+        geometry["samples"] = [at]
+    return geometry
+
+
+def _copper_nodes(data: list[Any]) -> list[dict[str, Any]]:
+    """All parseable copper nodes in *data*, with their top-level index."""
+    nodes: list[dict[str, Any]] = []
+    for index, node in enumerate(data):
+        geometry = _copper_node_geometry(node)
+        if geometry is None:
+            continue
+        geometry["index"] = index
+        geometry["node"] = node
+        nodes.append(geometry)
+    return nodes
+
+
+def _copper_counts_by_net(data: list[Any]) -> dict[str, int]:
+    """Count copper nodes (segment/arc/via) per net."""
+    counts: dict[str, int] = {}
+    for node in _copper_nodes(data):
+        net = node["net"]
+        counts[net] = counts.get(net, 0) + 1
+    return counts
+
+
+def _point_segment_distance_sq(
+    point: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
+) -> float:
+    """Squared distance from *point* to the line segment ``a-b``."""
+    px, py = point
+    ax, ay = a
+    bx, by = b
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    if denom <= 1e-18:
+        return (px - ax) ** 2 + (py - ay) ** 2
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    qx, qy = ax + t * dx, ay + t * dy
+    return (px - qx) ** 2 + (py - qy) ** 2
+
+
+def _geometry_point_distance(geometry: dict[str, Any], point: tuple[float, float]) -> float:
+    """Distance from a copper node geometry to a point."""
+    best = min(((point[0] - x) ** 2 + (point[1] - y) ** 2) for x, y in geometry["samples"])
+    for a, b in geometry["lines"]:
+        best = min(best, _point_segment_distance_sq(point, a, b))
+    return math.sqrt(best)
+
+
+def _guide_cells(
+    guide: dict[str, Any], map_payload: dict[str, Any] | None
+) -> list[tuple[str | None, float, float, float, float]]:
+    """Guide path cells as axis-aligned boxes in board millimetres."""
+    if not isinstance(map_payload, dict):
+        return []
+    try:
+        pitch = float(map_payload.get("pitch_mm", DEFAULT_PITCH_MM))
+        origin = map_payload.get("origin") or [0.0, 0.0]
+        origin_x, origin_y = float(origin[0]), float(origin[1])
+    except (TypeError, ValueError, IndexError):
+        return []
+    if not math.isfinite(pitch) or pitch <= 0.0:
+        return []
+    cells: list[tuple[str | None, float, float, float, float]] = []
+    for node in guide.get("path") or []:
+        if not isinstance(node, dict):
+            continue
+        try:
+            col = int(node["col"])
+            row = int(node["row"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        layer = node.get("layer")
+        layer = str(layer) if isinstance(layer, str) else None
+        x0 = origin_x + col * pitch
+        y0 = origin_y + row * pitch
+        cells.append((layer, x0, y0, x0 + pitch, y0 + pitch))
+    return cells
+
+
+def _point_to_cells_distance(
+    point: tuple[float, float],
+    layer: str | None,
+    cells: list[tuple[str | None, float, float, float, float]],
+    pitch: float,
+) -> float:
+    """Euclidean distance from a point to the nearest guide cell box."""
+    best = math.inf
+    px, py = point
+    for cell_layer, x0, y0, x1, y1 in cells:
+        dx = max(x0 - px, 0.0, px - x1)
+        dy = max(y0 - py, 0.0, py - y1)
+        distance = math.hypot(dx, dy)
+        if layer is not None and cell_layer is not None and layer != cell_layer:
+            distance += pitch * 0.01
+        best = min(best, distance)
+    return best
+
+
+def _geometry_to_cells_distance(
+    geometry: dict[str, Any],
+    cells: list[tuple[str | None, float, float, float, float]],
+    pitch: float,
+) -> float:
+    """Distance from a copper node to a guide corridor."""
+    layer = geometry.get("layer")
+    return min(
+        _point_to_cells_distance(point, layer, cells, pitch) for point in geometry["samples"]
+    )
+
+
+def _as_finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+def _violation_geometry_points(
+    violation: dict[str, Any], net: str
+) -> tuple[list[tuple[float, float]], list[str]]:
+    """Extract geometry points and item UUIDs belonging to *net*."""
+    points: list[tuple[float, float]] = []
+    uuids: list[str] = []
+    for item in violation.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        description = item.get("description")
+        if isinstance(description, str):
+            match = _NET_BRACKET_RE.search(description)
+            if match is not None:
+                item_net = match.group(1)
+                if item_net.strip().lower() not in _IGNORED_NET_TOKENS and item_net != net:
+                    continue
+        uuid_value = item.get("uuid")
+        if isinstance(uuid_value, str) and uuid_value:
+            uuids.append(uuid_value)
+        x = _as_finite_number(item.get("x"))
+        y = _as_finite_number(item.get("y"))
+        if x is not None and y is not None:
+            points.append((x, y))
+    pos = violation.get("pos")
+    if isinstance(pos, dict):
+        x = _as_finite_number(pos.get("x"))
+        y = _as_finite_number(pos.get("y"))
+        if x is not None and y is not None:
+            points.append((x, y))
+    elif isinstance(pos, (list, tuple)) and len(pos) >= 2:
+        x = _as_finite_number(pos[0])
+        y = _as_finite_number(pos[1])
+        if x is not None and y is not None:
+            points.append((x, y))
+    return points, uuids
+
+
+def _parse_board_bytes(payload: bytes) -> list[Any]:
+    """Parse snapshot bytes with the same parser as the board file loader."""
+    return sexpdata.loads(payload.decode("utf-8"))
+
+
+def _retained_copper_evidence(
+    copper_nodes: list[dict[str, Any]],
+    nets: Sequence[str],
+    deleted_indices: set[int],
+) -> dict[str, Any]:
+    """Counts and node descriptors for copper kept on reworked nets."""
+    target_nets = set(nets)
+    by_net = {net: {"segments": 0, "arcs": 0, "vias": 0} for net in sorted(target_nets)}
+    counts = {"segments": 0, "arcs": 0, "vias": 0}
+    nodes: list[str] = []
+    for geometry in copper_nodes:
+        if geometry["net"] not in target_nets or geometry["index"] in deleted_indices:
+            continue
+        kind = geometry["kind"]
+        key = "vias" if kind == "via" else ("arcs" if kind == "arc" else "segments")
+        counts[key] += 1
+        by_net[geometry["net"]][key] += 1
+        nodes.append(sexpdata.dumps(geometry["node"]))
+    return {
+        "segments": counts["segments"],
+        "arcs": counts["arcs"],
+        "vias": counts["vias"],
+        "by_net": by_net,
+        "nodes": nodes,
+    }
+
+
+def _guide_key(guide: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    """Canonical key for a Stage-B subnet guide entry."""
+    from_entry = guide.get("from") if isinstance(guide.get("from"), dict) else {}
+    to_entry = guide.get("to") if isinstance(guide.get("to"), dict) else {}
+    return (
+        str(guide.get("net")),
+        str(from_entry.get("ref")),
+        str(from_entry.get("pad")),
+        str(to_entry.get("ref")),
+        str(to_entry.get("pad")),
+    )
+
+
+def _guides_by_net(result: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Group successful subnet guides from a route result by net."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for entry in result.get("subnets", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        net = entry.get("net")
+        if not isinstance(net, str):
+            continue
+        if not isinstance(entry.get("from"), dict) or not isinstance(entry.get("to"), dict):
+            continue
+        grouped.setdefault(net, []).append(entry)
+    return grouped
+
+
+def _attribute_net_rework(
+    net: str,
+    net_nodes: list[dict[str, Any]],
+    violations: list[dict[str, Any]],
+    guides: list[dict[str, Any]],
+    map_payload: dict[str, Any] | None,
+    options: dict[str, Any],
+) -> tuple[list[dict[str, Any]] | None, set[int] | None, str | None]:
+    """Attribute *net*'s violations to canonical branches/subnets.
+
+    Returns ``(subnet_filter, delete_indices, reason)``.  When the
+    attribution is reliable the first two are populated and ``reason`` is
+    ``None``; otherwise both are ``None`` and ``reason`` explains the
+    fallback to full-net rework.
+    """
+    if not net_nodes:
+        return None, None, "no copper found for the net"
+    if not guides:
+        return None, None, "no subnet guide to attribute the violation"
+    pitch = (
+        float(map_payload.get("pitch_mm", DEFAULT_PITCH_MM))
+        if isinstance(map_payload, dict)
+        else DEFAULT_PITCH_MM
+    )
+    if not math.isfinite(pitch) or pitch <= 0.0:
+        pitch = DEFAULT_PITCH_MM
+    track_width = float(options.get("track_width_mm", 0.25))
+    clearance = float(options.get("clearance_mm", 0.2))
+    point_tol = max(pitch, clearance * 2.0, track_width * 2.0)
+    subnet_tol = max(pitch * 2.0, clearance * 4.0, track_width * 4.0)
+
+    points: list[tuple[float, float]] = []
+    uuids: list[str] = []
+    for violation in violations:
+        if net not in (violation.get("nets") or []):
+            continue
+        violation_points, violation_uuids = _violation_geometry_points(violation, net)
+        points.extend(violation_points)
+        uuids.extend(violation_uuids)
+    if not points and not uuids:
+        return None, None, "violation has no geometry for the net"
+
+    node_by_index = {geometry["index"]: geometry for geometry in net_nodes}
+    uuid_map = {
+        geometry["uuid"]: geometry
+        for geometry in net_nodes
+        if isinstance(geometry.get("uuid"), str) and geometry["uuid"]
+    }
+    offending: set[int] = set()
+    for uuid_value in uuids:
+        matched = uuid_map.get(uuid_value)
+        if matched is not None:
+            offending.add(matched["index"])
+    for point in points:
+        nearest = min(net_nodes, key=lambda geometry: _geometry_point_distance(geometry, point))
+        if _geometry_point_distance(nearest, point) <= point_tol:
+            offending.add(nearest["index"])
+    if not offending:
+        return None, None, "violation geometry did not match the net's copper"
+
+    guide_entries: list[
+        tuple[dict[str, Any], list[tuple[str | None, float, float, float, float]]]
+    ] = []
+    for guide in guides:
+        cells = _guide_cells(guide, map_payload)
+        if cells:
+            guide_entries.append((guide, cells))
+    if not guide_entries:
+        return None, None, "no usable subnet guide corridor"
+
+    offending_guides: set[int] = set()
+    for index in offending:
+        geometry = node_by_index[index]
+        distances = [
+            _geometry_to_cells_distance(geometry, cells, pitch) for _guide, cells in guide_entries
+        ]
+        best_index = min(range(len(distances)), key=lambda i: (distances[i], i))
+        if distances[best_index] > subnet_tol:
+            return None, None, "violation copper is not near a subnet corridor"
+        offending_guides.add(best_index)
+
+    delete_indices: set[int] = set(offending)
+    for geometry in net_nodes:
+        if geometry["index"] in delete_indices:
+            continue
+        distances = [
+            _geometry_to_cells_distance(geometry, cells, pitch) for _guide, cells in guide_entries
+        ]
+        minimum = min(distances)
+        nearest = [i for i, distance in enumerate(distances) if distance <= minimum + 1e-9]
+        clean_nearest = [i for i in nearest if i not in offending_guides]
+        chosen = clean_nearest[0] if clean_nearest else nearest[0]
+        if chosen in offending_guides and minimum <= subnet_tol:
+            delete_indices.add(geometry["index"])
+
+    subnet_filter: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str, str, str]] = set()
+    for guide_index in sorted(offending_guides):
+        guide = guide_entries[guide_index][0]
+        key = _guide_key(guide)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        subnet_filter.append(
+            {
+                "net": net,
+                "from": dict(guide["from"]),
+                "to": dict(guide["to"]),
+            }
+        )
+    return subnet_filter, delete_indices, None
+
+
+def _plan_rework_scope(
+    round_data: list[Any],
+    reworked: Sequence[str],
+    violations: list[dict[str, Any]],
+    guides_by_net: dict[str, list[dict[str, Any]]],
+    map_payload: dict[str, Any] | None,
+    options: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Plan subnet/branch-scoped rework for *reworked* nets, or fall back."""
+    copper_nodes = _copper_nodes(round_data)
+    all_delete: set[int] = set()
+    subnet_filter: list[dict[str, Any]] = []
+    for net in reworked:
+        net_nodes = [geometry for geometry in copper_nodes if geometry["net"] == net]
+        filters, delete_indices, reason = _attribute_net_rework(
+            net,
+            net_nodes,
+            violations,
+            guides_by_net.get(net, []),
+            map_payload,
+            options,
+        )
+        if reason is not None:
+            return None, f"net {net!r}: {reason}"
+        if filters is None or delete_indices is None:
+            return None, f"net {net!r}: subnet attribution produced no copper plan"
+        subnet_filter.extend(filters)
+        all_delete.update(delete_indices)
+    return (
+        {
+            "subnet_filter": subnet_filter,
+            "delete_indices": sorted(all_delete),
+            "retained_copper": _retained_copper_evidence(copper_nodes, reworked, all_delete),
+        },
+        None,
+    )
+
+
+def _delete_copper_indices_sync(
+    pcb_path: str,
+    indices: Sequence[int],
+    *,
+    expected_identity: tuple[int, str] | None,
+    cancel: CancelToken,
+) -> tuple[tuple[int, str] | None, int, int, str | None]:
+    """Remove the top-level copper nodes at *indices* (atomic save)."""
+    targets = set(indices)
+    check_cancel(cancel, "drc-route-loop-delete")
+    data, digest = _load_with_identity_sync(pcb_path)
+    if digest != expected_identity:
+        raise _GlobalRouteConflict(
+            "board changed externally before copper removal; refusing to write"
+        )
+    kept: list[Any] = []
+    deleted_tracks = 0
+    deleted_vias = 0
+    for index, node in enumerate(data):
+        if index in targets and _copper_node_kind(node) is not None:
+            kind = _copper_node_kind(node)
+            if kind == "via":
+                deleted_vias += 1
+            else:
+                deleted_tracks += 1
+            continue
+        kept.append(node)
+    if deleted_tracks == 0 and deleted_vias == 0:
+        return expected_identity, 0, 0, None
+    check_cancel(cancel, "drc-route-loop-delete")
+    data[:] = kept
+    if _board_identity(pcb_path) != expected_identity:
+        raise _GlobalRouteConflict(
+            "board changed externally before copper removal write; refusing to write"
+        )
+    backup_path = save_pcb(pcb_path, data)
+    new_identity = _board_identity(pcb_path)
+    if new_identity is None:
+        raise RuntimeError("failed to fingerprint the board after writing")
+    return new_identity, deleted_tracks, deleted_vias, backup_path
+
+
+def _restore_copper_for_nets_sync(
+    pcb_path: str,
+    nets: Sequence[str],
+    *,
+    source_bytes: bytes,
+    expected_identity: tuple[int, str] | None,
+    cancel: CancelToken,
+) -> tuple[tuple[int, str] | None, int, int, str | None]:
+    """Restore *nets*' copper from a snapshot, replacing current copper.
+
+    Used when a rework round leaves a previously routed net unrouted or
+    copper-less.  Only the named nets' copper is replaced; all other board
+    content (including other nets' copper, footprints and zones) is kept.
+    """
+    targets = set(nets)
+    check_cancel(cancel, "drc-route-loop-restore")
+    data, digest = _load_with_identity_sync(pcb_path)
+    if digest != expected_identity:
+        raise _GlobalRouteConflict(
+            "board changed externally before failed-net restore; refusing to write"
+        )
+    source_data = _parse_board_bytes(source_bytes)
+    source_nodes = [
+        node
+        for node in source_data
+        if _copper_node_kind(node) is not None and _node_net_name(node) in targets
+    ]
+    required: dict[str, int] = {}
+    for node in source_nodes:
+        signature = sexpdata.dumps(node)
+        required[signature] = required.get(signature, 0) + 1
+    kept: list[Any] = []
+    dropped = 0
+    for node in data:
+        if _copper_node_kind(node) is not None and _node_net_name(node) in targets:
+            signature = sexpdata.dumps(node)
+            if required.get(signature, 0) > 0:
+                required[signature] -= 1
+                kept.append(node)
+            else:
+                dropped += 1
+            continue
+        kept.append(node)
+    appended: list[Any] = []
+    for node in source_nodes:
+        signature = sexpdata.dumps(node)
+        if required.get(signature, 0) > 0:
+            appended.append(node)
+            required[signature] -= 1
+    if dropped == 0 and not appended:
+        return expected_identity, 0, 0, None
+    kept.extend(appended)
+    restored_tracks = sum(1 for node in appended if _copper_node_kind(node) != "via")
+    restored_vias = sum(1 for node in appended if _copper_node_kind(node) == "via")
+    check_cancel(cancel, "drc-route-loop-restore")
+    data[:] = kept
+    if _board_identity(pcb_path) != expected_identity:
+        raise _GlobalRouteConflict(
+            "board changed externally before failed-net restore write; refusing to write"
+        )
+    backup_path = save_pcb(pcb_path, data)
+    new_identity = _board_identity(pcb_path)
+    if new_identity is None:
+        raise RuntimeError("failed to fingerprint the board after writing")
+    return new_identity, restored_tracks, restored_vias, backup_path
+
+
+def _failed_rework_nets(
+    current_data: list[Any],
+    reworked: Sequence[str],
+    rework_result: dict[str, Any],
+    routed_baseline: set[str],
+) -> set[str]:
+    """Nets whose round re-route failed or that ended copper-less."""
+    failed: set[str] = set()
+    for entry in rework_result.get("unrouted", []) or []:
+        if isinstance(entry, dict) and isinstance(entry.get("net"), str):
+            failed.add(entry["net"])
+    successful = {
+        entry.get("net")
+        for entry in rework_result.get("subnets", []) or []
+        if isinstance(entry, dict) and isinstance(entry.get("net"), str)
+    }
+    for net in reworked:
+        if net not in successful:
+            failed.add(net)
+    counts = _copper_counts_by_net(current_data)
+    for net in routed_baseline:
+        if counts.get(net, 0) <= 0:
+            failed.add(net)
+    return failed
+
+
+def _update_guides_after_round(
+    current_guides: dict[str, list[dict[str, Any]]],
+    reworked: Sequence[str],
+    rework_result: dict[str, Any],
+    failed_nets: set[str],
+    scope: str,
+    subnet_filter: list[dict[str, Any]] | None,
+) -> None:
+    """Merge newly routed subnet guides into the loop's guide state."""
+    new_by_net = _guides_by_net(rework_result)
+    filter_keys = {_guide_key(entry) for entry in (subnet_filter or []) if isinstance(entry, dict)}
+    for net in reworked:
+        if net in failed_nets:
+            continue
+        new_entries = new_by_net.get(net, [])
+        if scope == "net":
+            if new_entries:
+                current_guides[net] = new_entries
+            continue
+        existing = current_guides.get(net, [])
+        new_keys = {_guide_key(entry) for entry in new_entries}
+        kept = [
+            entry
+            for entry in existing
+            if _guide_key(entry) not in filter_keys and _guide_key(entry) not in new_keys
+        ]
+        current_guides[net] = kept + new_entries
+
+
+def _choose_final_state(states: list[dict[str, Any]], on_exhausted: str) -> dict[str, Any]:
+    """Pick the state to write back at loop end.
+
+    Clean eligible states always win (earliest first).  Otherwise the
+    exhaustion policy applies: ``best`` picks fewest classified violations
+    with earlier-round tie-break, ``last`` picks the last eligible completed
+    state, and ``initial`` picks the initial routed state (round 0).
+    """
+    eligible = [state for state in states if state.get("eligible", True)]
+    if not eligible:
+        eligible = [states[0]]
+    clean = [state for state in eligible if not state.get("violations")]
+    if clean:
+        return min(clean, key=lambda state: state["round"])
+    if on_exhausted == "initial":
+        return min(eligible, key=lambda state: state["round"])
+    if on_exhausted == "last":
+        return max(eligible, key=lambda state: state["round"])
+    return min(eligible, key=lambda state: (len(state.get("violations", [])), state["round"]))
+
+
 def _route_subset_sync(
     pcb_path: str,
     *,
@@ -1265,8 +1907,13 @@ def _route_subset_sync(
     pres_fac_init: float,
     history: list[dict[str, Any]] | None,
     cancel: CancelToken,
+    subnet_filter: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], tuple[int, str] | None]:
-    """Run Stage A/B/C for *nets* against the current board contents."""
+    """Run Stage A/B/C for *nets* against the current board contents.
+
+    When *subnet_filter* is given, only those canonical subnet(s) are
+    assigned and refined; the rest of the board's copper is untouched.
+    """
     check_cancel(cancel, "drc-route-loop-route")
     tree, digest = _load_with_identity_sync(pcb_path)
     if digest != expected_identity:
@@ -1293,6 +1940,9 @@ def _route_subset_sync(
         net_selection="all_multi_pad_nets" if nets is None else "explicit",
         final_identity=expected_identity,
     )
+    assign_kwargs = dict(assign_options)
+    if subnet_filter is not None:
+        assign_kwargs["subnet_filter"] = subnet_filter
     assignment = assign_subnets(
         pcb_path,
         nets=nets,
@@ -1301,7 +1951,7 @@ def _route_subset_sync(
         congestion_map=map_payload,
         progress=None,
         history=history,
-        **assign_options,
+        **assign_kwargs,
     )
     check_cancel(cancel, "drc-route-loop-route")
     result, records = _refine_global_route(
@@ -1342,6 +1992,7 @@ def _loop_result(
     max_seconds: float,
     started: float,
     initial_route: dict[str, Any] | None = None,
+    selected_round: int | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "pcb_path": pcb_path,
@@ -1350,6 +2001,7 @@ def _loop_result(
         "halted_detail": halted_detail,
         "rounds": rounds,
         "remaining_violations": remaining_violations,
+        "selected_round": selected_round,
         "backup_path": backup_path,
         "error": error,
         "max_rework_rounds": max_rework_rounds,
@@ -1399,6 +2051,7 @@ def _run_drc_route_loop_sync(
     cancel: CancelToken | None = None,
     cli_preflight_done: bool = False,
     started: float | None = None,
+    on_exhausted: str = "best",
 ) -> dict[str, Any]:
     """Synchronous worker for ``pcb_route_drc_loop``.
 
@@ -1409,6 +2062,13 @@ def _run_drc_route_loop_sync(
     earlier rounds are kept.  ``started`` is the tool call's
     ``time.monotonic()`` timestamp (recorded before preflight and lock
     wait); when omitted the worker starts its own clock.
+
+    ``on_exhausted`` selects the state written back when the round/time
+    budget is exhausted without a clean DRC: ``"best"`` (default) picks the
+    fewest classified copper violations with earlier-round tie-break,
+    ``"last"`` picks the last eligible completed state, and ``"initial"``
+    picks the initial routed state (round 0).  A clean eligible state is
+    always selected regardless of the policy.
     """
     token = cancel or CancelToken()
     if started is None:
@@ -1417,6 +2077,25 @@ def _run_drc_route_loop_sync(
     remaining: list[dict[str, Any]] = []
     last_backup: str | None = None
     current_history: list[dict[str, Any]] = []
+    current_guides: dict[str, list[dict[str, Any]]] = {}
+    current_map_payload: dict[str, Any] | None = None
+    routed_baseline: set[str] = set()
+    states: list[dict[str, Any]] = []
+
+    if not isinstance(on_exhausted, str) or on_exhausted not in _ON_EXHAUSTED_POLICIES:
+        return _loop_result(
+            pcb_path,
+            drc_clean=False,
+            halted_reason="error",
+            halted_detail="invalid_arguments",
+            rounds=[],
+            remaining_violations=[],
+            backup_path=None,
+            error="on_exhausted must be one of 'best', 'last', or 'initial'",
+            max_rework_rounds=max_rework_rounds,
+            max_seconds=max_seconds,
+            started=started,
+        )
 
     if not cli_preflight_done:
         unavailable = _kicad_cli_unavailable_reason()
@@ -1490,7 +2169,26 @@ def _run_drc_route_loop_sync(
                 last_backup = pcb_path + ".bak"
             if isinstance(result.get("history"), list):
                 current_history = result["history"]
+            current_guides = _guides_by_net(result)
+            if isinstance(result.get("congestion_map"), dict):
+                current_map_payload = result["congestion_map"]
             _require_board_identity(pcb_path, current_identity, "after initial routing")
+            initial_data, initial_digest = _load_with_identity_sync(pcb_path)
+            if initial_digest != current_identity:
+                raise _GlobalRouteConflict(
+                    "board changed externally after initial routing; refusing to continue"
+                )
+            initial_unrouted = {
+                entry["net"]
+                for entry in result.get("unrouted", []) or []
+                if isinstance(entry, dict) and isinstance(entry.get("net"), str)
+            }
+            initial_copper_nets = set(_copper_counts_by_net(initial_data))
+            routed_baseline = {
+                net
+                for net in routable_order
+                if net in initial_copper_nets and net not in initial_unrouted
+            }
             check_cancel(token, "drc-route-loop")
             violations = _run_drc_classified(pcb_path, token)
             remaining = violations
@@ -1571,6 +2269,15 @@ def _run_drc_route_loop_sync(
                 initial_route=initial_route_summary,
             )
 
+        states.append(
+            {
+                "round": 0,
+                "violations": violations,
+                "bytes": None,
+                "bak": None,
+                "eligible": True,
+            }
+        )
         if not violations:
             return _loop_result(
                 pcb_path,
@@ -1585,6 +2292,7 @@ def _run_drc_route_loop_sync(
                 max_seconds=max_seconds,
                 started=started,
                 initial_route=initial_route_summary,
+                selected_round=0,
             )
 
         halted_reason = "max_rounds"
@@ -1605,35 +2313,95 @@ def _run_drc_route_loop_sync(
             deleted_tracks = 0
             deleted_vias = 0
             pres_fac_used = _pres_fac_for_round(validated, rework_index)
+            scope = "net"
+            scope_reason: str | None = None
+            retained_copper: dict[str, Any] = {
+                "segments": 0,
+                "arcs": 0,
+                "vias": 0,
+                "by_net": {net: {"segments": 0, "arcs": 0, "vias": 0} for net in sorted(reworked)},
+                "nodes": [],
+            }
+            rework_subnet_filter: list[dict[str, Any]] | None = None
+            failed_nets: set[str] = set()
+            restored_nets: set[str] = set()
+            restored_tracks = 0
+            restored_vias = 0
+            round_eligible = True
             try:
                 _require_board_identity(pcb_path, current_identity, "before rework round")
+                if states and states[-1]["bytes"] is None:
+                    states[-1]["bytes"] = pre_bytes
+                    states[-1]["bak"] = pre_bak_bytes
                 check_cancel(token, "drc-route-loop")
-                (
-                    current_identity,
-                    deleted_tracks,
-                    deleted_vias,
-                    delete_backup,
-                ) = _delete_copper_for_nets_sync(
-                    pcb_path,
+                round_data = _parse_board_bytes(pre_bytes)
+                plan, reason = _plan_rework_scope(
+                    round_data,
                     reworked,
-                    expected_identity=current_identity,
-                    cancel=token,
+                    violations,
+                    current_guides,
+                    current_map_payload,
+                    validated,
                 )
+                if plan is not None:
+                    scope = "subnet"
+                    scope_reason = None
+                    rework_subnet_filter = plan["subnet_filter"]
+                    retained_copper = plan["retained_copper"]
+                    (
+                        current_identity,
+                        deleted_tracks,
+                        deleted_vias,
+                        delete_backup,
+                    ) = _delete_copper_indices_sync(
+                        pcb_path,
+                        plan["delete_indices"],
+                        expected_identity=current_identity,
+                        cancel=token,
+                    )
+                else:
+                    scope = "net"
+                    scope_reason = reason
+                    round_nodes = _copper_nodes(round_data)
+                    all_round_deleted = {
+                        geometry["index"]
+                        for geometry in round_nodes
+                        if geometry["net"] in set(reworked)
+                    }
+                    retained_copper = _retained_copper_evidence(
+                        round_nodes, reworked, all_round_deleted
+                    )
+                    (
+                        current_identity,
+                        deleted_tracks,
+                        deleted_vias,
+                        delete_backup,
+                    ) = _delete_copper_for_nets_sync(
+                        pcb_path,
+                        reworked,
+                        expected_identity=current_identity,
+                        cancel=token,
+                    )
                 if delete_backup is not None:
                     round_wrote = True
                     last_backup = delete_backup
                 _require_board_identity(pcb_path, current_identity, "after copper removal")
                 check_cancel(token, "drc-route-loop")
                 pre_refine_identity = current_identity
+                route_kwargs: dict[str, Any] = {
+                    "nets": list(reworked),
+                    "job_options": validated,
+                    "guide_retry_limit": guide_retry_limit,
+                    "expected_identity": current_identity,
+                    "pres_fac_init": pres_fac_used,
+                    "history": current_history,
+                    "cancel": token,
+                }
+                if rework_subnet_filter is not None:
+                    route_kwargs["subnet_filter"] = rework_subnet_filter
                 rework_result, _rework_records, new_identity = _route_subset_sync(
                     pcb_path,
-                    nets=list(reworked),
-                    job_options=validated,
-                    guide_retry_limit=guide_retry_limit,
-                    expected_identity=current_identity,
-                    pres_fac_init=pres_fac_used,
-                    history=current_history,
-                    cancel=token,
+                    **route_kwargs,
                 )
                 if new_identity != pre_refine_identity:
                     round_wrote = True
@@ -1642,10 +2410,60 @@ def _run_drc_route_loop_sync(
                 if isinstance(rework_result.get("history"), list):
                     current_history = rework_result["history"]
                 _require_board_identity(pcb_path, current_identity, "after rework routing")
+                current_data, current_digest = _load_with_identity_sync(pcb_path)
+                if current_digest != current_identity:
+                    raise _GlobalRouteConflict(
+                        "board changed externally after rework routing; refusing to continue"
+                    )
+                failed_nets = _failed_rework_nets(
+                    current_data, reworked, rework_result, routed_baseline
+                )
+                if failed_nets:
+                    (
+                        current_identity,
+                        restored_tracks,
+                        restored_vias,
+                        restore_backup,
+                    ) = _restore_copper_for_nets_sync(
+                        pcb_path,
+                        sorted(failed_nets),
+                        source_bytes=pre_bytes,
+                        expected_identity=current_identity,
+                        cancel=token,
+                    )
+                    if restore_backup is not None:
+                        round_wrote = True
+                        last_backup = restore_backup
+                    restored_nets = set(failed_nets)
+                    _require_board_identity(pcb_path, current_identity, "after failed-net restore")
+                _update_guides_after_round(
+                    current_guides,
+                    reworked,
+                    rework_result,
+                    failed_nets,
+                    scope,
+                    rework_subnet_filter,
+                )
+                if isinstance(rework_result.get("congestion_map"), dict):
+                    current_map_payload = rework_result["congestion_map"]
                 check_cancel(token, "drc-route-loop")
                 violations_after = _run_drc_classified(pcb_path, token)
                 remaining = violations_after
                 _require_board_identity(pcb_path, current_identity, "after rework DRC")
+                post_data, post_digest = _load_with_identity_sync(pcb_path)
+                if post_digest != current_identity:
+                    raise _GlobalRouteConflict(
+                        "board changed externally after rework DRC; refusing to continue"
+                    )
+                post_counts = _copper_counts_by_net(post_data)
+                round_eligible = not failed_nets and all(
+                    post_counts.get(net, 0) > 0 for net in routed_baseline
+                )
+                routed_baseline.update(
+                    net
+                    for net in reworked
+                    if net not in failed_nets and post_counts.get(net, 0) > 0
+                )
             except RouteCancelled:
                 rollback_error = _rollback_round(
                     pcb_path,
@@ -1725,19 +2543,44 @@ def _run_drc_route_loop_sync(
                     initial_route=initial_route_summary,
                 )
 
-            rounds.append(
+            round_entry: dict[str, Any] = {
+                "round": rework_index,
+                "violations_before": violations,
+                "violations_after": violations_after,
+                "reworked_nets": reworked,
+                "deleted_tracks": deleted_tracks,
+                "deleted_vias": deleted_vias,
+                "pres_fac_used": pres_fac_used,
+                "rework_scope": scope,
+                "rework_scope_reason": scope_reason,
+                "retained_copper": retained_copper,
+                "failed_nets": sorted(failed_nets),
+                "restored_nets": sorted(restored_nets),
+            }
+            if restored_tracks or restored_vias:
+                round_entry["restored_tracks"] = restored_tracks
+                round_entry["restored_vias"] = restored_vias
+            if rework_subnet_filter is not None:
+                round_entry["reworked_subnets"] = [
+                    {
+                        "net": entry["net"],
+                        "from": dict(entry["from"]),
+                        "to": dict(entry["to"]),
+                    }
+                    for entry in rework_subnet_filter
+                ]
+            rounds.append(round_entry)
+            states.append(
                 {
                     "round": rework_index,
-                    "violations_before": violations,
-                    "violations_after": violations_after,
-                    "reworked_nets": reworked,
-                    "deleted_tracks": deleted_tracks,
-                    "deleted_vias": deleted_vias,
-                    "pres_fac_used": pres_fac_used,
+                    "violations": violations_after,
+                    "bytes": None,
+                    "bak": None,
+                    "eligible": round_eligible,
                 }
             )
             violations = violations_after
-            if not violations:
+            if not violations and round_eligible:
                 halted_reason = "clean"
                 halted_detail = None
                 break
@@ -1745,10 +2588,87 @@ def _run_drc_route_loop_sync(
             halted_reason = "max_rounds"
             halted_detail = "round_budget"
 
-        remaining = [] if halted_reason == "clean" else violations
+        selected = _choose_final_state(states, on_exhausted)
+        selected_round = selected["round"]
+        selected_violations = selected["violations"]
+        if selected_round != states[-1]["round"]:
+            if _board_identity(pcb_path) != current_identity:
+                return _loop_result(
+                    pcb_path,
+                    drc_clean=False,
+                    halted_reason="error",
+                    halted_detail="external_conflict",
+                    rounds=rounds,
+                    remaining_violations=remaining,
+                    backup_path=last_backup,
+                    error=_external_conflict_message(
+                        _GlobalRouteConflict(
+                            "board changed externally before restoring the selected round; "
+                            "refusing to write"
+                        ),
+                        pcb_path,
+                    ),
+                    max_rework_rounds=max_rework_rounds,
+                    max_seconds=max_seconds,
+                    started=started,
+                    initial_route=initial_route_summary,
+                )
+            if selected.get("bytes") is None:
+                return _loop_result(
+                    pcb_path,
+                    drc_clean=False,
+                    halted_reason="error",
+                    halted_detail="restore_failed",
+                    rounds=rounds,
+                    remaining_violations=remaining,
+                    backup_path=last_backup,
+                    error="selected round snapshot is unavailable",
+                    max_rework_rounds=max_rework_rounds,
+                    max_seconds=max_seconds,
+                    started=started,
+                    initial_route=initial_route_summary,
+                )
+            try:
+                _rollback_stage_c(pcb_path, selected["bytes"], selected["bak"])
+            except Exception as exc:  # noqa: BLE001 - structured failure result
+                return _loop_result(
+                    pcb_path,
+                    drc_clean=False,
+                    halted_reason="error",
+                    halted_detail="restore_failed",
+                    rounds=rounds,
+                    remaining_violations=remaining,
+                    backup_path=last_backup,
+                    error=f"failed to restore the selected round: {exc}",
+                    max_rework_rounds=max_rework_rounds,
+                    max_seconds=max_seconds,
+                    started=started,
+                    initial_route=initial_route_summary,
+                )
+            last_backup = pcb_path + ".bak" if selected.get("bak") is not None else None
+            current_identity = _board_identity(pcb_path)
+            if current_identity is None:
+                return _loop_result(
+                    pcb_path,
+                    drc_clean=False,
+                    halted_reason="error",
+                    halted_detail="restore_failed",
+                    rounds=rounds,
+                    remaining_violations=remaining,
+                    backup_path=last_backup,
+                    error="failed to fingerprint the board after restoring the selected round",
+                    max_rework_rounds=max_rework_rounds,
+                    max_seconds=max_seconds,
+                    started=started,
+                    initial_route=initial_route_summary,
+                )
+        if not selected_violations:
+            halted_reason = "clean"
+            halted_detail = None
+        remaining = selected_violations
         return _loop_result(
             pcb_path,
-            drc_clean=halted_reason == "clean",
+            drc_clean=not selected_violations,
             halted_reason=halted_reason,
             halted_detail=halted_detail,
             rounds=rounds,
@@ -1759,6 +2679,7 @@ def _run_drc_route_loop_sync(
             max_seconds=max_seconds,
             started=started,
             initial_route=initial_route_summary,
+            selected_round=selected_round,
         )
     except RouteCancelled:
         return _loop_result(
@@ -1816,6 +2737,7 @@ def _drc_route_loop_worker(
     cancel: CancelToken,
     owner: _RouteLockOwner,
     started: float | None = None,
+    on_exhausted: str = "best",
 ) -> dict[str, Any]:
     """Worker-thread target; releases lock ownership when the work stops."""
     try:
@@ -1828,6 +2750,7 @@ def _drc_route_loop_worker(
             cancel=cancel,
             cli_preflight_done=True,
             started=started,
+            on_exhausted=on_exhausted,
         )
     finally:
         owner.worker_finished()
@@ -3707,6 +4630,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         options: dict[str, Any] | None = None,
         max_rework_rounds: int = 2,
         max_seconds: float = 600.0,
+        on_exhausted: str = "best",
     ) -> dict[str, Any]:
         """Route a batch, check DRC, and rework copper violations synchronously.
 
@@ -3732,30 +4656,52 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``<invalid>`` and empty tokens are ignored and case is preserved.
 
         **Rework rounds:** up to ``max_rework_rounds`` (default ``2``).
-        Each round snapshots the round-start board and ``.bak`` bytes,
-        removes every ``(segment ...)`` / ``(arc ...)`` / ``(via ...)``
-        belonging to the offending routable nets, raises the Stage-B
-        ``pres_fac_init`` for round ``n`` to
+        Each round snapshots the round-start board and ``.bak`` bytes.
+        When the classified violation geometry can be attributed to a
+        canonical Stage-B subnet/branch of an offending net, only that
+        branch's copper is removed and only those subnets are re-routed
+        (``rework_scope="subnet"`` with ``retained_copper`` evidence for
+        the same net's untouched clean branches); otherwise the round
+        falls back to removing all copper of the offending routable nets
+        (``rework_scope="net"`` with ``rework_scope_reason``).  The round
+        raises the Stage-B ``pres_fac_init`` for round ``n`` to
         ``min(pres_fac_cap, base * pres_fac_mult ** n)`` while carrying the
-        previous Stage-B history over, re-runs Stage A/B/C only for those
-        nets, and re-runs DRC.  Other nets' copper, footprints and zones
-        are untouched; placement is never modified.  ``max_seconds``
-        (default ``600.0``) is a wall-clock checkpoint budget checked before
-        each rework round starts: once elapsed time reaches it, no further
-        rework round starts (``halted_reason="max_rounds"``,
-        ``halted_detail="time_budget"``).  It does not interrupt the initial
-        route/DRC or a round already in progress; those are bounded by the
-        route's ``max_iterations`` (default ``30``) and the headless DRC
-        subprocess timeout (300 s), so wall time can exceed ``max_seconds`` by
-        that work.
+        previous Stage-B history over, re-runs Stage A/B/C only for the
+        selected nets/subnets, and re-runs DRC.  Other nets' copper,
+        footprints and zones are untouched; placement is never modified.
+        If a round's per-net re-route fails or leaves a previously routed
+        net unconnected / copper-less, the failed net's copper is restored
+        from the round-start state before DRC and that round is not
+        eligible for final selection.  ``max_seconds`` (default ``600.0``)
+        is a wall-clock checkpoint budget checked before each rework round
+        starts: once elapsed time reaches it, no further rework round starts
+        (``halted_reason="max_rounds"``, ``halted_detail="time_budget"``).
+        It does not interrupt the initial route/DRC or a round already in
+        progress; those are bounded by the route's ``max_iterations``
+        (default ``30``) and the headless DRC subprocess timeout (300 s), so
+        wall time can exceed ``max_seconds`` by that work.
 
-        **Convergence:** ``halted_reason`` is one of ``"clean"`` (no
-        classified copper violations remain; ``drc_clean=True``),
+        **Best-round retention and exhaustion:** the state after the
+        initial route (``selected_round=0``) and after each rework round
+        ``k`` (``selected_round=k``) is restorable with its classified
+        copper-violation count.  When the loop stops with
+        ``"max_rounds"`` (round budget, time budget, or no actionable
+        violations), ``on_exhausted`` selects the state written back:
+        ``"best"`` (default) picks the fewest classified violations with
+        the earlier round winning ties (the initial routed state may win);
+        ``"last"`` picks the last eligible completed round; ``"initial"``
+        picks the initial routed state.  A clean eligible state is always
+        selected regardless of ``on_exhausted`` (a clean state cannot be
+        displaced), and ``drc_clean`` is true only when the selected state
+        has zero classified violations.  ``remaining_violations`` always
+        corresponds to the finally selected state.
+
+        **Convergence:** ``halted_reason`` is one of ``"clean"`` (selected
+        state has no classified copper violations; ``drc_clean=True``),
         ``"max_rounds"`` (round budget exhausted, time budget exceeded with
         ``halted_detail="time_budget"``, or no actionable/reroutable nets
-        with ``halted_detail="no_actionable_violations"``;
-        ``drc_clean=False`` and ``remaining_violations`` holds the last
-        classification), ``"cancelled"``, or ``"error"``.
+        with ``halted_detail="no_actionable_violations"`` selected via
+        ``on_exhausted``), ``"cancelled"``, or ``"error"``.
 
         **Cancellation / conflicts:** runs in a worker thread under the
         single-writer route lock.  Cancellation restores the exact
@@ -3782,6 +4728,13 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 number ``> 0`` (default ``600.0``).  Checked before each
                 rework round starts; it never interrupts the initial
                 route/DRC or an in-progress round.
+            on_exhausted: State selection when the loop exhausts its round
+                or time budget without a clean DRC: ``"best"`` (default,
+                fewest classified violations with earlier-round tie-break),
+                ``"last"`` (last eligible completed round state), or
+                ``"initial"`` (initial routed state, round 0).  Any other
+                value returns ``{"error": ...}`` without touching the
+                board.
 
         Returns:
             dict with ``pcb_path``, ``drc_clean`` (bool),
@@ -3789,11 +4742,17 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             ``"cancelled"`` / ``"error"``), ``halted_detail`` (str or
             None), ``rounds`` (one entry per rework round with
             ``round``, ``violations_before``, ``violations_after``,
-            ``reworked_nets``, plus optional deletion/pres_fac details),
-            ``remaining_violations`` (final classified copper violations,
-            each with ``nets``), ``max_rework_rounds``, ``max_seconds``,
-            ``elapsed_seconds`` (monotonic wall time from before the
-            preflight and lock wait through the loop worker),
+            ``reworked_nets``, ``rework_scope`` (``"subnet"`` / ``"net"``),
+            ``rework_scope_reason``, ``retained_copper``,
+            ``failed_nets``, ``restored_nets``, plus optional deletion /
+            pres_fac / subnets / restore details),
+            ``remaining_violations`` (classified copper violations of the
+            finally selected state, each with ``nets``),
+            ``selected_round`` (``0`` = initial routed state; ``k`` = state
+            after rework round ``k``; None when stopped by cancellation /
+            error before selection), ``max_rework_rounds``,
+            ``max_seconds``, ``elapsed_seconds`` (monotonic wall time from
+            before the preflight and lock wait through the loop worker),
             ``initial_route`` (optional summary present only when the
             initial route ran, including outer fallback returns),
             ``backup_path`` (latest ``.bak`` written, or None), and
@@ -3822,6 +4781,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             or float(max_seconds) <= 0
         ):
             return {"error": "max_seconds must be a finite number > 0"}
+        if not isinstance(on_exhausted, str) or on_exhausted not in _ON_EXHAUSTED_POLICIES:
+            return {"error": "on_exhausted must be one of 'best', 'last', or 'initial'"}
         max_seconds = float(max_seconds)
         started = time.monotonic()
 
@@ -3859,6 +4820,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                     cancel,
                     owner,
                     started,
+                    on_exhausted=on_exhausted,
                 )
             )
             worker_future.add_done_callback(_consume_future_exception)

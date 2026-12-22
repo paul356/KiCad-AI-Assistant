@@ -116,6 +116,7 @@ result = await pcb_route_drc_loop(
     },
     max_rework_rounds=2,    # default: rework rounds after the initial route
     max_seconds=600.0,      # default: wall-clock checkpoint between rework rounds
+    on_exhausted="best",    # "best" (default) | "last" | "initial"
 )
 ```
 
@@ -127,8 +128,9 @@ Returned fields:
 | `drc_clean` | `True` iff the final classified copper-violation list is empty |
 | `halted_reason` | `clean`, `max_rounds`, `cancelled`, or `error` |
 | `halted_detail` | optional diagnosis: `round_budget`, `time_budget`, `no_actionable_violations`, `kicad_cli_unavailable`, `external_conflict`, … |
-| `rounds` | rework-round records; each has `round` (1-based), `violations_before`, `violations_after`, `reworked_nets`, and optional `deleted_tracks` / `deleted_vias` / `pres_fac_used`. The initial route does not occupy a round entry. |
-| `remaining_violations` | last known classified copper violations (kept on error/cancellation once a classification is known; `[]` when `clean`); each entry carries a `nets` list |
+| `rounds` | rework-round records; each has `round` (1-based), `violations_before`, `violations_after`, `reworked_nets`, `rework_scope` (`"subnet"` or `"net"`), `rework_scope_reason`, `retained_copper` (counts and node evidence for copper kept on reworked nets), `failed_nets`, `restored_nets`, and optional `deleted_tracks` / `deleted_vias` / `pres_fac_used` / `reworked_subnets` / restore counts. The initial route does not occupy a round entry. |
+| `remaining_violations` | classified copper violations of the **finally selected state** (kept on error/cancellation once a classification is known; `[]` when `clean`); each entry carries a `nets` list |
+| `selected_round` | `0` = initial routed state, `k` = state after rework round `k`; `None` when stopped by cancellation/error before final selection |
 | `max_rework_rounds` | effective rework-round limit from the call arguments |
 | `max_seconds` | effective wall-clock checkpoint budget from the call arguments |
 | `elapsed_seconds` | non-negative wall time of the call from before `kicad-cli` preflight and route-lock wait through the loop worker (`time.monotonic()`) |
@@ -143,13 +145,17 @@ route lock, and no overwrite of an external writer's save.
 
 ### Convergence semantics
 
-* **`clean`** — the initial DRC (or a rework round) has no classified
-  copper violations; `drc_clean=True`, `remaining_violations=[]`.
-* **`max_rounds`** — `drc_clean=False`; `remaining_violations` keeps the
-  last DRC classification.  `halted_detail` distinguishes the round budget
-  (`round_budget`), the `max_seconds` budget (`time_budget`), and a
-  non-empty violation list with no reroutable net names
-  (`no_actionable_violations`, e.g. violations without a parseable net).
+* **`clean`** — an eligible state has no classified copper violations;
+  that state is always selected, `drc_clean=True`,
+  `remaining_violations=[]`.
+* **`max_rounds`** — the round/time budget is exhausted without a clean
+  eligible state; `drc_clean=False` and `on_exhausted` chooses which
+  restorable state is written back.  Its classified violations become
+  `remaining_violations` and `selected_round` identifies it.
+  `halted_detail` distinguishes the round budget (`round_budget`), the
+  `max_seconds` budget (`time_budget`), and a non-empty violation list
+  with no reroutable net names (`no_actionable_violations`, e.g.
+  violations without a parseable net).
 * **`cancelled`** — cancellation (task/session close) was observed; the
   current round is rolled back (see below).
 * **`error`** — preflight, DRC, routing, or external-conflict failure;
@@ -179,27 +185,57 @@ ignored and the original case is preserved.
 Each rework round (at most `max_rework_rounds`, default `2`):
 
 1. Snapshot the round-start board bytes and `.bak` bytes.
-2. Remove every `(segment ...)`, `(arc ...)` and `(via ...)` belonging
-   to the offending nets (other nets' copper, footprints, and zones are
-   untouched).
+2. Attribute the classified violation geometry to the canonical Stage-B
+   subnet/branch of the offending net.  When attribution is reliable,
+   remove only that branch's `(segment ...)`, `(arc ...)` and `(via ...)`
+   copper and run Stage A/B/C only for the selected subnet(s)
+   (`rework_scope: "subnet"`); the same net's other clean branches and all
+   other nets' copper, footprints, and zones stay untouched, and the
+   round records `retained_copper` counts/node evidence.  Only when
+   attribution cannot be done reliably does the round fall back to
+   removing all copper of the offending nets (`rework_scope: "net"`) and
+   recording the reason in `rework_scope_reason`.
 3. Raise the Stage-B initial present-sharing factor for round `n` to
    `min(pres_fac_cap, base_pres_fac_init * pres_fac_mult ** n)` (base and
    multiplier from `options` or their defaults), carry the previous
-   Stage-B `history` forward, and run Stage A/B/C only for those nets.
-4. Re-run headless DRC, classify again, and record
+   Stage-B `history` forward, and run Stage A/B/C for the selected
+   nets/subnets.
+4. If a net's re-route fails or a previously routed net becomes
+   unrouted / copper-less, restore that net's copper from the round-start
+   snapshot before DRC and keep the round ineligible for final selection;
+   no previously routed net is left copper-less in the written-back board.
+5. Re-run headless DRC, classify again, and record
    `violations_before` / `violations_after` in the round entry.
+
+### Best-round retention and exhaustion
+
+The initial routed state (`selected_round=0`) and every completed rework
+round (`selected_round=k`) are restorable with their classified
+copper-violation counts.  When the loop stops at `max_rounds` without a
+clean eligible state, `on_exhausted` selects the board state to write back:
+
+* `"best"` (default) — fewest remaining classified violations; ties select
+  the earlier round (the initial routed state can win and is restored).
+* `"last"` — last eligible completed round state, still subject to the
+  no-empty-net rule for previously routed nets.
+* `"initial"` — the initial routed state (round 0).
+
+A clean eligible state is always selected regardless of `on_exhausted`;
+`drc_clean=True` only when the selected state has zero classified
+violations, and `remaining_violations` always matches that selected state.
+`max_seconds` remains only a checkpoint between rework rounds.
 
 `max_seconds` is a wall-clock checkpoint budget, not a hard deadline for
 the whole call: elapsed time is checked before each rework round starts.
 Once it reaches `max_seconds`, no further rework round starts and the call
-returns `halted_reason="max_rounds"`, `halted_detail="time_budget"` with
-the last classified violations.  It never interrupts the initial route or
-initial DRC, nor a rework round already in progress; those are bounded by
-the route's `max_iterations` (default `30`) and the headless DRC subprocess
-timeout (300 s), so wall time can exceed `max_seconds` by that work.  The
-reported `elapsed_seconds` starts before `kicad-cli` preflight and the
-route-lock wait, so it spans the full worker call (argument validation
-errors return only `{"error": ...}`).
+returns `halted_reason="max_rounds"`, `halted_detail="time_budget"` after
+applying the `on_exhausted` selection above.  It never interrupts the
+initial route or initial DRC, nor a rework round already in progress;
+those are bounded by the route's `max_iterations` (default `30`) and the
+headless DRC subprocess timeout (300 s), so wall time can exceed
+`max_seconds` by that work.  The reported `elapsed_seconds` starts before
+`kicad-cli` preflight and the route-lock wait, so it spans the full worker
+call (argument validation errors return only `{"error": ...}`).
 Placement is never modified — no footprint is moved, swapped, or added,
 and no layout optimization runs.
 
