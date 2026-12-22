@@ -143,15 +143,23 @@ same-net copper points:
    copper but off its centreline by more than 0.01 mm, on another
    layer/net, on no copper, an unknown net or a malformed endpoint is
    rejected with a structured error before routing; nothing is written
-   and no `.bak` is created.
+   and no `.bak` is created.  Endpoint-validation rejections carry
+   `{"error", "reason", "net", "written": false, "backup_path": null}`
+   where `reason` is one of: `invalid_endpoint` (malformed endpoint
+   dict/coordinate/layer value or internal split geometry error),
+   `unknown_net` (net not declared or present in geometry),
+   `endpoint_layer_mismatch` (non-copper declared layer or copper only on
+   another layer), `endpoint_not_on_copper` (nothing on the declared
+   layer within 0.01 mm), `endpoint_off_centreline` (on track/arc copper
+   but more than 0.01 mm from its centreline), or `unsplittable_arc`
+   (point resolves inside a degenerate/unsplittable arc).
 3. An endpoint in the interior of a same-net segment/arc is split
    internally at the projected point into two preserving pieces (same
    net/layer/width/geometry and total length; arc midpoints on the
    original circle) so the new route attaches at a real vertex; this is
    not a public split/trim tool.  `dry_run=True` previews the route and
    split (`split_count` / `splits`) without changing the board bytes or
-   creating a `.bak`.  Degenerate/unsplittable arcs are refused with
-   `reason: "unsplittable_arc"`.
+   creating a `.bak`.
 4. `waypoints` (pns only; `astar` with waypoints rejects) and `options`
    (`via_pairs`, `turn_penalty`, `layer_hint`) match
    `pcb_route_pad_to_pad`; cross-layer endpoints and via anchors work the

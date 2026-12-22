@@ -3305,6 +3305,25 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             declared layer is rejected with a message naming the endpoint,
             coordinates, net and layer.
 
+        Endpoint-validation rejections return the structured payload
+        ``{"error": ..., "reason": ..., "net": ..., "written": false,
+        "backup_path": null}`` (plus ``"endpoint": "start" | "end"`` when
+        one endpoint failed).  The ``reason`` values are:
+
+        * ``"invalid_endpoint"`` — malformed endpoint dict/coordinate/layer
+          value, or an internal split geometry error.
+        * ``"unknown_net"`` — ``net`` is neither declared nor present in
+          board geometry.
+        * ``"endpoint_layer_mismatch"`` — declared ``layer`` is not a copper
+          layer of the board, or the point lies on ``net`` copper only on a
+          different layer.
+        * ``"endpoint_not_on_copper"`` — no same-net copper on the declared
+          layer within 0.01 mm.
+        * ``"endpoint_off_centreline"`` — on same-net track/arc copper but
+          more than 0.01 mm from its centreline.
+        * ``"unsplittable_arc"`` — point resolves inside a degenerate or
+          geometrically unsplittable arc.
+
         Internal split behavior (not a public split tool): when an endpoint
         resolves to the interior of an existing same-net ``(segment ...)``
         or ``(arc ...)``, the exact record (matched by net/layer/width and

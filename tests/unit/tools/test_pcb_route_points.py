@@ -1495,6 +1495,72 @@ class TestConnectivityGuards:
         assert _bytes(board) == before
         assert _bytes(board + ".bak") == old_bak
 
+    def test_split_rollback_restores_preexisting_backup_then_success_commits_split(
+        self, tools, tmp_path, monkeypatch
+    ):
+        board = _board(
+            tmp_path,
+            nets=["N"],
+            name="split_rollback",
+            body=[
+                _footprint("A", 30.0, 30.0, [_pad("1", 0.0, 0.0, "N")]),
+                _footprint("B", 60.0, 37.5, [_pad("1", 0.0, 0.0, "N")]),
+                _segment(30.0, 30.0, 30.0, 45.0, "N"),
+            ],
+        )
+        before = _bytes(board)
+        old_bak = b"PRE-EXISTING SPLIT BACKUP\n"
+        with open(board + ".bak", "wb") as fh:
+            fh.write(old_bak)
+        from kcaa.tools import pcb_routing_tools as routing_tools
+
+        original_route = routing_tools.auto_route_pair
+        monkeypatch.setattr(
+            routing_tools,
+            "auto_route_pair",
+            lambda req, *, cancel=None: RouteResult(
+                segments=[],
+                vias=[],
+                arcs=[],
+                start=req.start_xy or (0.0, 0.0),
+                end=req.end_xy or (0.0, 0.0),
+                layers_used=["F.Cu"],
+                algorithm=req.algorithm,
+            ),
+        )
+        start, end = _point(30.0, 37.5), _point(60.0, 37.5)
+        failed = _call_points(tools, board, start, end)
+        assert failed["reason"] == "connectivity_regression"
+        assert failed["written"] is False
+        assert failed["restored"] is True
+        assert failed["backup_path"] == board + ".bak"
+        assert "not attached and connected" in failed["error"]
+        assert _bytes(board) == before
+        assert _bytes(board + ".bak") == old_bak
+
+        monkeypatch.setattr(routing_tools, "auto_route_pair", original_route)
+        success = _call_points(tools, board, start, end)
+        assert "error" not in success, success
+        assert success["split_count"] == 1
+        assert success["splits"][0]["kind"] == "segment"
+        assert success["splits"][0]["point"] == pytest.approx([30.0, 37.5])
+        assert success["backup_path"] == board + ".bak"
+        assert _bytes(board) != before
+        assert pads_connected(board, "N", ("A", "1"), ("B", "1")) is True
+        segments = [t for t in _board_tracks(board) if t["kind"] == "segment"]
+        assert any(
+            t["start"] == pytest.approx((30.0, 30.0)) and t["end"] == pytest.approx((30.0, 37.5))
+            for t in segments
+        )
+        assert any(
+            t["start"] == pytest.approx((30.0, 37.5)) and t["end"] == pytest.approx((30.0, 45.0))
+            for t in segments
+        )
+        assert not any(
+            t["start"] == pytest.approx((30.0, 30.0)) and t["end"] == pytest.approx((30.0, 45.0))
+            for t in segments
+        )
+
     def test_external_board_change_during_routing_writes_nothing(
         self, tools, tmp_path, monkeypatch
     ):

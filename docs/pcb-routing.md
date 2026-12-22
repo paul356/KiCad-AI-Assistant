@@ -911,11 +911,29 @@ never modifies the board, never creates a `.bak`, and returns
   copper but more than 0.01 mm from the centreline (for example on the
   flank of a wide track) is rejected with a clear error naming the
   endpoint, kind, net, layer and distance from the centreline.
-* **Precedence:** pad > via > existing same-net vertex (nearest, with
-  lexicographic `(x, y)` tie-break) > segment/arc interior.  A point on
-  no same-net copper of the declared layer is rejected (`reason:
-  "endpoint_not_on_copper"`); unknown net, wrong/non-copper layer and
-  malformed endpoint dicts are rejected before any routing/writing.
+ * **Precedence:** pad > via > existing same-net vertex (nearest, with
+   lexicographic `(x, y)` tie-break) > segment/arc interior.  A point on
+   no same-net copper of the declared layer is rejected (`reason:
+   "endpoint_not_on_copper"`); unknown net, wrong/non-copper layer and
+   malformed endpoint dicts are rejected before any routing/writing.
+
+Endpoint-validation rejections return `{"error": ..., "reason": ...,
+"net": ..., "written": false, "backup_path": null}` (plus
+`"endpoint": "start" | "end"` when one endpoint failed).  The emitted
+`reason` tokens are:
+
+* `"invalid_endpoint"` — malformed endpoint dict, coordinate or layer
+  value, or an internal split geometry error.
+* `"unknown_net"` — `net` is neither declared nor present in board
+  geometry.
+* `"endpoint_layer_mismatch"` — declared `layer` is not a copper layer of
+  the board, or the point lies on `net` copper only on a different layer.
+* `"endpoint_not_on_copper"` — no same-net copper on the declared layer
+  within 0.01 mm.
+* `"endpoint_off_centreline"` — the point is on same-net track/arc copper
+  but more than 0.01 mm from its centreline.
+* `"unsplittable_arc"` — the point resolves inside a degenerate or
+  geometrically unsplittable arc.
 
 Internal split behavior (not a public split tool; no
 `pcb_split_track`/trim/interval-delete tool is added and
