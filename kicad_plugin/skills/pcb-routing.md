@@ -2,7 +2,7 @@
 name: pcb-routing
 priority: 95
 description: "PCB pad-to-pad and differential-pair routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_diff_pair, length measurement and length/skew tuning, impedance (Z0/Zdiff) lookup and width/gap solving, netclass write-back, failure retry"
-tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
+tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, pcb_route_drc_loop, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
 ---
 # PCB routing workflow
 Connect pads belonging to the same net with DRC-clean tracks.
@@ -111,6 +111,39 @@ it with **cancel_global_route**.
   ``via_penalty_mm``, ``history_growth``, ``max_iterations``,
   ``pres_fac_init``, ``pres_fac_mult``, ``pres_fac_cap``,
   ``guide_retry_limit``.
+
+### Close the loop with DRC
+
+**After routing, drive the deterministic feedback loop with
+`pcb_route_drc_loop` instead of calling the one-shot routing tools alone.**
+It runs the initial Stage A/B/C route, checks DRC headlessly, removes and
+re-routes copper for nets with copper-class violations (raised Stage-B
+`pres_fac` + carried history), and returns the structured convergence
+result in one synchronous call:
+
+```python
+result = await pcb_route_drc_loop(
+    pcb_path=pcb_path,
+    nets=None,
+    options={"track_width_mm": 0.25, "clearance_mm": 0.2},
+    max_rework_rounds=2,   # default
+    max_seconds=600.0,     # default
+)
+```
+
+- `halted_reason` is `clean` / `max_rounds` / `cancelled` / `error`;
+  `drc_clean` is true only for `clean`.  `rounds` lists each rework round
+  (`violations_before`, `violations_after`, `reworked_nets`), and
+  `remaining_violations` keeps the last classified copper violations.
+- Only copper/route violation types count (`shorting_items`, `clearance`,
+  `track_width`, `track_dangling`, `via_diameter`, `via_hole`,
+  `via_dangling`, `hole_clearance`, `tracks_crossing`,
+  `unconnected_items`).  Silkscreen, outline/board-edge, library,
+  footprint, courtyard and schematic-parity findings never trigger rework.
+- `kicad-cli` is required; without it the call returns `halted_reason="error"`
+  and leaves the board untouched.  Cancellation restores the current round's
+  exact start bytes and `.bak`; an external save is never overwritten.
+- Placement is never touched (no footprint moves or swaps).
 
 ## Differential pairs and length tuning
 

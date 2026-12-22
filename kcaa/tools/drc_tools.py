@@ -29,6 +29,7 @@ from kcaa.utils.pcb_design_rules import (
 )
 from kcaa.utils.secure_subprocess import (
     create_temp_file,
+    run_kicad_command,
     run_kicad_command_async,
 )
 
@@ -73,6 +74,123 @@ def _flatten_drc_report(report: dict[str, Any]) -> list[dict[str, Any]]:
                 }
             )
     return violations
+
+
+def build_drc_command(
+    pcb: str,
+    out_path: str,
+    *,
+    severity: str = "default",
+    schematic_parity: bool = False,
+    all_track_errors: bool = False,
+    refill_zones: bool = False,
+    persist_refill: bool = False,
+) -> list[str]:
+    """Build the headless ``kicad-cli pcb drc`` argument list.
+
+    Shared by ``run_drc_check`` and the routing feedback loop so both use
+    the same command shape.  ``severity`` must be a key of
+    ``_SEVERITY_FLAGS``.
+    """
+    command = [
+        "pcb",
+        "drc",
+        pcb,
+        "--format",
+        "json",
+        "--output",
+        out_path,
+        *_SEVERITY_FLAGS[severity],
+    ]
+    if schematic_parity:
+        command.append("--schematic-parity")
+    if all_track_errors:
+        command.append("--all-track-errors")
+    if refill_zones or persist_refill:
+        command.append("--refill-zones")
+    if persist_refill:
+        command.append("--save-board")
+    return command
+
+
+def run_drc_headless(
+    pcb: str,
+    *,
+    severity: str = "default",
+    schematic_parity: bool = False,
+    all_track_errors: bool = False,
+) -> dict[str, Any]:
+    """Run headless DRC synchronously and return flattened violations.
+
+    Synchronous counterpart of ``run_drc_check`` for worker threads (the
+    routing feedback loop runs inside a board-lock worker and cannot await).
+    Reuses the exact same command builder and ``_flatten_drc_report``
+    parser.  Read-only: refill/persist options are not exposed here.
+
+    Returns ``{"success": True, "violations": [...], "violation_count",
+    "error_count", "warning_count", "exclusion_count", "kicad_version",
+    "source", "coordinate_units"}`` or ``{"success": False, "error": str}``.
+    """
+    if severity not in _SEVERITY_FLAGS:
+        return {"success": False, "error": f"Invalid severity '{severity}'"}
+    out_path = create_temp_file(suffix=".json", prefix="kcaa_drc_")
+    command = build_drc_command(
+        pcb,
+        out_path,
+        severity=severity,
+        schematic_parity=schematic_parity,
+        all_track_errors=all_track_errors,
+    )
+    try:
+        try:
+            result = run_kicad_command(
+                command,
+                input_files=[pcb],
+                output_files=[out_path],
+                timeout=300.0,
+            )
+        except KiCadCLIError as exc:
+            return {"success": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - surface CLI failures
+            return {"success": False, "error": f"DRC failed: {exc}"}
+        if result.returncode != 0:
+            stderr = (result.stderr or "").strip()
+            return {
+                "success": False,
+                "error": f"kicad-cli pcb drc failed (exit {result.returncode}): {stderr}",
+            }
+        try:
+            with open(out_path, encoding="utf-8") as f:
+                text = f.read()
+        except OSError as exc:
+            return {"success": False, "error": f"Failed to read DRC report: {exc}"}
+        if not text.strip():
+            return {"success": False, "error": "kicad-cli produced no DRC report"}
+        try:
+            report = json.loads(text)
+        except json.JSONDecodeError as exc:
+            return {"success": False, "error": f"Failed to read DRC report: {exc}"}
+    finally:
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+
+    violations = _flatten_drc_report(report)
+    error_count = sum(1 for v in violations if v["severity"] == "error" and not v["excluded"])
+    warning_count = sum(1 for v in violations if v["severity"] == "warning" and not v["excluded"])
+    exclusion_count = sum(1 for v in violations if v["excluded"])
+    return {
+        "success": True,
+        "violation_count": len(violations),
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "exclusion_count": exclusion_count,
+        "violations": violations,
+        "kicad_version": report.get("kicad_version", ""),
+        "source": report.get("source", ""),
+        "coordinate_units": report.get("coordinate_units", "mm"),
+    }
 
 
 async def run_drc_check_impl(
@@ -167,24 +285,15 @@ async def run_drc_check_impl(
         await ctx.report_progress(10, 100)
 
     out_path = create_temp_file(suffix=".json", prefix="kcaa_drc_")
-    command = [
-        "pcb",
-        "drc",
+    command = build_drc_command(
         pcb,
-        "--format",
-        "json",
-        "--output",
         out_path,
-        *_SEVERITY_FLAGS[severity],
-    ]
-    if schematic_parity:
-        command.append("--schematic-parity")
-    if all_track_errors:
-        command.append("--all-track-errors")
-    if refill_requested:
-        command.append("--refill-zones")
-    if persist_refill:
-        command.append("--save-board")
+        severity=severity,
+        schematic_parity=schematic_parity,
+        all_track_errors=all_track_errors,
+        refill_zones=refill_requested,
+        persist_refill=persist_refill,
+    )
 
     # Deliberately omit --exit-code-violations so a board with violations
     # still exits 0; a nonzero code then signals a real failure.
