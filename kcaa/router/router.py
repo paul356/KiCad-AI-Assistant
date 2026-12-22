@@ -748,6 +748,10 @@ def auto_route_pair(
         is_end = _same_net_part_of_endpoint(
             _ref, _pname, poly, req.ref_a, req.pad_a, _end_a_bbox
         ) or _same_net_part_of_endpoint(_ref, _pname, poly, req.ref_b, req.pad_b, _end_b_bbox)
+        if not is_end:
+            is_end = _virtual_endpoint_on_pad(poly, req.start_xy) or _virtual_endpoint_on_pad(
+                poly, req.end_xy
+            )
         buf = poly.buffer(pad_half)
         if buf.is_empty or not buf.is_valid:
             continue
@@ -2082,6 +2086,9 @@ def auto_route_pair(
                         # Candidate pad pinned by retry: judge the
                         # candidate's own copper layers.
                         pad_b_has_pending = pending_layer in pad_b_layers_override
+                    elif req.end_xy is not None:
+                        # A virtual endpoint exists only on its declared layer.
+                        pad_b_has_pending = pending_layer == end_layer
                     else:
                         pad_b_has_pending = (
                             _find_pad_center(data, req.ref_b, req.pad_b, pending_layer) is not None
@@ -2119,6 +2126,10 @@ def auto_route_pair(
                 ) or _same_net_part_of_endpoint(
                     _ref, _pname, poly, req.ref_b, req.pad_b, end_b_bbox
                 )
+                if not is_end:
+                    is_end = _virtual_endpoint_on_pad(
+                        poly, req.start_xy
+                    ) or _virtual_endpoint_on_pad(poly, req.end_xy)
                 if is_end and start_layer in players:
                     continue  # the route terminates on the endpoint pad
                 if start_layer in players:
@@ -3515,8 +3526,12 @@ def _layer_engine_obstacles(
     for poly, players, p_ref, pname, center in same_net_pads:
         if layer not in players:
             continue
-        is_end_a = _same_net_part_of_endpoint(p_ref, pname, poly, req.ref_a, req.pad_a, end_a_bbox)
-        is_end_b = _same_net_part_of_endpoint(p_ref, pname, poly, req.ref_b, req.pad_b, end_b_bbox)
+        is_end_a = _same_net_part_of_endpoint(
+            p_ref, pname, poly, req.ref_a, req.pad_a, end_a_bbox
+        ) or _virtual_endpoint_on_pad(poly, req.start_xy)
+        is_end_b = _same_net_part_of_endpoint(
+            p_ref, pname, poly, req.ref_b, req.pad_b, end_b_bbox
+        ) or _virtual_endpoint_on_pad(poly, req.end_xy)
         # A thru-hole terminal pad carries copper on every layer (the
         # ``layer in players`` filter above already passed), so an
         # anchor chain may terminate on it from ANY of its copper
@@ -4241,6 +4256,23 @@ def _bbox_overlaps(
 ) -> bool:
     """True when two axis-aligned bboxes (minx, miny, maxx, maxy) overlap."""
     return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
+
+
+def _virtual_endpoint_on_pad(poly, xy: tuple[float, float] | None) -> bool:
+    """True when a virtual endpoint lies on (or within 0.01 mm of) pad copper.
+
+    Virtual endpoints have no real ``(ref, pad)`` identity the endpoint-pad
+    exemption can match, so the same-net transit-pad exemption falls back to
+    the endpoint coordinate and the pad polygon.  The 0.01 mm tolerance
+    matches endpoint snapping onto the pad boundary.
+    """
+    if xy is None:
+        return False
+    try:
+        x, y = float(xy[0]), float(xy[1])
+        return float(poly.distance(Point(x, y))) <= 0.01
+    except (TypeError, ValueError, IndexError):
+        return False
 
 
 def _same_net_part_of_endpoint(

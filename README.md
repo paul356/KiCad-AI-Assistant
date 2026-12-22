@@ -402,6 +402,7 @@ kcaa
 | Tool | Description |
 |------|-------------|
 | `pcb_route_pad_to_pad` | Route a single track between two pads with the obstacle-avoiding router (PNS shove or grid A*), optionally across layers via through-vias |
+| `pcb_route_points` | Route between arbitrary points on a net's existing copper (pads, tracks/arcs, vias) for localized repair; validates endpoints, internally splits mid-segment/arc endpoints into real vertices, and applies the same connectivity/contact guards |
 | `pcb_route_global` | Start a background global-routing job: congestion map, negotiated subnet guides, and optional PNS refinement/write with dense region anchors and a region-set corridor check |
 | `get_global_route_status` | Poll a global-routing job: phase, iteration, overflow, subnet progress and per-subnet results |
 | `cancel_global_route` | Cancel a global-routing job; rollback restores the exact pre-job board bytes unless an external save is detected, in which case the save/backup are preserved and the job fails |
