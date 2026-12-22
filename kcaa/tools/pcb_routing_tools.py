@@ -1698,7 +1698,8 @@ def _plan_rework_scope(
         )
         if reason is not None:
             return None, f"net {net!r}: {reason}"
-        assert filters is not None and delete_indices is not None
+        if filters is None or delete_indices is None:
+            return None, f"net {net!r}: subnet attribution produced no copper plan"
         subnet_filter.extend(filters)
         all_delete.update(delete_indices)
     return (

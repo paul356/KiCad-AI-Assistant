@@ -1296,6 +1296,144 @@ def _install_branch_routing(monkeypatch):
     return calls
 
 
+def _install_failure_round_routing(
+    monkeypatch,
+    *,
+    fail_rounds: tuple[int, ...] = (1,),
+    initial_unrouted: bool = False,
+    emit_copper: bool = True,
+):
+    guide = _branch_guides()[0]
+    assign_calls: list[dict] = []
+    route_calls = {"count": 0}
+
+    def guide_entry(**extra):
+        entry = {
+            "net": "VCC",
+            "from": dict(guide["from"]),
+            "to": dict(guide["to"]),
+            "path": [dict(node) for node in guide["path"]],
+            "vias": [],
+            "cost": 1.0,
+        }
+        entry.update(extra)
+        return entry
+
+    def response(subnets, unrouted, *, all_routed, pres_fac_init, nets):
+        return {
+            "congestion_map": dict(_MAP_PAYLOAD),
+            "iterations": 1,
+            "converged": all_routed,
+            "total_overflow": 0.0,
+            "overflow_edges": [],
+            "subnets": subnets,
+            "unrouted": unrouted,
+            "pres_fac_final": pres_fac_init if pres_fac_init is not None else 1.0,
+            "net_selection": "all_multi_pad_nets" if nets is None else "explicit",
+            "all_routed": all_routed,
+            "history": [],
+        }
+
+    def fake_build(*args, **kwargs):
+        return dict(_MAP_PAYLOAD)
+
+    def fake_assign(
+        pcb_path,
+        *,
+        nets=None,
+        history=None,
+        pres_fac_init=None,
+        congestion_map=None,
+        subnet_filter=None,
+        **kwargs,
+    ):
+        call_index = len(assign_calls)
+        assign_calls.append(
+            {
+                "nets": nets,
+                "subnet_filter": subnet_filter,
+                "pres_fac_init": pres_fac_init,
+            }
+        )
+        if call_index == 0 and initial_unrouted:
+            return response(
+                [],
+                [guide_entry(status="route-failure", reason="stub initial unrouted")],
+                all_routed=False,
+                pres_fac_init=pres_fac_init,
+                nets=nets,
+            )
+        if call_index in fail_rounds:
+            return response(
+                [],
+                [guide_entry(status="route-failure", reason="stub reroute failure")],
+                all_routed=False,
+                pres_fac_init=pres_fac_init,
+                nets=nets,
+            )
+        selected = [guide_entry()]
+        if subnet_filter is not None:
+            wanted = {
+                (
+                    entry["net"],
+                    entry["from"]["ref"],
+                    entry["from"]["pad"],
+                    entry["to"]["ref"],
+                    entry["to"]["pad"],
+                )
+                for entry in subnet_filter
+            }
+            selected = [
+                entry
+                for entry in selected
+                if (
+                    entry["net"],
+                    entry["from"]["ref"],
+                    entry["from"]["pad"],
+                    entry["to"]["ref"],
+                    entry["to"]["pad"],
+                )
+                in wanted
+            ]
+        return response(
+            selected,
+            [],
+            all_routed=True,
+            pres_fac_init=pres_fac_init,
+            nets=nets,
+        )
+
+    def fake_route(req, data=None, *, cancel=None):
+        if cancel is not None and cancel.is_set():
+            raise RouteCancelled("stub-cancel")
+        route_calls["count"] += 1
+        if not emit_copper:
+            return RouteResult(segments=[], algorithm="pns")
+        x = 10.5 + 0.1 * (route_calls["count"] - 1)
+        return RouteResult(
+            segments=[
+                OutputSegment(
+                    x1=x,
+                    y1=10.5,
+                    x2=x + 0.25,
+                    y2=10.5,
+                    width=0.25,
+                    layer="F.Cu",
+                    net=req.net,
+                )
+            ],
+            start=(x, 10.5),
+            end=(x + 0.25, 10.5),
+            layers_used=["F.Cu"],
+            algorithm="pns",
+        )
+
+    monkeypatch.setattr(routing_tools, "build_congestion_map", fake_build)
+    monkeypatch.setattr(routing_tools, "assign_subnets", fake_assign)
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+    return assign_calls
+
+
 def load_pcb_bytes(payload: bytes):
     return routing_tools.sexpdata.loads(payload.decode("utf-8"))
 
@@ -1580,6 +1718,8 @@ def test_branch_violation_reworks_only_offending_subnet(monkeypatch, tools, tmp_
     entry = result["rounds"][0]
     assert entry["rework_scope"] == "subnet"
     assert entry["rework_scope_reason"] is None
+    assert entry["deleted_tracks"] == 1
+    assert entry["deleted_vias"] == 0
     assert entry["reworked_subnets"] == [
         {
             "net": "VCC",
@@ -1638,3 +1778,171 @@ def test_unattributable_violation_falls_back_to_full_net_rework(monkeypatch, too
         "arcs": 0,
         "vias": 0,
     }
+
+
+def test_plan_rework_scope_rejects_incomplete_subnet_attribution(monkeypatch):
+    monkeypatch.setattr(
+        routing_tools,
+        "_attribute_net_rework",
+        lambda *args, **kwargs: (None, None, None),
+    )
+    plan, reason = routing_tools._plan_rework_scope(
+        [],
+        ["VCC"],
+        [],
+        {},
+        None,
+        {"track_width_mm": 0.25, "clearance_mm": 0.2},
+    )
+    assert plan is None
+    assert isinstance(reason, str)
+    assert "VCC" in reason
+    assert "no copper plan" in reason
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected_round"),
+    [
+        ("initial", 0),
+        ("last", 2),
+    ],
+)
+def test_failed_round_is_excluded_from_exhaustion_policies(
+    monkeypatch, tools, tmp_path, policy, expected_round
+):
+    board = _board_copy(tmp_path)
+    _install_failure_round_routing(monkeypatch, fail_rounds=(1,))
+    violation = _violation("clearance", ["Track [VCC] on F.Cu"])
+    _calls, observed_boards, observed_counts = _install_recording_drc(
+        monkeypatch,
+        [[violation], [violation], [violation]],
+    )
+    result = asyncio.run(
+        tools["pcb_route_drc_loop"](
+            pcb_path=board,
+            nets=["VCC"],
+            options=_options(),
+            max_rework_rounds=2,
+            max_seconds=30.0,
+            on_exhausted=policy,
+        )
+    )
+    _assert_result_contract(result)
+    assert result["halted_reason"] == "max_rounds"
+    assert result["drc_clean"] is False
+    assert result["selected_round"] == expected_round
+    assert result["rounds"][0]["failed_nets"] == ["VCC"]
+    assert result["rounds"][0]["restored_nets"] == ["VCC"]
+    assert result["rounds"][1]["failed_nets"] == []
+    assert result["rounds"][1]["restored_nets"] == []
+    assert observed_counts[1].get("VCC", 0) > 0
+    assert Path(board).read_bytes() == observed_boards[expected_round]
+    if policy == "last":
+        assert Path(board).read_bytes() != observed_boards[0]
+    final_vcc = [
+        geometry
+        for geometry in routing_tools._copper_nodes(load_pcb(board))
+        if geometry["net"] == "VCC"
+    ]
+    assert final_vcc, "the failed net must retain copper in the written-back board"
+
+
+def test_clean_drc_after_failed_round_is_not_selected(monkeypatch, tools, tmp_path):
+    board = _board_copy(tmp_path)
+    _install_failure_round_routing(monkeypatch, fail_rounds=(1,))
+    violation = _violation("clearance", ["Track [VCC] on F.Cu"])
+    _install_recording_drc(monkeypatch, [[violation], []])
+    result = asyncio.run(
+        tools["pcb_route_drc_loop"](
+            pcb_path=board,
+            nets=["VCC"],
+            options=_options(),
+            max_rework_rounds=1,
+            max_seconds=30.0,
+        )
+    )
+    _assert_result_contract(result)
+    assert result["drc_clean"] is False
+    assert result["halted_reason"] == "max_rounds"
+    assert result["selected_round"] == 0
+    assert result["rounds"][0]["failed_nets"] == ["VCC"]
+    assert result["rounds"][0]["restored_nets"] == ["VCC"]
+    assert result["rounds"][0]["violations_after"] == []
+    assert len(result["remaining_violations"]) == 1
+    final_vcc = [
+        geometry
+        for geometry in routing_tools._copper_nodes(load_pcb(board))
+        if geometry["net"] == "VCC"
+    ]
+    assert final_vcc, "the failed net must retain copper in the written-back board"
+
+
+def test_initially_unrouted_net_is_not_in_routed_baseline(monkeypatch, tools, tmp_path):
+    board = _board_copy(tmp_path)
+    _install_failure_round_routing(
+        monkeypatch,
+        fail_rounds=(),
+        initial_unrouted=True,
+        emit_copper=False,
+    )
+    baselines: list[set[str]] = []
+    real_failed = routing_tools._failed_rework_nets
+
+    def capture_failed(current_data, reworked, rework_result, routed_baseline):
+        baselines.append(set(routed_baseline))
+        return real_failed(current_data, reworked, rework_result, routed_baseline)
+
+    monkeypatch.setattr(routing_tools, "_failed_rework_nets", capture_failed)
+    violation = _violation("clearance", ["Track [VCC] on F.Cu"])
+    _install_recording_drc(monkeypatch, [[violation], [violation]])
+    result = asyncio.run(
+        tools["pcb_route_drc_loop"](
+            pcb_path=board,
+            nets=["VCC"],
+            options=_options(),
+            max_rework_rounds=1,
+            max_seconds=30.0,
+        )
+    )
+    _assert_result_contract(result)
+    assert result["initial_route"]["unrouted"] == 1
+    assert baselines, "rework round should have evaluated the routed baseline"
+    assert "VCC" not in baselines[0]
+    assert result["rounds"][0]["failed_nets"] == []
+    assert result["rounds"][0]["restored_nets"] == []
+
+
+def test_initial_route_failure_returns_structured_error_and_preserves_board(
+    monkeypatch, tools, tmp_path
+):
+    board = _board_copy(tmp_path)
+    before = Path(board).read_bytes()
+    before_baks = set(glob.glob(board + "*.bak"))
+    _install_stub_routing(monkeypatch)
+    drc_calls = _install_drc(monkeypatch, [[]])
+
+    def failing_build(*args, **kwargs):
+        raise RuntimeError("initial route boom")
+
+    monkeypatch.setattr(routing_tools, "build_congestion_map", failing_build)
+    result = asyncio.run(
+        tools["pcb_route_drc_loop"](
+            pcb_path=board,
+            nets=["VCC"],
+            options=_options(),
+            max_rework_rounds=2,
+            max_seconds=30.0,
+        )
+    )
+    _assert_result_contract(result)
+    assert result["halted_reason"] == "error"
+    assert result["halted_detail"] == "initial_route_failed"
+    assert result["drc_clean"] is False
+    assert "initial route boom" in result["error"]
+    assert result["rounds"] == []
+    assert result["remaining_violations"] == []
+    assert result["backup_path"] is None
+    assert "initial_route" not in result
+    assert drc_calls == []
+    assert Path(board).read_bytes() == before
+    assert set(glob.glob(board + "*.bak")) == before_baks
