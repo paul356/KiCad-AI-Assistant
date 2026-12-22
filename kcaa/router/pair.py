@@ -96,6 +96,7 @@ __all__ = [
     "PairRouteResult",
     "couple_metrics",
     "pair_anchors",
+    "pair_endpoint_pads",
     "pair_skew_from_file",
     "route_diff_pair",
 ]
@@ -451,6 +452,27 @@ def _resolve_pads(data: list, req: PairRouteRequest) -> tuple[_Pad, _Pad, _Pad, 
     n_start = _partner_pad(data, req.ref_p, req.net_n, (p_start.x, p_start.y))
     p_end = _partner_pad(data, req.ref_n, req.net_p, (n_end.x, n_end.y))
     return p_start, p_end, n_start, n_end
+
+
+def pair_endpoint_pads(
+    req: PairRouteRequest, *, data: list | None = None
+) -> tuple[tuple[str, str], tuple[str, str], tuple[str, str], tuple[str, str]]:
+    """Resolve the four endpoint pad keys ``(p_start, p_end, n_start, n_end)``.
+
+    Uses the same station/partner-pad resolution as :func:`route_diff_pair`
+    (:func:`_resolve_pads`), so callers outside the pair engine (the
+    connectivity/contact guards) never reimplement it.  Each key is
+    ``(ref, pad_number)``.  Raises :class:`PairRouteFailure` when a station
+    pad or partner pad cannot be resolved, exactly as routing does.
+    """
+    tree = data if data is not None else load_pcb(req.pcb_path)
+    p_start, p_end, n_start, n_end = _resolve_pads(tree, req)
+    return (
+        (p_start.ref, p_start.number),
+        (p_end.ref, p_end.number),
+        (n_start.ref, n_start.number),
+        (n_end.ref, n_end.number),
+    )
 
 
 def _resolve_width(req: PairRouteRequest, net: str) -> tuple[float, str]:

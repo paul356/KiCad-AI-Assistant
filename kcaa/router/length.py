@@ -119,9 +119,13 @@ from typing import Any
 from shapely import make_valid as _shapely_make_valid
 from shapely import prepare as _shapely_prepare
 from shapely.geometry import GeometryCollection as _ShapelyGeometryCollection
+from shapely.geometry import LineString as _ShapelyLineString
 from shapely.geometry import MultiPolygon as _ShapelyMultiPolygon
 from shapely.geometry import Point as _ShapelyPoint
 from shapely.geometry import Polygon as _ShapelyPolygon
+from shapely.ops import nearest_points as _shapely_nearest_points
+from shapely.ops import unary_union as _shapely_union
+from shapely.strtree import STRtree as _STRtree
 
 from kcaa.router.pns.direction45 import ArcSeg
 from kcaa.utils.pcb_sexp_utils import load_pcb
@@ -140,9 +144,11 @@ __all__ = [
     "net_polylines",
     "net_segments",
     "pad_to_pad_segments",
+    "pads_connected",
     "parse_stackup",
     "pour_connected_pads",
     "read_stackup",
+    "same_net_contact_collisions",
 ]
 
 #: Propagation constant of light in vacuum, in ps/mm (1/c).
@@ -484,6 +490,7 @@ class CopperVia:
     y: float
     net: str
     layers: tuple[str, ...]
+    diameter: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1091,7 +1098,11 @@ def _build_geometry(pcb_path: str, data: list[Any] | None) -> _Geometry:
                 continue
             layers_node = _find_sub(item, "layers")
             layers = tuple(_sym(v) for v in layers_node[1:]) if layers_node is not None else ()
-            geom.vias.setdefault(net, []).append(CopperVia(x=x, y=y, net=net, layers=layers))
+            size_node = _find_sub(item, "size")
+            diameter = (_float_at(size_node, 1) or 0.0) if size_node is not None else 0.0
+            geom.vias.setdefault(net, []).append(
+                CopperVia(x=x, y=y, net=net, layers=layers, diameter=diameter)
+            )
     return geom
 
 
@@ -1901,6 +1912,291 @@ def copper_components(
 def copper_component_count(pcb_path: str, net: str, *, data: list[Any] | None = None) -> int:
     """Number of disjoint copper islands of *net*."""
     return len(copper_components(pcb_path, net, data=data))
+
+
+def pads_connected(
+    pcb_path: str,
+    net: str,
+    pad_a: tuple[str, str],
+    pad_b: tuple[str, str],
+    *,
+    data: list[Any] | None = None,
+) -> bool:
+    """True when two same-net pads are already one copper island.
+
+    Uses the full connectivity model (:class:`_NetGraph`): written segments,
+    arcs and vias, pad copper, multi-hop links through third pads/tracks,
+    and filled same-net zones (``add_pours``) all count.  Returns ``False``
+    when either pad is absent from the net or has no copper nodes; the
+    routing engine reports the real input error in that case.
+    """
+    geom = _build_geometry(pcb_path, data)
+    pads = geom.pads.get(net, [])
+    if not pads:
+        return False
+    present = {(pad.ref, pad.number) for pad in pads}
+    if tuple(pad_a) not in present or tuple(pad_b) not in present:
+        return False
+    graph = _NetGraph(geom.stackup, geom.copper_layers)
+    graph.add_copper(
+        geom.segments.get(net, []),
+        geom.arcs.get(net, []),
+        geom.vias.get(net, []),
+        geom.stackup.thickness_mm,
+        pads=pads,
+    )
+    graph.add_pads(pads)
+    graph.add_pours(geom.pours.get(net, []))
+    nodes_a: list[int] = []
+    nodes_b: list[int] = []
+    for pad, nodes in graph.pads:
+        if not nodes:
+            continue
+        key = (pad.ref, pad.number)
+        if key == tuple(pad_a):
+            nodes_a.append(nodes[0])
+        if key == tuple(pad_b):
+            nodes_b.append(nodes[0])
+    if not nodes_a or not nodes_b:
+        return False
+    dsu = graph.connectivity()
+    roots_a = {dsu.find(node) for node in nodes_a}
+    roots_b = {dsu.find(node) for node in nodes_b}
+    return bool(roots_a & roots_b)
+
+
+# Same-net copper has no required gap: copper touching copper is one
+# electrical node.  Only floating-point round-off is forgiven at the boundary.
+_SAME_NET_CONTACT_TOL_MM = 1e-6
+_CONTACT_ARC_STEP_MM = 0.01
+
+
+def _contact_capsule(start: tuple[float, float], end: tuple[float, float], width: float) -> Any:
+    """A straight track's copper as a round-capped buffered segment."""
+    half = max(float(width), 0.0) / 2.0
+    line = _ShapelyLineString([(float(start[0]), float(start[1])), (float(end[0]), float(end[1]))])
+    if line.length <= 1e-12:
+        return _ShapelyPoint(float(start[0]), float(start[1])).buffer(max(half, 1e-9))
+    return line.buffer(max(half, 1e-9), cap_style="round", quad_segs=16)
+
+
+def _contact_arc_shape(
+    start: tuple[float, float],
+    mid: tuple[float, float],
+    end: tuple[float, float],
+    width: float,
+) -> Any:
+    """An arc's real curved copper (sampled on its circle, never its chord)."""
+    try:
+        arc = ArcSeg(start=start, mid=mid, end=end, radius=0.0)
+        centre = arc.center()
+    except ValueError:
+        return _contact_capsule(start, end, width)
+    radius = math.hypot(start[0] - centre[0], start[1] - centre[1])
+    if radius <= 1e-9:
+        return _contact_capsule(start, end, width)
+    sweep = arc.total_sweep()
+    if abs(sweep) <= 1e-12:
+        return _contact_capsule(start, end, width)
+    a0 = math.atan2(start[1] - centre[1], start[0] - centre[0])
+    arc_len = abs(sweep) * radius
+    steps = max(16, min(2048, int(math.ceil(arc_len / _CONTACT_ARC_STEP_MM)) + 1))
+    points = [
+        (
+            centre[0] + radius * math.cos(a0 + sweep * k / steps),
+            centre[1] + radius * math.sin(a0 + sweep * k / steps),
+        )
+        for k in range(steps + 1)
+    ]
+    points[0] = (float(start[0]), float(start[1]))
+    points[-1] = (float(end[0]), float(end[1]))
+    half = max(float(width), 0.0) / 2.0
+    return _ShapelyLineString(points).buffer(max(half, 1e-9), cap_style="round", quad_segs=16)
+
+
+def _via_contact_shapes(
+    x: float,
+    y: float,
+    diameter: float,
+    layers: tuple[str, ...],
+    copper_layers: list[str],
+) -> list[tuple[str, Any]]:
+    """A via's annular copper: one disc per copper layer it spans."""
+    radius = max(float(diameter), 0.0) / 2.0
+    disc = _ShapelyPoint(float(x), float(y)).buffer(max(radius, 1e-9), quad_segs=16)
+    names: list[str] = []
+    for layer in layers:
+        if layer == "*.Cu":
+            names.extend(copper_layers or ["F.Cu", "B.Cu"])
+        else:
+            names.append(layer)
+    out: list[tuple[str, Any]] = []
+    seen: set[str] = set()
+    for name in names:
+        if name in seen or not name.endswith(".Cu"):
+            continue
+        seen.add(name)
+        out.append((name, disc))
+    return out
+
+
+def _contact_shape_without_endpoints(shape: Any, endpoint_union: Any) -> Any:
+    if endpoint_union is None:
+        return shape
+    return shape.difference(endpoint_union)
+
+
+def _contact_point(shape_a: Any, shape_b: Any) -> tuple[float, float]:
+    """A representative contact/overlap point between two copper shapes."""
+    if shape_a.intersects(shape_b):
+        overlap = shape_a.intersection(shape_b)
+        if not overlap.is_empty:
+            geom = overlap
+            if geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+                parts = [part for part in geom.geoms if not part.is_empty]
+                if parts:
+                    geom = max(parts, key=lambda part: (part.area, part.length))
+            if geom.geom_type == "Point":
+                return float(geom.x), float(geom.y)
+            try:
+                point = geom.centroid
+                if geom.covers(point):
+                    return float(point.x), float(point.y)
+                point = geom.representative_point()
+                return float(point.x), float(point.y)
+            except (AttributeError, ValueError):
+                pass
+    near_a, near_b = _shapely_nearest_points(shape_a, shape_b)
+    return (float(near_a.x) + float(near_b.x)) / 2.0, (float(near_a.y) + float(near_b.y)) / 2.0
+
+
+def same_net_contact_collisions(
+    pcb_path: str,
+    net: str,
+    new_segments: list[Any],
+    new_arcs: list[Any],
+    new_vias: list[Any],
+    endpoint_pads: tuple[tuple[str, str], tuple[str, str]],
+    *,
+    data: list[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """New route copper touching existing same-net copper away from endpoints.
+
+    ``new_segments``/``new_arcs``/``new_vias`` are route-output objects
+    (``OutputSegment``/``OutputArc``/``OutputVia``-like) carrying ``net``;
+    only pieces of *net* are considered.  Existing copper is every written
+    segment, arc, via, pad and filled zone-independent record of *net* on the
+    board.  The two ``endpoint_pads`` (``(ref, pad_number)`` each), plus the
+    new copper inside them, are excluded from both sides so a route may
+    legitimately terminate on its endpoints.
+
+    Returns one dict per collision with ``kind`` (``"track"``, ``"arc"``,
+    ``"via"`` or ``"pad"``), ``net``, ``layer``, ``x``, ``y`` (mm, rounded),
+    and for pads also ``ref``/``pad``.  Results are deterministic, sorted and
+    de-duplicated.
+    """
+    geom = _build_geometry(pcb_path, data)
+    endpoint_keys = {tuple(key) for key in endpoint_pads}
+    endpoint_shapes: dict[str, list[Any]] = {}
+    for pad in geom.pads.get(net, []):
+        if (pad.ref, pad.number) not in endpoint_keys:
+            continue
+        copper = _pad_copper(pad)
+        if copper is None:
+            continue
+        for layer in pad.layers:
+            endpoint_shapes.setdefault(layer, []).append(copper)
+    endpoint_union = {
+        layer: _shapely_union(shapes) for layer, shapes in endpoint_shapes.items() if shapes
+    }
+
+    existing: dict[str, list[tuple[str, Any, dict[str, Any]]]] = {}
+
+    def add_existing(layer: str, kind: str, shape: Any, meta: dict[str, Any] | None = None) -> None:
+        trimmed = _contact_shape_without_endpoints(shape, endpoint_union.get(layer))
+        if trimmed is None or trimmed.is_empty:
+            return
+        existing.setdefault(layer, []).append((kind, trimmed, meta or {}))
+
+    for seg in geom.segments.get(net, []):
+        add_existing(seg.layer, "track", _contact_capsule(seg.start, seg.end, seg.width))
+    for arc in geom.arcs.get(net, []):
+        add_existing(arc.layer, "arc", _contact_arc_shape(arc.start, arc.mid, arc.end, arc.width))
+    for via in geom.vias.get(net, []):
+        for layer, shape in _via_contact_shapes(
+            via.x, via.y, via.diameter, via.layers, geom.copper_layers
+        ):
+            add_existing(layer, "via", shape)
+    for pad in geom.pads.get(net, []):
+        if (pad.ref, pad.number) in endpoint_keys:
+            continue
+        copper = _pad_copper(pad)
+        if copper is None:
+            continue
+        for layer in pad.layers:
+            add_existing(
+                layer,
+                "pad",
+                copper,
+                {"ref": pad.ref, "pad": pad.number},
+            )
+
+    new: dict[str, list[Any]] = {}
+
+    def add_new(layer: str, shape: Any) -> None:
+        trimmed = _contact_shape_without_endpoints(shape, endpoint_union.get(layer))
+        if trimmed is None or trimmed.is_empty:
+            return
+        new.setdefault(layer, []).append(trimmed)
+
+    for seg in new_segments:
+        if getattr(seg, "net", None) != net:
+            continue
+        add_new(seg.layer, _contact_capsule((seg.x1, seg.y1), (seg.x2, seg.y2), seg.width))
+    for arc in new_arcs:
+        if getattr(arc, "net", None) != net:
+            continue
+        add_new(arc.layer, _contact_arc_shape(arc.start, arc.mid, arc.end, arc.width))
+    for via in new_vias:
+        if getattr(via, "net", None) != net:
+            continue
+        for layer, shape in _via_contact_shapes(
+            via.x, via.y, via.diameter, via.layers, geom.copper_layers
+        ):
+            add_new(layer, shape)
+
+    collisions: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for layer in sorted(set(new) & set(existing)):
+        shapes = [item[1] for item in existing[layer]]
+        if not shapes:
+            continue
+        tree = _STRtree(shapes)
+        for new_shape in new[layer]:
+            query = new_shape.buffer(_SAME_NET_CONTACT_TOL_MM)
+            for index in tree.query(query):
+                kind, old_shape, meta = existing[layer][int(index)]
+                if new_shape.distance(old_shape) > _SAME_NET_CONTACT_TOL_MM:
+                    continue
+                x, y = _contact_point(new_shape, old_shape)
+                record: dict[str, Any] = {
+                    "kind": kind,
+                    "net": net,
+                    "layer": layer,
+                    "x": round(x, 6),
+                    "y": round(y, 6),
+                }
+                record.update(meta)
+                key = (
+                    kind,
+                    net,
+                    layer,
+                    record["x"],
+                    record["y"],
+                    meta.get("ref", ""),
+                    meta.get("pad", ""),
+                )
+                collisions.setdefault(key, record)
+    return [collisions[key] for key in sorted(collisions)]
 
 
 def pad_to_pad_segments(

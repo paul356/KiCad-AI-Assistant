@@ -39,7 +39,17 @@ Connect pads belonging to the same net with DRC-clean tracks.
    shortest-path routing.  Clearance and via sizing always come from
    the board's design rules and netclasses; corner shape and shove
    depth are fixed engine defaults (mitered45, shove enabled) — no
-   knobs to pass.
+   knobs to pass.  Two guards run before any write (including
+   ``dry_run=True``): ``already_connected`` rejects when the two
+   endpoint pads are already one copper island (direct track, multi-hop
+   through third pads/tracks, or a filled same-net zone/pour); pass
+   ``allow_redundant=True`` to force.  ``same_net_contact`` rejects
+   when new copper would touch or overlap existing same-net
+   tracks/arcs/vias/pads away from the endpoint pads; pass
+   ``allow_same_net_contact=True`` to skip.  Real writes also validate
+   connectivity after saving (island count/partition and endpoint
+   attachment) and roll back to the exact pre-call bytes on failure with
+   ``reason="post_write_connectivity"``.
 4. On a route failure, read the error message, look at the latest layer
    render, and retry with a different ``options["layer_hint"]``, a
    different pair, or a via transition.  Do not silently repeat the
@@ -173,14 +183,22 @@ close the skew.
    lengths, and compares measurements with the board's ``.kicad_dru``
    length/skew constraints.  Re-run it after every tuning step to
    verify the result.
-2. **Route the pair** — ``pcb_route_diff_pair`` routes one corridor and
-   expands it into two coupled traces.  The gap is edge-to-edge and
-   resolves from the pair netclass's ``diff_pair_gap``, falling back to
-   the clearance single-net routing would use when ``gap=None``; bends
-   are cocircular; a layer change places both vias at one station.
-   ``via_gap`` is a lower bound, never a cap: a station below the
-   geometric minimum is widened until both rings clear the opposite
-   trace.  The board gains the complete pair or stays byte-identical.
+ 2. **Route the pair** — ``pcb_route_diff_pair`` routes one corridor and
+    expands it into two coupled traces.  The gap is edge-to-edge and
+    resolves from the pair netclass's ``diff_pair_gap``, falling back to
+    the clearance single-net routing would use when ``gap=None``; bends
+    are cocircular; a layer change places both vias at one station.
+    ``via_gap`` is a lower bound, never a cap: a station below the
+    geometric minimum is widened until both rings clear the opposite
+    trace.  The board gains the complete pair or stays byte-identical.
+    It shares the same pre-route guards for both nets:
+    ``already_connected`` (naming ``pair`` and ``connected_nets``;
+    override with ``allow_redundant=True``) and ``same_net_contact``
+    (collisions from either net; override with
+    ``allow_same_net_contact=True``), and real writes roll back with
+    ``reason="post_write_connectivity"`` if post-write island or endpoint
+    connectivity validation fails.  ``dry_run=True`` runs the guards
+    without writing.
 3. **Match lengths** — ``pcb_tune_length`` tunes nets to an absolute
    copper length (``target_mm``) or matches a group to the longest net
    in the submitted list (``target_mm="longest"``) with arc-based

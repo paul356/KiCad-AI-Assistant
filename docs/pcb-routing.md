@@ -987,6 +987,53 @@ untouched.  The error response includes a `violations` array with
 fields per violation, plus a single concatenated `error` string
 for the human-readable summary.
 
+## Route connectivity and same-net contact guards
+
+Both `pcb_route_pad_to_pad` and `pcb_route_diff_pair` run two shared
+guards on the routing worker thread before any write — for `dry_run=True`
+as well as real writes:
+
+* **Pre-route connectivity (`already_connected`).** The requested endpoint
+  pads of each routed net are tested against the board's full copper
+  connectivity model: written track segments, arcs and vias, pad copper,
+  multi-hop links through third pads/tracks, and filled same-net zones/pours
+  all count.  When the two endpoints are already one electrical island the
+  call returns `reason: "already_connected"` (naming the net and pads; the
+  pair tool also carries `pair` and `connected_nets`) and writes nothing —
+  no `.bak` is created.  Pass `allow_redundant=True` to force the old
+  redundant re-route.
+* **Same-net contact (`same_net_contact`).** New route copper (segments,
+  arcs, vias) must not touch or overlap existing same-net copper — tracks,
+  arcs, vias or pads — except at the two requested endpoint pads.  Contact
+  is boundary-touching copper within 1e-6 mm, using the real pad copper
+  shape and the true curved arc (never its chord).  The rejection carries
+  `collisions` entries with `kind` (`track`, `arc`, `via` or `pad`), `net`,
+  `layer`, `x`/`y` and, for pads, `ref`/`pad`; the pair tool also carries
+  `pair` and checks both nets against their own endpoints.  Pass
+  `allow_same_net_contact=True` to skip this guard.
+
+Both flags are strict booleans: a non-boolean value returns
+`{"error": "...", "reason": "invalid_argument"}` before routing or
+writing.  `dry_run=True` still enforces both guards and returns their
+structured reasons, but writes nothing and creates no `.bak`.
+
+Real writes (`dry_run=False`) capture the routed net(s)' copper components
+before saving and validate after saving:
+
+1. The net's copper island count must not increase and no pre-write island
+   may split (the same `_connectivity_error` partition rule used by the
+   length/skew tuners); and
+2. For each endpoint pair that was **not** already connected before the
+   write, the endpoints must now be one copper island.
+
+A failure restores the exact pre-call board bytes and `.bak` state (a
+pre-existing `.bak` is restored byte-for-byte; a `.bak` created by the call
+is removed) and returns `reason: "post_write_connectivity"` with
+`written: false`, `restored: true`, `backup_path` and `warning` mirroring
+the rollback result.  If the recovery itself fails, the written board stays
+(`written: true`, `restored: false`) and `warning` names the surviving
+backup — never silently losing pre-existing backup bytes.
+
 ## Concurrency, cancellation, and per-board serialization
 
 Routing is CPU-bound: a hard route can take tens of seconds.  The
@@ -1148,7 +1195,11 @@ The tool returns `{"error": "..."}` on any of the above; the board
 file is **not** modified on failure.  When the router has the failed
 polyline, the response also carries `failed_path` (a list of
 `{"x": ..., "y": ...}` points) for inspection — it is never written to
-the board or backed up.
+the board or backed up.  Guard failures use structured `reason` values:
+`already_connected` (with `net`/`pads` on the pad tool, or `pair`/
+`connected_nets` on the pair tool), `same_net_contact` (with `collisions`)
+and `post_write_connectivity` (after restoring the pre-call board and
+backup state).
 
 A footprint may declare several pads with the same name — edge-connector
 fingers sharing a net, e.g. a micro:bit edge connector exposing several
