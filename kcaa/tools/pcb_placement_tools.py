@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 from dataclasses import dataclass, field
 import logging
+import math
 import threading
 import time
 from typing import Any
@@ -423,6 +424,58 @@ BOARD_LOCK_TIMEOUT_S: float = 3.0
 
 class _BoardBusyError(RuntimeError):
     """Another placement operation holds the board lock."""
+
+
+def _plan_now() -> float:
+    """Clock used for placement-plan creation and expiry (monkeypatchable)."""
+    return time.time()
+
+
+@dataclass
+class _PlacementPlan:
+    """One reviewable placement proposal created by ``pcb_plan_placement``."""
+
+    plan_id: str
+    pcb_path: str
+    identity: tuple[int, str] | None
+    moves: tuple[dict[str, Any], ...]
+    movable: frozenset[str]
+    clearance: float
+    weights: ObjectiveWeights
+    iterations: int
+    locked_refs: tuple[str, ...]
+    refine: bool
+    edge_clearance_mm: float | None
+    created_at: float = field(default_factory=_plan_now)
+    consumed: bool = False
+    in_use: int = 0
+
+
+_PLACEMENT_PLANS: dict[str, _PlacementPlan] = {}
+_PLACEMENT_PLANS_LOCK = threading.Lock()
+_PLACEMENT_PLAN_LIMIT = 64
+_PLACEMENT_PLAN_TTL_SECONDS = 3600.0
+
+
+def _prune_placement_plans(now: float | None = None) -> None:
+    """Drop expired plans and enforce the plan limit without evicting in-use ones."""
+    current_time = _plan_now() if now is None else now
+    with _PLACEMENT_PLANS_LOCK:
+        for plan_id, plan in list(_PLACEMENT_PLANS.items()):
+            if plan.in_use:
+                continue
+            if current_time - plan.created_at > _PLACEMENT_PLAN_TTL_SECONDS:
+                _PLACEMENT_PLANS.pop(plan_id, None)
+        while len(_PLACEMENT_PLANS) > _PLACEMENT_PLAN_LIMIT:
+            candidates = [
+                (0 if plan.consumed else 1, plan.created_at, plan_id)
+                for plan_id, plan in _PLACEMENT_PLANS.items()
+                if not plan.in_use
+            ]
+            if not candidates:
+                break
+            _, _, oldest = min(candidates)
+            _PLACEMENT_PLANS.pop(oldest, None)
 
 
 @contextlib.contextmanager
@@ -1060,7 +1113,7 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         weights: dict[str, float | None] | None = None,
         iterations: int = 100,
         locked_refs: list[str] | None = None,
-        dry_run: bool = False,
+        dry_run: bool = True,
         *,
         edge_clearance_mm: float | None = None,
         refine: bool = True,
@@ -1068,12 +1121,19 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         """Start a background analytic-placement job and return immediately.
 
+        This is the legacy single-call path.  The recommended workflow is
+        **pcb_plan_placement** (read-only proposal) → LLM review/edit →
+        **pcb_apply_placement_plan** (validated, single-write apply).
+
         Dispatch validates the arguments, registers the job and returns its
         ``job_id`` in well under a second; the solve, legalization and write
         run on a worker thread.  Poll ``get_placement_job_status`` and stop a
         run with ``cancel_placement_job``.  Cancelling before the single
         atomic write leaves the board file byte-identical and creates no
-        backup; ``dry_run`` never writes, so the board's mtime is unchanged.
+        backup.  ``dry_run`` defaults to True: a call with no flag only
+        computes and reports, leaving the board's content and mtime unchanged
+        and creating no ``.bak``.  Only an explicit ``dry_run=False`` opts into
+        the legacy automatic board write.
 
         The job runs a global analytic placement (ePlace-family: log-sum-exp
         wirelength plus an electrostatic density potential solved on a grid)
@@ -1185,7 +1245,11 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                 unknown reference fails the job, matching the named-reference
                 errors of the other placement tools.
             dry_run: Compute and report the plan without writing the board.
-                Default False writes the new positions and creates a ``.bak``.
+                Default True is read-only (content and mtime unchanged, no
+                ``.bak``).  Explicit ``dry_run=False`` is the legacy automatic
+                write mode: it writes the new positions once and creates a
+                ``.bak``.  Prefer ``pcb_plan_placement`` followed by
+                ``pcb_apply_placement_plan`` for reviewable edits.
             edge_clearance_mm: Optional tier-1 anchor-to-board-edge diagnostic
                 limit in mm.  Must be a non-negative finite number when given
                 (``bool`` is rejected) and is returned as an ``error``
@@ -1293,3 +1357,525 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             state = job.state
             phase = job.phase
         return {"job_id": job_id, "cancel_requested": True, "state": state, "phase": phase}
+
+    @mcp.tool()
+    async def pcb_plan_placement(
+        pcb_path: str,
+        weights: dict[str, float | None] | None = None,
+        iterations: int = 100,
+        locked_refs: list[str] | None = None,
+        *,
+        refine: bool = True,
+        edge_clearance_mm: float | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Compute a read-only placement proposal with per-footprint moves.
+
+        Reads the board without writing it: the file content, mtime and
+        backup directory are untouched and no ``.bak`` is created.  The plan
+        is built with the shared pipeline (``kcaa.placement.planner``): the
+        same objective, legalizer, hard legality gate and optional discrete
+        refinement as the placement job.  It is never applied implicitly;
+        pass the returned opaque ``plan_id`` to ``pcb_apply_placement_plan``
+        (optionally with a subset ``refs`` and per-footprint ``overrides``).
+
+        ``moves`` contains exactly one entry for every footprint in the
+        plan's movable set, sorted by ``reference``.  Locked footprints (the
+        KiCad ``locked`` flag or ``locked_refs``), tier-1/2 anchors and
+        footprints without courtyard geometry are not movable and are omitted
+        from ``moves``; their positions still contribute to the objective
+        and legality measurements.  Unchanged movable footprints are still
+        listed with ``moved: false`` (``from == to``).  ``moved_count`` counts
+        entries where the final position or rotation differs from the board
+        (including refinement rotations), whereas the internal legalizer's
+        ``moved`` diagnostic counts anchor moves only.
+
+        A blocking hard-gate finding (``courtyard_overlap``,
+        ``outline_violation``, ``keepout_violation`` or ``opening_violation``
+        on a movable footprint) refuses to create a plan and returns
+        ``reason: "legality_failed"`` with ``violations`` and ``legality``.
+        ``edge_clearance`` findings are diagnostic only.  The plan is bound
+        to the board's content fingerprint; if the file changes while it is
+        being read the call returns ``reason: "conflict"`` and creates no
+        plan.  Plans expire after one hour and are single-use on successful
+        apply.
+
+        Args:
+            pcb_path: Absolute path to the .kicad_pcb file.
+            weights: Objective weights, same schema/defaults as
+                ``start_placement_job``.
+            iterations: Nesterov iteration budget (1-500); 100 by default.
+            locked_refs: References to pin in addition to the KiCad flag.
+            refine: Run deterministic discrete refinement after legalization
+                (default True).
+            edge_clearance_mm: Optional tier-1 anchor-to-board-edge diagnostic
+                limit in mm; ``None`` resolves from the project design rules.
+            ctx: MCP context (unused).
+
+        Returns:
+            ``{"success": True, "plan_id", "pcb_path", "created_at",
+            "expires_at", "parameters", "moves", "movable_count",
+            "moved_count", "max_displacement_mm", "objective_before",
+            "objective_after", "terms_before", "terms_after", "metrics_before",
+            "metrics_after", "legality", "refinement"}``.  Each move is
+            ``{"reference", "from": {"x_mm", "y_mm", "rotation_deg"}, "to":
+            {...same...}, "moved"}`` with coordinates rounded to four
+            decimals.  A refused plan returns ``{"error", "reason":
+            "legality_failed"|"conflict", ...}`` and an opaque id is not
+            created.
+        """
+        if not 1 <= iterations <= 500:
+            return {"error": f"iterations must be between 1 and 500, got {iterations}"}
+
+        resolved_override: float | None = None
+        if edge_clearance_mm is not None:
+            try:
+                resolved_override = resolve_edge_clearance_mm(pcb_path, edge_clearance_mm)
+            except ValueError as exc:
+                return {"error": str(exc)}
+
+        try:
+            weights_used = ObjectiveWeights.from_mapping(weights)
+        except ValueError as exc:
+            return {"error": str(exc)}
+
+        if locked_refs is not None and (
+            not isinstance(locked_refs, list)
+            or not all(isinstance(ref, str) and ref for ref in locked_refs)
+        ):
+            return {"error": "locked_refs must be a list of non-empty references"}
+        locked = tuple(sorted(set(locked_refs or ())))
+
+        expected_identity = _board_identity(pcb_path)
+        data = load_pcb(pcb_path)
+        if _board_identity(pcb_path) != expected_identity:
+            return {
+                "error": (
+                    f"Board {pcb_path!r} changed while the placement plan was reading it; "
+                    "no plan created. Retry against the current board."
+                ),
+                "reason": "conflict",
+            }
+
+        net_weights = net_weights_for_board(pcb_path, board_net_names(data), weights_used)
+        baseline = ObjectiveBaseline.from_board(data, net_weights)
+        objective = PlacementObjective(weights_used, baseline, net_weights=net_weights)
+        before = objective.evaluate(data)
+
+        clearance = resolve_edge_clearance_mm(pcb_path, edge_clearance_mm)
+        try:
+            plan = plan_placement(
+                data,
+                iterations=iterations,
+                weights=weights_used,
+                locked_refs=locked,
+                net_weights=net_weights,
+                refine=refine,
+                edge_clearance_mm=clearance,
+            )
+        except PlacementLegalizationError as exc:
+            return {
+                "error": str(exc),
+                "reason": "legality_failed",
+                "violations": list(exc.violations),
+            }
+        except ValueError as exc:
+            return {"error": str(exc)}
+
+        refinement = getattr(plan, "refinement", None)
+        refinement_rotations = refinement.rotations if refinement is not None else None
+        gate_violations = measure_violations(
+            data,
+            plan.positions,
+            edge_clearance_mm=clearance,
+            movable=plan.movable,
+            rotations=refinement_rotations,
+        )
+        blocking = hard_gate(gate_violations, plan.movable)
+        legality = legality_payload(
+            gate_violations,
+            gate_passed=not blocking,
+            edge_clearance_mm=clearance,
+            outline_mode=outline_geometry(data).mode,
+        )
+        if blocking:
+            details = "; ".join(
+                f"{violation.reference} {violation.rule} {violation.value:.6g}"
+                for violation in blocking
+            )
+            return {
+                "error": f"Hard legality gate failed: {details}",
+                "reason": "legality_failed",
+                "violations": [violation.to_dict() for violation in blocking],
+                "legality": legality,
+            }
+
+        moves: list[dict[str, Any]] = []
+        for ref in sorted(plan.movable):
+            node = find_footprint(data, ref)
+            fx, fy, fr = get_fp_at(node)
+            tx, ty = plan.positions.get(ref, (fx, fy))
+            tr = (
+                refinement_rotations[ref]
+                if refinement_rotations is not None and ref in refinement_rotations
+                else fr
+            )
+            from_pos = {
+                "x_mm": round(fx, 4),
+                "y_mm": round(fy, 4),
+                "rotation_deg": round(fr, 4),
+            }
+            to_pos = {
+                "x_mm": round(tx, 4),
+                "y_mm": round(ty, 4),
+                "rotation_deg": round(tr, 4),
+            }
+            moves.append(
+                {
+                    "reference": ref,
+                    "from": from_pos,
+                    "to": to_pos,
+                    "moved": from_pos != to_pos,
+                }
+            )
+
+        apply_positions(data, plan.positions, rotations=refinement_rotations)
+        after = objective.evaluate(data)
+
+        created_at = _plan_now()
+        plan_id = uuid.uuid4().hex
+        record = _PlacementPlan(
+            plan_id=plan_id,
+            pcb_path=pcb_path,
+            identity=expected_identity,
+            moves=tuple(moves),
+            movable=frozenset(plan.movable),
+            clearance=clearance,
+            weights=weights_used,
+            iterations=iterations,
+            locked_refs=locked,
+            refine=refine,
+            edge_clearance_mm=resolved_override,
+            created_at=created_at,
+        )
+        with _PLACEMENT_PLANS_LOCK:
+            _PLACEMENT_PLANS[plan_id] = record
+        _prune_placement_plans(created_at)
+
+        return {
+            "success": True,
+            "plan_id": plan_id,
+            "pcb_path": pcb_path,
+            "created_at": created_at,
+            "expires_at": created_at + _PLACEMENT_PLAN_TTL_SECONDS,
+            "parameters": {
+                "weights": weights_used.as_dict(),
+                "iterations": iterations,
+                "locked_refs": list(locked),
+                "refine": bool(refine),
+                "edge_clearance_mm": resolved_override,
+            },
+            "moves": moves,
+            "movable_count": len(plan.movable),
+            "moved_count": sum(1 for move in moves if move["moved"]),
+            "max_displacement_mm": round(plan.legalization.max_displacement_mm, 3),
+            "objective_before": None if before.j is None else round(before.j, 6),
+            "objective_after": None if after.j is None else round(after.j, 6),
+            "terms_before": _objective_terms(before),
+            "terms_after": _objective_terms(after),
+            "metrics_before": _objective_metrics(before),
+            "metrics_after": _objective_metrics(after),
+            "legality": legality,
+            "refinement": None if refinement is None else refinement.as_dict(),
+        }
+
+    @mcp.tool()
+    async def pcb_apply_placement_plan(
+        plan_id: str,
+        *,
+        refs: list[str] | None = None,
+        overrides: list[dict[str, Any]] | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Apply a reviewed placement plan, optionally a subset with overrides.
+
+        ``plan_id`` must come from ``pcb_plan_placement`` and still be
+        current: plans live for one hour, are consumed by the first
+        successful apply, and are refused as ``stale_plan`` if the board file
+        changed since the plan was created.  Failed applies (invalid
+        arguments, hard-gate refusal, stale/busy/conflict) do not consume the
+        plan, so a corrected retry is allowed.
+
+        ``refs=None`` applies every movable footprint in the plan; a list
+        applies only those references (each must belong to the plan's
+        movable set; unknown, non-movable or duplicate entries return
+        ``invalid_argument``).  Unselected footprints keep their current
+        board position and rotation byte-for-byte.
+
+        ``overrides`` entries are ``{"reference", "x_mm"?, "y_mm"?,
+        "rotation_deg"?}``: each needs at least one of the three coordinate
+        keys, every value must be a finite real number (``bool``, NaN, Inf
+        and strings are rejected), and the reference must be among the
+        applied refs.  Omitted coordinate keys take the plan's ``to`` value,
+        not the board's current value.
+
+        Before writing, the hard legality gate is re-run on the FINAL
+        positions and rotations of exactly the applied references, with the
+        plan's edge-clearance setting: any blocking ``courtyard_overlap``,
+        ``outline_violation``, ``keepout_violation`` or ``opening_violation``
+        returns ``{"error", "reason": "legality_failed", "violations",
+        "legality"}`` and writes nothing.  ``edge_clearance`` remains
+        diagnostic.  The write is serialized with ``_board_lock``, checks the
+        board fingerprint again before saving, writes atomically with a
+        ``.bak`` backup, and marks the plan consumed only after a successful
+        save.
+
+        Error payloads use ``{"error", "reason"}`` with ``reason`` one of
+        ``plan_not_found``, ``plan_expired``, ``plan_consumed``,
+        ``stale_plan``, ``invalid_argument``, ``legality_failed``,
+        ``board_busy`` or ``conflict``.
+
+        Args:
+            plan_id: Opaque id returned by ``pcb_plan_placement``.
+            refs: Optional subset of movable references to apply.
+            overrides: Optional per-reference position/rotation edits.
+            ctx: MCP context (unused).
+
+        Returns:
+            On success: ``{"success": True, "plan_id", "pcb_path",
+            "applied": [{"reference", "from", "to"}], "applied_count",
+            "objective_before", "objective_after", "terms_before",
+            "terms_after", "metrics_before", "metrics_after", "legality",
+            "backup_path", "dry_run": False}``.
+        """
+        with _PLACEMENT_PLANS_LOCK:
+            record = _PLACEMENT_PLANS.get(plan_id)
+            if record is None:
+                return {
+                    "error": f"Unknown placement plan {plan_id!r}; create a new plan.",
+                    "reason": "plan_not_found",
+                }
+            now = _plan_now()
+            if now - record.created_at > _PLACEMENT_PLAN_TTL_SECONDS:
+                if record.in_use == 0:
+                    _PLACEMENT_PLANS.pop(plan_id, None)
+                return {
+                    "error": f"Placement plan {plan_id!r} has expired; create a new plan.",
+                    "reason": "plan_expired",
+                }
+            if record.consumed:
+                return {
+                    "error": f"Placement plan {plan_id!r} has already been applied.",
+                    "reason": "plan_consumed",
+                }
+            record.in_use += 1
+
+        try:
+            try:
+                with _board_lock(record.pcb_path):
+                    with _PLACEMENT_PLANS_LOCK:
+                        if record.consumed:
+                            return {
+                                "error": f"Placement plan {plan_id!r} has already been applied.",
+                                "reason": "plan_consumed",
+                            }
+
+                    if _board_identity(record.pcb_path) != record.identity:
+                        return {
+                            "error": (
+                                f"Board {record.pcb_path!r} changed since the placement plan "
+                                "was created; nothing written. Create a new plan."
+                            ),
+                            "reason": "stale_plan",
+                        }
+                    data = load_pcb(record.pcb_path)
+                    if _board_identity(record.pcb_path) != record.identity:
+                        return {
+                            "error": (
+                                f"Board {record.pcb_path!r} changed while the placement plan "
+                                "was being applied; nothing written."
+                            ),
+                            "reason": "conflict",
+                        }
+
+                    def _invalid(message: str) -> dict[str, Any]:
+                        return {"error": message, "reason": "invalid_argument"}
+
+                    moves_by_ref = {move["reference"]: move for move in record.moves}
+                    if refs is None:
+                        applied_refs = sorted(record.movable)
+                    else:
+                        if not isinstance(refs, list) or not refs:
+                            return _invalid("refs must be a non-empty list of movable references")
+                        if not all(isinstance(ref, str) and ref for ref in refs):
+                            return _invalid("refs must contain non-empty strings")
+                        if len(set(refs)) != len(refs):
+                            return _invalid("refs must not contain duplicate references")
+                        unknown_refs = sorted(set(refs) - record.movable)
+                        if unknown_refs:
+                            return _invalid(
+                                "refs must name movable footprints from this plan; "
+                                f"not movable: {', '.join(unknown_refs)}"
+                            )
+                        applied_refs = sorted(refs)
+                    if not applied_refs:
+                        return _invalid("the plan has no movable footprints to apply")
+                    applied_ref_set = set(applied_refs)
+
+                    override_map: dict[str, dict[str, float]] = {}
+                    coord_keys = ("x_mm", "y_mm", "rotation_deg")
+                    allowed_keys = {"reference", *coord_keys}
+                    if overrides is not None:
+                        if not isinstance(overrides, list):
+                            return _invalid("overrides must be a list of objects")
+                        for entry in overrides:
+                            if not isinstance(entry, dict):
+                                return _invalid("each override must be an object")
+                            unknown_keys = sorted(set(entry) - allowed_keys)
+                            if unknown_keys:
+                                return _invalid(
+                                    f"unknown override field(s): {', '.join(unknown_keys)}"
+                                )
+                            ref = entry.get("reference")
+                            if not isinstance(ref, str) or not ref:
+                                return _invalid(
+                                    "each override must provide a non-empty 'reference'"
+                                )
+                            if ref not in applied_ref_set:
+                                return _invalid(
+                                    f"override reference {ref!r} is not in the applied ref set"
+                                )
+                            if ref in override_map:
+                                return _invalid(f"duplicate override for reference {ref!r}")
+                            if not any(key in entry for key in coord_keys):
+                                return _invalid(
+                                    f"override for {ref!r} must provide at least one of "
+                                    "x_mm, y_mm, rotation_deg"
+                                )
+                            cleaned: dict[str, float] = {}
+                            for key in coord_keys:
+                                if key not in entry:
+                                    continue
+                                value = entry[key]
+                                if (
+                                    isinstance(value, bool)
+                                    or not isinstance(value, int | float)
+                                    or not math.isfinite(float(value))
+                                ):
+                                    return _invalid(
+                                        f"override {key} for {ref!r} must be a finite "
+                                        f"number, got {value!r}"
+                                    )
+                                cleaned[key] = float(value)
+                            override_map[ref] = cleaned
+
+                    final: dict[str, tuple[float, float, float]] = {}
+                    for ref in applied_refs:
+                        to_pos = moves_by_ref[ref]["to"]
+                        override = override_map.get(ref, {})
+                        final[ref] = (
+                            override.get("x_mm", to_pos["x_mm"]),
+                            override.get("y_mm", to_pos["y_mm"]),
+                            override.get("rotation_deg", to_pos["rotation_deg"]),
+                        )
+                    final_positions = {ref: (value[0], value[1]) for ref, value in final.items()}
+                    final_rotations = {ref: value[2] for ref, value in final.items()}
+
+                    gate_violations = measure_violations(
+                        data,
+                        final_positions,
+                        edge_clearance_mm=record.clearance,
+                        movable=applied_ref_set,
+                        rotations=final_rotations,
+                    )
+                    blocking = hard_gate(gate_violations, applied_ref_set)
+                    legality = legality_payload(
+                        gate_violations,
+                        gate_passed=not blocking,
+                        edge_clearance_mm=record.clearance,
+                        outline_mode=outline_geometry(data).mode,
+                    )
+                    if blocking:
+                        details = "; ".join(
+                            f"{violation.reference} {violation.rule} {violation.value:.6g}"
+                            for violation in blocking
+                        )
+                        return {
+                            "error": f"Hard legality gate failed: {details}",
+                            "reason": "legality_failed",
+                            "violations": [violation.to_dict() for violation in blocking],
+                            "legality": legality,
+                        }
+
+                    net_weights = net_weights_for_board(
+                        record.pcb_path, board_net_names(data), record.weights
+                    )
+                    baseline = ObjectiveBaseline.from_board(data, net_weights)
+                    objective = PlacementObjective(
+                        record.weights, baseline, net_weights=net_weights
+                    )
+                    before = objective.evaluate(data)
+
+                    applied_payload: list[dict[str, Any]] = []
+                    for ref in applied_refs:
+                        node = find_footprint(data, ref)
+                        fx, fy, fr = get_fp_at(node)
+                        tx, ty, tr = final[ref]
+                        applied_payload.append(
+                            {
+                                "reference": ref,
+                                "from": {
+                                    "x_mm": round(fx, 4),
+                                    "y_mm": round(fy, 4),
+                                    "rotation_deg": round(fr, 4),
+                                },
+                                "to": {
+                                    "x_mm": tx,
+                                    "y_mm": ty,
+                                    "rotation_deg": tr,
+                                },
+                            }
+                        )
+
+                    apply_positions(data, final_positions, rotations=final_rotations)
+                    after = objective.evaluate(data)
+
+                    if _board_identity(record.pcb_path) != record.identity:
+                        return {
+                            "error": (
+                                f"Board {record.pcb_path!r} changed externally while the "
+                                "placement plan was being applied; nothing written."
+                            ),
+                            "reason": "conflict",
+                        }
+                    try:
+                        backup_path = save_pcb(record.pcb_path, data)
+                    except OSError as exc:
+                        return {
+                            "error": f"Failed to write PCB file: {exc}",
+                            "reason": "write_failed",
+                        }
+                    with _PLACEMENT_PLANS_LOCK:
+                        record.consumed = True
+
+                    return {
+                        "success": True,
+                        "plan_id": plan_id,
+                        "pcb_path": record.pcb_path,
+                        "applied": applied_payload,
+                        "applied_count": len(applied_payload),
+                        "objective_before": None if before.j is None else round(before.j, 6),
+                        "objective_after": None if after.j is None else round(after.j, 6),
+                        "terms_before": _objective_terms(before),
+                        "terms_after": _objective_terms(after),
+                        "metrics_before": _objective_metrics(before),
+                        "metrics_after": _objective_metrics(after),
+                        "legality": legality,
+                        "backup_path": backup_path,
+                        "dry_run": False,
+                    }
+            except _BoardBusyError as exc:
+                return {"error": str(exc), "reason": "board_busy"}
+        finally:
+            with _PLACEMENT_PLANS_LOCK:
+                record.in_use = max(0, record.in_use - 1)

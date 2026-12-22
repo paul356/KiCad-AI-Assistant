@@ -209,7 +209,9 @@ def test_tool_reports_shared_objective(placement_tools, board_path: Path) -> Non
     baseline = ObjectiveBaseline.from_board(before_data)
     objective = PlacementObjective(ObjectiveWeights(), baseline)
 
-    start, status = _run_placement(placement_tools, board_path, iterations=ITERATIONS)
+    start, status = _run_placement(
+        placement_tools, board_path, iterations=ITERATIONS, dry_run=False
+    )
 
     assert start["state"] == "queued"
     assert status["state"] == "done", status
@@ -283,8 +285,12 @@ def test_job_applies_netclass_overrides_to_the_optimizer(placement_tools, tmp_pa
     }
     weights_b = {**weights_a, "netclass_power": 1.0}
 
-    _, status_a = _run_placement(placement_tools, board_a, iterations=100, weights=weights_a)
-    _, status_b = _run_placement(placement_tools, board_b, iterations=100, weights=weights_b)
+    _, status_a = _run_placement(
+        placement_tools, board_a, iterations=100, weights=weights_a, dry_run=False
+    )
+    _, status_b = _run_placement(
+        placement_tools, board_b, iterations=100, weights=weights_b, dry_run=False
+    )
     assert status_a["state"] == "done", status_a
     assert status_b["state"] == "done", status_b
 
@@ -395,7 +401,7 @@ def test_placement_tool_and_score_tool_agree(placement_tools, score_tool, board_
     before_data = load_pcb(str(board_path))
     baseline = ObjectiveBaseline.from_board(before_data).as_dict()
 
-    _, status = _run_placement(placement_tools, board_path, iterations=ITERATIONS)
+    _, status = _run_placement(placement_tools, board_path, iterations=ITERATIONS, dry_run=False)
     result = status["result"]
     score = asyncio.run(score_tool(str(board_path), baseline=baseline, weights=DEFAULT_WEIGHTS))
 
@@ -466,6 +472,21 @@ def test_cancel_mid_run_leaves_board_byte_identical(placement_tools, board_path:
     assert not board_path.with_suffix(".kicad_pcb.bak").exists()
 
 
+def test_default_start_placement_job_is_dry_run(placement_tools, board_path: Path) -> None:
+    """Omitting ``dry_run`` computes a plan without touching the board."""
+    original = board_path.read_bytes()
+    mtime_ns = board_path.stat().st_mtime_ns
+
+    _, status = _run_placement(placement_tools, board_path, iterations=10)
+
+    assert status["state"] == "done", status
+    assert status["result"]["dry_run"] is True
+    assert status["result"]["backup_path"] is None
+    assert board_path.read_bytes() == original
+    assert board_path.stat().st_mtime_ns == mtime_ns
+    assert not board_path.with_suffix(".kicad_pcb.bak").exists()
+
+
 def test_tool_never_moves_a_locked_footprint(placement_tools, board_path: Path) -> None:
     """A KiCad-flagged locked footprint is bit-identical after a full job run."""
     data = load_pcb(str(board_path))
@@ -475,7 +496,7 @@ def test_tool_never_moves_a_locked_footprint(placement_tools, board_path: Path) 
     node.append([sexpdata.Symbol("locked"), sexpdata.Symbol("yes")])
     save_pcb(str(board_path), data)
 
-    _, status = _run_placement(placement_tools, board_path, iterations=10)
+    _, status = _run_placement(placement_tools, board_path, iterations=10, dry_run=False)
 
     assert status["state"] == "done"
     saved = load_pcb(str(board_path))
@@ -493,6 +514,7 @@ def test_locked_refs_pin_position_and_rotation(placement_tools, board_path: Path
         board_path,
         iterations=ITERATIONS,
         locked_refs=[reference],
+        dry_run=False,
     )
 
     assert status["state"] == "done", status
@@ -650,7 +672,7 @@ def test_reporter_failure_after_write_reports_done(
 
     monkeypatch.setattr(placement_module, "_placement_payload", boom)
 
-    _, status = _run_placement(placement_tools, board_path, iterations=5)
+    _, status = _run_placement(placement_tools, board_path, iterations=5, dry_run=False)
 
     assert status["state"] == "done", status
     assert "result" not in status
@@ -682,7 +704,9 @@ def test_done_job_is_never_observable_without_report(
     monkeypatch.setattr(placement_module, "_placement_payload", slow_payload)
 
     async def scenario() -> dict:
-        start = await placement_tools["start_placement_job"](str(board_path), iterations=5)
+        start = await placement_tools["start_placement_job"](
+            str(board_path), iterations=5, dry_run=False
+        )
         deadline = time.monotonic() + 60.0
         while not frozen.is_set() and time.monotonic() < deadline:
             await asyncio.sleep(0.01)
@@ -712,9 +736,13 @@ def test_end_to_end_job_is_deterministic(placement_tools, tmp_path: Path) -> Non
     shutil.copy(FIXTURE, second)
 
     async def scenario() -> tuple[dict, dict]:
-        start_first = await placement_tools["start_placement_job"](str(first), iterations=10)
+        start_first = await placement_tools["start_placement_job"](
+            str(first), iterations=10, dry_run=False
+        )
         status_first = await _wait_terminal(placement_tools, start_first["job_id"])
-        start_second = await placement_tools["start_placement_job"](str(second), iterations=10)
+        start_second = await placement_tools["start_placement_job"](
+            str(second), iterations=10, dry_run=False
+        )
         status_second = await _wait_terminal(placement_tools, start_second["job_id"])
         return status_first, status_second
 

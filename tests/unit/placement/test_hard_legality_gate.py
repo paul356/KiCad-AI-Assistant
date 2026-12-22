@@ -435,7 +435,7 @@ def test_job_gate_refuses_a_courtyard_in_the_panel_gap(
     before_mtime = board.stat().st_mtime_ns
     monkeypatch.setattr(placement_module, "plan_placement", lambda *args, **kwargs: _panel_plan())
 
-    status = _run_placement(placement_tools, board, iterations=5)
+    status = _run_placement(placement_tools, board, iterations=5, dry_run=False)
 
     assert status["state"] == "failed", status
     assert status["error"].startswith("Hard legality gate failed:")
@@ -510,7 +510,7 @@ def test_job_gate_refuses_a_courtyard_inside_a_rectangular_cutout(
     before_mtime = board.stat().st_mtime_ns
     monkeypatch.setattr(placement_module, "plan_placement", lambda *args, **kwargs: _cutout_plan())
 
-    status = _run_placement(placement_tools, board, iterations=5)
+    status = _run_placement(placement_tools, board, iterations=5, dry_run=False)
 
     assert status["state"] == "failed", status
     assert status["error"].startswith("Hard legality gate failed:")
@@ -540,7 +540,7 @@ def test_rectangular_cutout_finding_is_identical_in_score_and_job(
     assert score["legality"]["gate_passed"] is False
 
     monkeypatch.setattr(placement_module, "plan_placement", lambda *args, **kwargs: _cutout_plan())
-    status = _run_placement(placement_tools, board, iterations=5)
+    status = _run_placement(placement_tools, board, iterations=5, dry_run=False)
     job_findings = [entry for entry in status["violations"] if entry["rule"] == "opening_violation"]
 
     assert status["state"] == "failed", status
@@ -688,7 +688,7 @@ def test_unfillable_board_fails_without_writing(placement_tools, tmp_path: Path)
     before_hash = _sha256(board)
     before_mtime = board.stat().st_mtime_ns
 
-    status = _run_placement(placement_tools, board, iterations=5)
+    status = _run_placement(placement_tools, board, iterations=5, dry_run=False)
 
     assert status["state"] == "failed", status
     assert "board outline" in status["error"] or "legality" in status["error"]
@@ -745,7 +745,7 @@ def test_job_gate_refuses_an_illegal_plan_before_apply(
     )()
     monkeypatch.setattr(placement_module, "plan_placement", lambda *args, **kwargs: plan)
 
-    status = _run_placement(placement_tools, board, iterations=5)
+    status = _run_placement(placement_tools, board, iterations=5, dry_run=False)
 
     assert status["state"] == "failed", status
     assert status["dry_run"] is False
@@ -786,7 +786,7 @@ def test_job_refuses_multi_layer_keepout_and_writes_nothing(
     )()
     monkeypatch.setattr(placement_module, "plan_placement", lambda *args, **kwargs: plan)
 
-    status = _run_placement(placement_tools, board, iterations=5)
+    status = _run_placement(placement_tools, board, iterations=5, dry_run=False)
 
     assert status["state"] == "failed", status
     assert status["error"].startswith("Hard legality gate failed:")
@@ -1021,7 +1021,9 @@ def test_job_locked_reference_stays_in_place(placement_tools, tmp_path: Path) ->
     )
     before = get_fp_at(find_footprint(original, reference))[:2]
 
-    status = _run_placement(placement_tools, board, iterations=ITERATIONS, locked_refs=[reference])
+    status = _run_placement(
+        placement_tools, board, iterations=ITERATIONS, locked_refs=[reference], dry_run=False
+    )
 
     assert status["state"] == "done", status
     saved = load_pcb(str(board))

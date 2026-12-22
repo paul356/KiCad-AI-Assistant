@@ -420,7 +420,9 @@ kcaa
 | `align_footprints` | 将封装对齐到同一坐标轴 |
 | `distribute_footprints` | 沿坐标轴等间距分布封装 |
 | `move_footprints_by_delta` | 将封装整体平移 (dx, dy) |
-| `start_placement_job` | 启动后台解析摆放任务（全局求解 + 硬合法性闸：真实板框内含、keepout 与开孔）；闸失败时不写盘并返回结构化违规；报告摆放前后的同一目标函数值 |
+| `start_placement_job` | 启动后台解析摆放任务（全局求解 + 硬合法性闸：真实板框内含、keepout 与开孔）；默认 `dry_run=True`（只读）；闸失败时不写盘并返回结构化违规；报告摆放前后的同一目标函数值 |
+| `pcb_plan_placement` | 计算只读、可审阅的摆放方案，返回逐封装 `from`/`to` 位移、目标对比与合法性载荷，以及绑定板文件指纹的 `plan_id`（TTL 1 小时、单次消费），不修改板文件 |
+| `pcb_apply_placement_plan` | 应用已审阅方案（全部可移动封装或 `refs` 子集）并支持逐封装 `overrides`；在最终位置重跑硬合法性闸，拒绝过期/已消费/stale 方案，指纹校验通过后原子写盘并生成 `.bak` |
 | `find_free_pcb_area` | 搜索板上不与已有封装重叠、不侵入 keepout 且位于真实板框内的空闲区域 |
 | `get_placement_job_status` | 查询后台解析摆放任务状态 |
 | `cancel_placement_job` | 请求取消后台解析摆放任务 |

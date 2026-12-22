@@ -716,9 +716,142 @@ them: it fingerprints the board on read and re-checks the fingerprint before
 its single write, so a change by one of those sites ends the job in
 ``conflict`` instead of being overwritten.
 
+## Editable placement proposal (plan → adjust → apply)
+
+The primary LLM-driven workflow is a two-step proposal: compute a read-only
+plan, review or edit individual footprints, then apply it in one validated
+write.  Both tools reuse the shared planner, objective, legalizer, refinement
+and hard legality gate — no private metric or legality rule.
+
+### `pcb_plan_placement`
+
+```python
+pcb_plan_placement(
+    pcb_path: str,
+    weights: dict[str, float | None] | None = None,
+    iterations: int = 100,
+    locked_refs: list[str] | None = None,
+    *,
+    refine: bool = True,
+    edge_clearance_mm: float | None = None,
+) -> dict
+```
+
+* **Read-only**: the board is loaded with `load_pcb` only; content, mtime
+  and backups are unchanged.  The file fingerprint (`_board_identity`, size
+  + SHA-256) is captured before and after the load; a change while reading
+  returns `{"error": ..., "reason": "conflict"}` and creates no plan.
+* **Shared pipeline**: `plan_placement` with the same `iterations`,
+  `weights`, `locked_refs`, `refine` (`RefinementConfig`) and resolved
+  `edge_clearance_mm` as the job.  `before = objective.evaluate(data)` uses
+  `ObjectiveBaseline.from_board(data, net_weights)`; the in-memory
+  `after` is evaluated after `apply_positions(data, plan.positions,
+  rotations=refinement.rotations or None)` and nothing is written.
+* **Hard gate**: `measure_violations` + `hard_gate` on the planned
+  positions with the same movable-set semantics as the job, plus
+  `legality_payload(..., edge_clearance_mm=clearance,
+  outline_mode=outline_geometry(data).mode)`.  Blocking findings
+  (`courtyard_overlap`, `outline_violation`, `keepout_violation`,
+  `opening_violation` on a movable footprint) refuse to create a plan and
+  return `{"error": "Hard legality gate failed: ...", "reason":
+  "legality_failed", "violations": [...], "legality": {...}}`.
+  `edge_clearance` is diagnostic only and never blocks.
+* **Result**: `success: True`, `plan_id` (opaque uuid hex bound to the board
+  fingerprint and request parameters), `pcb_path`, `created_at`,
+  `expires_at` (Unix seconds), `parameters` (`weights`, `iterations`,
+  `locked_refs`, `refine`, `edge_clearance_mm`), `moves`,
+  `movable_count`, `moved_count`, `max_displacement_mm`,
+  `objective_before`/`objective_after` (rounded to 6 decimals or `null`),
+  `terms_before`/`terms_after`, `metrics_before`/`metrics_after`,
+  `legality` and `refinement` (`None` when `refine=False`).
+* **`moves`**: exactly one entry per footprint in the plan's movable set,
+  sorted by `reference`:
+  `{"reference", "from": {"x_mm", "y_mm", "rotation_deg"}, "to": {...},
+  "moved"}` with coordinates rounded to four decimals.  Locked footprints
+  (KiCad `locked` flag or `locked_refs`), tier-1/2 anchors and footprints
+  without courtyard geometry are **omitted** from `moves` (they still
+  contribute to the objective and legality checks).  Unchanged movable
+  footprints are listed with `moved: False` (`from == to`).  `from` is the
+  current board position; `to` is the final planned position plus the
+  refinement rotation (or the current rotation when refinement is off).
+  `moved_count` counts entries with `moved: True` (including refinement-only
+  rotations); the legalizer's internal `moved` diagnostic counts anchor
+  moves before refinement.
+
+### `pcb_apply_placement_plan`
+
+```python
+pcb_apply_placement_plan(
+    plan_id: str,
+    *,
+    refs: list[str] | None = None,
+    overrides: list[dict[str, Any]] | None = None,
+) -> dict
+```
+
+* `refs=None` applies every movable footprint in the plan.  A list applies
+  only those references; each must belong to the plan's movable set, and
+  unknown, non-movable or duplicate entries (as well as an empty list) return
+  `invalid_argument` without writing.
+* `overrides` is `[{"reference", "x_mm"?, "y_mm"?, "rotation_deg"?}, ...]`.
+  Every entry needs at least one coordinate/rotation field, its `reference`
+  must be among the applied refs, and every value must be a finite real
+  number (`bool`, NaN, Inf and strings are rejected).  Unknown fields and
+  duplicate overrides return `invalid_argument`.  Omitted fields keep the
+  plan's `to` value (not the board's current value).
+* Unselected footprints keep their existing position and orientation
+  byte-for-byte; locked/fixed footprints never appear in `moves` and cannot
+  be applied.
+* **Validation order**: look up the plan (exists / not expired / not
+  consumed) → take the per-board lock (`_board_lock`) → load the board and
+  compare its fingerprint against the plan (`stale_plan` if different) →
+  validate `refs`/`overrides` → build each selected reference's final
+  `(x, y, rotation)` → re-run `measure_violations` + `hard_gate` on the
+  **final** positions of the applied refs, with the plan's clearance and
+  final rotations → on a blocking finding return `legality_failed` with
+  `violations` and `legality` (board untouched, plan not consumed) →
+  record `before` → `apply_positions` → record `after` → re-check the board
+  fingerprint immediately before `save_pcb` (`conflict` if it changed) →
+  atomic write with `.bak` → mark the plan consumed.
+* **Success result**: `success: True`, `plan_id`, `pcb_path`, `applied`
+  (`[{reference, from, to}]` sorted by reference, reflecting overrides),
+  `applied_count`, `objective_before`/`objective_after`,
+  `terms_before`/`terms_after`, `metrics_before`/`metrics_after`,
+  `legality`, `backup_path` (`save_pcb` return value) and `dry_run: False`.
+
+### Plan lifecycle and error reasons
+
+Plans are held in `_PLACEMENT_PLANS` (one per-process dict with its own lock),
+bounded by `_PLACEMENT_PLAN_LIMIT = 64` and
+`_PLACEMENT_PLAN_TTL_SECONDS = 3600.0`.  Expired entries are pruned by
+`created_at`; over the limit, consumed plans are evicted before the oldest,
+and plans currently in use by an apply are never evicted.  A successful apply
+consumes the plan immediately; a failed apply (validation, gate, stale, busy,
+conflict) does not, so a corrected retry is allowed.  A stale plan remains
+usable until its TTL expires (or is regenerated).
+
+All apply errors use `{"error": "<message>", "reason": "<code>"}`:
+
+| `reason` | Meaning |
+| --- | --- |
+| `plan_not_found` | Unknown id, or already pruned/expired out of the table. |
+| `plan_expired` | The plan is older than the 1-hour TTL; create a new plan. |
+| `plan_consumed` | The plan was already applied successfully. |
+| `stale_plan` | The board file fingerprint differs from the plan's record; nothing written. Create a new plan. |
+| `invalid_argument` | Bad `refs` or `overrides`; nothing written. |
+| `legality_failed` | Final positions fail the hard gate; carries `violations` and `legality`; nothing written, plan not consumed. |
+| `board_busy` | Another operation holds the board lock; retry later. |
+| `conflict` | The board fingerprint changed during the apply after it was loaded; nothing written. |
+
+Concurrent applies of the same plan are serialized by the board lock; only
+one can write, and the other observes `plan_consumed`, `stale_plan` or
+`conflict`.  The plan lock is never held while waiting for the board lock.
+
 ## Background job
 
-`start_placement_job` is a cancellable background job, following the
+`start_placement_job` is the legacy single-call path; for reviewable edits
+prefer `pcb_plan_placement` → review/adjust → `pcb_apply_placement_plan`.
+It is a cancellable background job, following the
 routing job pattern (`CancelToken`, `check_cancel`, `RouteCancelled`):
 
 * dispatch validates arguments and returns a `job_id` in well under a second;
@@ -737,7 +870,9 @@ routing job pattern (`CancelToken`, `check_cancel`, `RouteCancelled`):
   leaves the board byte-identical and creates no backup.  This covers the
   other board-write sites — some already take the same board lock, the rest
   are outside this change; it is a check-then-write rule, not a lock;
-* `dry_run=True` never writes, so content and mtime are unchanged.
+* `dry_run` defaults to `True`: an omitted flag only computes and reports, so
+  content and mtime are unchanged and no `.bak` is created.  Explicit
+  `dry_run=False` opts into the legacy automatic board write.
 
 ## Reporting an improvement
 

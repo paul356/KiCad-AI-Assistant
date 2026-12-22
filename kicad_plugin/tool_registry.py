@@ -278,15 +278,20 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "suggest_placement_order": ToolPolicy(kind="query"),
     "export_pcb_layer_image": ToolPolicy(kind="query"),
     # PCB placement tools
-    # The job writes by default (dry_run defaults to False), so
-    # ``dry_run_arg`` is deliberately absent: a call that omits the argument
-    # must still get the pre-call snapshot.
+    # The job is read-only by default (dry_run defaults to True); only an
+    # explicit dry_run=False writes, so the pre-call snapshot is skipped for
+    # the default dry-run call.
     "start_placement_job": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
         auto_snapshot=True,
         mark_dirty=True,
+        dry_run_arg="dry_run",
     ),
+    "pcb_plan_placement": ToolPolicy(kind="query"),
+    # The board path lives in the server-side plan record, not the call
+    # arguments, so there is no path_arg to snapshot and dirty-mark here.
+    "pcb_apply_placement_plan": ToolPolicy(kind="file_mutation"),
     "get_placement_job_status": ToolPolicy(kind="query"),
     "cancel_placement_job": ToolPolicy(kind="query"),
     "set_footprint_position": ToolPolicy(

@@ -41,6 +41,8 @@ _AUTO_PLACEMENT_TOOLS = frozenset(
         "cancel_placement_job",
         "find_free_pcb_area",
         "get_placement_job_status",
+        "pcb_apply_placement_plan",
+        "pcb_plan_placement",
         "score_placement",
         "start_placement_job",
         "suggest_placement_order",
