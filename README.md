@@ -426,7 +426,9 @@ kcaa
 | `align_footprints` | Align footprints to the same axis |
 | `distribute_footprints` | Distribute footprints evenly along an axis |
 | `move_footprints_by_delta` | Translate footprints by (dx, dy) |
-| `start_placement_job` | Start a background analytic-placement job (global solve + hard legality gate: true-outline containment, keepouts and openings); a gate failure writes nothing and reports structured violations; reports the shared placement objective before and after |
+| `start_placement_job` | Start a background analytic-placement job (global solve + hard legality gate: true-outline containment, keepouts and openings); defaults to `dry_run=True` (read-only); a gate failure writes nothing and reports structured violations; reports the shared placement objective before and after |
+| `pcb_plan_placement` | Compute a read-only, reviewable placement proposal with per-footprint `from`/`to` moves, objective comparison and legality payload; returns a fingerprint-bound `plan_id`, canonical `pcb_path` and exact stored targets (1 h TTL, single-use) without touching the board; plan/apply share the board lock |
+| `pcb_apply_placement_plan` | Apply a reviewed plan to its canonical `pcb_path` (all movable footprints or a `refs` subset) with optional per-footprint `overrides`; re-runs the hard legality gate on the final exact positions, refuses invalid/stale/expired/consumed/busy plans or write failures, and writes atomically with `.bak` after a board-fingerprint check |
 | `find_free_pcb_area` | Find an area free of existing footprints, keepouts and outside the true board outline |
 | `get_placement_job_status` | Poll a background analytic-placement job |
 | `cancel_placement_job` | Request cancellation of an analytic-placement job |

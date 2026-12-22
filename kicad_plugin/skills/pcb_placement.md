@@ -1,8 +1,8 @@
 ---
 name: pcb-placement
 priority: 60
-description: "Footprint positioning, overlap check, group align/distribute operations, analytic placement job, placement scoring, placement-order suggestion and free-area search"
-tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, move_footprint_group, add_footprints_to_pcb, remove_footprints_from_pcb, suggest_placement_order, score_placement, start_placement_job, get_placement_job_status, cancel_placement_job, find_free_pcb_area, run_placement_gate]
+description: "Footprint positioning, overlap check, group align/distribute operations, editable placement plan/apply flow, analytic placement job, placement scoring, placement-order suggestion and free-area search"
+tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip_footprint, set_footprint_property, get_footprint_text, set_footprint_text, align_footprints, distribute_footprints, move_footprints_by_delta, assign_footprints_to_group, move_footprint_group, add_footprints_to_pcb, remove_footprints_from_pcb, suggest_placement_order, score_placement, pcb_plan_placement, pcb_apply_placement_plan, start_placement_job, get_placement_job_status, cancel_placement_job, find_free_pcb_area, run_placement_gate]
 ---
 # PCB placement workflow
 - Before placing, call **get_board_info** + **list_footprints** to understand
@@ -37,10 +37,58 @@ tools: [set_footprint_position, get_footprint_bbox, get_board_bounding_box, flip
   changes any subset of those per ``{"reference", "field", ...}`` entry
   (move, resize, rotate, align, hide/show) without changing the text value.
 
-## Automatic placement (analytic job)
+## Editable placement proposal (plan → review/adjust → apply)
 
-Use the analytic placement job for a first global pass over the movable
-parts; keep the manual tools above for targeted adjustments afterwards.
+Preferred workflow for an LLM-driven global pass: produce a read-only plan,
+review or edit a subset of footprints, then apply it once.
+
+1. **Plan** — **pcb_plan_placement(pcb_path, weights?, iterations?,
+   locked_refs?, *, refine=True, edge_clearance_mm?)** runs the same shared
+   solver/legalizer/refinement and hard legality gate as the job, but never
+   writes the board (content, mtime and backups unchanged).  It returns
+   canonical ``pcb_path``, ``plan_id`` (bound to the board fingerprint, TTL
+   1 hour, single-use), ``created_at``/``expires_at``, ``parameters`` and
+   ``moves`` — one entry per movable footprint, sorted by reference:
+   ``{reference, from: {x_mm, y_mm, rotation_deg}, to: {...}, moved}``
+   (unchanged movable footprints are listed with ``moved: False``).  Reported
+   coordinates are four-decimal approximations; the stored plan keeps exact
+   final positions and rotations.  Locked/fixed footprints and those without
+   a courtyard are omitted from ``moves`` but still count in the objective
+   and legality checks.  The payload also carries
+   ``objective_before/after``, ``terms_before/after``,
+   ``metrics_before/after``, ``movable_count``, ``moved_count``,
+   ``max_displacement_mm``, ``legality`` and ``refinement``.  A plan with no
+   movable footprints succeeds with ``moves: []``.
+2. **Review/adjust** — compare the moves and objective, then choose either a
+   full apply, a subset ``refs``, or per-footprint ``overrides``
+   (``[{reference, x_mm?, y_mm?, rotation_deg?}]``; omitted coordinate keys
+   take the plan's exact stored target, not the rounded report ``to`` or the
+   board's current value).
+3. **Apply** — **pcb_apply_placement_plan(plan_id, pcb_path, *, refs?,
+   overrides?)** must receive the exact ``pcb_path`` returned by the plan
+   (mismatched paths return ``invalid_argument``).  It validates the
+   request, re-runs the hard legality gate on the final exact positions of
+   the applied refs, checks the board fingerprint, writes once atomically
+   with a ``.bak`` backup and consumes the plan.  Unselected footprints keep
+   their existing position and orientation untouched; ``refs=None`` applies
+   every movable footprint in the plan (a zero-movable plan returns
+   ``invalid_argument``).
+4. **Errors** — payloads are ``{error, reason}``: ``plan_not_found``,
+   ``plan_expired`` (older than TTL), ``plan_consumed`` (already applied),
+   ``stale_plan`` (board changed after planning), ``invalid_argument``,
+   ``legality_failed`` (with structured ``violations`` and ``legality``),
+   ``board_busy``, ``conflict`` or ``write_failed``.  Failed applies do not
+   consume the plan; a stale/expired plan must be regenerated with
+   ``pcb_plan_placement``.  Plan and apply both take the per-board lock;
+   a busy board returns ``board_busy``.
+
+## Automatic placement (analytic job, legacy single-call path)
+
+The background job remains available for callers that want a single
+fire-and-forget pass; for reviewable placement prefer the plan → adjust →
+apply flow above.  The job now defaults to ``dry_run=True`` (read-only, no
+board write and no ``.bak``); only an explicit ``dry_run=False`` opts into
+the legacy automatic write.
 
 1. **Read the tier order** — **suggest_placement_order(pcb_path)** sorts
    every footprint by tier.  Tier 1 (connectors, mounting holes, test
@@ -61,14 +109,18 @@ parts; keep the manual tools above for targeted adjustments afterwards.
    ``hpwl_mm``, plus ``peak_density`` and ``decap_proximity_mm``) for every
    later score call.  A baseline taken
    after the optimization makes J meaningless (see invariants).
-3. **Preview with a dry run (recommended)** — **start_placement_job(pcb_path, dry_run=True, ...)**
+3. **Preview with the default dry run** — **start_placement_job(pcb_path, ...)**
    returns a ``job_id`` in well under a second and runs the solve on a
-   worker thread: solve → legalize → (skipped) write.  ``weights``
+   worker thread: solve → legalize → (skipped) write.  ``dry_run`` now
+   defaults to ``True`` (read-only: content and mtime unchanged, no ``.bak``);
+   pass ``dry_run=False`` explicitly for the legacy automatic write.  Prefer
+   ``pcb_plan_placement`` → review/adjust → ``pcb_apply_placement_plan``
+   (passing back the plan's ``pcb_path``) when you want to inspect or edit
+   individual moves first.  ``weights``
    (``hpwl``/``density``/``decap``, default 1.0/0.3/0.2, plus optional
    ``netclass_power``/``netclass_high_speed``/``netclass_differential``/
    ``netclass_default`` per-net HPWL overrides), ``iterations``
-   (1-500, default 100) and ``locked_refs`` are the other knobs.  The
-   default is ``dry_run=False``, which **writes the board**.
+   (1-500, default 100) and ``locked_refs`` are the other knobs.
 4. **Poll** — **get_placement_job_status(job_id)** reports ``state``
    (``queued``/``running``/``done``/``cancelled``/``failed``/``conflict``),
    ``phase`` (``solve``/``write``/``done``) and ``iteration``.  A ``done``
@@ -86,12 +138,15 @@ parts; keep the manual tools above for targeted adjustments afterwards.
    After a writing run, re-score the board with the baseline from step 2 to
    confirm the on-disk result; a dry run leaves the board untouched, so the
    job's reported metrics are the comparison.
-7. **Write once the hard legality gate passes** — dispatch
-   ``dry_run=False`` on its own once the plan is legal: a blocking
-   violation (``courtyard_overlap``, ``outline_violation``,
-   ``keepout_violation`` or ``opening_violation``) refuses the write and
-   returns structured ``violations``.  Report the before/after J
-   comparison and any ``violations`` to the user, but do not wait for user confirmation before writing.  The job writes once, atomically,
+7. **Write once the hard legality gate passes** — use
+   ``pcb_plan_placement`` → ``pcb_apply_placement_plan(plan_id, pcb_path,
+   ...)`` for the primary write flow, or dispatch the legacy
+   ``start_placement_job(..., dry_run=False)`` explicitly: a blocking
+   violation (``courtyard_overlap``,
+   ``outline_violation``, ``keepout_violation`` or ``opening_violation``)
+   refuses the write and returns structured ``violations``.  Report the
+   before/after J comparison and any ``violations`` to the user, but do not
+   wait for user confirmation before writing.  The job writes once, atomically,
    and creates a ``.bak``.
 
 ### Deterministic downstream indicators (opt-in, issue #474)
@@ -132,8 +187,10 @@ unchanged (plan §3.3 metric set, §2.5 instrumentation boundary).
 - **Writing is atomic and reversible** — the hard legality gate runs
   before the write: a blocking ``violations`` finding refuses the write
   and nothing is written; otherwise the job then writes once, atomically,
-  and creates a ``.bak`` next to the board.  ``dry_run=True`` never writes (content and mtime
-  unchanged).  Cancellation before the write leaves the bytes unchanged and
+  and creates a   ``.bak`` next to the board.  ``dry_run`` defaults to ``True`` and never
+  writes (content and mtime unchanged); ``dry_run=False`` is the explicit
+  legacy write opt-in.  Cancellation before the write leaves the bytes
+  unchanged and
   creates no backup.  The job fingerprints the board when it reads it and
   re-checks the fingerprint before writing: an external change in between
   ends the job in ``conflict`` — nothing written, no backup — and the job

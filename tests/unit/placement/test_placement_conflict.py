@@ -57,7 +57,9 @@ def test_board_changed_before_write_fails_with_conflict(placement_tools, board_p
     """A non-locking writer between load and write makes the job refuse."""
 
     async def scenario() -> tuple[dict, bytes]:
-        start = await placement_tools["start_placement_job"](str(board_path), iterations=30)
+        start = await placement_tools["start_placement_job"](
+            str(board_path), iterations=30, dry_run=False
+        )
         deadline = time.monotonic() + 60.0
         status: dict = {}
         while time.monotonic() < deadline:
@@ -104,7 +106,9 @@ def test_success_path_checks_identity(placement_tools, board_path: Path, monkeyp
     monkeypatch.setattr(placement_module, "_board_identity", counting_identity)
 
     async def scenario() -> dict:
-        start = await placement_tools["start_placement_job"](str(board_path), iterations=5)
+        start = await placement_tools["start_placement_job"](
+            str(board_path), iterations=5, dry_run=False
+        )
         deadline = time.monotonic() + 60.0
         status: dict = {}
         while time.monotonic() < deadline:

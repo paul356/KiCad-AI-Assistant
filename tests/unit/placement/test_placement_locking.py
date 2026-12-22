@@ -273,7 +273,7 @@ def test_manual_edit_during_job_is_refused_not_lost(tools, bench_path: Path) -> 
     edited_y = round((anchor.y + 2.0) / 1.27) * 1.27
 
     async def scenario() -> tuple[dict, dict, dict]:
-        start = await tools["start_placement_job"](str(bench_path), iterations=500)
+        start = await tools["start_placement_job"](str(bench_path), iterations=500, dry_run=False)
         # Wait for a real observable: the solver has completed an iteration.
         deadline = time.monotonic() + 60.0
         status: dict = {}

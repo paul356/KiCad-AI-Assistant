@@ -458,6 +458,7 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "remove_sheet_pin": {"sheet_structure"},
     # PCB mutations
     "start_placement_job": {"pcb_inventory", "pcb_placement"},
+    "pcb_apply_placement_plan": {"pcb_inventory", "pcb_placement"},
     "set_footprint_position": {"pcb_inventory", "pcb_placement"},
     "flip_footprint": {"pcb_inventory", "pcb_placement"},
     "set_footprint_property": {"pcb_properties"},
@@ -3274,10 +3275,8 @@ class LLMClient:
         # A call whose dry-run flag is truthy writes nothing: no pre-call
         # snapshot, no dirty mark, no coverage tracking.  This holds only for
         # tools whose policy declares ``dry_run_arg``.  ``start_placement_job``
-        # deliberately omits it: its default is a real write, so an omitted
-        # flag must still take the snapshot.  A placement dry run therefore
-        # still snapshots and marks the path dirty, while the job itself
-        # writes nothing.
+        # declares it because its default is now a read-only dry run; only an
+        # explicit ``dry_run=False`` takes the snapshot and writes.
         dry_run = tool_call_is_dry_run(policy, args)
 
         # Resolve the project once for both the pre-edit snapshot and the
