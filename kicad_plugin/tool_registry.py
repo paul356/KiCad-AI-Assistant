@@ -460,6 +460,12 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         auto_snapshot=True,
         mark_dirty=True,
     ),
+    "pcb_route_points": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
     "pcb_route_diff_pair": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",

@@ -1,8 +1,8 @@
 ---
 name: pcb-routing
 priority: 95
-description: "PCB pad-to-pad and differential-pair routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_diff_pair, length measurement and length/skew tuning, impedance (Z0/Zdiff) lookup and width/gap solving, netclass write-back, failure retry"
-tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_global, pcb_route_drc_loop, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
+description: "PCB routing workflow: get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_points, pcb_route_diff_pair; length/skew tuning, impedance (Z0/Zdiff) lookup/solve, netclass write-back, retries"
+tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_points, pcb_route_global, pcb_route_drc_loop, get_global_route_status, cancel_global_route, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
 ---
 # PCB routing workflow
 Connect pads belonging to the same net with DRC-clean tracks.
@@ -49,10 +49,12 @@ Connect pads belonging to the same net with DRC-clean tracks.
 
 ## Connectivity guards and retries
 
-Both ``pcb_route_pad_to_pad`` and ``pcb_route_diff_pair`` run
-connectivity guards by default (also for ``dry_run=True``).
+``pcb_route_pad_to_pad``, ``pcb_route_diff_pair`` and
+``pcb_route_points`` run connectivity guards by default (also for
+``dry_run=True``).
 
-- ``reason="already_connected"``: the endpoint pads are already
+- ``reason="already_connected"``: the endpoint pads (or, for
+  ``pcb_route_points``, the two snapped endpoint anchors) are already
   electrically connected on the net (direct track, through another pad,
   or through a filled zone/pour).  For ``pcb_route_diff_pair``, ``net``
   names the already-connected member.  Usually this means the net is
@@ -75,7 +77,9 @@ connectivity guards by default (also for ``dry_run=True``).
   ``allow_redundant=True`` alone does not bypass this guard.
 - ``reason="connectivity_regression"``: the post-write connectivity /
   endpoint-attachment check failed and the tool rolled the board back to
-  its pre-write bytes (and restored the previous ``.bak`` state).  Read
+  its pre-write bytes (and restored the previous ``.bak`` state).  For
+  ``pcb_route_points`` this includes the copper-island partition check
+  and `points_connected` on the two endpoint anchors.  Read
   ``error`` and re-inspect the board before retrying; do not treat the
   call as written unless ``written`` is true.
 - The opt-in flags are strict booleans: pass ``true``/``false``, never
@@ -111,10 +115,65 @@ instead of guessing coordinates.
    the descriptors before continuing.  Only tracks (segments/arcs) are
    removed — vias need **pcb_delete_vias**, and footprints/zones are never
    touched.
-4. Reroute the affected net(s) with **pcb_route_pad_to_pad** or
+4. Reroute the affected net(s) with **pcb_route_pad_to_pad**,
+   **pcb_route_points** (between dangling copper points) or
    **pcb_route_global**.
 5. Verify with **run_drc_check**; if violations remain, go back to step 1
    and iterate.
+
+## Point-to-point copper repair (`pcb_route_points`)
+
+This is **not automatic repair** — you decide which existing copper is
+bad, which segments to delete, and which two breakpoints to reconnect.
+`pcb_route_points` exposes the router's virtual endpoints for arbitrary
+same-net copper points:
+
+1. Locate the breakpoint with **list_tracks** (segment/arc endpoints) or
+   **get_ratsnest**, and remove damaged copper with **pcb_delete_tracks**
+   (or use **pcb_route_points** from an interior point to split a track;
+   the new split endpoints are visible to **list_tracks** and can then be
+   deleted with **pcb_delete_tracks**).
+2. Call **pcb_route_points** with `net` and `start`/`end` each
+   `{"x": mm, "y": mm, "layer": "F.Cu"}` (mm, +Y down, CCW-positive
+   rotation on screen).  Both points must lie on the net's existing
+   copper on the declared layer within 0.01 mm: pad copper (inside keeps
+   the anchor; within 0.01 mm outside snaps to the pad boundary), via
+   copper (snaps to the via centre), track/arc centreline (within
+   0.01 mm) or an existing vertex within 0.01 mm.  A point on track/arc
+   copper but off its centreline by more than 0.01 mm, on another
+   layer/net, on no copper, an unknown net or a malformed endpoint is
+   rejected with a structured error before routing; nothing is written
+   and no `.bak` is created.  Endpoint-validation rejections carry
+   `{"error", "reason", "net", "written": false, "backup_path": null}`
+   where `reason` is one of: `invalid_endpoint` (malformed endpoint
+   dict/coordinate/layer value or internal split geometry error),
+   `unknown_net` (net not declared or present in geometry),
+   `endpoint_layer_mismatch` (non-copper declared layer or copper only on
+   another layer), `endpoint_not_on_copper` (nothing on the declared
+   layer within 0.01 mm), `endpoint_off_centreline` (on track/arc copper
+   but more than 0.01 mm from its centreline), or `unsplittable_arc`
+   (point resolves inside a degenerate/unsplittable arc).
+3. An endpoint in the interior of a same-net segment/arc is split
+   internally at the projected point into two preserving pieces (same
+   net/layer/width/geometry and total length; arc midpoints on the
+   original circle) so the new route attaches at a real vertex; this is
+   not a public split/trim tool.  `dry_run=True` previews the route and
+   split (`split_count` / `splits`) without changing the board bytes or
+   creating a `.bak`.
+4. `waypoints` (pns only; `astar` with waypoints rejects) and `options`
+   (`via_pairs`, `turn_penalty`, `layer_hint`) match
+   `pcb_route_pad_to_pad`; cross-layer endpoints and via anchors work the
+   same way.  Same connectivity guards apply: already-connected points
+   are refused unless `allow_redundant=True` (which, for a net found
+   already connected, also exempts it from the contact guard), and new
+   copper touching same-net copper off the endpoint regions (pad copper,
+   via disc, or track/arc endpoint cap) is refused unless
+   `allow_same_net_contact=True`.
+5. After writing, post-write checks verify copper islands did not split,
+   both endpoint points remain attached to net copper, and they are
+   connected; a failure rolls the board back with `connectivity_regression`.
+6. Optionally validate with **run_drc_check** or **pcb_route_drc_loop**
+   for the larger net/board loop.
 
 ## Batch global routing
 
@@ -320,7 +379,7 @@ classes; these two impedance tools stay read-only.
    nets)`` moves each net into the class by exact-match pattern; a net
    previously in another class has its old pattern removed.
 6. **Reroute or retune the affected nets** — ``pcb_route_pad_to_pad``,
-   ``pcb_route_diff_pair``, ``pcb_tune_length`` and
+   ``pcb_route_points``, ``pcb_route_diff_pair``, ``pcb_tune_length`` and
    ``pcb_tune_diff_pair_skew`` resolve width/gap from the netclass for new
    copper.  Tracks already written keep their stored width, so a netclass
    change does not reshape existing routing.

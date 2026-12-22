@@ -111,6 +111,7 @@ tree.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import heapq
 import math
@@ -142,6 +143,7 @@ __all__ = [
     "pad_to_pad_segments",
     "pads_connected",
     "parse_stackup",
+    "points_connected",
     "pour_connected_pads",
     "read_stackup",
 ]
@@ -485,6 +487,7 @@ class CopperVia:
     y: float
     net: str
     layers: tuple[str, ...]
+    diameter: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1092,7 +1095,17 @@ def _build_geometry(pcb_path: str, data: list[Any] | None) -> _Geometry:
                 continue
             layers_node = _find_sub(item, "layers")
             layers = tuple(_sym(v) for v in layers_node[1:]) if layers_node is not None else ()
-            geom.vias.setdefault(net, []).append(CopperVia(x=x, y=y, net=net, layers=layers))
+            size_node = _find_sub(item, "size")
+            diameter = _float_at(size_node, 1) if size_node is not None else None
+            geom.vias.setdefault(net, []).append(
+                CopperVia(
+                    x=x,
+                    y=y,
+                    net=net,
+                    layers=layers,
+                    diameter=diameter if diameter is not None and diameter > 0 else 0.0,
+                )
+            )
     return geom
 
 
@@ -1123,6 +1136,17 @@ class _PointIndex:
         self.points.append((x, y))
         self._cells.setdefault((cx, cy), []).append(idx)
         return idx
+
+    def find(self, x: float, y: float) -> int | None:
+        """Return the coincident point index without creating one."""
+        cx, cy = self._cell(x, y)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for idx in self._cells.get((cx + dx, cy + dy), ()):
+                    px, py = self.points[idx]
+                    if math.hypot(px - x, py - y) <= _COINCIDENT_MM:
+                        return idx
+        return None
 
 
 class _DisjointSet:
@@ -1902,6 +1926,165 @@ def copper_components(
 def copper_component_count(pcb_path: str, net: str, *, data: list[Any] | None = None) -> int:
     """Number of disjoint copper islands of *net*."""
     return len(copper_components(pcb_path, net, data=data))
+
+
+def _via_span_layers(declared: Sequence[str], copper_layers: Sequence[str]) -> frozenset[str]:
+    """Copper layers a via barrel occupies on a board (through vs blind/buried).
+
+    A through via declares the outer copper layers (``F.Cu``/``B.Cu``) and
+    spans the whole copper stack; a blind/buried via keeps its explicit
+    layer set.  Mirrors ``_NetGraph._add_via``.
+    """
+    declared_set = {layer for layer in declared if layer}
+    stack = list(copper_layers)
+    if not declared_set:
+        return frozenset(stack)
+    if {"F.Cu", "B.Cu"}.issubset(declared_set) or "*.Cu" in declared_set:
+        return frozenset(stack) if stack else frozenset(declared_set)
+    if not stack:
+        return frozenset(declared_set)
+    return frozenset(layer for layer in declared_set if layer in stack) or frozenset(declared_set)
+
+
+def _point_segment_distance(
+    x: float, y: float, start: tuple[float, float], end: tuple[float, float]
+) -> float:
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    denom = dx * dx + dy * dy
+    if denom <= 1e-18:
+        return math.hypot(x - start[0], y - start[1])
+    t = ((x - start[0]) * dx + (y - start[1]) * dy) / denom
+    tc = min(1.0, max(0.0, t))
+    qx, qy = start[0] + tc * dx, start[1] + tc * dy
+    return math.hypot(x - qx, y - qy)
+
+
+def _point_arc_distance(arc: CopperArc, x: float, y: float) -> float:
+    """Distance to a 3-point arc's true curve (never the chord)."""
+    if arc.center is None or arc.radius <= 0 or abs(arc.sweep_rad) <= 1e-12:
+        return _point_segment_distance(x, y, arc.start, arc.end)
+    cx, cy = arc.center
+    distance = math.hypot(x - cx, y - cy)
+    start_angle = math.atan2(arc.start[1] - cy, arc.start[0] - cx)
+    angle = math.atan2(y - cy, x - cx)
+    tau = 2.0 * math.pi
+    if arc.sweep_rad >= 0:
+        delta = (angle - start_angle) % tau
+    else:
+        delta = (start_angle - angle) % tau
+    if delta <= abs(arc.sweep_rad) + 1e-12:
+        return abs(distance - arc.radius)
+    return min(
+        math.hypot(x - arc.start[0], y - arc.start[1]),
+        math.hypot(x - arc.end[0], y - arc.end[1]),
+    )
+
+
+def points_connected(
+    pcb_path: str,
+    net: str,
+    start: tuple[float, float],
+    end: tuple[float, float],
+    *,
+    start_layer: str,
+    end_layer: str,
+    data: list[Any] | None = None,
+    tol: float = 0.01,
+) -> bool:
+    """True when two arbitrary copper points are electrically connected on *net*.
+
+    Each point is attached to the graph nodes of ``net`` whose copper covers
+    it on its declared layer: pads (``Pad.contains`` and a matching layer),
+    segments and arcs (distance to the true copper curve <= width / 2 + *tol*),
+    and vias (inside the copper disk on a layer the barrel spans).  Filled
+    pours count: a point covered by a fill joins that fill's nodes, and two
+    points covered by the same fill connect even when that fill has no graph
+    node of its own.  A missing layer / off-copper point simply contributes
+    no nodes (returns ``False`` unless the other point shares a fill).
+    """
+    geom = _build_geometry(pcb_path, data)
+    graph = _NetGraph(geom.stackup, geom.copper_layers)
+    pads = geom.pads.get(net, [])
+    graph.add_copper(
+        geom.segments.get(net, []),
+        geom.arcs.get(net, []),
+        geom.vias.get(net, []),
+        geom.stackup.thickness_mm,
+        pads=pads,
+    )
+    graph.add_pads(pads)
+    pours = geom.pours.get(net, [])
+    graph.add_pours(pours)
+    dsu = graph.connectivity()
+
+    fills = _pour_shapes(pours)
+    fill_nodes: list[set[int]] = []
+    for layer, shape in fills:
+        covered = set(graph._nodes_covered(layer, shape))
+        for pad, pad_nodes in graph.pads:
+            if pad_nodes and _pour_attaches_pad(shape, layer, pad, _pad_copper(pad)):
+                covered.add(pad_nodes[0])
+        fill_nodes.append(covered)
+
+    def _node_at(layer: str, x: float, y: float) -> int | None:
+        point_index = graph._index.find(x, y)
+        if point_index is None:
+            return None
+        return graph._node_of.get((layer, point_index))
+
+    def _coverage(point: tuple[float, float], layer: str) -> tuple[set[int], set[int]]:
+        px, py = float(point[0]), float(point[1])
+        nodes: set[int] = set()
+        covered_fills: set[int] = set()
+        for pad, pad_nodes in graph.pads:
+            if layer in pad.layers and pad.contains(px, py):
+                nodes.update(pad_nodes)
+        for seg in geom.segments.get(net, []):
+            if seg.layer != layer:
+                continue
+            if _point_segment_distance(px, py, seg.start, seg.end) <= seg.width / 2.0 + tol:
+                for endpoint in (seg.start, seg.end):
+                    node = _node_at(layer, endpoint[0], endpoint[1])
+                    if node is not None:
+                        nodes.add(node)
+        for arc in geom.arcs.get(net, []):
+            if arc.layer != layer:
+                continue
+            if _point_arc_distance(arc, px, py) <= arc.width / 2.0 + tol:
+                for endpoint in (arc.start, arc.end):
+                    node = _node_at(layer, endpoint[0], endpoint[1])
+                    if node is not None:
+                        nodes.add(node)
+        for via in geom.vias.get(net, []):
+            if via.diameter <= 0:
+                continue
+            span = _via_span_layers(via.layers, geom.copper_layers)
+            if layer not in span:
+                continue
+            if math.hypot(px - via.x, py - via.y) > via.diameter / 2.0 + tol:
+                continue
+            for via_layer in span:
+                node = _node_at(via_layer, via.x, via.y)
+                if node is not None:
+                    nodes.add(node)
+        point_shape = _ShapelyPoint(px, py)
+        for index, ((layer_i, shape), covered_nodes) in enumerate(zip(fills, fill_nodes)):
+            if layer_i != layer:
+                continue
+            if shape.distance(point_shape) <= tol:
+                covered_fills.add(index)
+                nodes.update(covered_nodes)
+        return nodes, covered_fills
+
+    start_nodes, start_fills = _coverage(start, start_layer)
+    end_nodes, end_fills = _coverage(end, end_layer)
+    if start_fills & end_fills:
+        return True
+    if not start_nodes or not end_nodes:
+        return False
+    start_roots = {dsu.find(node) for node in start_nodes}
+    end_roots = {dsu.find(node) for node in end_nodes}
+    return bool(start_roots & end_roots)
 
 
 def pads_connected(

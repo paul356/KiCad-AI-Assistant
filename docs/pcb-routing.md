@@ -836,11 +836,235 @@ backup is reported the same way.  When the board itself is restored,
 `written` is `false`; `warning` is absent unless a backup operation had to
 be reported.
 
+## Point-to-point copper repair (`pcb_route_points`)
+
+`pcb_route_points` connects two arbitrary points on a net's existing
+copper (pads, tracks/arcs, vias) for localized copper repair.  This is
+**not an automatic repair tool — the agent decides which segment to
+delete and which route to take**; the tool only validates the endpoints,
+splits a containing track internally when needed, and routes between the
+two points under the same guards and write semantics as pad-to-pad
+routing.
+
+```python
+await pcb_route_points(
+    pcb_path="/path/to/board.kicad_pcb",
+    net="VCC",
+    start={"x": 30.0, "y": 30.0, "layer": "F.Cu"},
+    end={"x": 45.0, "y": 30.0, "layer": "F.Cu"},
+    ctx=None,
+    width=0.2,            # None -> netclass/DRC track width
+    algorithm="pns",      # None -> vision: pns, text-only: astar
+    waypoints=None,       # pns-only anchor chain, same schema as pad-to-pad
+    dry_run=False,        # True -> preview route + split, write nothing
+    options={"via_pairs": (("F.Cu", "B.Cu"),), "turn_penalty": 0.3, "layer_hint": "F.Cu"},
+    allow_redundant=False,
+    allow_same_net_contact=False,
+)
+```
+
+Signature and inputs:
+
+* `start` and `end` are `{"x": float, "y": float, "layer": "F.Cu"}` in
+  millimetres, **+Y down**, with **CCW-positive on-screen rotation**
+  (KiCad PCB convention; no rotation math is added by this tool).
+* `net` must exist on the board (declared `(net ...)` table or geometry
+  nets).  Each `layer` must be a copper layer the board actually has.
+* `width=None` resolves from the netclass exactly as pad-to-pad
+  routing; an explicit value is passed through.  Clearance and via
+  sizing always come from the board's design rules.
+* `algorithm=None` defaults to `"pns"` for vision-capable models and
+  `"astar"` for text-only models.  `waypoints` uses the same schema and
+  rules as `pcb_route_pad_to_pad` (soft `waypoint` and `via` anchors);
+  `astar` with waypoints is rejected with the existing
+  `waypoints are only supported with algorithm='pns'` error.
+* `options` accepts the same keys and defaults (`via_pairs`,
+  `turn_penalty`, `layer_hint`); `layer_hint` is accepted for interface
+  parity and has no effect because both endpoint layers are explicit.
+* `allow_redundant` and `allow_same_net_contact` must be strict booleans
+  (same error messages as `pcb_route_pad_to_pad`).
+
+Endpoint hard validation runs before routing, under the per-board lock,
+using the loaded board data (also under `dry_run=True`).  A rejection
+never modifies the board, never creates a `.bak`, and returns
+`{"error": ..., "reason": ..., "net": ..., "written": false,
+"backup_path": null}`.  For each endpoint:
+
+* **Tolerance is 0.01 mm** (`ENDPOINT_TOL_MM`).
+* **Pad copper:** any same-net pad on that layer whose real copper
+  outline (`_pad_copper`) buffered by 0.01 mm covers the point.  A point
+  inside the pad shape keeps the requested anchor; a point within
+  0.01 mm *outside* the shape snaps to the nearest point of the pad
+  copper boundary.  The real `(ref, pad)` is passed to the router.
+* **Via copper:** any same-net via whose barrel touches that layer
+  (through vias span every copper layer; blind/buried vias only their
+  declared layers) and whose copper disk reaches within
+  `diameter / 2 + 0.01 mm`.  The route anchor snaps to the **via centre**.
+* **Track/arc copper:** a same-net segment or arc on that layer whose
+  copper covers the point within `width / 2 + 0.01 mm`, measured to the
+  segment or the **true circular arc curve (never the chord)**.  If the
+  point is within 0.01 mm of an existing same-net vertex (segment
+  endpoint or arc start/end on that layer), the anchor snaps to that
+  exact vertex and **no split** happens.  Otherwise the point must also
+  be within 0.01 mm of the segment/arc **centreline**: it snaps to the
+  projection and plans an internal split there.  A point on track/arc
+  copper but more than 0.01 mm from the centreline (for example on the
+  flank of a wide track) is rejected with a clear error naming the
+  endpoint, kind, net, layer and distance from the centreline.
+ * **Precedence:** pad > via > existing same-net vertex (nearest, with
+   lexicographic `(x, y)` tie-break) > segment/arc interior.  A point on
+   no same-net copper of the declared layer is rejected (`reason:
+   "endpoint_not_on_copper"`); unknown net, wrong/non-copper layer and
+   malformed endpoint dicts are rejected before any routing/writing.
+
+Endpoint-validation rejections return `{"error": ..., "reason": ...,
+"net": ..., "written": false, "backup_path": null}` (plus
+`"endpoint": "start" | "end"` when one endpoint failed).  The emitted
+`reason` tokens are:
+
+* `"invalid_endpoint"` — malformed endpoint dict, coordinate or layer
+  value, or an internal split geometry error.
+* `"unknown_net"` — `net` is neither declared nor present in board
+  geometry.
+* `"endpoint_layer_mismatch"` — declared `layer` is not a copper layer of
+  the board, or the point lies on `net` copper only on a different layer.
+* `"endpoint_not_on_copper"` — no same-net copper on the declared layer
+  within 0.01 mm.
+* `"endpoint_off_centreline"` — the point is on same-net track/arc copper
+  but more than 0.01 mm from its centreline.
+* `"unsplittable_arc"` — the point resolves inside a degenerate or
+  geometrically unsplittable arc.
+
+Internal split behavior (not a public split tool; no
+`pcb_split_track`/trim/interval-delete tool is added and
+`pcb_delete_tracks` is unchanged):
+
+* When an endpoint resolves to the interior of a same-net
+  `(segment ...)` or `(arc ...)`, that exact record (matched by
+  net/layer/width/endpoints, first in document order) is replaced in
+  memory by two records split at the snapped point.
+* **Segment:** original-start -> P and P -> original-end, same net,
+  layer and width; total length is unchanged and connectivity is
+  preserved.  P becomes a real vertex.
+* **Arc:** `(arc (start) (mid1) (P))` and `(arc (P) (mid2) (end))` on
+  the same net/layer/width and original circle/sweep direction, with
+  each midpoint at half the sub-arc sweep.  Total arc length is
+  preserved (verified within 1e-6 mm) and both sub-arcs lie on the
+  original circle.  A degenerate or geometrically unsplittable arc is
+  rejected with a clear error naming the arc/net/layer/point and
+  "cannot split arc"; broken geometry is never silently written.
+* Splits apply sequentially, start endpoint first then end endpoint; if
+  both endpoints split the same original record, the second record's
+  `original` is the then-current half, and its generated endpoints are
+  real vertices visible to `list_tracks` and removable with
+  `pcb_delete_tracks`.
+* For a real write, the split plan is applied to the freshly loaded
+  board before route copper is appended, so split and route commit in
+  one atomic write/`.bak`.  If the matching original node cannot be
+  found in the fresh data, the call returns a clear error and writes
+  nothing.
+* `dry_run=True` applies the same split computation to in-memory data
+  for the preview and same-net contact check, and reports
+  `split_count`/`splits`; the board file stays byte-identical and no
+  `.bak` is created.
+
+Connectivity guards and opt-ins (same `#482` semantics as pad-to-pad):
+
+* **Pre-check (`already_connected`):** under the lock before routing
+  (also `dry_run=True`), `points_connected` checks whether the two
+  snapped endpoint anchors already share a copper island on `net`
+  (tracks, arcs, vias, pads, or a filled pour).  If so the call is
+  refused with `reason: "already_connected"`, `net`, `written: false`,
+  `backup_path: null` unless `allow_redundant=True`.
+* **Same-net contact:** after routing and before writing (also
+  `dry_run=True`), new route copper (segments/arcs/vias) touching
+  existing same-net copper away from the endpoint regions is refused
+  with `reason: "same_net_contact"` and
+  `collision: {"kind": "track" | "via" | "pad", "layer": "...",
+  "location": [x, y]}` unless `allow_same_net_contact=True`.  The check
+  runs against the board data with the planned splits applied in
+  memory, so the split halves are existing copper.  Exemptions: a pad
+  endpoint subtracts the containing pad's copper shape; a via endpoint
+  exempts the via's copper disc; a track/arc endpoint exempts a small
+  cap around the snapped anchor of radius
+  `max(new route segment width, endpoint copper width) + 0.01 mm`.
+  Arcs are included as same-net obstacles (`kind: "track"` unless a via
+  is involved).
+* **Composition:** `allow_same_net_contact=True` always allows the
+  branch/merge.  For a net that the pre-check found already connected,
+  `allow_redundant=True` also exempts that net from the same-net contact
+  guard for this call (so the old force-reroute behavior works with
+  `allow_redundant=True` alone).  For a net that was *not* already
+  connected, `allow_redundant=True` alone still rejects contact with
+  `same_net_contact`.
+* **Post-write validation:** for real writes, `_commit_board_with_postcheck`
+  re-reads the written board and checks (1) the pre-write copper-island
+  partition was not split and the island count did not increase
+  (`_connectivity_error(before_islands, copper_components(pcb_path, net),
+  net)` captured from the pre-write board before split/route), and
+  (2) `points_connected(pcb_path, net, start_anchor, end_anchor,
+  start_layer=..., end_layer=...)` is true (the point-specific
+  endpoint-attachment check, even with `allow_redundant=True`).  Failure
+  restores the exact pre-call board bytes and pre-existing `.bak`
+  state and returns the #482 rollback envelope with `reason:
+  "connectivity_regression"`, `written`, `restored`, `backup_path` and
+  `warning`.
+
+Success response shape is the `pcb_route_pad_to_pad` response (`segment_count`,
+`segments`, `arc_count`, `arcs`, `shoved`, `corner_mode`, `algorithm`,
+`via_count`, `vias`, `layers_used`, `start`, `end`, `via_sites`,
+`waypoint_violated`, `violated_waypoints`, `strategy`, `backup_path`,
+`pcb_path`, `dry_run`) **plus** `split_count` and `splits`.  `start`/`end`
+are the actual route endpoints used (snapped points when snapping
+happened) as `[x, y]`.  `splits` holds one record per internal split in
+application order (start endpoint first, then end endpoint):
+
+```json
+{
+  "kind": "segment",
+  "point": [x, y],
+  "net": "VCC",
+  "layer": "F.Cu",
+  "width": 0.2,
+  "original": {"x1": ..., "y1": ..., "x2": ..., "y2": ..., "width": 0.2, "layer": "F.Cu", "net": "VCC"},
+  "parts": [
+    {"x1": ..., "y1": ..., "x2": ..., "y2": ..., "width": 0.2, "layer": "F.Cu", "net": "VCC"},
+    {"x1": ..., "y1": ..., "x2": ..., "y2": ..., "width": 0.2, "layer": "F.Cu", "net": "VCC"}
+  ]
+}
+```
+
+For `kind == "arc"`, `original` and each `parts` entry use the response
+`arcs` shape (`start`, `mid`, `end`, `width`, `layer`, `net`).  `parts[0]`
+is original-start -> point and `parts[1]` is point -> original-end.
+
+Locking, atomic write, `.bak` backup, identity/external-change conflict
+(`board changed during routing; nothing written`), cancellation and PNS
+shove semantics reuse the exact `pcb_route_pad_to_pad` machinery; a
+failure shape is `{"error": ...}` (with optional `failed_path`), never
+written and never creating a `.bak`.
+
+### Repair workflow (agent-driven)
+
+`pcb_route_points` is **not an automatic repair** — the agent decides
+which segment to delete and which route to take:
+
+1. Locate the break or bad copper with `list_tracks` / `get_ratsnest`.
+2. Remove the bad copper with `pcb_delete_tracks` and/or use
+   `pcb_route_points` from an interior point to split a track; the split
+   creates real endpoints that are visible to `list_tracks` and can be
+   removed with `pcb_delete_tracks`.
+3. Call `pcb_route_points` between the dangling break endpoints, pads,
+   vias or arbitrary points on existing same-net copper.  Endpoint
+   validation and the connectivity/contact guards run automatically.
+4. Optionally verify with `run_drc_check` / `pcb_route_drc_loop` and
+   close the loop.
+
 ## Connectivity guards
 
-Both `pcb_route_pad_to_pad` and `pcb_route_diff_pair` run three
-connectivity guards by default.  They also run for `dry_run=True`: a
-rejected preview never writes the board or creates a `.bak`.
+`pcb_route_pad_to_pad`, `pcb_route_diff_pair` and `pcb_route_points` run
+three connectivity guards by default.  They also run for `dry_run=True`:
+a rejected preview never writes the board or creates a `.bak`.
 
 Before routing, under the per-board route lock, the tool checks whether
 the requested endpoint pads are already electrically connected on the
@@ -850,14 +1074,21 @@ as length measurement).  If they are, the call is refused with
 `reason: "already_connected"`, the offending `net`, `written: false`
 and `backup_path: null`.  For `pcb_route_diff_pair`, either member net
 (`net_p` or `net_n`) being already connected refuses the whole pair and
-the message/`net` names which one.  Pass `allow_redundant=True` to skip
-this pre-check and force a redundant reroute.
+the message/`net` names which one.  For `pcb_route_points`, the same
+pre-check runs on the two snapped endpoint anchors through
+`points_connected` (including filled pours); pass `allow_redundant=True`
+to skip this pre-check and force a redundant reroute.
 
 After the route is computed and before writing, the tool rejects new
 copper (`segments` / `arcs` / `vias` from this route) that touches
 existing copper of the **same net** (track, arc, via or pad) anywhere
-outside the route's endpoint pads.  This catches accidental same-net
-loops/parallel copper that DRC normally does not flag.  New track
+outside the route's endpoint pads.  For `pcb_route_points`, the
+endpoint regions exempt the containing pad copper shape, a via endpoint's
+copper disc, or a small track/arc endpoint cap (radius `max(new route
+segment width, endpoint copper width) + 0.01 mm`) around the snapped
+anchor; the check runs against the board data with planned splits
+applied.  This catches accidental same-net loops/parallel copper that
+DRC normally does not flag.  New track
 rectangles use the world model's flat-ended track geometry, and through
 vias are checked on every copper layer of the board (blind/buried vias
 on their explicit layers).  A hit returns `reason: "same_net_contact"`,
@@ -885,7 +1116,10 @@ is reported: each affected net's copper islands must not increase and no
 pre-write island may split (the same partition rule as length tuning),
 and the two endpoint pads must now be connected on each net (also with
 `allow_redundant=True`, a route that still fails to attach its endpoints
-is rejected).  A failed post-write check restores the exact pre-call
+is rejected).  For `pcb_route_points` the same post-write check verifies
+the copper-island partition and that `points_connected` is true for the
+two snapped endpoint anchors (its point-specific endpoint-attachment
+check).  A failed post-write check restores the exact pre-call
 board bytes and the pre-existing `.bak` state (a `.bak` the call created
 is removed; an existing `.bak` is left byte-identical).  The failure
 returns `reason: "connectivity_regression"` with `written`, `restored`,

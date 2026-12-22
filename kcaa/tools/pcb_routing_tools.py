@@ -41,7 +41,7 @@ from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
 import sexpdata
 from shapely.geometry import LineString, Point, box
-from shapely.ops import unary_union
+from shapely.ops import nearest_points, unary_union
 
 from kcaa.router.congestion import DEFAULT_PITCH_MM, _positive_float, build_congestion_map
 from kcaa.router.global_route import (
@@ -59,6 +59,8 @@ from kcaa.router.length import (
     CopperSegment,
     _build_geometry,
     _pad_copper,
+    _via_span_layers,
+    arc_length_mm,
     board_nets,
     copper_components,
     measure_net,
@@ -68,6 +70,7 @@ from kcaa.router.length import (
     pad_to_pad_segments,
     pads_connected,
     parse_stackup,
+    points_connected,
 )
 from kcaa.router.meander import (
     MeanderError,
@@ -3237,6 +3240,487 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 owner.release_from_loop()
 
     @mcp.tool()
+    async def pcb_route_points(
+        pcb_path: str,
+        net: str,
+        start: dict,
+        end: dict,
+        ctx: Context | None,
+        width: float | None = None,
+        algorithm: str | None = None,
+        waypoints: list[dict] | None = None,
+        dry_run: bool = False,
+        options: dict | None = None,
+        allow_redundant: bool = False,
+        allow_same_net_contact: bool = False,
+    ) -> tuple[str, Image] | str:
+        """Route a track between two arbitrary points on a net's existing copper.
+
+        Repairs a broken net locally without requiring both endpoints to be
+        footprint pads.  This is **not an automatic repair tool**: the caller
+        decides which existing copper is bad, which segment to delete, and
+        which two points to reconnect.  ``start`` and ``end`` are passed to
+        the router as virtual endpoints (``RouteRequest.start_xy``/``end_xy``
+        with explicit ``start_layer``/``end_layer``) after hard endpoint
+        validation; no free-floating point is accepted.
+
+        PCB coordinates: mm, +X right, **+Y down**, rotation
+        **CCW-positive on screen** (KiCad PCB convention; no rotation math is
+        applied in this tool).
+
+        Endpoint validation (before routing and under the per-board lock;
+        nothing is written and no ``.bak`` is created on rejection):
+
+        * ``net`` must exist on the board (declared ``(net ...)`` table or
+          geometry nets).
+        * ``start`` / ``end`` must each be a dict with finite numeric ``x``,
+          ``y`` (not bool/str/NaN/inf) and a non-empty string ``layer``
+          naming a copper layer present on the board.  A non-copper or
+          missing layer is rejected; malformed endpoint dicts are rejected
+          with a ``start`` / ``end`` field error.
+        * The point must lie on existing copper of ``net`` on ``layer``
+          within **0.01 mm** (``ENDPOINT_TOL_MM``):
+          - **pad copper**: any same-net pad on the layer whose real copper
+            outline buffered by 0.01 mm covers the point.  Inside the pad
+            shape the requested point is kept; within 0.01 mm outside it the
+            route anchor snaps to the nearest point of the pad copper
+            boundary.  The real ``(ref, pad)`` is passed to the router.
+          - **via copper**: any same-net via whose barrel spans the layer
+            and whose copper disk reaches within 0.01 mm of the point.
+            The route anchor snaps to the **via centre**.
+          - **track/arc copper**: a same-net segment or arc on the layer
+            whose copper (distance to the segment or true circular arc
+            curve, never the chord, ``<= width / 2 + 0.01``) covers the
+            point.  A point within 0.01 mm of an existing same-net vertex
+            (segment/arc endpoint on that layer) snaps to that exact vertex
+            with no split.  Otherwise the point must be within 0.01 mm of
+            the segment/arc **centreline**; it snaps to the projection and
+            plans an internal split there.  A point on track/arc copper but
+            more than 0.01 mm from the centreline (e.g. on the flank of a
+            wide track) is rejected with an error naming the endpoint, kind,
+            net, layer and distance from the centreline.
+          - Precedence when several candidates match: pad > via > existing
+            same-net vertex (nearest, lexicographic tie-break by ``(x, y)``)
+            > segment/arc interior.  A point on no same-net copper on the
+            declared layer is rejected with a message naming the endpoint,
+            coordinates, net and layer.
+
+        Endpoint-validation rejections return the structured payload
+        ``{"error": ..., "reason": ..., "net": ..., "written": false,
+        "backup_path": null}`` (plus ``"endpoint": "start" | "end"`` when
+        one endpoint failed).  The ``reason`` values are:
+
+        * ``"invalid_endpoint"`` — malformed endpoint dict/coordinate/layer
+          value, or an internal split geometry error.
+        * ``"unknown_net"`` — ``net`` is neither declared nor present in
+          board geometry.
+        * ``"endpoint_layer_mismatch"`` — declared ``layer`` is not a copper
+          layer of the board, or the point lies on ``net`` copper only on a
+          different layer.
+        * ``"endpoint_not_on_copper"`` — no same-net copper on the declared
+          layer within 0.01 mm.
+        * ``"endpoint_off_centreline"`` — on same-net track/arc copper but
+          more than 0.01 mm from its centreline.
+        * ``"unsplittable_arc"`` — point resolves inside a degenerate or
+          geometrically unsplittable arc.
+
+        Internal split behavior (not a public split tool): when an endpoint
+        resolves to the interior of an existing same-net ``(segment ...)``
+        or ``(arc ...)``, the exact record (matched by net/layer/width and
+        endpoints, first in document order) is replaced in memory with two
+        pieces split at the snapped point.  Segment halves keep total
+        length; arc halves stay on the original circle in the original
+        sweep direction, with each sub-arc midpoint at half the sweep and
+        total arc length preserved (verified within 1e-6 mm).  A degenerate
+        or unsplittable arc is rejected with a clear error naming the arc,
+        net, layer and point.  Splits are applied sequentially (start
+        endpoint first, then end endpoint); the second split's original is
+        the then-current half when both fall on the same original record.
+        For a real write the splits are applied to the freshly loaded board
+        before the route copper is appended, so split and route commit in
+        one atomic write.  The split records are reported in ``splits``.
+
+        Connectivity guards (same #482 parity, also for ``dry_run=True``):
+        before routing, ``points_connected`` checks whether the two snapped
+        endpoint anchors are already electrically connected on ``net``
+        (tracks, arcs, vias, pads and filled pours).  If so the call is
+        refused with ``reason: "already_connected"`` unless
+        ``allow_redundant=True``; for an already-connected net,
+        ``allow_redundant=True`` also exempts that net from the same-net
+        contact guard for this call.  After routing and before writing,
+        new route copper (segments/arcs/vias) touching existing same-net
+        copper away from the endpoint copper is refused with
+        ``reason: "same_net_contact"`` and a deterministic
+        ``collision: {kind, layer, location}`` record unless
+        ``allow_same_net_contact=True`` (endpoint pad copper, via copper
+        discs and a small track/arc endpoint cap around the snapped anchor
+        are exempt).  After a real write, ``validate()`` re-reads the board
+        and checks the copper-island partition did not split or increase,
+        and ``points_connected`` is True for the two endpoint anchors; any
+        failure restores the exact pre-write board bytes and pre-existing
+        ``.bak`` state and returns ``reason: "connectivity_regression"``.
+        Both opt-in flags must be strict booleans.
+
+        Locking, atomic write, ``.bak`` backup, cancellation, external-change
+        conflict detection and PNS shove semantics reuse the exact
+        ``pcb_route_pad_to_pad`` machinery.  ``dry_run=True`` computes the
+        same route and split preview in memory (including the guards) but
+        never writes the board and never creates a ``.bak``.
+
+        Args:
+            pcb_path: Absolute path to the ``.kicad_pcb`` file.
+            net: Net name whose existing copper carries both endpoints.
+            start: Start endpoint ``{"x": mm, "y": mm, "layer": "F.Cu"}``.
+                mm, +Y down, CCW-positive rotation on screen.
+            end: End endpoint in the same ``{x, y, layer}`` form.
+            ctx: MCP context (unused).
+            width: Override the netclass track width (mm); ``None``
+                resolves from the netclass/default like
+                ``pcb_route_pad_to_pad``.  Clearance and via sizing always
+                come from the board's design rules.
+            algorithm: ``pns`` (walkaround + shove) or ``astar`` (grid
+                planner); ``None`` (default) auto-selects ``pns`` for
+                vision-capable models and ``astar`` otherwise.
+            waypoints: Optional anchor chain for ``pns`` only, same schema
+                and rules as ``pcb_route_pad_to_pad``: soft
+                ``{"kind": "waypoint", "pos": [x, y], "tol_mm": ...}`` and
+                ``{"kind": "via", "pos": [x, y], "to_layer": "B.Cu"}``
+                anchors.  ``astar`` with waypoints is rejected with the
+                existing ``waypoints are only supported with
+                algorithm='pns'`` error.
+            dry_run: ``True`` routes and returns the full result and split
+                preview without writing the board (no split persisted, no
+                ``.bak``; file stays byte-identical).  The connectivity
+                guards still run.
+            options: Optional dict with the same keys/defaults as
+                ``pcb_route_pad_to_pad``: ``via_pairs``,
+                ``turn_penalty`` and ``layer_hint`` (accepted for interface
+                parity; it has no effect because both endpoint layers are
+                explicit).
+            allow_redundant: If ``False`` (default), refuse already connected
+                endpoints with ``reason: "already_connected"``.  ``True``
+                skips that pre-check and, for a net found connected, also
+                exempts it from the same-net contact guard for this call.
+                Must be a bool.
+            allow_same_net_contact: If ``False`` (default), refuse new copper
+                touching existing same-net copper off the endpoint regions
+                with ``reason: "same_net_contact"``.  ``True`` allows
+                intentional branches/merges.  Must be a bool.
+
+        Returns:
+            A dict with the ``pcb_route_pad_to_pad`` success fields:
+            ``segment_count`` / ``segments`` (``{x1, y1, x2, y2, width,
+            layer, net}``), ``arc_count`` / ``arcs`` (``{start, mid, end,
+            width, layer, net}``), ``shoved``, ``corner_mode``,
+            ``algorithm``, ``via_count`` / ``vias``, ``layers_used``,
+            ``start`` / ``end`` (actual route endpoints used, as ``[x, y]``
+            lists, including any snapping), ``via_sites``,
+            ``waypoint_violated``, ``violated_waypoints``, ``strategy``,
+            ``backup_path``, ``pcb_path`` and ``dry_run``, **plus**:
+
+            * ``split_count``: number of existing records split (``int``).
+            * ``splits``: list of split records in application order (start
+              endpoint first, then end endpoint; sequential if both split
+              the same original record).  Each record is ``{"kind":
+              "segment" | "arc", "point": [x, y], "net": ..., "layer": ...,
+              "width": ..., "original": {...}, "parts": [{...}, {...}]}``.
+              ``original`` and ``parts`` use the response ``segments`` dict
+              shape for a segment and the response ``arcs`` dict shape for
+              an arc; ``parts[0]`` is original-start -> point and
+              ``parts[1]`` is point -> original-end.  Empty list when no
+              endpoint split a track.
+
+            A rendered route image rides the image content block when
+            rendering is enabled (JSON envelope has no ``route_png`` key).
+            Failures return ``{"error": ...}`` (with ``failed_path`` when
+            the router reports one), endpoint/parameter validation errors
+            return a structured ``{"error": ..., "reason": ..., "net": ...,
+            "written": false, "backup_path": null}`` payload before any
+            routing, and the connectivity guards return the #482 shape
+            (``already_connected`` / ``same_net_contact`` /
+            ``connectivity_regression``).
+        """
+        if not isinstance(allow_redundant, bool):
+            return {"error": "allow_redundant must be a bool"}
+        if not isinstance(allow_same_net_contact, bool):
+            return {"error": "allow_same_net_contact must be a bool"}
+        del ctx
+        try:
+            start_spec = _parse_route_point(start, "start")
+            end_spec = _parse_route_point(end, "end")
+        except _EndpointError as exc:
+            return _endpoint_error_payload(exc, net)
+        via_pairs: tuple[tuple[str, str], ...] = (("F.Cu", "B.Cu"),)
+        turn_penalty = 0.3
+        layer_hint: str | None = None
+        if options:
+            via_pairs = options.get("via_pairs", via_pairs)
+            turn_penalty = options.get("turn_penalty", turn_penalty)
+            layer_hint = options.get("layer_hint", layer_hint)
+        waypoints = list(waypoints or [])
+        if algorithm is None:
+            algorithm = "pns" if model_supports_vision() else "astar"
+
+        lock = route_lock_for(pcb_path)
+        cancel = CancelToken()
+        owner = _RouteLockOwner(lock)
+        acquired = False
+        try:
+            await _acquire_route_lock(lock)
+            acquired = True
+            data = await _load_board_for_check(pcb_path)
+            if data is None:
+                return {"error": f"Cannot read PCB file: {pcb_path}"}
+            loop = asyncio.get_running_loop()
+            try:
+                prepared = await loop.run_in_executor(
+                    _BOARD_IO_EXECUTOR,
+                    _prepare_route_points_sync,
+                    pcb_path,
+                    data,
+                    net,
+                    start_spec,
+                    end_spec,
+                )
+            except _EndpointError as exc:
+                return _endpoint_error_payload(exc, net)
+            start_res = prepared.start
+            end_res = prepared.end
+            redundant_nets: set[str] = set()
+            if prepared.connected:
+                if not allow_redundant:
+                    return _route_points_already_connected_payload(
+                        net, start_res.anchor, end_res.anchor
+                    )
+                redundant_nets.add(net)
+            ref_a, pad_a = start_res.pad_id if start_res.pad_id is not None else ("#point", "start")
+            ref_b, pad_b = end_res.pad_id if end_res.pad_id is not None else ("#point", "end")
+            req = RouteRequest(
+                pcb_path=pcb_path,
+                ref_a=ref_a,
+                pad_a=pad_a,
+                ref_b=ref_b,
+                pad_b=pad_b,
+                net=net,
+                layer_hint=layer_hint,
+                width=width,
+                via_pairs=via_pairs,
+                turn_penalty=turn_penalty,
+                algorithm=algorithm,
+                waypoints=waypoints,
+                dry_run=dry_run,
+                start_xy=start_res.anchor,
+                end_xy=end_res.anchor,
+                start_layer=start_res.layer,
+                end_layer=end_res.layer,
+            )
+            identity = await _identify_board(pcb_path)
+            try:
+                route_future = asyncio.ensure_future(
+                    _to_thread(_route_with_lock, req, cancel, owner)
+                )
+                route_future.add_done_callback(_consume_future_exception)
+                result, failure = await asyncio.shield(route_future)
+            except asyncio.CancelledError:
+                cancel.cancel()
+                owner.handoff_to_worker()
+                raise
+            if result is None:
+                return failure
+
+            backup_path: str | None = None
+            start_pads = {start_res.pad_id} if start_res.pad_id is not None else set()
+            end_pads = {end_res.pad_id} if end_res.pad_id is not None else set()
+            net_endpoints = [(net, start_pads | end_pads)]
+            new_width = max(
+                [seg.width for seg in result.segments] + [arc.width for arc in result.arcs],
+                default=0.0,
+            )
+            local_exemptions = _endpoint_local_exemptions(net, (start_res, end_res), new_width)
+            split_reports = prepared.split_reports
+            if dry_run:
+                if not allow_same_net_contact and net not in redundant_nets:
+                    contact_data = await _load_board_for_check(pcb_path)
+                    if contact_data is not None:
+                        try:
+                            preview_reports = _apply_planned_splits(
+                                contact_data, prepared.split_plans
+                            )
+                        except _EndpointError as exc:
+                            return _endpoint_error_payload(exc, net)
+                        split_reports = preview_reports
+                        contact = _same_net_contact_payload(
+                            pcb_path,
+                            contact_data,
+                            segments=result.segments,
+                            arcs=result.arcs,
+                            vias=result.vias,
+                            net_endpoints=net_endpoints,
+                            local_exemptions=local_exemptions,
+                        )
+                        if contact is not None:
+                            return contact
+            else:
+                if await _identify_board(pcb_path) != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                data2, digest = await _load_with_identity(pcb_path)
+                if digest != identity:
+                    return {"error": "board changed during routing; nothing written"}
+                before_islands = {net: copper_components(pcb_path, net, data=data2)}
+                try:
+                    split_reports = _apply_planned_splits(data2, prepared.split_plans)
+                except _EndpointError as exc:
+                    return _endpoint_error_payload(exc, net)
+                if not allow_same_net_contact and net not in redundant_nets:
+                    contact = _same_net_contact_payload(
+                        pcb_path,
+                        data2,
+                        segments=result.segments,
+                        arcs=result.arcs,
+                        vias=result.vias,
+                        net_endpoints=net_endpoints,
+                        local_exemptions=local_exemptions,
+                    )
+                    if contact is not None:
+                        return contact
+                for seg in result.segments:
+                    data2.append(_segment_to_sexp(seg))
+                for arc in result.arcs:
+                    data2.append(_arc_to_sexp(arc))
+                for via in result.vias:
+                    data2.append(_via_to_sexp(via))
+                _apply_shoved_tracks(data2, result.moved_pairs)
+                validation_failed = False
+
+                def _validate_route() -> tuple[bool, str]:
+                    nonlocal validation_failed
+                    try:
+                        errors: list[str] = []
+                        split_err = _connectivity_error(
+                            before_islands[net],
+                            copper_components(pcb_path, net),
+                            net,
+                        )
+                        if split_err is not None:
+                            errors.append(split_err)
+                        if not points_connected(
+                            pcb_path,
+                            net,
+                            start_res.anchor,
+                            end_res.anchor,
+                            start_layer=start_res.layer,
+                            end_layer=end_res.layer,
+                        ):
+                            errors.append(
+                                "post-write connectivity check failed: net "
+                                f"{net!r} endpoints "
+                                f"({start_res.anchor[0]:.4f}, {start_res.anchor[1]:.4f}) "
+                                f"and ({end_res.anchor[0]:.4f}, {end_res.anchor[1]:.4f}) "
+                                "are not attached and connected"
+                            )
+                    except Exception:
+                        validation_failed = True
+                        raise
+                    if errors:
+                        validation_failed = True
+                        return False, "; ".join(errors)
+                    return True, ""
+
+                commit = _commit_board_with_postcheck(pcb_path, data2, identity, _validate_route)
+                if validation_failed:
+                    return {
+                        "error": commit["error"] or "post-write connectivity check failed",
+                        "reason": REASON_CONNECTIVITY_REGRESSION,
+                        "written": commit["written"],
+                        "restored": commit["restored"],
+                        "backup_path": commit["backup_path"],
+                        "warning": commit["warning"],
+                    }
+                if commit["error"] is not None:
+                    error = commit["error"]
+                    if error == "board changed during tuning; nothing written":
+                        error = "board changed during routing; nothing written"
+                    return {"error": error}
+                backup_path = commit["backup_path"]
+
+            resp = {
+                "segment_count": len(result.segments),
+                "segments": [
+                    {
+                        "x1": s.x1,
+                        "y1": s.y1,
+                        "x2": s.x2,
+                        "y2": s.y2,
+                        "width": s.width,
+                        "layer": s.layer,
+                        "net": s.net,
+                    }
+                    for s in result.segments
+                ],
+                "arc_count": len(result.arcs),
+                "arcs": [
+                    {
+                        "start": list(a.start),
+                        "mid": list(a.mid),
+                        "end": list(a.end),
+                        "width": a.width,
+                        "layer": a.layer,
+                        "net": a.net,
+                    }
+                    for a in result.arcs
+                ],
+                "shoved": [
+                    {
+                        "net": disp.net,
+                        "layer": disp.layer,
+                        "width": disp.width,
+                        "points": [
+                            [float(x), float(y)] for x, y in _displaced_chain_points(orig, disp)
+                        ],
+                        "source_points": [list(pt) for pt in disp.points],
+                    }
+                    for orig, disp in result.moved_pairs
+                ],
+                "corner_mode": result.corner_mode,
+                "algorithm": result.algorithm,
+                "via_count": len(result.vias),
+                "vias": [
+                    {
+                        "x": v.x,
+                        "y": v.y,
+                        "diameter": v.diameter,
+                        "drill": v.drill,
+                        "layers": [v.layers[0], v.layers[1]],
+                        "net": v.net,
+                    }
+                    for v in result.vias
+                ],
+                "layers_used": list(result.layers_used),
+                "start": list(result.start),
+                "end": list(result.end),
+                "via_sites": [
+                    {
+                        "pos": list(site["pos"]),
+                        "to_layer": site["to_layer"],
+                    }
+                    for site in result.via_sites
+                ],
+                "waypoint_violated": result.waypoint_violated,
+                "violated_waypoints": [list(pt) for pt in result.violated_waypoints],
+                "strategy": result.strategy,
+                "split_count": len(split_reports),
+                "splits": split_reports,
+                "backup_path": backup_path,
+                "pcb_path": pcb_path,
+                "dry_run": dry_run,
+            }
+            png_bytes = result.route_png
+            return _route_payload(resp, png_bytes)
+        finally:
+            if acquired:
+                owner.release_from_loop()
+
+    @mcp.tool()
     async def pcb_route_diff_pair(
         pcb_path: str,
         ref_p: str,
@@ -5900,18 +6384,30 @@ def _apply_shoved_tracks(
 
 
 def _route_anchors(pcb_path: str, req: RouteRequest) -> list[tuple[float, float]]:
-    """Best-effort anchor points (resolved pad centres) for failure evidence.
+    """Best-effort anchor points for failure evidence.
 
-    Resolves the two endpoint pad centres from the board; a pad that
-    cannot be located is simply skipped — the evidence render must never
-    mask the original routing failure.
+    Virtual endpoints (``start_xy``/``end_xy``) are used directly without
+    a pad lookup; real-pad endpoints resolve their pad centres from the
+    board.  A pad that cannot be located is simply skipped — the evidence
+    render must never mask the original routing failure.
     """
     anchors: list[tuple[float, float]] = []
-    try:
-        data = load_pcb(pcb_path)
-    except Exception:  # noqa: BLE001 - evidence must not mask the failure
-        return anchors
-    for ref, pad in ((req.ref_a, req.pad_a), (req.ref_b, req.pad_b)):
+    needs_lookup = req.start_xy is None or req.end_xy is None
+    data: list | None = None
+    if needs_lookup:
+        try:
+            data = load_pcb(pcb_path)
+        except Exception:  # noqa: BLE001 - evidence must not mask the failure
+            data = None
+    for xy, ref, pad in (
+        (req.start_xy, req.ref_a, req.pad_a),
+        (req.end_xy, req.ref_b, req.pad_b),
+    ):
+        if xy is not None:
+            anchors.append((float(xy[0]), float(xy[1])))
+            continue
+        if data is None:
+            continue
         try:
             center = _find_pad_center(data, ref, pad)
         except Exception:  # noqa: BLE001
@@ -7027,22 +7523,8 @@ def _already_connected_payload(
 
 
 def _via_contact_layers(declared: Sequence[str], copper_layers: Sequence[str]) -> frozenset[str]:
-    """Copper layers a via's barrel occupies on this board.
-
-    A through via declares the outer copper layers (``F.Cu``/``B.Cu``) and
-    spans the whole copper stack; a blind/buried via keeps its explicit
-    layer set.  This mirrors ``_NetGraph._add_via`` for through vias,
-    scoped to the same-net contact guard.
-    """
-    declared_set = {layer for layer in declared if layer}
-    stack = list(copper_layers)
-    if not declared_set:
-        return frozenset(stack)
-    if {"F.Cu", "B.Cu"}.issubset(declared_set) or "*.Cu" in declared_set:
-        return frozenset(stack) if stack else frozenset(declared_set)
-    if not stack:
-        return frozenset(declared_set)
-    return frozenset(layer for layer in declared_set if layer in stack) or frozenset(declared_set)
+    """Copper layers a via's barrel occupies on this board (shared helper)."""
+    return _via_span_layers(declared, copper_layers)
 
 
 def _segment_contact_shape(x1: float, y1: float, x2: float, y2: float, width: float) -> Any:
@@ -7110,14 +7592,17 @@ def _same_net_contact_payload(
     arcs: Sequence[OutputArc],
     vias: Sequence[OutputVia],
     net_endpoints: Sequence[tuple[str, set[tuple[str, str]]]],
+    local_exemptions: Sequence[tuple[str, str, float, float, float]] = (),
 ) -> dict[str, Any] | None:
     """Reject new copper that touches existing same-net copper off-endpoint.
 
     The endpoint pad copper (given per net as ``(ref, pad_number)`` pairs)
     is subtracted from the new copper and the endpoint pad obstacles are
     skipped, so only contact away from the route's own pads is a collision.
-    A filled zone is not in the world model (it is connectivity, not an
-    obstacle), matching the routing rules.
+    ``local_exemptions`` optionally carries ``(net, layer, x, y, radius)``
+    disks (non-pad endpoint joints: track, arc or via copper) subtracted
+    from the new copper at the joint.  A filled zone is not in the world
+    model (it is connectivity, not an obstacle), matching the routing rules.
     """
     if not net_endpoints:
         return None
@@ -7175,6 +7660,17 @@ def _same_net_contact_payload(
                     shape = shape.difference(copper)
                     if shape.is_empty:
                         break
+            if shape.is_empty:
+                continue
+            for ex_net, ex_layer, ex_x, ex_y, ex_radius in local_exemptions:
+                if ex_net != net or ex_layer != layer or ex_radius <= 0:
+                    continue
+                # A tiny margin keeps the subtracted joint from merely
+                # touching the endpoint's own copper obstacle at its
+                # boundary (which shapely reports as an intersection).
+                shape = shape.difference(Point(ex_x, ex_y).buffer(ex_radius + 1e-6))
+                if shape.is_empty:
+                    break
             if shape.is_empty:
                 continue
             for obs in obstacles:
@@ -7251,6 +7747,1151 @@ def _connectivity_error(
                 "a same-net branch was cut from the rest of the net"
             )
     return None
+
+
+REASON_INVALID_ENDPOINT = "invalid_endpoint"
+REASON_UNKNOWN_NET = "unknown_net"
+REASON_ENDPOINT_LAYER_MISMATCH = "endpoint_layer_mismatch"
+REASON_ENDPOINT_NOT_ON_COPPER = "endpoint_not_on_copper"
+REASON_ENDPOINT_OFF_CENTRELINE = "endpoint_off_centreline"
+REASON_UNSPLITTABLE_ARC = "unsplittable_arc"
+
+# Endpoint attachment tolerance: points must lie on the net's existing
+# copper on the declared layer within this distance (mm).
+ENDPOINT_TOL_MM = 0.01
+SPLIT_CENTRELINE_TOL_MM = 0.01
+_SPLIT_EPS_MM = 1e-6
+
+
+@dataclass(frozen=True)
+class _RawTrackRecord:
+    """One parsed ``(segment ...)`` or ``(arc ...)`` record of the board."""
+
+    index: int
+    kind: str
+    net: str
+    layer: str
+    start: tuple[float, float]
+    end: tuple[float, float]
+    mid: tuple[float, float] | None
+    width: float
+    center: tuple[float, float] | None = None
+    radius: float = 0.0
+    sweep: float = 0.0
+
+
+@dataclass(frozen=True)
+class _RawViaRecord:
+    """One parsed ``(via ...)`` record with its copper diameter and layers."""
+
+    index: int
+    net: str
+    x: float
+    y: float
+    diameter: float
+    layers: frozenset[str]
+
+
+@dataclass
+class _EndpointResolution:
+    """Validated endpoint: route anchor, resolved kind and split target."""
+
+    x: float
+    y: float
+    layer: str
+    anchor: tuple[float, float]
+    kind: str  # "pad" | "via" | "vertex" | "segment" | "arc"
+    label: str
+    pad_id: tuple[str, str] | None = None
+    via: _RawViaRecord | None = None
+    track: _RawTrackRecord | None = None
+
+
+@dataclass(frozen=True)
+class _PlannedSplit:
+    """One internal mid-segment/arc split to apply in order."""
+
+    endpoint: str
+    kind: str
+    net: str
+    layer: str
+    width: float
+    start: tuple[float, float]
+    end: tuple[float, float]
+    mid: tuple[float, float] | None
+    point: tuple[float, float]
+
+
+@dataclass
+class _PreparedRoutePoints:
+    """Everything resolved from the board before routing a point-to-point route."""
+
+    start: _EndpointResolution
+    end: _EndpointResolution
+    connected: bool
+    split_plans: list[_PlannedSplit]
+    split_reports: list[dict[str, Any]]
+
+
+class _EndpointError(Exception):
+    """Structured endpoint-validation failure for ``pcb_route_points``."""
+
+    def __init__(self, reason: str, message: str, endpoint: str | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.message = message
+        self.endpoint = endpoint
+
+
+def _parse_route_point(spec: Any, label: str) -> tuple[float, float, str]:
+    """Parse one ``{x, y, layer}`` endpoint argument."""
+    if not isinstance(spec, dict):
+        raise _EndpointError(
+            REASON_INVALID_ENDPOINT,
+            f"{label} must be a dict with x, y and layer keys",
+            label,
+        )
+    missing = [key for key in ("x", "y", "layer") if key not in spec]
+    if missing:
+        raise _EndpointError(
+            REASON_INVALID_ENDPOINT,
+            f"{label} is missing required key(s): {', '.join(missing)}",
+            label,
+        )
+    raw_x, raw_y, raw_layer = spec["x"], spec["y"], spec["layer"]
+    if (
+        isinstance(raw_x, bool)
+        or isinstance(raw_y, bool)
+        or not isinstance(raw_x, (int, float))
+        or not isinstance(raw_y, (int, float))
+    ):
+        raise _EndpointError(
+            REASON_INVALID_ENDPOINT,
+            f"{label} x and y must be finite numbers",
+            label,
+        )
+    try:
+        x, y = float(raw_x), float(raw_y)
+    except (OverflowError, ValueError):
+        raise _EndpointError(
+            REASON_INVALID_ENDPOINT,
+            f"{label} x and y must be finite numbers",
+            label,
+        ) from None
+    if not math.isfinite(x) or not math.isfinite(y):
+        raise _EndpointError(
+            REASON_INVALID_ENDPOINT,
+            f"{label} x and y must be finite numbers",
+            label,
+        )
+    if not isinstance(raw_layer, str) or not raw_layer:
+        raise _EndpointError(
+            REASON_INVALID_ENDPOINT,
+            f"{label} layer must be a non-empty copper layer name",
+            label,
+        )
+    return x, y, raw_layer
+
+
+def _raw_node_width(node: list) -> float:
+    """Track width from a ``(width ...)`` child, or ``0.0`` when malformed."""
+    sub = _find_sub(node, "width")
+    if sub is None or len(sub) < 2:
+        return 0.0
+    try:
+        value = float(sub[1])
+    except (TypeError, ValueError):
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+def _raw_via_layers(node: list) -> tuple[str, ...]:
+    """Declared layer names from a via's ``(layers ...)`` child."""
+    sub = _find_sub(node, "layers")
+    if sub is None or len(sub) < 2:
+        return ()
+    return tuple(_sym(value) for value in sub[1:])
+
+
+def _raw_track_from_node(index: int, node: Any) -> _RawTrackRecord | None:
+    """Parse one ``(segment ...)`` or ``(arc ...)`` node into a raw record."""
+    if not isinstance(node, list) or not node:
+        return None
+    kind = node[0].value() if isinstance(node[0], sexpdata.Symbol) else None
+    if kind not in ("segment", "arc"):
+        return None
+    net = _node_net_name(node)
+    if net is None:
+        return None
+    layer = _node_layer(node)
+    if layer is None:
+        return None
+    start = _node_xy_pair(node, "start")
+    end = _node_xy_pair(node, "end")
+    if start is None or end is None:
+        return None
+    if kind == "segment":
+        return _RawTrackRecord(
+            index=index,
+            kind="segment",
+            net=net,
+            layer=layer,
+            start=start,
+            end=end,
+            mid=None,
+            width=_raw_node_width(node),
+        )
+    mid = _node_xy_pair(node, "mid")
+    if mid is None:
+        return None
+    center: tuple[float, float] | None = None
+    radius = 0.0
+    sweep = 0.0
+    try:
+        center = ArcSeg(start=start, mid=mid, end=end, radius=0.0).center()
+        radius = math.hypot(start[0] - center[0], start[1] - center[1])
+        if radius <= 1e-9:
+            raise ValueError("zero radius")
+        sweep = ArcSeg(start=start, mid=mid, end=end, radius=radius).total_sweep()
+        if abs(sweep) <= 1e-12:
+            raise ValueError("zero sweep")
+    except (ValueError, ZeroDivisionError):
+        center = None
+        radius = 0.0
+        sweep = 0.0
+    return _RawTrackRecord(
+        index=index,
+        kind="arc",
+        net=net,
+        layer=layer,
+        start=start,
+        end=end,
+        mid=mid,
+        width=_raw_node_width(node),
+        center=center,
+        radius=radius,
+        sweep=sweep,
+    )
+
+
+def _parse_track_records(
+    data: list,
+    copper_layers: Sequence[str],
+) -> tuple[list[_RawTrackRecord], list[_RawViaRecord]]:
+    """Parse raw segment/arc/via records needed for endpoint hit testing."""
+    tracks: list[_RawTrackRecord] = []
+    vias: list[_RawViaRecord] = []
+    for index, node in enumerate(data):
+        if not isinstance(node, list) or not node:
+            continue
+        kind = node[0].value() if isinstance(node[0], sexpdata.Symbol) else None
+        if kind in ("segment", "arc"):
+            record = _raw_track_from_node(index, node)
+            if record is not None:
+                tracks.append(record)
+        elif kind == "via":
+            net = _node_net_name(node)
+            if net is None:
+                continue
+            at = _node_xy_pair(node, "at")
+            size_sub = _find_sub(node, "size")
+            if at is None or size_sub is None or len(size_sub) < 2:
+                continue
+            try:
+                diameter = float(size_sub[1])
+            except (TypeError, ValueError):
+                continue
+            if diameter <= 0:
+                continue
+            layers = _via_contact_layers(_raw_via_layers(node), copper_layers)
+            if not layers:
+                continue
+            vias.append(
+                _RawViaRecord(
+                    index=index,
+                    net=net,
+                    x=at[0],
+                    y=at[1],
+                    diameter=diameter,
+                    layers=layers,
+                )
+            )
+    return tracks, vias
+
+
+def _segment_projection(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    x: float,
+    y: float,
+) -> tuple[tuple[float, float], float, float]:
+    """Closest point on a straight segment, its parameter and distance."""
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    denom = dx * dx + dy * dy
+    if denom <= 1e-18:
+        return start, 0.0, math.hypot(x - start[0], y - start[1])
+    t = ((x - start[0]) * dx + (y - start[1]) * dy) / denom
+    tc = min(1.0, max(0.0, t))
+    q = (start[0] + tc * dx, start[1] + tc * dy)
+    return q, tc, math.hypot(x - q[0], y - q[1])
+
+
+def _arc_projection(
+    rec: _RawTrackRecord,
+    x: float,
+    y: float,
+) -> tuple[tuple[float, float], float, bool, float]:
+    """Project a point onto an arc's true circular curve.
+
+    Returns ``(closest point, centreline distance, interior, sweep delta)``.
+    Degenerate arcs fall back to their chord.
+    """
+    if rec.center is None or rec.radius <= 0 or abs(rec.sweep) <= 1e-12:
+        q, _t, dist = _segment_projection(rec.start, rec.end, x, y)
+        interior = (
+            math.hypot(q[0] - rec.start[0], q[1] - rec.start[1]) > _SPLIT_EPS_MM
+            and math.hypot(q[0] - rec.end[0], q[1] - rec.end[1]) > _SPLIT_EPS_MM
+        )
+        return q, dist, interior, 0.0
+    cx, cy = rec.center
+    dx, dy = x - cx, y - cy
+    if math.hypot(dx, dy) <= 1e-12:
+        return rec.start, rec.radius, False, 0.0
+    a0 = math.atan2(rec.start[1] - cy, rec.start[0] - cx)
+    angle = math.atan2(dy, dx)
+    tau = 2.0 * math.pi
+    span = abs(rec.sweep)
+    if rec.sweep >= 0:
+        delta = (angle - a0) % tau
+    else:
+        delta = (a0 - angle) % tau
+    if delta <= span + 1e-12:
+        q = (
+            cx + rec.radius * math.cos(angle),
+            cy + rec.radius * math.sin(angle),
+        )
+        dist = abs(math.hypot(dx, dy) - rec.radius)
+        interior = (
+            math.hypot(q[0] - rec.start[0], q[1] - rec.start[1]) > _SPLIT_EPS_MM
+            and math.hypot(q[0] - rec.end[0], q[1] - rec.end[1]) > _SPLIT_EPS_MM
+        )
+        return q, dist, interior, delta
+    ds = math.hypot(x - rec.start[0], y - rec.start[1])
+    de = math.hypot(x - rec.end[0], y - rec.end[1])
+    q = rec.start if ds <= de else rec.end
+    return q, min(ds, de), False, 0.0
+
+
+def _declared_board_nets(data: list) -> set[str]:
+    """Net names declared by top-level ``(net ...)`` table nodes."""
+    out: set[str] = set()
+    for node in data:
+        if not isinstance(node, list) or not node:
+            continue
+        tag = node[0].value() if isinstance(node[0], sexpdata.Symbol) else node[0]
+        if tag != "net":
+            continue
+        if len(node) >= 3 and isinstance(node[2], str):
+            out.add(_sym(node[2]))
+        elif len(node) >= 2 and isinstance(node[1], str):
+            out.add(_sym(node[1]))
+    return out
+
+
+def _point_on_copper_of_layer(
+    geom: Any,
+    tracks: Sequence[_RawTrackRecord],
+    vias: Sequence[_RawViaRecord],
+    net: str,
+    layer: str,
+    x: float,
+    y: float,
+) -> bool:
+    """True when the point lies within tolerance of net copper on one layer."""
+    point = Point(x, y)
+    for pad in geom.pads.get(net, ()):
+        if layer not in pad.layers:
+            continue
+        copper = _pad_copper(pad)
+        if copper is None or copper.is_empty:
+            continue
+        try:
+            if float(copper.distance(point)) <= ENDPOINT_TOL_MM:
+                return True
+        except Exception:  # noqa: BLE001 - malformed custom pad geometry
+            if pad.contains(x, y):
+                return True
+    for rec in tracks:
+        if rec.net != net or rec.layer != layer:
+            continue
+        if rec.kind == "segment":
+            _q, _tc, dist = _segment_projection(rec.start, rec.end, x, y)
+        else:
+            _q, dist, _interior, _delta = _arc_projection(rec, x, y)
+        if dist <= rec.width / 2.0 + ENDPOINT_TOL_MM:
+            return True
+    for via in vias:
+        if via.net != net or layer not in via.layers:
+            continue
+        if math.hypot(x - via.x, y - via.y) <= via.diameter / 2.0 + ENDPOINT_TOL_MM:
+            return True
+    return False
+
+
+def _resolve_endpoint(
+    geom: Any,
+    tracks: Sequence[_RawTrackRecord],
+    vias: Sequence[_RawViaRecord],
+    net: str,
+    x: float,
+    y: float,
+    layer: str,
+    label: str,
+) -> _EndpointResolution:
+    """Validate one endpoint against the net's existing copper.
+
+    Precedence: pad > via > existing same-net vertex > segment/arc interior.
+    """
+    if layer not in geom.copper_layers:
+        raise _EndpointError(
+            REASON_ENDPOINT_LAYER_MISMATCH,
+            f"{label} layer {layer!r} is not a copper layer of the board; "
+            f"copper layers are {geom.copper_layers}",
+            label,
+        )
+    point = Point(x, y)
+
+    # 1) Pad copper: inside keeps the requested anchor; within 0.01 mm
+    #    outside snaps to the nearest point of the pad copper boundary.
+    for pad in geom.pads.get(net, ()):
+        if layer not in pad.layers:
+            continue
+        copper = _pad_copper(pad)
+        if copper is None or copper.is_empty:
+            continue
+        try:
+            distance = float(copper.distance(point))
+        except Exception:  # noqa: BLE001 - malformed custom pad geometry
+            if not pad.contains(x, y):
+                continue
+            anchor = (x, y)
+        else:
+            if distance > ENDPOINT_TOL_MM:
+                continue
+            if copper.covers(point):
+                anchor = (x, y)
+            else:
+                nearest = nearest_points(point, copper)[1]
+                anchor = (float(nearest.x), float(nearest.y))
+        return _EndpointResolution(
+            x=x,
+            y=y,
+            layer=layer,
+            anchor=anchor,
+            kind="pad",
+            label=label,
+            pad_id=(pad.ref, pad.number),
+        )
+
+    # 2) Via copper: snap the anchor to the via centre.
+    best_via: tuple[tuple[float, float, float, int], _RawViaRecord] | None = None
+    for via in vias:
+        if via.net != net or layer not in via.layers:
+            continue
+        distance = math.hypot(x - via.x, y - via.y)
+        if distance > via.diameter / 2.0 + ENDPOINT_TOL_MM:
+            continue
+        key = (distance, via.x, via.y, via.index)
+        if best_via is None or key < best_via[0]:
+            best_via = (key, via)
+    if best_via is not None:
+        via = best_via[1]
+        return _EndpointResolution(
+            x=x,
+            y=y,
+            layer=layer,
+            anchor=(via.x, via.y),
+            kind="via",
+            label=label,
+            via=via,
+        )
+
+    vertex_candidates: list[tuple[float, float, float, int, _RawTrackRecord]] = []
+    interior_candidates: list[tuple[float, int, _RawTrackRecord, tuple[float, float]]] = []
+    off_centreline: list[tuple[float, str, int, _RawTrackRecord]] = []
+    for rec in tracks:
+        if rec.net != net or rec.layer != layer:
+            continue
+        for vx, vy in (rec.start, rec.end):
+            distance = math.hypot(x - vx, y - vy)
+            if distance <= ENDPOINT_TOL_MM:
+                vertex_candidates.append((distance, vx, vy, rec.index, rec))
+        if rec.kind == "segment":
+            q, _tc, distance = _segment_projection(rec.start, rec.end, x, y)
+            if distance <= rec.width / 2.0 + ENDPOINT_TOL_MM:
+                if distance <= ENDPOINT_TOL_MM:
+                    d_start = math.hypot(q[0] - rec.start[0], q[1] - rec.start[1])
+                    d_end = math.hypot(q[0] - rec.end[0], q[1] - rec.end[1])
+                    if d_start > _SPLIT_EPS_MM and d_end > _SPLIT_EPS_MM:
+                        interior_candidates.append((distance, rec.index, rec, q))
+                else:
+                    off_centreline.append((distance, rec.kind, rec.index, rec))
+            continue
+        if rec.center is None or rec.radius <= 0 or abs(rec.sweep) <= 1e-12:
+            q, distance, interior, _delta = _arc_projection(rec, x, y)
+            if distance <= rec.width / 2.0 + ENDPOINT_TOL_MM:
+                if distance <= ENDPOINT_TOL_MM and interior:
+                    raise _EndpointError(
+                        REASON_UNSPLITTABLE_ARC,
+                        f"cannot split arc for {label} point ({x:.4f}, {y:.4f}) on "
+                        f"net {net!r} layer {layer!r}: degenerate arc geometry",
+                        label,
+                    )
+                if distance > ENDPOINT_TOL_MM:
+                    off_centreline.append((distance, rec.kind, rec.index, rec))
+            continue
+        q, distance, interior, _delta = _arc_projection(rec, x, y)
+        if distance <= rec.width / 2.0 + ENDPOINT_TOL_MM:
+            if distance <= ENDPOINT_TOL_MM and interior:
+                interior_candidates.append((distance, rec.index, rec, q))
+            elif distance > ENDPOINT_TOL_MM:
+                off_centreline.append((distance, rec.kind, rec.index, rec))
+
+    # 3) Existing same-net vertex within 0.01 mm: nearest, lexicographic tie-break.
+    if vertex_candidates:
+        _distance, vx, vy, _index, rec = min(vertex_candidates)
+        return _EndpointResolution(
+            x=x,
+            y=y,
+            layer=layer,
+            anchor=(vx, vy),
+            kind="vertex",
+            label=label,
+            track=rec,
+        )
+
+    # 4) Interior of a segment/arc centreline (internal split planned).
+    if interior_candidates:
+        _distance, _index, rec, q = min(
+            interior_candidates, key=lambda item: (item[0], item[2].index)
+        )
+        return _EndpointResolution(
+            x=x,
+            y=y,
+            layer=layer,
+            anchor=q,
+            kind=rec.kind,
+            label=label,
+            track=rec,
+        )
+
+    # 5) On track/arc copper but off its centreline: cannot attach at a vertex
+    #    without moving more than the tolerance.
+    if off_centreline:
+        distance, kind, _index, _rec = min(off_centreline)
+        raise _EndpointError(
+            REASON_ENDPOINT_OFF_CENTRELINE,
+            f"{label} point ({x:.4f}, {y:.4f}) is on existing {kind} copper of "
+            f"net {net!r} on layer {layer!r} but {distance:.4f} mm from its "
+            f"centreline (tolerance {ENDPOINT_TOL_MM} mm); place the endpoint on "
+            "the centreline, on a pad, on a via or at an existing vertex",
+            label,
+        )
+
+    for other in geom.copper_layers:
+        if other == layer:
+            continue
+        if _point_on_copper_of_layer(geom, tracks, vias, net, other, x, y):
+            raise _EndpointError(
+                REASON_ENDPOINT_LAYER_MISMATCH,
+                f"{label} point ({x:.4f}, {y:.4f}) lies on net {net!r} copper on "
+                f"layer {other!r}, not on {layer!r}",
+                label,
+            )
+    raise _EndpointError(
+        REASON_ENDPOINT_NOT_ON_COPPER,
+        f"{label} point ({x:.4f}, {y:.4f}) is not on existing copper of net "
+        f"{net!r} on layer {layer!r} (tolerance {ENDPOINT_TOL_MM} mm)",
+        label,
+    )
+
+
+def _point_close(a: tuple[float, float], b: tuple[float, float], eps: float = 1e-6) -> bool:
+    return abs(a[0] - b[0]) <= eps and abs(a[1] - b[1]) <= eps
+
+
+def _match_track_node_index(
+    data: list,
+    kind: str,
+    net: str,
+    layer: str,
+    width: float,
+    start: tuple[float, float],
+    end: tuple[float, float],
+    mid: tuple[float, float] | None,
+) -> int | None:
+    """First document-order node matching kind/net/layer/width/endpoints."""
+    for index, node in enumerate(data):
+        if not isinstance(node, list) or not node:
+            continue
+        tag = node[0].value() if isinstance(node[0], sexpdata.Symbol) else None
+        if tag != kind:
+            continue
+        if _node_net_name(node) != net or _node_layer(node) != layer:
+            continue
+        if abs(_raw_node_width(node) - width) > 1e-6:
+            continue
+        node_start = _node_xy_pair(node, "start")
+        node_end = _node_xy_pair(node, "end")
+        if node_start is None or node_end is None:
+            continue
+        if not _point_close(node_start, start) or not _point_close(node_end, end):
+            continue
+        if kind == "arc" and mid is not None:
+            node_mid = _node_xy_pair(node, "mid")
+            if node_mid is None or not _point_close(node_mid, mid):
+                continue
+        return index
+    return None
+
+
+def _find_covering_track_index(
+    data: list,
+    rec: _RawTrackRecord,
+    point: tuple[float, float],
+) -> int | None:
+    """Current node of the same kind/net/layer/width covering *point*.
+
+    Used when an earlier split replaced the original record, so the second
+    endpoint splits the then-current half.
+    """
+    px, py = point
+    best: tuple[tuple[float, int], int] | None = None
+    for index, node in enumerate(data):
+        current = _raw_track_from_node(index, node)
+        if current is None:
+            continue
+        if (
+            current.kind != rec.kind
+            or current.net != rec.net
+            or current.layer != rec.layer
+            or abs(current.width - rec.width) > 1e-6
+        ):
+            continue
+        if current.kind == "segment":
+            q, _tc, distance = _segment_projection(current.start, current.end, px, py)
+            interior = (
+                math.hypot(q[0] - current.start[0], q[1] - current.start[1]) > _SPLIT_EPS_MM
+                and math.hypot(q[0] - current.end[0], q[1] - current.end[1]) > _SPLIT_EPS_MM
+            )
+        else:
+            _q, distance, interior, _delta = _arc_projection(current, px, py)
+        if distance <= SPLIT_CENTRELINE_TOL_MM and interior:
+            key = (distance, index)
+            if best is None or key < best[0]:
+                best = (key, index)
+    return best[1] if best is not None else None
+
+
+def _segment_dict(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    width: float,
+    layer: str,
+    net: str,
+) -> dict[str, Any]:
+    return {
+        "x1": start[0],
+        "y1": start[1],
+        "x2": end[0],
+        "y2": end[1],
+        "width": width,
+        "layer": layer,
+        "net": net,
+    }
+
+
+def _arc_dict(
+    start: tuple[float, float],
+    mid: tuple[float, float],
+    end: tuple[float, float],
+    width: float,
+    layer: str,
+    net: str,
+) -> dict[str, Any]:
+    return {
+        "start": [start[0], start[1]],
+        "mid": [mid[0], mid[1]],
+        "end": [end[0], end[1]],
+        "width": width,
+        "layer": layer,
+        "net": net,
+    }
+
+
+def _split_track_node_at(
+    kind: str,
+    net: str,
+    layer: str,
+    width: float,
+    start: tuple[float, float],
+    end: tuple[float, float],
+    mid: tuple[float, float] | None,
+    point: tuple[float, float],
+    label: str,
+) -> tuple[list, list, dict[str, Any]]:
+    """Split one segment/arc record at *point* into two preserving pieces."""
+    px, py = point
+    if kind == "segment":
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        length = math.hypot(dx, dy)
+        if length <= _SPLIT_EPS_MM:
+            raise _EndpointError(
+                REASON_INVALID_ENDPOINT,
+                f"cannot split zero-length segment for {label} point "
+                f"({px:.4f}, {py:.4f}) on net {net!r} layer {layer!r}",
+                label,
+            )
+        ux, uy = dx / length, dy / length
+        along = (px - start[0]) * ux + (py - start[1]) * uy
+        if along <= _SPLIT_EPS_MM or along >= length - _SPLIT_EPS_MM:
+            raise _EndpointError(
+                REASON_ENDPOINT_OFF_CENTRELINE,
+                f"cannot split segment for {label} point ({px:.4f}, {py:.4f}) "
+                f"on net {net!r} layer {layer!r}: projection is at an endpoint",
+                label,
+            )
+        split = (start[0] + ux * along, start[1] + uy * along)
+        if math.hypot(split[0] - px, split[1] - py) > ENDPOINT_TOL_MM + 1e-9:
+            raise _EndpointError(
+                REASON_ENDPOINT_OFF_CENTRELINE,
+                f"cannot split segment for {label} point ({px:.4f}, {py:.4f}) "
+                f"on net {net!r} layer {layer!r}: point is off the centreline",
+                label,
+            )
+        len1 = math.hypot(split[0] - start[0], split[1] - start[1])
+        len2 = math.hypot(end[0] - split[0], end[1] - split[1])
+        if abs((len1 + len2) - length) > 1e-6:
+            raise _EndpointError(
+                REASON_INVALID_ENDPOINT,
+                f"segment split for {label} point ({px:.4f}, {py:.4f}) on "
+                f"net {net!r} layer {layer!r} did not preserve length",
+                label,
+            )
+        first = _segment_to_sexp(
+            OutputSegment(
+                x1=start[0],
+                y1=start[1],
+                x2=split[0],
+                y2=split[1],
+                width=width,
+                layer=layer,
+                net=net,
+            )
+        )
+        second = _segment_to_sexp(
+            OutputSegment(
+                x1=split[0],
+                y1=split[1],
+                x2=end[0],
+                y2=end[1],
+                width=width,
+                layer=layer,
+                net=net,
+            )
+        )
+        report = {
+            "kind": "segment",
+            "point": [split[0], split[1]],
+            "net": net,
+            "layer": layer,
+            "width": width,
+            "original": _segment_dict(start, end, width, layer, net),
+            "parts": [
+                _segment_dict(start, split, width, layer, net),
+                _segment_dict(split, end, width, layer, net),
+            ],
+        }
+        return first, second, report
+
+    # Arc split: keep the exact original circle and sweep direction.
+    if mid is None:
+        mid = start
+    error_prefix = (
+        f"cannot split arc for {label} point ({px:.4f}, {py:.4f}) on net {net!r} layer {layer!r}"
+    )
+    try:
+        base = ArcSeg(start=start, mid=mid, end=end, radius=0.0)
+        center = base.center()
+        radius = math.hypot(start[0] - center[0], start[1] - center[1])
+        if radius <= 1e-9:
+            raise ValueError("zero radius")
+        sweep = ArcSeg(start=start, mid=mid, end=end, radius=radius).total_sweep()
+        if abs(sweep) <= 1e-12:
+            raise ValueError("zero sweep")
+    except (ValueError, ZeroDivisionError):
+        raise _EndpointError(
+            REASON_UNSPLITTABLE_ARC,
+            f"{error_prefix}: degenerate arc geometry",
+            label,
+        ) from None
+    cx, cy = center
+    span = abs(sweep)
+    sign = 1.0 if sweep > 0 else -1.0
+    tau = 2.0 * math.pi
+    a0 = math.atan2(start[1] - cy, start[0] - cx)
+    angle = math.atan2(py - cy, px - cx)
+    if sweep > 0:
+        delta = (angle - a0) % tau
+    else:
+        delta = (a0 - angle) % tau
+    delta_eps = _SPLIT_EPS_MM / max(radius, 1e-9)
+    if delta <= delta_eps or delta >= span - delta_eps:
+        raise _EndpointError(
+            REASON_UNSPLITTABLE_ARC,
+            f"{error_prefix}: split point is not inside the arc sweep",
+            label,
+        )
+    split = (
+        cx + radius * math.cos(a0 + sign * delta),
+        cy + radius * math.sin(a0 + sign * delta),
+    )
+    radial_error = abs(math.hypot(px - cx, py - cy) - radius)
+    if math.hypot(split[0] - px, split[1] - py) > ENDPOINT_TOL_MM + 1e-9:
+        raise _EndpointError(
+            REASON_ENDPOINT_OFF_CENTRELINE,
+            f"{error_prefix}: point is {radial_error:.4f} mm from the arc centreline",
+            label,
+        )
+    mid1_ang = a0 + sign * (delta / 2.0)
+    mid2_ang = a0 + sign * ((delta + span) / 2.0)
+    mid1 = (
+        cx + radius * math.cos(mid1_ang),
+        cy + radius * math.sin(mid1_ang),
+    )
+    mid2 = (
+        cx + radius * math.cos(mid2_ang),
+        cy + radius * math.sin(mid2_ang),
+    )
+    for s_pt, m_pt, e_pt, expected_span in (
+        (start, mid1, split, delta),
+        (split, mid2, end, span - delta),
+    ):
+        if abs(math.hypot(m_pt[0] - cx, m_pt[1] - cy) - radius) > 1e-6:
+            raise _EndpointError(
+                REASON_UNSPLITTABLE_ARC,
+                f"{error_prefix}: split midpoint does not lie on the original circle",
+                label,
+            )
+        try:
+            check = ArcSeg(start=s_pt, mid=m_pt, end=e_pt, radius=0.0)
+            cc = check.center()
+            rr = math.hypot(s_pt[0] - cc[0], s_pt[1] - cc[1])
+            ss = ArcSeg(start=s_pt, mid=m_pt, end=e_pt, radius=rr).total_sweep()
+        except (ValueError, ZeroDivisionError):
+            raise _EndpointError(
+                REASON_UNSPLITTABLE_ARC,
+                f"{error_prefix}: invalid split arc geometry",
+                label,
+            ) from None
+        if abs(abs(ss) - expected_span) > 1e-6:
+            raise _EndpointError(
+                REASON_UNSPLITTABLE_ARC,
+                f"{error_prefix}: split arc does not preserve its sweep",
+                label,
+            )
+    original_length = arc_length_mm(start, mid, end)
+    split_length = arc_length_mm(start, mid1, split) + arc_length_mm(split, mid2, end)
+    if abs(split_length - original_length) > 1e-6:
+        raise _EndpointError(
+            REASON_UNSPLITTABLE_ARC,
+            f"{error_prefix}: split does not preserve total arc length",
+            label,
+        )
+    first = _arc_to_sexp(
+        OutputArc(
+            start=start,
+            mid=mid1,
+            end=split,
+            width=width,
+            layer=layer,
+            net=net,
+        )
+    )
+    second = _arc_to_sexp(
+        OutputArc(
+            start=split,
+            mid=mid2,
+            end=end,
+            width=width,
+            layer=layer,
+            net=net,
+        )
+    )
+    report = {
+        "kind": "arc",
+        "point": [split[0], split[1]],
+        "net": net,
+        "layer": layer,
+        "width": width,
+        "original": _arc_dict(start, mid, end, width, layer, net),
+        "parts": [
+            _arc_dict(start, mid1, split, width, layer, net),
+            _arc_dict(split, mid2, end, width, layer, net),
+        ],
+    }
+    return first, second, report
+
+
+def _plan_endpoint_splits(
+    data: list,
+    start_res: _EndpointResolution,
+    end_res: _EndpointResolution,
+) -> tuple[list[_PlannedSplit], list[dict[str, Any]]]:
+    """Plan internal splits in application order (start endpoint, then end)."""
+    work = list(data)
+    plans: list[_PlannedSplit] = []
+    reports: list[dict[str, Any]] = []
+    for resolution in (start_res, end_res):
+        if resolution.kind not in ("segment", "arc") or resolution.track is None:
+            continue
+        rec = resolution.track
+        if any(
+            plan.kind == rec.kind
+            and plan.net == rec.net
+            and plan.layer == rec.layer
+            and abs(plan.width - rec.width) <= 1e-6
+            and _point_close(plan.start, rec.start)
+            and _point_close(plan.end, rec.end)
+            and _point_close(plan.point, resolution.anchor)
+            for plan in plans
+        ):
+            # Both endpoints resolve to the same point of the same record
+            # (only reachable as a redundant route): one split is enough.
+            continue
+        index = _match_track_node_index(
+            work,
+            rec.kind,
+            rec.net,
+            rec.layer,
+            rec.width,
+            rec.start,
+            rec.end,
+            rec.mid,
+        )
+        if index is None:
+            index = _find_covering_track_index(work, rec, resolution.anchor)
+        if index is None:
+            raise _EndpointError(
+                REASON_INVALID_ENDPOINT,
+                f"cannot find the {rec.kind} record to split for "
+                f"{resolution.label} point ({resolution.x:.4f}, "
+                f"{resolution.y:.4f}) on net {rec.net!r} layer {rec.layer!r}",
+                resolution.label,
+            )
+        current = _raw_track_from_node(index, work[index])
+        if current is None:
+            raise _EndpointError(
+                REASON_INVALID_ENDPOINT,
+                f"cannot parse the {rec.kind} record to split for "
+                f"{resolution.label} point ({resolution.x:.4f}, "
+                f"{resolution.y:.4f}) on net {rec.net!r} layer {rec.layer!r}",
+                resolution.label,
+            )
+        first, second, report = _split_track_node_at(
+            current.kind,
+            current.net,
+            current.layer,
+            current.width,
+            current.start,
+            current.end,
+            current.mid,
+            resolution.anchor,
+            resolution.label,
+        )
+        work[index] = first
+        work.append(second)
+        split_point = (report["point"][0], report["point"][1])
+        resolution.anchor = split_point
+        plans.append(
+            _PlannedSplit(
+                endpoint=resolution.label,
+                kind=current.kind,
+                net=current.net,
+                layer=current.layer,
+                width=current.width,
+                start=current.start,
+                end=current.end,
+                mid=current.mid,
+                point=split_point,
+            )
+        )
+        reports.append(report)
+    return plans, reports
+
+
+def _apply_planned_splits(data: list, plans: Sequence[_PlannedSplit]) -> list[dict[str, Any]]:
+    """Apply planned internal splits to *data* in order (in place).
+
+    Each split replaces the matched record in place and appends the second
+    half, preserving list order for every other node.  A record that cannot
+    be found raises ``_EndpointError`` instead of writing broken copper.
+    """
+    reports: list[dict[str, Any]] = []
+    for plan in plans:
+        index = _match_track_node_index(
+            data,
+            plan.kind,
+            plan.net,
+            plan.layer,
+            plan.width,
+            plan.start,
+            plan.end,
+            plan.mid,
+        )
+        if index is None:
+            raise _EndpointError(
+                REASON_INVALID_ENDPOINT,
+                f"cannot find the {plan.kind} record to split for "
+                f"{plan.endpoint} point ({plan.point[0]:.4f}, "
+                f"{plan.point[1]:.4f}) on net {plan.net!r} layer {plan.layer!r}",
+                plan.endpoint,
+            )
+        first, second, report = _split_track_node_at(
+            plan.kind,
+            plan.net,
+            plan.layer,
+            plan.width,
+            plan.start,
+            plan.end,
+            plan.mid,
+            plan.point,
+            plan.endpoint,
+        )
+        data[index] = first
+        data.append(second)
+        reports.append(report)
+    return reports
+
+
+def _prepare_route_points_sync(
+    pcb_path: str,
+    data: list,
+    net: str,
+    start_spec: tuple[float, float, str],
+    end_spec: tuple[float, float, str],
+) -> _PreparedRoutePoints:
+    """Validate endpoints, plan splits and check connectivity on the board."""
+    known = set(board_nets(pcb_path, data=data)) | _declared_board_nets(data)
+    if net not in known:
+        raise _EndpointError(
+            REASON_UNKNOWN_NET,
+            f"net {net!r} does not exist on this board",
+            None,
+        )
+    geom = _build_geometry(pcb_path, data)
+    tracks, vias = _parse_track_records(data, geom.copper_layers)
+    start_res = _resolve_endpoint(
+        geom,
+        tracks,
+        vias,
+        net,
+        start_spec[0],
+        start_spec[1],
+        start_spec[2],
+        "start",
+    )
+    end_res = _resolve_endpoint(
+        geom,
+        tracks,
+        vias,
+        net,
+        end_spec[0],
+        end_spec[1],
+        end_spec[2],
+        "end",
+    )
+    split_plans, split_reports = _plan_endpoint_splits(data, start_res, end_res)
+    connected = points_connected(
+        pcb_path,
+        net,
+        start_res.anchor,
+        end_res.anchor,
+        start_layer=start_res.layer,
+        end_layer=end_res.layer,
+        data=data,
+    )
+    return _PreparedRoutePoints(
+        start=start_res,
+        end=end_res,
+        connected=connected,
+        split_plans=split_plans,
+        split_reports=split_reports,
+    )
+
+
+def _endpoint_local_exemptions(
+    net: str,
+    resolutions: Sequence[_EndpointResolution],
+    new_width: float,
+) -> list[tuple[str, str, float, float, float]]:
+    """Same-net contact exemptions for non-pad endpoint copper.
+
+    Track/arc/vertex: a cap around the snapped anchor of radius
+    ``max(new route width, endpoint copper width) + 0.01``.  Via: its copper
+    disc.  Pad endpoints rely on their pad copper shape.
+    """
+    exemptions: list[tuple[str, str, float, float, float]] = []
+    seen: set[tuple[str, str, float, float, float]] = set()
+    for res in resolutions:
+        entries: list[tuple[str, str, float, float, float]] = []
+        if res.kind in ("segment", "arc", "vertex") and res.track is not None:
+            radius = max(new_width, res.track.width) + ENDPOINT_TOL_MM
+            if radius > 0:
+                entries.append((net, res.layer, res.anchor[0], res.anchor[1], radius))
+        elif res.kind == "via" and res.via is not None:
+            radius = res.via.diameter / 2.0
+            if radius > 0:
+                for layer in sorted(res.via.layers):
+                    entries.append((net, layer, res.via.x, res.via.y, radius))
+        for entry in entries:
+            if entry not in seen:
+                seen.add(entry)
+                exemptions.append(entry)
+    return exemptions
+
+
+def _endpoint_error_payload(exc: _EndpointError, net: str) -> dict[str, Any]:
+    """Structured rejection for endpoint-validation errors."""
+    payload: dict[str, Any] = {
+        "error": exc.message,
+        "reason": exc.reason,
+        "net": net,
+        "written": False,
+        "backup_path": None,
+    }
+    if exc.endpoint is not None:
+        payload["endpoint"] = exc.endpoint
+    return payload
+
+
+def _route_points_already_connected_payload(
+    net: str,
+    start_anchor: tuple[float, float],
+    end_anchor: tuple[float, float],
+) -> dict[str, Any]:
+    """Structured rejection for endpoints already joined by existing copper."""
+    return {
+        "error": (
+            f"net {net!r} endpoints ({start_anchor[0]:.4f}, {start_anchor[1]:.4f}) "
+            f"and ({end_anchor[0]:.4f}, {end_anchor[1]:.4f}) already connected; "
+            "pass allow_redundant=True to route anyway"
+        ),
+        "reason": REASON_ALREADY_CONNECTED,
+        "net": net,
+        "written": False,
+        "backup_path": None,
+    }
 
 
 def _atomic_write_bytes(path: str, payload: bytes) -> None:

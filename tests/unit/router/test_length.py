@@ -24,6 +24,7 @@ from kcaa.router.length import (
     measure_net,
     pads_connected,
     parse_stackup,
+    points_connected,
     read_stackup,
 )
 from kcaa.router.path_postprocess import (
@@ -773,6 +774,256 @@ class TestPadsConnected:
         path = _two_pad_board(tmp_path)
         assert pads_connected(path, "N1", ("A", "1"), ("B", "2")) is False
         assert pads_connected(path, "N2", ("A", "1"), ("B", "1")) is False
+
+
+class TestPointsConnected:
+    """``points_connected`` attaches arbitrary copper points to the net graph."""
+
+    def test_direct_segment_between_interior_points(self, tmp_path):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "F.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="points_segment")
+        _append(path, emit_segment_nodes([_segment(0.0, 0.0, 10.0, 0.0)]))
+
+        assert (
+            points_connected(
+                path,
+                "N1",
+                (2.0, 0.0),
+                (8.0, 0.0),
+                start_layer="F.Cu",
+                end_layer="F.Cu",
+            )
+            is True
+        )
+        assert (
+            points_connected(
+                path,
+                "N1",
+                (2.0, 0.4),
+                (8.0, 0.0),
+                start_layer="F.Cu",
+                end_layer="F.Cu",
+            )
+            is False
+        )
+
+    def test_arc_uses_true_curve_not_chord(self, tmp_path):
+        path = _write_board(
+            tmp_path,
+            [("A", "1", 0.0, 0.0, "N1", "F.Cu")],
+            name="points_arc",
+        )
+        _append(
+            path,
+            emit_arc_nodes(
+                [
+                    OutputArc(
+                        start=(0.0, 0.0),
+                        mid=(5.0, 5.0),
+                        end=(10.0, 0.0),
+                        width=0.2,
+                        layer="F.Cu",
+                        net="N1",
+                    )
+                ]
+            ),
+        )
+        # Apex (on the circle) and arc start share the arc's node.
+        assert (
+            points_connected(
+                path,
+                "N1",
+                (5.0, 5.0),
+                (9.0, 3.0),
+                start_layer="F.Cu",
+                end_layer="F.Cu",
+            )
+            is True
+        )
+        # The chord midpoint is 5 mm from the arc copper, not on it.
+        assert (
+            points_connected(
+                path,
+                "N1",
+                (5.0, 5.0),
+                (5.0, 0.0),
+                start_layer="F.Cu",
+                end_layer="F.Cu",
+            )
+            is False
+        )
+
+    def test_pad_copper_points(self, tmp_path):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "F.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="points_pad")
+        # Two points inside the same pad share its node.
+        assert (
+            points_connected(
+                path,
+                "N1",
+                (0.1, 0.1),
+                (-0.1, 0.0),
+                start_layer="F.Cu",
+                end_layer="F.Cu",
+            )
+            is True
+        )
+        # Different pads with no copper between them are disconnected.
+        assert (
+            points_connected(
+                path,
+                "N1",
+                (0.0, 0.0),
+                (10.0, 0.0),
+                start_layer="F.Cu",
+                end_layer="F.Cu",
+            )
+            is False
+        )
+
+    def test_via_and_multi_hop_through_pads(self, tmp_path):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("M", "1", 5.0, 5.0, "N1", "F.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "F.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="points_multihop")
+        _append(
+            path,
+            emit_segment_nodes(
+                [
+                    _segment(0.0, 0.0, 5.0, 5.0),
+                    _segment(5.0, 5.0, 10.0, 0.0),
+                ]
+            ),
+        )
+        assert (
+            points_connected(
+                path,
+                "N1",
+                (2.0, 2.0),
+                (8.0, 2.0),
+                start_layer="F.Cu",
+                end_layer="F.Cu",
+            )
+            is True
+        )
+
+        via_path = _write_board(
+            tmp_path,
+            [("A", "1", 0.0, 0.0, "N1", "F.Cu")],
+            name="points_via",
+        )
+        _append(via_path, emit_via_nodes([_via(5.0, 0.0)]))
+        # The via disc connects its F.Cu side to its B.Cu side.
+        assert (
+            points_connected(
+                via_path,
+                "N1",
+                (5.1, 0.0),
+                (5.0, 0.0),
+                start_layer="F.Cu",
+                end_layer="B.Cu",
+            )
+            is True
+        )
+        # A point off copper contributes no node.
+        assert (
+            points_connected(
+                via_path,
+                "N1",
+                (0.0, 0.0),
+                (5.1, 0.0),
+                start_layer="F.Cu",
+                end_layer="B.Cu",
+            )
+            is False
+        )
+
+    def test_cross_layer_through_via_connects_points(self, tmp_path):
+        pads = [
+            ("A", "1", 0.0, 0.0, "N1", "F.Cu"),
+            ("B", "1", 10.0, 0.0, "N1", "B.Cu"),
+        ]
+        path = _write_board(tmp_path, pads, name="points_cross_layer")
+        _append(
+            path,
+            emit_segment_nodes([_segment(0.0, 0.0, 5.0, 0.0, layer="F.Cu")])
+            + emit_via_nodes([_via(5.0, 0.0)])
+            + emit_segment_nodes([_segment(5.0, 0.0, 10.0, 0.0, layer="B.Cu")]),
+        )
+        assert (
+            points_connected(
+                path,
+                "N1",
+                (1.0, 0.0),
+                (9.0, 0.0),
+                start_layer="F.Cu",
+                end_layer="B.Cu",
+            )
+            is True
+        )
+        # Wrong layer for an endpoint contributes no copper.
+        assert (
+            points_connected(
+                path,
+                "N1",
+                (1.0, 0.0),
+                (9.0, 0.0),
+                start_layer="B.Cu",
+                end_layer="B.Cu",
+            )
+            is False
+        )
+
+    def test_filled_pour_connects_points_and_layer_matters(self):
+        from pathlib import Path
+
+        fixtures = Path(__file__).parent / "fixtures"
+        path = str(fixtures / "zone_pour_only.kicad_pcb")
+        assert (
+            points_connected(
+                path,
+                "/12VIN_LIM",
+                (18.0, 110.0),
+                (20.0, 104.0),
+                start_layer="F.Cu",
+                end_layer="F.Cu",
+            )
+            is True
+        )
+        assert (
+            points_connected(
+                path,
+                "/12VIN_LIM",
+                (18.0, 110.0),
+                (20.0, 104.0),
+                start_layer="B.Cu",
+                end_layer="F.Cu",
+            )
+            is False
+        )
+
+    def test_point_off_copper_is_false(self, tmp_path):
+        pads = [("A", "1", 0.0, 0.0, "N1", "F.Cu")]
+        path = _write_board(tmp_path, pads, name="points_off_copper")
+        assert (
+            points_connected(
+                path,
+                "N1",
+                (0.0, 0.0),
+                (40.0, 40.0),
+                start_layer="F.Cu",
+                end_layer="F.Cu",
+            )
+            is False
+        )
 
 
 class TestPadToPadPieces:
