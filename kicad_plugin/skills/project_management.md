@@ -2,7 +2,7 @@
 name: project-management
 priority: 50
 description: "Create a KiCad project skeleton from an empty directory and validate the result"
-tools: [create_project, validate_project]
+tools: [create_project, validate_project, sync_pcb_from_schematic]
 ---
 # Project creation workflow
 - Create the skeleton: **create_project(project_dir, name, board_layers=2,
@@ -45,5 +45,10 @@ tools: [create_project, validate_project]
 4. **add_footprints_to_pcb** — place footprints (register their library in
    `fp-lib-table` first when using project libraries).
 5. **add_symbol_to_schematic** — build the schematic from library symbols.
-6. Later slices add `sync_pcb_from_schematic` to carry schematic changes
-   onto the board.
+6. **sync_pcb_from_schematic** — headless, pure-file sync of schematic
+   components+nets onto the board (no KiCad instance, deterministic).  Pass
+   `schematic_path` + `pcb_path`; `dry_run=True` (default) returns the plan
+   (`added` / `updated` / `unchanged` / `unmatched` / `missing_nets`)
+   without writing.  `dry_run=False` writes; `place_missing=False` /
+   `update_nets=False` / `write_sheet_link=False` narrow the sync.  This is
+   the non-modal counterpart of the IPC `update_pcb_from_schematic`.

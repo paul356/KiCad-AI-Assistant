@@ -323,6 +323,13 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         auto_snapshot=True,
         mark_dirty=True,
     ),
+    "sync_pcb_from_schematic": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        dry_run_arg="dry_run",
+    ),
     # PCB edit tools
     "get_board_outline": ToolPolicy(kind="query"),
     "clear_board_outline": ToolPolicy(
