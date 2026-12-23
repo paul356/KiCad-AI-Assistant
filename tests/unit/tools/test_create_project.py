@@ -265,6 +265,19 @@ class TestSkeletonContent:
         reloaded = json.loads(Path(res["project_path"]).read_text(encoding="utf-8"))
         assert reloaded == project
 
+    def test_project_records_root_sheet_in_top_level_sheets(self, tools, trusted_tmp):
+        proj = trusted_tmp / "demo"
+        res = _create(tools, proj, name="board")
+        assert res["success"] is True, res
+
+        root = _schematic_root(res["files"]["schematic"])
+        root_uuid = _child(root, "uuid")[1]
+        project = json.loads(Path(res["project_path"]).read_text(encoding="utf-8"))
+        assert project["schematic"]["top_level_sheets"] == [
+            {"filename": "board.kicad_sch", "uuid": root_uuid}
+        ]
+        assert uuid.UUID(root_uuid).version == 4
+
     def test_effective_design_rules_read_default_netclass(self, tools, trusted_tmp):
         from kcaa.tools.drc_tools import register_drc_tools
 
@@ -457,6 +470,11 @@ class TestOverwrite:
             assert Path(path).read_text(encoding="utf-8") != sentinel
         assert load_pcb(res["files"]["board"])[0] == sexpdata.Symbol("kicad_pcb")
         assert _child(_schematic_root(res["files"]["schematic"]), "version")[1] == 20260306
+        root_uuid = _child(_schematic_root(res["files"]["schematic"]), "uuid")[1]
+        project = json.loads(Path(res["files"]["project"]).read_text(encoding="utf-8"))
+        assert project["schematic"]["top_level_sheets"] == [
+            {"filename": "demo.kicad_sch", "uuid": root_uuid}
+        ]
 
     def test_overwrite_without_prior_files_reports_no_backups(self, tools, trusted_tmp):
         res = _create(tools, trusted_tmp / "fresh", overwrite=True)
@@ -488,6 +506,11 @@ class TestIdempotency:
             assert Path(path).read_bytes() == content
             assert os.stat(path).st_mtime_ns == mtime_ns
             assert not Path(path + ".bak").exists()
+        root_uuid = _child(_schematic_root(first["files"]["schematic"]), "uuid")[1]
+        project = json.loads(Path(first["files"]["project"]).read_text(encoding="utf-8"))
+        assert project["schematic"]["top_level_sheets"] == [
+            {"filename": "demo.kicad_sch", "uuid": root_uuid}
+        ]
 
 
 class TestBoardLayers:

@@ -1002,6 +1002,93 @@ class TestChildSchematic:
             assert sheet_index < section_index
 
 
+class TestCreatedProjectHierarchy:
+    """A fresh ``create_project`` skeleton works with the real sheet tools."""
+
+    def _create_project(self, tmp_path, monkeypatch):
+        from kcaa.tools.project_tools import register_project_tools
+        import kcaa.utils.path_validator as path_validator_mod
+
+        validator = path_validator_mod.PathValidator(trusted_roots={str(tmp_path)})
+        monkeypatch.setattr(path_validator_mod, "_default_validator", validator)
+        mock = _MockMCP()
+        register_project_tools(mock)
+        project = tmp_path / "fresh"
+        created = mock.tools["create_project"](
+            project_dir=str(project),
+            name="fresh",
+            create_lib_tables=True,
+        )
+        assert created["success"] is True, created
+        return project, created
+
+    def test_fresh_project_accepts_sheet_pin_and_list_tools(self, tools, tmp_path, monkeypatch):
+        project, created = self._create_project(tmp_path, monkeypatch)
+        root = created["files"]["schematic"]
+        root_uuid = _child(_load(root), "uuid")[1]
+
+        project_data = json.loads(Path(created["files"]["project"]).read_text(encoding="utf-8"))
+        assert project_data["schematic"]["top_level_sheets"] == [
+            {"filename": "fresh.kicad_sch", "uuid": root_uuid}
+        ]
+
+        result = _add_sheet(
+            tools,
+            root,
+            sheet_name="Child",
+            sheet_file="child.kicad_sch",
+            x=40.64,
+            y=40.64,
+            width=25.4,
+            height=25.4,
+            create_child=True,
+            pins=[{"name": "P", "edge": "left", "distance_mm": 12.7}],
+        )
+        assert result.get("success") is True, result
+        assert (project / "child.kicad_sch").is_file()
+        sheet = _sheet_node(_load(root), result["sheet_uuid"])
+        assert _instance_path(sheet) == f"/{root_uuid}"
+
+        pin = asyncio.run(
+            tools["add_sheet_pin"](
+                schematic_path=root,
+                sheet_identifier=result["sheet_uuid"],
+                pin_name="Q",
+                edge="right",
+                distance_mm=12.7,
+            )
+        )
+        assert pin.get("success") is True, pin
+
+        listed = asyncio.run(tools["list_sheet_symbols"](schematic_path=root))
+        assert listed["sheet_count"] == 1
+        assert listed["sheets"][0]["sheet_file"] == "child.kicad_sch"
+        assert {p["name"] for p in listed["sheets"][0]["pins"]} == {"P", "Q"}
+
+    def test_malformed_created_project_still_fails_closed(self, tools, tmp_path, monkeypatch):
+        project, created = self._create_project(tmp_path, monkeypatch)
+        root = created["files"]["schematic"]
+        project_file = Path(created["files"]["project"])
+        project_data = json.loads(project_file.read_text(encoding="utf-8"))
+        del project_data["schematic"]
+        project_file.write_text(json.dumps(project_data), encoding="utf-8")
+        backup = Path(root + ".bak")
+        backup.unlink(missing_ok=True)
+        before = _snapshot(root)
+
+        result = _add_sheet(
+            tools,
+            root,
+            create_child=True,
+            sheet_file="orphan.kicad_sch",
+        )
+
+        assert "error" in result
+        assert "Cannot resolve the root sheet UUID" in result["error"]
+        assert "no 'schematic' object" in result["error"]
+        _assert_nothing_written(before, root, project / "orphan.kicad_sch")
+
+
 class TestLegacySheetProperties:
     """Reads stay compatible with files written by older kcaa versions."""
 

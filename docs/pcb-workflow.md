@@ -128,11 +128,13 @@ UV_FROZEN=1 KICAD_VERSION=10 uv run pytest tests/integration/test_sch_to_pcb_wor
 
 ### Pilot gaps and scoped workarounds
 
-The reference fixture can run today with narrow, documented workarounds; the
-real reports/assertions remain unrelaxed.  Each gap is tracked separately:
+Fresh `create_project` output already writes the root
+`schematic.top_level_sheets` entry (root schematic filename and matching
+top-level UUID), so the hierarchical sheet tools work without patching
+`.kicad_pro`.  The reference fixture can run today with narrow, documented
+workarounds for the remaining gaps; the real reports/assertions remain
+unrelaxed.  Each gap is tracked separately:
 
-- #507 — `create_project` omits `schematic.top_level_sheets`; the fixture
-  adds the root filename/UUID metadata to `.kicad_pro` after creation.
 - #508 — `schematic_apply_placement_plan` cannot locate a lone child sheet
   symbol; the fixture uses two child sheets (also required by the hierarchy
   reference design).

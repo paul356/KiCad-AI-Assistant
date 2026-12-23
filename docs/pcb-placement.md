@@ -811,7 +811,7 @@ counts, layer/bounds and connectivity, then explicitly execute
 claim `run_placement_gate` pass without a real fixed threshold record and
 complete gate evidence.  Save checkpoints after reviewed rounds and keep
 report paths relative; see `docs/pcb-workflow.md` for the complete loop,
-negative control and gaps (#507–#510).
+negative control and gaps (#508–#510).
 
 ## Editable placement proposal (plan → adjust → apply)
 

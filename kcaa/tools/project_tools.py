@@ -117,14 +117,14 @@ _DEFAULT_NETCLASS = {
 }
 
 
-def _schematic_skeleton() -> str:
-    """Return an empty root schematic with a fresh project UUID."""
+def _schematic_skeleton(root_uuid: str) -> str:
+    """Return an empty root schematic carrying *root_uuid*."""
     return (
         "(kicad_sch\n"
         f"\t(version {_SCH_VERSION})\n"
         '\t(generator "eeschema")\n'
         '\t(generator_version "10.0")\n'
-        f'\t(uuid "{uuid.uuid4()}")\n'
+        f'\t(uuid "{root_uuid}")\n'
         '\t(paper "A4")\n'
         "\t(lib_symbols)\n"
         "\t(sheet_instances\n"
@@ -136,14 +136,19 @@ def _schematic_skeleton() -> str:
     )
 
 
-def _project_skeleton(name: str) -> str:
-    """Return the .kicad_pro JSON text for project *name*."""
+def _project_skeleton(name: str, root_uuid: str) -> str:
+    """Return the .kicad_pro JSON text for project *name* and *root_uuid*."""
     data = {
         "board": {"design_settings": {"rules": dict(_KICAD_DEFAULT_DESIGN_RULES)}},
         "meta": {"filename": f"{name}{PROJECT_SUFFIX}", "version": 1},
         "net_settings": {
             "classes": [dict(_DEFAULT_NETCLASS)],
             "netclass_patterns": [],
+        },
+        "schematic": {
+            "top_level_sheets": [
+                {"filename": f"{name}.kicad_sch", "uuid": root_uuid},
+            ]
         },
     }
     return json.dumps(data, indent=2) + "\n"
@@ -300,7 +305,10 @@ def register_project_tools(
         layers) and no footprints, tracks or graphics.  The project file
         contains the ``meta`` record, KiCad 10's default design-rule
         minimums and a ``Default`` net class (0.2 mm clearance / 0.25 mm
-        track width).
+        track width), plus the root sheet entry in
+        ``schematic.top_level_sheets`` (filename and UUID matching the
+        generated root schematic) so hierarchical sheet tools work
+        immediately.
 
         Re-entry is idempotent: when every target file already exists and
         ``overwrite`` is false, nothing is written and the tool reports the
@@ -419,9 +427,10 @@ def register_project_tools(
 
         # Build the contents only once the write is certain: the schematic
         # carries a fresh UUID and must never be generated for a no-op.
+        root_uuid = str(uuid.uuid4())
         writes: list[tuple[str, str]] = [
-            (project_path, _project_skeleton(name)),
-            (schematic_path, _schematic_skeleton()),
+            (project_path, _project_skeleton(name, root_uuid)),
+            (schematic_path, _schematic_skeleton(root_uuid)),
             (board_path, _PCB_SKELETON),
         ]
         if create_lib_tables:
