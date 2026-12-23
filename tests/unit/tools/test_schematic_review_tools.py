@@ -17,6 +17,7 @@ from kcaa.tools import erc_tools
 from kcaa.tools import schematic_review_tools as review_tools
 from kcaa.tools.schematic_checkpoint_tools import register_schematic_checkpoint_tools
 from kcaa.tools.schematic_group_tools import _GROUP_PROPERTY, _set_sym_property
+from kcaa.tools.schematic_placement_plan_tools import register_schematic_placement_plan_tools
 from kcaa.tools.schematic_review_tools import register_schematic_review_tools
 from kcaa.tools.symbol_edit_tools import (
     _add_lib_symbol,
@@ -50,6 +51,12 @@ class _MockMCP:
 def _tools() -> dict:
     mock = _MockMCP()
     register_schematic_review_tools(mock)
+    return mock.tools
+
+
+def _plan_tools() -> dict:
+    mock = _MockMCP()
+    register_schematic_placement_plan_tools(mock)
     return mock.tools
 
 
@@ -211,6 +218,10 @@ def _make_hierarchy_fixture(
     overlap_sheets: bool = False,
     child1_groups: dict[str, str] | None = None,
     child2_groups: dict[str, str] | None = None,
+    sheet1_at: tuple[float, float] | None = None,
+    sheet2_at: tuple[float, float] | None = None,
+    sheet_size: tuple[float, float] = (39.37, 30.48),
+    connect_sheet_pins: bool = True,
 ) -> dict:
     """Root + two child sheets: hier labels, globals, repeated local SIG labels."""
     c1 = _make_schematic(
@@ -250,29 +261,36 @@ def _make_hierarchy_fixture(
         groups=child2_groups,
     )
     root = _make_schematic(tmp_path, name="root.kicad_sch", placements=[])
+    s1_x, s1_y = sheet1_at if sheet1_at is not None else (100.33, 49.53)
+    if overlap_sheets:
+        s2_x, s2_y = (s1_x + 10.16, s1_y)
+    elif sheet2_at is not None:
+        s2_x, s2_y = sheet2_at
+    else:
+        s2_x, s2_y = (199.39, 49.53)
+    sheet_w, sheet_h = sheet_size
     s1 = _add_sheet_symbol(
         root,
         "Sheet1",
         "child1.kicad_sch",
-        100.33,
-        49.53,
-        39.37,
-        30.48,
+        s1_x,
+        s1_y,
+        sheet_w,
+        sheet_h,
         [("IN", "left", 12.7)],
     )
-    s2_x, s2_y = (110.49, 49.53) if overlap_sheets else (199.39, 49.53)
     s2 = _add_sheet_symbol(
         root,
         "Sheet2",
         "child2.kicad_sch",
         s2_x,
         s2_y,
-        39.37,
-        30.48,
+        sheet_w,
+        sheet_h,
         [(child2_pin, "left", 12.7)],
     )
     # Connect the two parent sheet pins with a wire when not overlapping.
-    if not overlap_sheets:
+    if not overlap_sheets and connect_sheet_pins:
         sch = safe_schematic(root)
         sch.new_from_list(_wire_node(100.33, 62.23, 199.39, 62.23))
         save_schematic(root, sch)
@@ -1131,6 +1149,128 @@ def test_hierarchy_placement_review_per_sheet_and_sheet_symbol_class(tmp_path):
     assert root_overlap["metrics"]["sheet_symbol_alignment_violations"] >= 1
     assert root_overlap["metrics"]["alignment_violations"] >= 1
     assert root_overlap["clean"] is False
+
+
+def test_sheet_symbol_review_bbox_near_top_and_out_of_page(tmp_path):
+    (tmp_path / "legal").mkdir()
+    (tmp_path / "oob").mkdir()
+    groups = {"child1_groups": {"R1": "g1", "R2": "g1"}, "child2_groups": {"R3": "g2", "R4": "g2"}}
+    legal = _make_hierarchy_fixture(
+        tmp_path / "legal",
+        child1_groups=groups["child1_groups"],
+        child2_groups=groups["child2_groups"],
+        sheet1_at=(50.8, 10.16),
+        sheet2_at=(127.0, 114.3),
+        sheet_size=(50.8, 50.8),
+        connect_sheet_pins=False,
+    )
+    result = _run(_tools()["schematic_review_placement"](schematic_path=legal["root"]))
+    assert result["success"] is True, result
+    assert result["clean"] is True, result
+    root_report = result["sheets"][0]
+    assert root_report["clean"] is True, root_report
+    assert root_report["summary"]["unplaced_count"] == 0
+    assert not any(
+        v.get("rule") in ("out_of_page", "title_block_intrusion") for v in root_report["violations"]
+    )
+    entries = {entry["sheet_uuid"]: entry for entry in root_report["metrics"]["sheet_symbols"]}
+    assert entries[legal["sheet1_uuid"]]["bbox"] == {
+        "min_x": 50.8,
+        "min_y": 10.16,
+        "max_x": 101.6,
+        "max_y": 60.96,
+        "width": 50.8,
+        "height": 50.8,
+    }
+    assert entries[legal["sheet2_uuid"]]["bbox"] == {
+        "min_x": 127.0,
+        "min_y": 114.3,
+        "max_x": 177.8,
+        "max_y": 165.1,
+        "width": 50.8,
+        "height": 50.8,
+    }
+
+    oob = _make_hierarchy_fixture(
+        tmp_path / "oob",
+        child1_groups=groups["child1_groups"],
+        child2_groups=groups["child2_groups"],
+        sheet1_at=(50.8, 190.0),
+        sheet2_at=(127.0, 114.3),
+        sheet_size=(50.8, 50.8),
+        connect_sheet_pins=False,
+    )
+    out_result = _run(_tools()["schematic_review_placement"](schematic_path=oob["root"]))
+    assert out_result["success"] is True
+    assert out_result["clean"] is False
+    out_root = out_result["sheets"][0]
+    sheet_ref = f"#SHEET_{oob['sheet1_uuid']}"
+    assert any(
+        v.get("rule") == "out_of_page" and v.get("ref") == sheet_ref for v in out_root["violations"]
+    )
+    assert any(
+        item.get("ref") == sheet_ref and "out_of_page" in item.get("reasons", [])
+        for item in out_root["unplaced"]
+    )
+
+
+def test_sheet_symbol_review_bbox_matches_placement_plan_after_apply(tmp_path):
+    fx = _make_hierarchy_fixture(
+        tmp_path,
+        child1_groups={"R1": "g1", "R2": "g1"},
+        child2_groups={"R3": "g2", "R4": "g2"},
+        sheet2_at=(199.39, 114.3),
+        sheet_size=(50.8, 50.8),
+        connect_sheet_pins=False,
+    )
+    plan = _run(_plan_tools()["schematic_plan_placement"](schematic_path=fx["root"]))
+    assert plan["success"] is True, plan
+    planned = next(
+        move
+        for move in plan["moves"]
+        if move.get("kind") == "sheet_symbol" and move.get("sheet_uuid") == fx["sheet1_uuid"]
+    )
+    assert planned["key"] == f"SHEET:{fx['sheet1_uuid']}"
+    assert planned["from"]["y_mm"] == 49.53
+
+    applied = _run(
+        _plan_tools()["schematic_apply_placement_plan"](
+            plan_id=plan["plan_id"],
+            sheet_blocks=[fx["sheet1_uuid"]],
+            overrides={f"SHEET:{fx['sheet1_uuid']}": {"x_mm": 50.8, "y_mm": 10.16}},
+        )
+    )
+    assert applied["success"] is True, applied
+    applied_move = next(
+        move
+        for move in applied["moves"]
+        if move.get("kind") == "sheet_symbol" and move.get("sheet_uuid") == fx["sheet1_uuid"]
+    )
+    assert applied_move["to"] == {"x_mm": 50.8, "y_mm": 10.16, "rotation_deg": 0}
+
+    review = _run(_tools()["schematic_review_placement"](schematic_path=fx["root"]))
+    assert review["success"] is True, review
+    assert review["clean"] is True, review
+    root_report = review["sheets"][0]
+    assert root_report["clean"] is True, root_report
+    assert not any(
+        v.get("rule") == "out_of_page" and v.get("ref") == planned["key"]
+        for v in root_report["violations"]
+    )
+    entry = next(
+        item
+        for item in root_report["metrics"]["sheet_symbols"]
+        if item["sheet_uuid"] == fx["sheet1_uuid"]
+    )
+    to = applied_move["to"]
+    assert entry["bbox"] == {
+        "min_x": to["x_mm"],
+        "min_y": to["y_mm"],
+        "max_x": round(to["x_mm"] + 50.8, 4),
+        "max_y": round(to["y_mm"] + 50.8, 4),
+        "width": 50.8,
+        "height": 50.8,
+    }
 
 
 @_REQUIRES_KICAD_CLI

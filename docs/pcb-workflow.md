@@ -138,10 +138,6 @@ unrelaxed.  Each gap is tracked separately:
 - #508 — `schematic_apply_placement_plan` cannot locate a lone child sheet
   symbol; the fixture uses two child sheets (also required by the hierarchy
   reference design).
-- #510 — placement review flags near-top sheet moves with `out_of_page`
-  because of a sheet-block bbox Y convention mismatch; the fixture places
-  sheet blocks at the tested bottom-page `y_mm=114.3` and still asserts the
-  real review `clean` result.
 - #509 — multi-net `pcb_route_plan` / `pcb_route_execute` returns failed
   subnets on this deterministic board (`route-failure`,
   `waypoint-violation`, `unrouted`); the fixture keeps real plan/execute
