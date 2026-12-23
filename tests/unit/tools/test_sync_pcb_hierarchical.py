@@ -488,6 +488,36 @@ class TestFakeSyncErrorsAndPaths:
         assert _board_bytes(board) == before
         assert not Path(board + ".bak").exists()
 
+    def test_custom_fp_lib_table_uri_redacted_from_unmatched_reason(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        _fake_export(monkeypatch, fx)
+        custom_uri = "/custom/secretlib"
+        table_path = Path(fx["fp_lib_table"])
+        table = table_path.read_text(encoding="utf-8").rstrip()
+        assert table.endswith(")")
+        table_path.write_text(
+            table[:-1]
+            + '\t(lib (name "CustomLib") (type "KiCad") '
+            + f'(uri "{custom_uri}") (options "") (descr ""))\n)\n',
+            encoding="utf-8",
+        )
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        result = _sync(fx["root_path"], board)
+
+        assert result["success"] is True
+        assert result["errors"] == []
+        assert _board_bytes(board) == before
+        unmatched = {item["ref"]: item for item in result["unmatched"]}
+        assert "R17" in unmatched
+        assert custom_uri not in unmatched["R17"]["reason"]
+        assert "<path>" in unmatched["R17"]["reason"]
+        _assert_no_host_paths(
+            result,
+            [str(tmp_path), os.path.expanduser("~"), custom_uri],
+        )
+
     def test_invalid_absolute_sheetfile_marks_only_that_ref_unmatched(self, tmp_path, monkeypatch):
         fx = build_sync_hierarchy_fixture(tmp_path)
         payload = fake_export_payload(fx)
@@ -542,6 +572,37 @@ class TestRedactLocalPaths:
         )
         assert _redact_local_paths("bad /tmp/foo", schematic, board) == "bad <path>"
         assert _redact_local_paths(r"bad C:\Users\alice\proj\x", schematic, board) == "bad <path>"
+        system_paths = (
+            "/Applications/KiCad/KiCad.app/x",
+            "/snap/kicad/current/lib/x",
+            "/nix/store/abc/x",
+            "/custom/lib/My.pretty",
+            "/Library/Application Support/KiCad/x",
+            "/Volumes/disk/x",
+            "/run/user/1000/x",
+            "/media/usb/x",
+            "/srv/kicad/x",
+            "/opt/custom/bin",
+        )
+        for host_path in system_paths:
+            assert _redact_local_paths(f"bad {host_path} end", schematic, board) == "bad <path> end"
+        assert (
+            _redact_local_paths(
+                "bad /custom/repo/bin end",
+                schematic,
+                board,
+                extra_roots=("/custom/repo/bin",),
+            )
+            == "bad <path> end"
+        )
+        assert (
+            _redact_local_paths("bad \\\\server\\share\\x end", schematic, board)
+            == "bad <path> end"
+        )
+        for net_name in ("/Power/LOCAL", "/Amp/LOCAL", "/CROSS/", "/SIG"):
+            assert _redact_local_paths(f"net {net_name} problem", schematic, board) == (
+                f"net {net_name} problem"
+            )
 
         local_message = f"cannot read {tmp_path / 'root.kicad_sch'} for /SIG"
         redacted = _redact_local_paths(local_message, schematic, board)

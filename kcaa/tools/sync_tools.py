@@ -8,6 +8,7 @@ multi-sheet roots sync every reachable page with per-component sheet links
 and full hierarchical net names.
 """
 
+from collections.abc import Iterable
 import os
 import re
 from typing import Any
@@ -33,9 +34,12 @@ from kcaa.utils.pcb_footprint_utils import (
     iter_footprint_nodes,
     set_fp_property,
 )
-from kcaa.utils.pcb_library_utils import parse_kicad_mod
+from kcaa.utils.pcb_library_utils import (
+    build_effective_library_list,
+    parse_kicad_mod,
+)
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
-from kcaa.utils.project_resolution import project_name
+from kcaa.utils.project_resolution import find_project_file, project_name
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 # Placement grid for freshly added footprints: a deterministic vertical
@@ -214,62 +218,216 @@ def _component_sheet_link(comp: dict[str, Any]) -> dict[str, str] | None:
     return {"Sheetfile": sheet_file, "Sheetname": sheet_name, "path": sheet_path}
 
 
+# Known POSIX roots outside a project that may appear in host diagnostics.
+# Matching is case-sensitive (KiCad/macOS roots use their real casing).
 _SYSTEM_ROOT_NAMES = (
-    "home",
-    "Users",
-    "tmp",
+    "Applications",
+    "Library",
+    "System",
+    "Volumes",
+    "snap",
+    "nix",
+    "run",
+    "media",
+    "boot",
+    "bin",
+    "sbin",
+    "lib",
+    "lib64",
+    "usr",
+    "opt",
     "var",
     "private",
-    "mnt",
-    "opt",
-    "root",
-    "srv",
+    "tmp",
     "etc",
-    "usr",
+    "mnt",
+    "srv",
     "dev",
     "proc",
+    "sys",
+    "root",
+    "home",
+    "Users",
     "workspace",
     "data",
 )
 _SYSTEM_ROOT_PREFIXES = tuple(f"/{name}/" for name in _SYSTEM_ROOT_NAMES)
+# A path token, optionally containing a capitalized word with spaces (e.g.
+# "/Library/Application Support/KiCad/x").  Lowercase trailing prose is not
+# swallowed, so messages like "net /Power/LOCAL problem" preserve the net.
+_PATH_TEXT_TAIL = r"[^\s;,:)='\"]*(?: [A-Z][^\s;,:)='\"]*)*"
 _POSIX_ABS_PATH_TOKEN = re.compile(
-    r"(?<![\w.])(?:"
+    r"(?<![\w.>])(?:"
     + "|".join(re.escape(prefix) for prefix in _SYSTEM_ROOT_PREFIXES)
-    + r")[^\s;,:)='\"]*"
+    + r")"
+    + _PATH_TEXT_TAIL
+)
+# File/library suffixes identify host paths regardless of their parent root
+# (e.g. /custom/lib/My.pretty, /Applications/KiCad/KiCad.app/x).
+_FILE_PATH_SUFFIXES = (
+    "pretty",
+    "kicad_sch",
+    "kicad_sym",
+    "kicad_mod",
+    "kicad_pro",
+    "kicad_wks",
+    "kicad_pcb",
+    "py",
+    "pyc",
+    "so",
+    "dylib",
+    "dll",
+    "exe",
+    "app",
+    "json",
+    "toml",
+    "yaml",
+    "yml",
+    "txt",
+    "md",
+    "sh",
+    "whl",
+    "zip",
+    "step",
+    "wrl",
+    "stp",
+)
+_SUFFIX_ALTERNATION = "|".join(
+    re.escape(suffix) for suffix in sorted(_FILE_PATH_SUFFIXES, key=len, reverse=True)
+)
+_SUFFIXED_ABS_PATH_TOKEN = re.compile(
+    r"(?<![\w.>])(?:"
+    r"/"
+    + _PATH_TEXT_TAIL
+    + r"\.app/"
+    + _PATH_TEXT_TAIL
+    + r"|/"
+    + _PATH_TEXT_TAIL
+    + r"\.(?:"
+    + _SUFFIX_ALTERNATION
+    + r")(?![\w])"
+    + r")"
 )
 _DRIVE_PATH_TOKEN = re.compile(r"(?<![\w])[A-Za-z]:[\\/][^\s;,:)='\"]*")
+_UNC_PATH_TOKEN = re.compile(r"(?<![\w])(?:\\\\|//)[^\s;,:)='\"]+")
 
 
-def _redact_local_paths(message: str, schematic_path: str, pcb_path: str) -> str:
+def _collect_local_path_roots(schematic_path: str, pcb_path: str) -> tuple[str, ...]:
+    """Collect project and library roots used by multi-page diagnostics.
+
+    Only reads input-adjacent configuration: the schematic/PCB project
+    directories and any ``fp-lib-table`` reachable from them (including
+    optional user/global tables via the existing helper).  Resolved absolute
+    library URIs are added so custom roots outside the known system prefixes
+    can be redacted too.  Any failure is ignored: diagnostics must still be
+    produced when configuration is missing or malformed.
+    """
+    roots: set[str] = set()
+    project_files: list[str] = []
+    for path in (schematic_path, pcb_path):
+        try:
+            project_file = find_project_file(path)
+        except Exception:
+            project_file = None
+        if project_file:
+            project_files.append(project_file)
+    scopes = {
+        os.path.dirname(os.path.abspath(schematic_path)),
+        os.path.dirname(os.path.abspath(pcb_path)),
+    }
+    for project_file in project_files:
+        scopes.add(os.path.dirname(os.path.abspath(project_file)))
+    roots.update(scopes)
+
+    for scope in scopes:
+        try:
+            libraries = build_effective_library_list(scope)
+        except Exception:
+            libraries = []
+        for library in libraries:
+            raw_uri = str(library.get("uri") or "").strip()
+            if not raw_uri or "${" in raw_uri:
+                continue
+            if not (
+                os.path.isabs(raw_uri)
+                or raw_uri.startswith(("\\\\", "//"))
+                or re.match(r"^[A-Za-z]:[\\/]", raw_uri)
+            ):
+                continue
+            normalized = os.path.normpath(raw_uri)
+            roots.update((raw_uri, normalized))
+            try:
+                real_uri = os.path.realpath(normalized)
+            except OSError:
+                real_uri = ""
+            if real_uri:
+                roots.add(real_uri)
+            if os.path.isfile(normalized):
+                roots.add(os.path.dirname(normalized))
+    return tuple(
+        sorted(
+            (root for root in roots if root and root != os.sep),
+            key=len,
+            reverse=True,
+        )
+    )
+
+
+def _redact_local_paths(
+    message: str,
+    schematic_path: str,
+    pcb_path: str,
+    *,
+    extra_roots: Iterable[str] = (),
+) -> str:
     """Redact host-specific paths in a multi-page diagnostic.
 
-    Known schematic/PCB/home directories are replaced first; any remaining
-    absolute-looking host paths are then redacted only for known POSIX root
-    prefixes or Windows drive paths, so net names such as ``/Power/LOCAL``
-    and ``/SIG`` stay intact.
+    Two stages keep diagnostics free of local absolute paths without harming
+    hierarchical net names:
+
+    1. Known schematic/PCB directories, their realpaths and the user's home
+       directory are replaced with ``.``; project and library roots collected
+       from input-adjacent config (``extra_roots``) are replaced with
+       ``<path>``.  Longest candidates are replaced first so nested project
+       roots cannot leak through a shorter home prefix.
+    2. Remaining tokens are redacted when they start at a known case-sensitive
+       POSIX system root (including ``/Applications``, ``/snap``, ``/nix``,
+       ``/Library``, ``/Volumes``, etc.), end with a common file/library
+       suffix (``.pretty``, ``.kicad_sch``, ``.py`` …), contain ``.app/``, or
+       are Windows drive/UNC paths.
+
+    Net names such as ``/Power/LOCAL``, ``/Amp/LOCAL``, ``/SIG`` and
+    ``/CROSS/`` have no known root/suffix and remain intact.
     """
-    directories: set[str] = set()
+    base_directories: set[str] = set()
     for path in (schematic_path, pcb_path):
-        directories.add(os.path.dirname(os.path.abspath(path)))
+        base_directories.add(os.path.dirname(os.path.abspath(path)))
         try:
-            directories.add(os.path.dirname(os.path.realpath(path)))
+            base_directories.add(os.path.dirname(os.path.realpath(path)))
         except OSError:
             pass
     home = os.path.expanduser("~")
-    directories.add(home)
+    base_directories.add(home)
     try:
-        directories.add(os.path.realpath(home))
+        base_directories.add(os.path.realpath(home))
     except OSError:
         pass
+
+    replacements: dict[str, str] = {}
+    for candidate in base_directories:
+        if candidate and candidate != os.sep:
+            replacements[candidate] = "."
+    for candidate in extra_roots:
+        if candidate and candidate != os.sep:
+            replacements.setdefault(candidate, "<path>")
+
     text = message
-    for candidate in sorted(
-        (directory for directory in directories if directory and directory != os.sep),
-        key=len,
-        reverse=True,
-    ):
-        text = text.replace(candidate, ".")
+    for candidate in sorted(replacements, key=len, reverse=True):
+        text = text.replace(candidate, replacements[candidate])
     text = _POSIX_ABS_PATH_TOKEN.sub("<path>", text)
-    return _DRIVE_PATH_TOKEN.sub("<path>", text)
+    text = _SUFFIXED_ABS_PATH_TOKEN.sub("<path>", text)
+    text = _DRIVE_PATH_TOKEN.sub("<path>", text)
+    return _UNC_PATH_TOKEN.sub("<path>", text)
 
 
 def _synthesize_fp_property(fp_node: list[Any], name: str, value: str) -> None:
@@ -466,6 +624,9 @@ def register_sync_tools(mcp: FastMCP) -> None:
             )
 
         hierarchical = schematic_has_child_sheets(schematic_path)
+        redaction_roots = (
+            _collect_local_path_roots(schematic_path, pcb_path) if hierarchical else ()
+        )
         if hierarchical:
             netlist = extract_hierarchy_netlist(schematic_path)
         else:
@@ -473,7 +634,12 @@ def register_sync_tools(mcp: FastMCP) -> None:
         if netlist.get("error"):
             message = str(netlist["error"])
             if hierarchical:
-                message = _redact_local_paths(message, schematic_path, pcb_path)
+                message = _redact_local_paths(
+                    message,
+                    schematic_path,
+                    pcb_path,
+                    extra_roots=redaction_roots,
+                )
             return _result(False, dry_run, errors=[message])
 
         components: dict[str, Any] = netlist.get("components") or {}
@@ -572,7 +738,12 @@ def register_sync_tools(mcp: FastMCP) -> None:
             except ValueError as exc:
                 reason = str(exc)
                 if hierarchical:
-                    reason = _redact_local_paths(reason, schematic_path, pcb_path)
+                    reason = _redact_local_paths(
+                        reason,
+                        schematic_path,
+                        pcb_path,
+                        extra_roots=redaction_roots,
+                    )
                 item = {"ref": ref, "footprint": footprint, "reason": reason}
                 if hierarchical:
                     item.update(sheet_fields or {})
@@ -641,7 +812,13 @@ def register_sync_tools(mcp: FastMCP) -> None:
                 errors.append(f"cannot re-read board: {exc}")
                 if hierarchical:
                     errors = [
-                        _redact_local_paths(error, schematic_path, pcb_path) for error in errors
+                        _redact_local_paths(
+                            error,
+                            schematic_path,
+                            pcb_path,
+                            extra_roots=redaction_roots,
+                        )
+                        for error in errors
                     ]
                 failure_result = _result(
                     False,
@@ -699,7 +876,15 @@ def register_sync_tools(mcp: FastMCP) -> None:
 
         if errors:
             if hierarchical:
-                errors = [_redact_local_paths(error, schematic_path, pcb_path) for error in errors]
+                errors = [
+                    _redact_local_paths(
+                        error,
+                        schematic_path,
+                        pcb_path,
+                        extra_roots=redaction_roots,
+                    )
+                    for error in errors
+                ]
             result["success"] = False
             result["errors"] = errors
         return result
