@@ -2992,8 +2992,9 @@ def _hierarchy_cross_sheet_issues(
 
     sheet_state: dict[str, dict[str, Any]] = {}
     records: list[dict[str, Any]] = []
+    # Global labels and equal-value power symbols share one KiCad global net
+    # namespace (a global label "VCC" connects to a power symbol "VCC").
     global_tokens: dict[str, list[Any]] = {}
-    power_tokens: dict[str, list[Any]] = {}
     hier_label_tokens: dict[str, dict[str, list[Any]]] = {}
     parent_pin_tokens: dict[str, dict[tuple[str, str], Any]] = {}
 
@@ -3030,11 +3031,11 @@ def _hierarchy_cross_sheet_issues(
                 power_net = _canonical_net(str(unit.value))
                 if unit.current_pins:
                     for pin in unit.current_pins:
-                        power_tokens.setdefault(power_net, []).append(
+                        global_tokens.setdefault(power_net, []).append(
                             token_at(entry.sheet_path, uf, pin["x"], pin["y"])
                         )
                 else:
-                    power_tokens.setdefault(power_net, []).append(
+                    global_tokens.setdefault(power_net, []).append(
                         token_at(entry.sheet_path, uf, unit.x, unit.y)
                     )
             for pin in unit.current_pins:
@@ -3063,14 +3064,6 @@ def _hierarchy_cross_sheet_issues(
         parent_pin_tokens[entry.sheet_path] = pin_tokens
 
     for tokens in global_tokens.values():
-        if len(tokens) > 1:
-            first = tokens[0]
-            for tok in tokens[1:]:
-                gunion(first, tok)
-    # Equal power-symbol values (VCC/GND/...) are globally connected across
-    # sheets in KiCad; include them as cross-sheet links so shared power rails
-    # are realized and do not generate unconnected findings.
-    for tokens in power_tokens.values():
         if len(tokens) > 1:
             first = tokens[0]
             for tok in tokens[1:]:

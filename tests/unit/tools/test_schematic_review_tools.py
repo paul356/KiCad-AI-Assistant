@@ -352,6 +352,34 @@ def _make_power_hierarchy_fixture(tmp_path: Path) -> dict:
     return pages
 
 
+def _make_mixed_global_power_fixture(tmp_path: Path) -> dict:
+    """VCC power on one page + VCC global label on another (and GND swapped)."""
+    root = _make_schematic(
+        tmp_path,
+        name="mixed_root.kicad_sch",
+        placements=[("R0", 50.8, 50.8, 0)],
+        wires=[
+            (40.64, 48.26, 50.8, 48.26),
+            (40.64, 53.34, 50.8, 53.34),
+        ],
+        labels=[("GND", 40.64, 53.34, 180, "global_label")],
+    )
+    _add_power_symbols(root, [("#PWR01", "VCC", 40.64, 48.26)])
+    child = _make_schematic(
+        tmp_path,
+        name="mixed_child.kicad_sch",
+        placements=[("R1", 50.8, 50.8, 0)],
+        wires=[
+            (40.64, 48.26, 50.8, 48.26),
+            (40.64, 53.34, 50.8, 53.34),
+        ],
+        labels=[("VCC", 40.64, 48.26, 180, "global_label")],
+    )
+    _add_power_symbols(child, [("#PWR11", "GND", 40.64, 53.34)])
+    _add_sheet_symbol(root, "Child", "mixed_child.kicad_sch", 100.33, 49.53, 39.37, 30.48, [])
+    return {"root": root, "child": child}
+
+
 def _make_clean(tmp_path: Path, name: str = "clean.kicad_sch") -> str:
     return _make_schematic(
         tmp_path,
@@ -1523,6 +1551,30 @@ def test_hierarchy_shared_power_symbols_are_global_links(tmp_path, monkeypatch):
     broken = _run(_tools()["schematic_review_wiring"](schematic_path=pages["root.kicad_sch"]))
     assert broken["success"] is True
     assert broken["clean"] is False
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_hierarchy_mixed_global_label_and_power_symbol_net_namespace(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    pages = _make_mixed_global_power_fixture(tmp_path)
+    result = _run(_tools()["schematic_review_wiring"](schematic_path=pages["root"]))
+    assert result["success"] is True
+    assert len(result["sheets"]) == 2
+    assert result["hierarchy_cycles"] == []
+    assert result["hierarchy"]["cross_sheet_unconnected"] == []
+    assert result["hierarchy"]["cross_sheet_extra_connections"] == []
+    assert result["cross_sheet_unconnected"] == []
+    assert result["cross_sheet_extra_connections"] == []
+    assert result["summary"]["cross_sheet_unconnected_count"] == 0
+    assert result["summary"]["cross_sheet_extra_connection_count"] == 0
+    assert result["clean"] is True, result["sheets"]
+    for sheet in result["sheets"]:
+        assert sheet["clean"] is True
+        assert sheet["connectivity"]["unconnected_pins"] == []
+        assert sheet["connectivity"]["unconnected_nets"] == []
+        assert sheet["erc"]["available"] is True
 
 
 def test_reused_child_sheet_instances_are_not_cycles(tmp_path, monkeypatch):
