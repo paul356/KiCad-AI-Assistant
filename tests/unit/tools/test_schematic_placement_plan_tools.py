@@ -998,6 +998,102 @@ class TestGroupOrderConnectivity:
 
 
 class TestDestinationCollisions:
+    @staticmethod
+    def _power_destination(path: str, order: list[str]) -> tuple[dict, tuple[float, float]]:
+        plan = _plan(schematic_path=path, group_order=order)
+        assert plan.get("success") is True, plan
+        target = _move_map(plan)[("#PWR01", 1)]["to"]
+        unit = next(
+            u for u in _collect_units(safe_schematic(path)) if u.ref == "#PWR01" and u.unit == 1
+        )
+        _number, _name, px, py = _pin_positions_at(
+            unit, target["x_mm"], target["y_mm"], target["rotation_deg"]
+        )[0]
+        return target, (px, py)
+
+    def test_collects_all_hits_and_still_refuses_other_net_crossing_wire(self, tmp_path):
+        path = _make_fixture(tmp_path)
+        order = ["power", "input", "processing", "output"]
+        target, (px, py) = self._power_destination(path, order)
+        _append_drawing_nodes(
+            path,
+            [
+                # Same-net wire + label at the planned destination pin.
+                _wire_node(px - 5.08, py, px + 5.08, py),
+                _label_node("VCC", px - 5.08, py),
+                # Different-net wire crossing at the exact pin point.
+                _wire_node(px, py - 5.08, px, py + 5.08),
+                _label_node("OTHER_NET", px, py + 5.08),
+            ],
+        )
+        before = Path(path).read_bytes()
+        second = _plan(schematic_path=path, group_order=order)
+        assert second.get("success") is True, second
+        assert _move_map(second)[("#PWR01", 1)]["to"] == target
+
+        result = _apply(plan_id=second["plan_id"], refs=["#PWR01"])
+        assert result.get("reason") == "legality_failed", result
+        collisions = [v for v in result["violations"] if v["type"].startswith("pin_")]
+        assert len(collisions) == 1, collisions
+        hit = collisions[0]
+        assert hit["type"] == "pin_wire_collision"
+        assert hit["connection"] == "wire"
+        assert hit["ref"] == "#PWR01"
+        assert hit["unit"] == 1
+        assert hit["pin"] == "1"
+        assert hit["pin_net"] == "VCC"
+        assert hit["net"] == "OTHER_NET"
+        assert Path(path).read_bytes() == before
+        assert not os.path.exists(path + ".bak")
+
+    def test_collects_all_hits_and_refuses_no_connect_with_same_net_wire(self, tmp_path):
+        path = _make_fixture(tmp_path)
+        order = ["power", "input", "processing", "output"]
+        target, (px, py) = self._power_destination(path, order)
+        _append_drawing_nodes(
+            path,
+            [
+                _wire_node(px - 5.08, py, px + 5.08, py),
+                _label_node("VCC", px - 5.08, py),
+                _no_connect_node(px, py),
+            ],
+        )
+        before = Path(path).read_bytes()
+        second = _plan(schematic_path=path, group_order=order)
+        assert second.get("success") is True, second
+        result = _apply(plan_id=second["plan_id"], refs=["#PWR01"])
+        assert result.get("reason") == "legality_failed", result
+        collisions = [v for v in result["violations"] if v["type"].startswith("pin_")]
+        assert [(v["connection"], v["type"], v["ref"], v["pin"]) for v in collisions] == [
+            ("no_connect", "pin_no_connect_collision", "#PWR01", "1")
+        ]
+        assert Path(path).read_bytes() == before
+        assert not os.path.exists(path + ".bak")
+
+    def test_single_same_net_destination_hit_is_allowed(self, tmp_path):
+        path = _make_fixture(tmp_path)
+        order = ["power", "input", "processing", "output"]
+        target, (px, py) = self._power_destination(path, order)
+        _append_drawing_nodes(
+            path,
+            [
+                _wire_node(px - 5.08, py, px + 5.08, py),
+                _label_node("VCC", px - 5.08, py),
+            ],
+        )
+        second = _plan(schematic_path=path, group_order=order)
+        assert second.get("success") is True, second
+        assert _move_map(second)[("#PWR01", 1)]["to"] == target
+
+        result = _apply(plan_id=second["plan_id"], refs=["#PWR01"])
+        assert result.get("success") is True, result
+        assert result["metrics"]["alignment_violations"] == 0
+        assert result["metrics"]["orientation_inconsistency_count"] == 0
+        assert _positions(path)[("#PWR01", 1)] == pytest.approx(
+            (target["x_mm"], target["y_mm"], float(target["rotation_deg"]))
+        )
+        assert os.path.exists(path + ".bak")
+
     def test_apply_refuses_pins_on_destination_wire_junction_label_no_connect(self, tmp_path):
         path = _make_fixture(tmp_path)
         order = ["power", "input", "processing", "output"]

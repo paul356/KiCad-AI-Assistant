@@ -2288,8 +2288,9 @@ def _destination_pin_collisions(
 
     The check uses the final placement of each selected pin and the existing
     (unmoved) wires, junctions, labels and no-connect flags.  Tolerance is the
-    shared 0.01 mm wire tolerance.  Any hit is refused, with the detected net
-    name reported when it can be resolved from the existing geometry.
+    shared 0.01 mm wire tolerance.  Every hit at the pin point is collected:
+    same-net hits are allowed only when all wire/junction/label hits resolve
+    to the pin's own net and no no-connect (or unresolved) hit exists.
     """
     if not drawing or not selected_keys:
         return []
@@ -2313,87 +2314,87 @@ def _destination_pin_collisions(
             unit, float(final[0]), float(final[1]), int(final[2])
         ):
             pin_net = nets_map.get((unit.ref, unit.unit, number), "")
-            hit: dict[str, Any] | None = None
+            hits: list[dict[str, Any]] = []
             for x1, y1, x2, y2 in wires:
                 if _point_segment_distance(px, py, x1, y1, x2, y2) <= tol:
                     nets = sorted(root_nets.get(uf.find(_pt(x1, y1)), set()))
-                    hit = {
-                        "type": "pin_wire_collision",
-                        "connection": "wire",
-                        "net": nets[0] if nets else None,
-                        "nets": nets,
-                        "wire": {
-                            "start": {"x_mm": _round4(x1), "y_mm": _round4(y1)},
-                            "end": {"x_mm": _round4(x2), "y_mm": _round4(y2)},
-                        },
-                    }
-                    break
-            if hit is None:
-                for jx, jy in junctions:
-                    if math.hypot(px - jx, py - jy) <= tol:
-                        nets = sorted(root_nets.get(uf.find(_pt(jx, jy)), set()))
-                        hit = {
+                    hits.append(
+                        {
+                            "type": "pin_wire_collision",
+                            "connection": "wire",
+                            "net": nets[0] if nets else None,
+                            "nets": nets,
+                            "wire": {
+                                "start": {"x_mm": _round4(x1), "y_mm": _round4(y1)},
+                                "end": {"x_mm": _round4(x2), "y_mm": _round4(y2)},
+                            },
+                        }
+                    )
+            for jx, jy in junctions:
+                if math.hypot(px - jx, py - jy) <= tol:
+                    nets = sorted(root_nets.get(uf.find(_pt(jx, jy)), set()))
+                    hits.append(
+                        {
                             "type": "pin_wire_collision",
                             "connection": "junction",
                             "net": nets[0] if nets else None,
                             "nets": nets,
                             "junction": {"x_mm": _round4(jx), "y_mm": _round4(jy)},
                         }
-                        break
-            if hit is None:
-                for lx, ly, text, kind in labels:
-                    if math.hypot(px - lx, py - ly) <= tol:
-                        nets = sorted(root_nets.get(uf.find(_pt(lx, ly)), set()))
-                        if text and text not in nets:
-                            nets = sorted(set(nets) | {text})
-                        hit = {
+                    )
+            for lx, ly, text, kind in labels:
+                if math.hypot(px - lx, py - ly) <= tol:
+                    nets = sorted(root_nets.get(uf.find(_pt(lx, ly)), set()))
+                    if text and text not in nets:
+                        nets = sorted(set(nets) | {text})
+                    hits.append(
+                        {
                             "type": "pin_label_collision",
                             "connection": "label",
                             "net": text or (nets[0] if nets else None),
                             "nets": nets,
                             "label": {"text": text, "label_type": kind},
                         }
-                        break
-            if hit is None:
-                for nx, ny in no_connects:
-                    if math.hypot(px - nx, py - ny) <= tol:
-                        hit = {
+                    )
+            for nx, ny in no_connects:
+                if math.hypot(px - nx, py - ny) <= tol:
+                    hits.append(
+                        {
                             "type": "pin_no_connect_collision",
                             "connection": "no_connect",
                             "net": None,
                             "nets": [],
                             "no_connect": {"x_mm": _round4(nx), "y_mm": _round4(ny)},
                         }
-                        break
-            if hit is None:
-                continue
-            found_nets = hit.get("nets") or []
-            if (
-                pin_net
-                and found_nets
-                and pin_net in found_nets
-                and all(net == pin_net for net in found_nets)
-            ):
-                # A destination pin landing on a wire/label already carrying
-                # its own current net does not connect it to another net.
-                continue
-            hit.update(
-                {
-                    "ref": unit.ref,
-                    "unit": unit.unit,
-                    "pin": number,
-                    "x_mm": _round4(px),
-                    "y_mm": _round4(py),
-                    "pin_net": pin_net or None,
-                    "tolerance_mm": tol,
-                    "message": (
-                        f"destination pin {unit.ref}.{unit.unit}.{number} at "
-                        f"({_round4(px)}, {_round4(py)}) collides with existing "
-                        f"{hit['connection']}"
-                    ),
-                }
-            )
-            violations.append(hit)
+                    )
+            for hit in hits:
+                found_nets = hit.get("nets") or []
+                if (
+                    hit["type"] != "pin_no_connect_collision"
+                    and pin_net
+                    and found_nets
+                    and all(net == pin_net for net in found_nets)
+                ):
+                    # This individual wire/junction/label already carries the
+                    # pin's own net; keep checking every other hit at the point.
+                    continue
+                hit.update(
+                    {
+                        "ref": unit.ref,
+                        "unit": unit.unit,
+                        "pin": number,
+                        "x_mm": _round4(px),
+                        "y_mm": _round4(py),
+                        "pin_net": pin_net or None,
+                        "tolerance_mm": tol,
+                        "message": (
+                            f"destination pin {unit.ref}.{unit.unit}.{number} at "
+                            f"({_round4(px)}, {_round4(py)}) collides with existing "
+                            f"{hit['connection']}"
+                        ),
+                    }
+                )
+                violations.append(hit)
     return violations
 
 
