@@ -160,47 +160,6 @@ def _validate_path(schematic_path: Any) -> str | None:
     return None
 
 
-def _labels_with_hierarchical(raw_tree: Any) -> list[dict[str, Any]]:
-    """Return local/global/hierarchical labels with text/kind geometry."""
-    labels = [dict(item) for item in _extract_labels_full(raw_tree)]
-    for item in raw_tree[1:] if isinstance(raw_tree, list) else []:
-        if not isinstance(item, list) or not item:
-            continue
-        head = getattr(item[0], "value", None)
-        tag = head() if callable(head) else str(item[0])
-        if tag != "hierarchical_label":
-            continue
-        text = str(item[1]) if len(item) > 1 else ""
-        x = y = angle = 0.0
-        shape = None
-        for child in item[2:]:
-            if not isinstance(child, list) or not child:
-                continue
-            ch = getattr(child[0], "value", None)
-            ctag = ch() if callable(ch) else str(child[0])
-            if ctag == "at":
-                try:
-                    x = float(child[1])
-                    y = float(child[2])
-                    angle = float(child[3]) % 360.0 if len(child) > 3 else 0.0
-                except (TypeError, ValueError, IndexError):
-                    pass
-            elif ctag == "shape" and len(child) > 1:
-                val = child[1]
-                shape = val.value() if hasattr(val, "value") else str(val)
-        labels.append(
-            {
-                "x": x,
-                "y": y,
-                "angle": angle,
-                "text": text,
-                "kind": "hierarchical_label",
-                "shape": shape,
-            }
-        )
-    return labels
-
-
 def _load_context(schematic_path: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     try:
         fingerprint, _text, raw_tree = _read_raw_schematic(schematic_path)
@@ -212,7 +171,7 @@ def _load_context(schematic_path: str) -> tuple[dict[str, Any] | None, dict[str,
     except Exception as exc:  # noqa: BLE001 - surface parser failure
         return None, _failure(f"Failed to open schematic: {exc}", "invalid_argument")
     drawing = _extract_drawing_items(raw_tree)
-    full_labels = _labels_with_hierarchical(raw_tree)
+    full_labels = [dict(item) for item in _extract_labels_full(raw_tree)]
     usable, title_block = _usable_area_for(schematic_path)
     return (
         {
@@ -3272,7 +3231,7 @@ def _hierarchy_review_metadata(
 
     for entry in hierarchy.sheets:
         tree = raw_trees.get(entry.sheet_path) or []
-        labels = _labels_with_hierarchical(tree)
+        labels = _extract_labels_full(tree)
         for lbl in labels:
             text = str(lbl.get("text") or "")
             if not text:
@@ -3298,7 +3257,7 @@ def _hierarchy_review_metadata(
         parent_report = reports_by_path.get(entry.parent_sheet_path)
         child_labels = [
             lbl
-            for lbl in _labels_with_hierarchical(raw_trees.get(entry.sheet_path) or [])
+            for lbl in _extract_labels_full(raw_trees.get(entry.sheet_path) or [])
             if lbl.get("kind") == "hierarchical_label"
         ]
         parent_symbols = extract_sheet_symbols(raw_trees.get(entry.parent_sheet_path) or [])
