@@ -289,6 +289,7 @@ def build_hierarchy_fixture(
     parent_connect: bool = True,
     obstacle_net: bool = False,
     absolute_sheet_pins: bool = False,
+    child2_global_cross: bool = False,
 ) -> dict:
     """Create the root + two-child (+ optional grandchild) fixture."""
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -350,7 +351,7 @@ def build_hierarchy_fixture(
         sheet_uuid=sheet2_uuid,
         name="Amp",
         sheet_file=child2_path.name,
-        at=(111.76, 121.92),
+        at=(111.76, 118.11),
         size=(50.8, 50.8),
         pins=[("OUT", 25.4, 0.0, 90)],
         group=sheet2_group,
@@ -405,6 +406,9 @@ def build_hierarchy_fixture(
         child2.add_wire(50.8, 78.74, 76.2, 78.74)
         child2.add_label("LOCAL", 50.8, 78.74, kind="local")
         child2.add_label("LOCAL", 76.2, 78.74, kind="local")
+        if child2_global_cross:
+            child2.add_resistor("R25", 127.0, 81.28, group="c2_cross")
+            child2.add_label("CROSS", 127.0, 78.74, kind="global")
     else:
         child2.add_resistor("R20", 40.64, 81.28, group="c2_a")
         child2.add_resistor("R21", 60.96, 81.28, group="c2_a")

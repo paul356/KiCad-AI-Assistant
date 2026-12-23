@@ -3541,6 +3541,7 @@ def _build_wiring_plan_payload(
             return core
         params_for_id = {
             "kind": "schematic-wiring-hierarchy-v1",
+            "root_path": model.root_path,
             "fingerprint": core["fingerprint"],
             "nets": sorted(core["selected_nets"]),
             "cross_group": cross_group,
@@ -3556,6 +3557,17 @@ def _build_wiring_plan_payload(
         now = _plan_now()
         with _WIRING_PLANS_LOCK:
             existing = _WIRING_PLANS.get(plan_id)
+            if existing is not None and existing.root_path != model.root_path:
+                # Never reuse or overwrite another root's cached plan.
+                base_plan_id = plan_id
+                suffix = hashlib.sha256(model.root_path.encode("utf-8")).hexdigest()[:12]
+                plan_id = f"{base_plan_id}-{suffix}"
+                collision = 2
+                while (
+                    existing := _WIRING_PLANS.get(plan_id)
+                ) is not None and existing.root_path != model.root_path:
+                    plan_id = f"{base_plan_id}-{suffix}-{collision}"
+                    collision += 1
             if existing is not None and now - existing.created_at <= _WIRING_PLAN_TTL_SECONDS:
                 return existing.payload
             if existing is not None:
@@ -4370,6 +4382,14 @@ def _apply_wiring_plan_multipage(
                     "error": f"Schematic wiring plan {plan_id!r} has expired; create a new plan.",
                     "reason": "plan_expired",
                 }
+            if current.root_path != record.root_path:
+                return {
+                    "error": (
+                        f"Schematic wiring plan {plan_id!r} changed root after lookup; "
+                        "nothing written."
+                    ),
+                    "reason": "stale_plan",
+                }
             record_copy = current
 
         # Verify every page + project fingerprint before any planning.
@@ -4713,9 +4733,9 @@ def _apply_wiring_plan_multipage(
                 page = prep["page"]
                 backup = save_schematic(page.abs_path, prep["sch"])
                 prep["backup_path"] = backup
+                written.append(prep)
                 prep["fingerprint_before"] = page.fingerprint
                 prep["fingerprint_after"] = _fingerprint_file(page.abs_path)
-                written.append(prep)
         except Exception as exc:
             written_ids = {id(w) for w in written}
             rolled: list[str] = []

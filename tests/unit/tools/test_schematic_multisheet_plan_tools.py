@@ -11,8 +11,10 @@ import subprocess
 import pytest
 import sexpdata
 
+from kcaa.tools import schematic_hierarchy_plan as hierarchy_mod
 from kcaa.tools import schematic_placement_plan_tools as placement_mod
 from kcaa.tools import schematic_wiring_plan_tools as wiring_mod
+from kcaa.tools.schematic_group_tools import _GROUP_PROPERTY, _set_sym_property
 from kcaa.tools.schematic_placement_plan_tools import (
     register_schematic_placement_plan_tools,
 )
@@ -191,6 +193,87 @@ def _assert_backup_matches(bak_path: str, before_bytes: bytes) -> None:
     assert bak_path is not None
     assert Path(bak_path).exists()
     assert Path(bak_path).read_bytes() == before_bytes
+
+
+def _copy_hierarchy_fixture(fx: dict, dest: Path) -> dict:
+    shutil.copytree(fx["dir"], dest)
+    copied = dict(fx)
+    copied["dir"] = dest
+    for key in ("root_path", "project_file", "child1_path", "child2_path", "nested_path"):
+        if fx.get(key):
+            copied[key] = str(dest / Path(fx[key]).name)
+    return copied
+
+
+def _strip_at_args(node):
+    if not isinstance(node, list):
+        return copy.deepcopy(node)
+    if _tag(node) == "at":
+        return [copy.deepcopy(node[0])]
+    return [_strip_at_args(child) for child in node]
+
+
+def _raw_symbol_ats(path: str) -> dict[str, tuple[float, float, float]]:
+    tree = _raw_tree(path)
+    result: dict[str, tuple[float, float, float]] = {}
+    for item in tree[1:]:
+        if _tag(item) != "symbol":
+            continue
+        ref = None
+        at = None
+        for child in item[1:]:
+            if _tag(child) == "property" and len(child) > 2 and str(child[1]) == "Reference":
+                ref = str(child[2])
+            elif _tag(child) == "at":
+                at = (float(child[1]), float(child[2]), float(child[3]))
+        if ref is not None and at is not None:
+            result[ref] = at
+    return result
+
+
+def _append_wire(sch, x1: float, y1: float, x2: float, y2: float, uid: str) -> None:
+    sym = sexpdata.Symbol
+    sch.new_from_list(
+        [
+            sym("wire"),
+            [sym("pts"), [sym("xy"), x1, y1], [sym("xy"), x2, y2]],
+            [sym("stroke"), [sym("width"), 0], [sym("type"), sym("default")]],
+            [sym("uuid"), uid],
+        ]
+    )
+
+
+def _append_label(sch, text: str, x: float, y: float, uid: str, *, kind: str = "local") -> None:
+    sym = sexpdata.Symbol
+    tag = {
+        "local": "label",
+        "global": "global_label",
+        "hier": "hierarchical_label",
+    }[kind]
+    node: list = [sym(tag), text]
+    if kind in ("global", "hier"):
+        node.append([sym("shape"), sym("input")])
+    node.append([sym("at"), x, y, 0])
+    node.append([sym("effects"), [sym("font"), [sym("size"), 1.27, 1.27]]])
+    node.append([sym("uuid"), uid])
+    sch.new_from_list(node)
+
+
+def _sheet_pin_from_node(node: list):
+    page = hierarchy_mod.PageInfo(
+        sheet_path="/fixture-root",
+        sheet_file="root.kicad_sch",
+        sheet_name="Root",
+        is_root=True,
+        depth=0,
+        abs_path=str(Path(__file__).parent / "fixtures" / "virtual.kicad_sch"),
+        fingerprint="0" * 64,
+        text="",
+        tree=[],
+    )
+    sheet = hierarchy_mod._parse_sheet_symbol(node, page, str(Path(__file__).parent / "fixtures"))
+    assert sheet is not None
+    return sheet
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +496,7 @@ def test_multipage_placement_apply_sheet_blocks_and_metadata(tmp_path):
     # Full apply includes every page with per-page backup + fingerprints.
     plan3 = _plan_placement(schematic_path=fx["root_path"])
     assert plan3["success"] is True, plan3
+    before_full_tree = _raw_tree(root_path)
     before = {p: Path(p).read_bytes() for p in (root_path, fx["child1_path"], fx["child2_path"])}
     full = _apply_placement(plan_id=plan3["plan_id"])
     assert full.get("success") is True, full
@@ -432,7 +516,17 @@ def test_multipage_placement_apply_sheet_blocks_and_metadata(tmp_path):
         (root_path, fx["child1_path"], fx["child2_path"]), full["pages"]
     ):
         _assert_backup_matches(page_entry["backup_path"], before[path_str])
-    assert _raw_tree(root_path) == _raw_tree(root_path)  # raw file still parses
+    after_tree = _raw_tree(root_path)
+    assert [_tag(node) for node in after_tree[1:]] == [_tag(node) for node in before_full_tree[1:]]
+    root_page = next(page for page in full["pages"] if page["sheet_path"] == f"/{fx['root_uuid']}")
+    root_symbol_moves = [move for move in root_page["moves"] if "ref" in move]
+    assert root_symbol_moves
+    after_ats = _raw_symbol_ats(root_path)
+    for move in root_symbol_moves:
+        assert after_ats[move["ref"]][:2] == (
+            move["to"]["x_mm"],
+            move["to"]["y_mm"],
+        )
 
 
 def test_multipage_placement_apply_sheet_paths_sheet_blocks_overrides_and_rejections(tmp_path):
@@ -454,6 +548,14 @@ def test_multipage_placement_apply_sheet_paths_sheet_blocks_overrides_and_reject
             "sheet_blocks": [fx["sheet1_uuid"]],
             "overrides": {f"SHEET:{fx['sheet1_uuid']}": {"rotation_deg": 90}},
         },
+        {
+            "sheet_blocks": [fx["sheet1_uuid"]],
+            "overrides": {fx["sheet1_uuid"]: {"x_mm": 177.8}},
+        },
+        {
+            "sheet_blocks": [fx["sheet1_uuid"]],
+            "overrides": {"SHEET:missing": {"x_mm": 177.8}},
+        },
     ):
         res = _apply_placement(plan_id=plan["plan_id"], **kwargs)
         assert res.get("reason") == "invalid_argument", (kwargs, res)
@@ -465,12 +567,12 @@ def test_multipage_placement_apply_sheet_paths_sheet_blocks_overrides_and_reject
     res = _apply_placement(
         plan_id=plan["plan_id"],
         sheet_blocks=[fx["sheet1_uuid"]],
-        overrides={f"SHEET:{fx['sheet1_uuid']}": {"x_mm": 177.8, "y_mm": 127.0}},
+        overrides={f"SHEET:{fx['sheet1_uuid']}": {"x_mm": 177.8, "y_mm": 63.5}},
     )
     assert res.get("success") is True, res
     assert res["applied_count"] == 1
     sheet1_after = _raw_sheet_nodes(fx["root_path"])[fx["sheet1_uuid"]]
-    assert _sheet_at(sheet1_after)[:2] == (177.8, 127.0)
+    assert _sheet_at(sheet1_after)[:2] == (177.8, 63.5)
     assert _sheet_at(sheet1_after)[2] == 0.0
     assert Path(fx["child1_path"]).read_bytes() == before[fx["child1_path"]]
     assert Path(fx["child2_path"]).read_bytes() == before[fx["child2_path"]]
@@ -1063,6 +1165,7 @@ def test_multipage_wiring_conflict_scope_and_absolute_sheet_pins(tmp_path):
         assert after_pin[0] == round(before_pin[0] + dx, 4)
         assert after_pin[1] == round(before_pin[1] + dy, 4)
         assert after_pin[2:] == before_pin[2:]
+    assert _strip_at_args(after_sheet) == _strip_at_args(before_sheet)
 
 
 def _sheet_pin_at(node: list) -> tuple[float, float, float]:
@@ -1074,6 +1177,205 @@ def _sheet_pin_at(node: list) -> tuple[float, float, float]:
                 float(child[3]) if len(child) > 3 else 0.0,
             )
     raise AssertionError("pin node has no (at ...)")
+
+
+def test_multipage_plan_ids_are_isolated_by_root_path(tmp_path):
+    fx_a = build_hierarchy_fixture(tmp_path / "placement_a")
+    fx_b = _copy_hierarchy_fixture(fx_a, tmp_path / "placement_b")
+    assert Path(fx_a["root_path"]).read_bytes() == Path(fx_b["root_path"]).read_bytes()
+    plan_a = _plan_placement(schematic_path=fx_a["root_path"])
+    plan_b = _plan_placement(schematic_path=fx_b["root_path"])
+    assert plan_a.get("success") is True, plan_a
+    assert plan_b.get("success") is True, plan_b
+    assert plan_a["fingerprint"] == plan_b["fingerprint"]
+    assert plan_a["plan_id"] != plan_b["plan_id"]
+    # The id itself must depend on the root path, not merely on a cache
+    # collision between two records created in the same process.
+    with placement_mod._SCHEMATIC_PLANS_LOCK:
+        placement_mod._SCHEMATIC_PLANS.pop(plan_a["plan_id"], None)
+        placement_mod._SCHEMATIC_PLANS.pop(plan_b["plan_id"], None)
+    plan_b_fresh = _plan_placement(schematic_path=fx_b["root_path"])
+    assert plan_b_fresh["plan_id"] == plan_b["plan_id"]
+    assert plan_b_fresh["plan_id"] != plan_a["plan_id"]
+    plan_a = _plan_placement(schematic_path=fx_a["root_path"])
+    plan_b = plan_b_fresh
+
+    before_b = {
+        path: Path(path).read_bytes()
+        for path in (fx_b["root_path"], fx_b["child1_path"], fx_b["child2_path"])
+    }
+    applied_a = _apply_placement(plan_id=plan_a["plan_id"])
+    assert applied_a.get("success") is True, applied_a
+    assert applied_a["schematic_path"] == fx_a["root_path"]
+    for path, data in before_b.items():
+        assert Path(path).read_bytes() == data
+        assert not Path(path + ".bak").exists()
+    before_a = {
+        path: Path(path).read_bytes()
+        for path in (fx_a["root_path"], fx_a["child1_path"], fx_a["child2_path"])
+    }
+    applied_b = _apply_placement(plan_id=plan_b["plan_id"])
+    assert applied_b.get("success") is True, applied_b
+    assert applied_b["schematic_path"] == fx_b["root_path"]
+    assert Path(fx_b["root_path"]).read_bytes() != before_b[fx_b["root_path"]]
+    for path, data in before_a.items():
+        assert Path(path).read_bytes() == data
+
+    wiring_a = build_hierarchy_fixture(tmp_path / "wiring_a", wiring=True)
+    wiring_b = _copy_hierarchy_fixture(wiring_a, tmp_path / "wiring_b")
+    wplan_a = _plan_wiring(
+        schematic_path=wiring_a["root_path"],
+        use_global_labels=True,
+        use_power_symbols=False,
+    )
+    wplan_b = _plan_wiring(
+        schematic_path=wiring_b["root_path"],
+        use_global_labels=True,
+        use_power_symbols=False,
+    )
+    assert wplan_a.get("success") is True, wplan_a
+    assert wplan_b.get("success") is True, wplan_b
+    assert wplan_a["fingerprint"] == wplan_b["fingerprint"]
+    assert wplan_a["plan_id"] != wplan_b["plan_id"]
+    with wiring_mod._WIRING_PLANS_LOCK:
+        wiring_mod._WIRING_PLANS.pop(wplan_a["plan_id"], None)
+        wiring_mod._WIRING_PLANS.pop(wplan_b["plan_id"], None)
+    wplan_b_fresh = _plan_wiring(
+        schematic_path=wiring_b["root_path"],
+        use_global_labels=True,
+        use_power_symbols=False,
+    )
+    assert wplan_b_fresh["plan_id"] == wplan_b["plan_id"]
+    assert wplan_b_fresh["plan_id"] != wplan_a["plan_id"]
+    wplan_a = _plan_wiring(
+        schematic_path=wiring_a["root_path"],
+        use_global_labels=True,
+        use_power_symbols=False,
+    )
+    wplan_b = wplan_b_fresh
+
+    wiring_b_before = {
+        path: Path(path).read_bytes()
+        for path in (
+            wiring_b["root_path"],
+            wiring_b["child1_path"],
+            wiring_b["child2_path"],
+        )
+    }
+    wrong = _apply_wiring(
+        plan_id=wplan_a["plan_id"],
+        schematic_path=wiring_b["root_path"],
+    )
+    assert wrong["reason"] == "invalid_argument", wrong
+    for path, data in wiring_b_before.items():
+        assert Path(path).read_bytes() == data
+        assert not Path(path + ".bak").exists()
+    wiring_a_before = {
+        path: Path(path).read_bytes()
+        for path in (
+            wiring_a["root_path"],
+            wiring_a["child1_path"],
+            wiring_a["child2_path"],
+        )
+    }
+    applied_wiring_b = _apply_wiring(
+        plan_id=wplan_b["plan_id"],
+        schematic_path=wiring_b["root_path"],
+    )
+    assert applied_wiring_b.get("success") is True, applied_wiring_b
+    assert Path(wiring_b["root_path"]).read_bytes() != wiring_b_before[wiring_b["root_path"]]
+    for path, data in wiring_a_before.items():
+        assert Path(path).read_bytes() == data
+
+
+def test_sheet_pin_absolute_default_and_relative_legacy_fallback(tmp_path):
+    def parse_pin(at_x, at_y, pin_x, pin_y):
+        node = sexpdata.loads(
+            f"(sheet (at {at_x} {at_y} 0) (size 50.8 50.8) "
+            f'(uuid "11111111-1111-1111-1111-111111111111") '
+            f'(property "Sheetname" "Power" (at 0 0 0)) '
+            f'(property "Sheetfile" "power.kicad_sch" (at 0 0 0)) '
+            f'(pin "SIG" input (at {pin_x} {pin_y} 90) '
+            f'(uuid "22222222-2222-2222-2222-222222222222")))'
+        )
+        sheet = _sheet_pin_from_node(node)
+        assert len(sheet.pins) == 1
+        return sheet.pins[0]
+
+    # These four coordinates can be read as either absolute or relative; the
+    # absolute interpretation must win (KiCad 10 native format).
+    for at_x, at_y, pin_x, pin_y in (
+        (0.0, 20.32, 0.0, 25.4),
+        (20.32, 0.0, 25.4, 0.0),
+        (50.8, 10.0, 50.8, 25.4),
+        (10.0, 50.8, 20.32, 50.8),
+    ):
+        pin = parse_pin(at_x, at_y, pin_x, pin_y)
+        assert pin.relative is False
+        assert (pin.abs_x, pin.abs_y) == (pin_x, pin_y)
+
+    # A point outside the absolute sheet rectangle but inside the size
+    # rectangle is the legacy sheet-relative fallback.
+    legacy = parse_pin(25.4, 38.1, 25.4, 0.0)
+    assert legacy.relative is True
+    assert (legacy.abs_x, legacy.abs_y) == (50.8, 38.1)
+    legacy2 = parse_pin(25.4, 38.1, 0.0, 25.4)
+    assert legacy2.relative is True
+    assert (legacy2.abs_x, legacy2.abs_y) == (25.4, 63.5)
+
+
+def test_legacy_standalone_single_page_with_nonroot_sheet_instances(tmp_path):
+    src = Path(__file__).parent / "fixtures" / "tools_test.kicad_sch"
+    path = tmp_path / "single.kicad_sch"
+    text = src.read_text(encoding="utf-8")
+    old_marker = '(sheet_instances (path "/" (page "1")))'
+    assert old_marker in text
+    file_uuid = "3464dcbd-1ccc-4401-a327-014edd11314f"
+    path.write_text(
+        text.replace(
+            old_marker,
+            f'(sheet_instances (path "/{file_uuid}" (page "1")))',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert not list(tmp_path.glob("*.kicad_pro"))
+    sch = safe_schematic(str(path))
+    grouped = 0
+    for sym in sch.symbol:
+        if str(sym.property.Reference.value) in {"R1", "R2"}:
+            _set_sym_property(sym, _GROUP_PROPERTY, "legacy_group")
+            grouped += 1
+    assert grouped == 2
+    save_schematic(str(path), sch)
+    Path(str(path) + ".bak").unlink(missing_ok=True)
+
+    before = Path(path).read_bytes()
+    plan = _plan_placement(schematic_path=str(path))
+    assert plan.get("success") is True, plan
+    assert "pages" not in plan
+    assert "sheet_paths" not in plan["parameters"]
+    assert plan["moves"]
+    applied = _apply_placement(plan_id=plan["plan_id"])
+    assert applied.get("success") is True, applied
+    _assert_backup_matches(applied["backup_path"], before)
+    assert "pages" not in applied
+    assert Path(path).read_bytes() != before
+
+    wiring_plan = _plan_wiring(schematic_path=str(path))
+    assert wiring_plan.get("success") is True, wiring_plan
+    assert "pages" not in wiring_plan
+    assert "unresolved" not in wiring_plan
+    before_wiring = Path(path).read_bytes()
+    wiring_applied = _apply_wiring(plan_id=wiring_plan["plan_id"], schematic_path=str(path))
+    assert wiring_applied.get("success") is True, wiring_applied
+    assert "pages" not in wiring_applied
+    if wiring_applied["backup_path"] is not None:
+        _assert_backup_matches(wiring_applied["backup_path"], before_wiring)
+        assert Path(path).read_bytes() != before_wiring
+    else:
+        assert wiring_applied["applied"]["items"] == []
+        assert Path(path).read_bytes() == before_wiring
 
 
 def test_multipage_wiring_apply_child_input_stale_rollback_and_expiry(tmp_path, monkeypatch):
@@ -1181,3 +1483,304 @@ def test_multipage_wiring_apply_child_input_stale_rollback_and_expiry(tmp_path, 
     monkeypatch.setattr(wiring_mod, "_plan_now", lambda: 1000.0 + 3601.0)
     expired = _apply_wiring(plan_id=plan_exp["plan_id"], schematic_path=fx_exp["root_path"])
     assert expired["reason"] == "plan_expired"
+
+
+def test_multipage_post_save_fingerprint_failure_rolls_back(tmp_path, monkeypatch):
+    fx = build_hierarchy_fixture(tmp_path / "placement_post_save")
+    paths = [fx["root_path"], fx["child1_path"], fx["child2_path"]]
+    before = {path: Path(path).read_bytes() for path in paths}
+    plan = _plan_placement(schematic_path=fx["root_path"])
+    assert plan.get("success") is True, plan
+
+    state = {"wrote": False}
+    original_save = placement_mod.save_schematic
+    original_fp = placement_mod._fingerprint_file
+
+    def save_then_mark(path, sch):
+        result = original_save(path, sch)
+        state["wrote"] = True
+        return result
+
+    def fp_fail_after_save(path):
+        if state["wrote"]:
+            raise OSError("simulated post-save fingerprint failure")
+        return original_fp(path)
+
+    monkeypatch.setattr(placement_mod, "save_schematic", save_then_mark)
+    monkeypatch.setattr(placement_mod, "_fingerprint_file", fp_fail_after_save)
+    failed = _apply_placement(plan_id=plan["plan_id"])
+    assert failed["reason"] == "write_failed", failed
+    assert failed["pages_written"] == [f"/{fx['root_uuid']}"]
+    assert failed["rolled_back"] == [f"/{fx['root_uuid']}"]
+    for path in paths:
+        assert Path(path).read_bytes() == before[path]
+        assert not Path(path + ".bak").exists()
+
+    wfx = build_hierarchy_fixture(tmp_path / "wiring_post_save", wiring=True)
+    wpaths = [wfx["root_path"], wfx["child1_path"], wfx["child2_path"]]
+    wbefore = {path: Path(path).read_bytes() for path in wpaths}
+    wplan = _plan_wiring(
+        schematic_path=wfx["root_path"],
+        use_global_labels=True,
+        use_power_symbols=False,
+    )
+    assert wplan.get("success") is True, wplan
+    wstate = {"wrote": False}
+    worig_save = wiring_mod.save_schematic
+    worig_fp = wiring_mod._fingerprint_file
+
+    def wsave_then_mark(path, sch):
+        result = worig_save(path, sch)
+        wstate["wrote"] = True
+        return result
+
+    def wfp_fail_after_save(path):
+        if wstate["wrote"]:
+            raise OSError("simulated post-save wiring fingerprint failure")
+        return worig_fp(path)
+
+    monkeypatch.setattr(wiring_mod, "save_schematic", wsave_then_mark)
+    monkeypatch.setattr(wiring_mod, "_fingerprint_file", wfp_fail_after_save)
+    wfailed = _apply_wiring(plan_id=wplan["plan_id"], schematic_path=wfx["root_path"])
+    assert wfailed["reason"] == "write_failed", wfailed
+    assert wfailed["pages_written"] == [f"/{wfx['root_uuid']}"]
+    assert wfailed["rolled_back"] == [f"/{wfx['root_uuid']}"]
+    for path in wpaths:
+        assert Path(path).read_bytes() == wbefore[path]
+        assert not Path(path + ".bak").exists()
+
+
+def test_multipage_placement_sheet_block_bbox_participates_in_layout(tmp_path):
+    fx = build_hierarchy_fixture(tmp_path)
+    plan = _plan_placement(schematic_path=fx["root_path"])
+    assert plan.get("success") is True, plan
+    root_page = plan["pages"][0]
+    sheet_moves = [move for move in root_page["moves"] if move.get("kind") == "sheet_symbol"]
+    assert len(sheet_moves) == 2
+    raw_sheets = _raw_sheet_nodes(fx["root_path"])
+    usable, _title_block = placement_mod._usable_area_for(fx["root_path"])
+    rects: list[tuple[float, float, float, float]] = []
+    for move in sheet_moves:
+        node = raw_sheets[move["sheet_uuid"]]
+        size = next(child for child in node[1:] if _tag(child) == "size")
+        width = float(size[1])
+        height = float(size[2])
+        x = float(move["to"]["x_mm"])
+        y = float(move["to"]["y_mm"])
+        rect = (x, y, x + width, y + height)
+        rects.append(rect)
+        assert rect[0] >= usable["min_x"] - 1e-6, (move, usable)
+        assert rect[1] >= usable["min_y"] - 1e-6, (move, usable)
+        assert rect[2] <= usable["max_x"] + 1e-6, (move, usable)
+        assert rect[3] <= usable["max_y"] + 1e-6, (move, usable)
+    clearance = placement_mod.DEFAULT_MIN_CLEARANCE_MM
+    first, second = rects
+    separated = (
+        first[2] + clearance <= second[0] + 1e-6
+        or second[2] + clearance <= first[0] + 1e-6
+        or first[3] + clearance <= second[1] + 1e-6
+        or second[3] + clearance <= first[1] + 1e-6
+    )
+    assert separated, (first, second, clearance)
+
+
+def test_multipage_placement_duplicate_ref_requires_sheet_paths(tmp_path):
+    fx = build_hierarchy_fixture(tmp_path)
+    child2 = Path(fx["child2_path"])
+    text = child2.read_text(encoding="utf-8")
+    assert '"R20"' in text
+    child2.write_text(text.replace('"R20"', '"R10"'), encoding="utf-8")
+    plan = _plan_placement(schematic_path=fx["root_path"])
+    assert plan.get("success") is True, plan
+    paths = [fx["root_path"], fx["child1_path"], fx["child2_path"]]
+    before = {path: Path(path).read_bytes() for path in paths}
+
+    blocked = _apply_placement(plan_id=plan["plan_id"], refs=["R10"])
+    assert blocked["reason"] == "invalid_argument", blocked
+    assert "ambiguous" in blocked["error"]
+    for path in paths:
+        assert Path(path).read_bytes() == before[path]
+        assert not Path(path + ".bak").exists()
+
+    blocked_units = _apply_placement(plan_id=plan["plan_id"], units=["R10.1"])
+    assert blocked_units["reason"] == "invalid_argument", blocked_units
+    assert "ambiguous" in blocked_units["error"]
+
+    selected = _apply_placement(
+        plan_id=plan["plan_id"],
+        refs=["R10"],
+        sheet_paths=[fx["child1_sheet_path"]],
+    )
+    assert selected.get("success") is True, selected
+    assert [page["sheet_path"] for page in selected["pages"]] == [fx["child1_sheet_path"]]
+    assert Path(fx["child1_path"]).read_bytes() != before[fx["child1_path"]]
+    assert Path(fx["root_path"]).read_bytes() == before[fx["root_path"]]
+    assert Path(fx["child2_path"]).read_bytes() == before[fx["child2_path"]]
+
+
+def test_multipage_wiring_global_name_collision_avoids_existing_global(tmp_path):
+    fx = build_hierarchy_fixture(tmp_path, wiring=True, child2_global_cross=True)
+    before = {
+        path: Path(path).read_bytes()
+        for path in (fx["root_path"], fx["child1_path"], fx["child2_path"])
+    }
+    plan = _plan_wiring(
+        schematic_path=fx["root_path"],
+        use_global_labels=True,
+        use_power_symbols=False,
+    )
+    assert plan.get("success") is True, plan
+    nets = {net["net"]: net for net in plan["nets"]}
+    assert "CROSS" in nets and "CROSS_GLOBAL" in nets
+    existing = nets["CROSS"]
+    generated = nets["CROSS_GLOBAL"]
+    assert {p.get("ref") for p in existing["pins"] if p.get("ref")} == {"R25"}
+    assert {p.get("ref") for p in generated["pins"] if p.get("ref")} == {
+        "R3",
+        "R17",
+    }
+    assert [(lbl["text"], lbl["label_type"]) for lbl in generated["labels"]] == [
+        ("CROSS_GLOBAL", "global"),
+        ("CROSS_GLOBAL", "global"),
+    ]
+    assert generated["scope"] == "global"
+    assert existing["scope"] == "global"
+
+    has_cli = shutil.which("kicad-cli") is not None
+    before_groups = _kicad_netlist_pin_groups(fx["root_path"]) if has_cli else None
+    applied = _apply_wiring(
+        plan_id=plan["plan_id"],
+        schematic_path=fx["root_path"],
+        nets=["CROSS_GLOBAL"],
+    )
+    assert applied.get("success") is True, applied
+    assert applied["applied"]["nets"] == ["CROSS_GLOBAL"]
+    assert Path(fx["child2_path"]).read_bytes() == before[fx["child2_path"]]
+    assert Path(fx["root_path"]).read_bytes() != before[fx["root_path"]]
+    assert Path(fx["child1_path"]).read_bytes() != before[fx["child1_path"]]
+    root_text = Path(fx["root_path"]).read_text(encoding="utf-8")
+    child1_text = Path(fx["child1_path"]).read_text(encoding="utf-8")
+    assert root_text.count("CROSS_GLOBAL") == 1
+    assert child1_text.count("CROSS_GLOBAL") == 1
+
+    if has_cli:
+        after_groups = _kicad_netlist_pin_groups(fx["root_path"])
+        _assert_no_splits_or_unintended_merges(
+            before_groups,
+            after_groups,
+            allowed_merged_pins={("R3", "1"), ("R17", "1")},
+        )
+        before_map = _pin_group_map(before_groups)
+        after_map = _pin_group_map(after_groups)
+        assert before_map[("R3", "1")] != before_map[("R17", "1")]
+        assert after_map[("R3", "1")] == after_map[("R17", "1")]
+        assert after_map[("R25", "1")] != after_map[("R3", "1")]
+
+
+def test_multipage_absolute_sheet_pin_move_cli_netlist_bridge(tmp_path):
+    if shutil.which("kicad-cli") is None:
+        pytest.skip("kicad-cli not installed")
+    fx = build_hierarchy_fixture(tmp_path, absolute_sheet_pins=True)
+    plan = _plan_placement(schematic_path=fx["root_path"])
+    assert plan.get("success") is True, plan
+    moved = _apply_placement(
+        plan_id=plan["plan_id"],
+        sheet_blocks=[fx["sheet1_uuid"]],
+        overrides={f"SHEET:{fx['sheet1_uuid']}": {"x_mm": 177.8, "y_mm": 50.8}},
+    )
+    assert moved.get("success") is True, moved
+    after_sheet = _raw_sheet_nodes(fx["root_path"])[fx["sheet1_uuid"]]
+    pins = [child for child in after_sheet if _tag(child) == "pin"]
+    new_pins = {str(child[1]): _sheet_pin_at(child)[:2] for child in pins}
+    assert new_pins == {"SIG": (203.2, 50.8), "CROSS": (203.2, 101.6)}
+
+    root_path = fx["root_path"]
+    root_sch = safe_schematic(root_path)
+    _append_wire(
+        root_sch,
+        203.2,
+        50.8,
+        203.2,
+        40.64,
+        "55555555-5555-5555-5555-555555555551",
+    )
+    _append_label(
+        root_sch,
+        "BRIDGE",
+        203.2,
+        40.64,
+        "55555555-5555-5555-5555-555555555552",
+    )
+    _append_label(
+        root_sch,
+        "BRIDGE",
+        40.64,
+        78.74,
+        "55555555-5555-5555-5555-555555555553",
+    )
+    _append_wire(
+        root_sch,
+        203.2,
+        101.6,
+        203.2,
+        111.76,
+        "55555555-5555-5555-5555-555555555554",
+    )
+    _append_label(
+        root_sch,
+        "CROSS",
+        203.2,
+        111.76,
+        "55555555-5555-5555-5555-555555555555",
+    )
+    _append_label(
+        root_sch,
+        "CROSS",
+        60.96,
+        78.74,
+        "55555555-5555-5555-5555-555555555556",
+    )
+    save_schematic(root_path, root_sch)
+    Path(root_path + ".bak").unlink(missing_ok=True)
+
+    child1_path = fx["child1_path"]
+    child1_sch = safe_schematic(child1_path)
+    _append_label(
+        child1_sch,
+        "SIG",
+        40.64,
+        78.74,
+        "55555555-5555-5555-5555-555555555557",
+        kind="hier",
+    )
+    _append_label(
+        child1_sch,
+        "CROSS",
+        60.96,
+        78.74,
+        "55555555-5555-5555-5555-555555555558",
+    )
+    save_schematic(child1_path, child1_sch)
+    Path(child1_path + ".bak").unlink(missing_ok=True)
+
+    before_wiring = _kicad_netlist_pin_groups(root_path)
+    before_map = _pin_group_map(before_wiring)
+    assert before_map[("R1", "1")] == before_map[("R10", "1")]
+    assert before_map[("R2", "1")] != before_map[("R11", "1")]
+    wiring_plan = _plan_wiring(
+        schematic_path=root_path,
+        use_global_labels=True,
+        use_power_symbols=False,
+    )
+    assert wiring_plan.get("success") is True, wiring_plan
+    applied = _apply_wiring(plan_id=wiring_plan["plan_id"], schematic_path=root_path)
+    assert applied.get("success") is True, applied
+    after_wiring = _kicad_netlist_pin_groups(root_path)
+    after_map = _pin_group_map(after_wiring)
+    assert after_map[("R1", "1")] == after_map[("R10", "1")]
+    assert after_map[("R2", "1")] == after_map[("R11", "1")]
+    _assert_no_splits_or_unintended_merges(
+        before_wiring,
+        after_wiring,
+        allowed_merged_pins={("R2", "1"), ("R11", "1")},
+    )

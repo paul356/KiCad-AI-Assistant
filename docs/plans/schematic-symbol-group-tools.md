@@ -73,7 +73,6 @@ geometry. There are no random or annealing-based placement heuristics.
    - hierarchy/project/page fingerprints still match (`stale_plan` on external
      edits; multi-page plans additionally accept page and sheet-block selectors
      and roll back already-written pages on write failure);
-@@
    - overrides/selectors are valid (unknown refs, non-finite numbers, invalid
      rotations and malformed entries are rejected without writing);
    - pins of movers do not touch existing wires, junctions or labels

@@ -608,7 +608,7 @@ def _collect_sheet_units(page: Any) -> list[_SymUnit]:
                     "name": pin.name,
                     "electrical": pin.electrical_type,
                     "x": pin.abs_x - sheet.at_x,
-                    "y": pin.abs_y - sheet.at_y,
+                    "y": -(pin.abs_y - sheet.at_y),
                     "angle": pin.angle,
                     "length": 0.0,
                 }
@@ -639,7 +639,7 @@ def _collect_sheet_units(page: Any) -> list[_SymUnit]:
                 rot_int=int(round(rotation)) % 360,
                 mirror=None,
                 body_style=1,
-                lib_bbox=BBox(0.0, 0.0, sheet.width, sheet.height),
+                lib_bbox=BBox(0.0, -sheet.height, sheet.width, 0.0),
                 lib_pins=lib_pins,
                 current_pins=current_pins,
                 is_power=False,
@@ -2325,6 +2325,7 @@ def _build_multipage_plan_payload(
 
     params_for_id = {
         "kind": "schematic-placement-hierarchy-v1",
+        "root_path": model.root_path,
         "fingerprint": model.fingerprint,
         "group_order": list(group_order) if group_order is not None else None,
         "min_clearance_mm": clearance,
@@ -2355,6 +2356,18 @@ def _build_multipage_plan_payload(
         pages=page_records,
     )
     with _SCHEMATIC_PLANS_LOCK:
+        existing_plan = _SCHEMATIC_PLANS.get(plan_id)
+        if existing_plan is not None and existing_plan.root_path != record.root_path:
+            base_plan_id = plan_id
+            suffix = hashlib.sha256(record.root_path.encode("utf-8")).hexdigest()[:12]
+            plan_id = f"{base_plan_id}-{suffix}"
+            collision = 2
+            while (
+                existing_plan := _SCHEMATIC_PLANS.get(plan_id)
+            ) is not None and existing_plan.root_path != record.root_path:
+                plan_id = f"{base_plan_id}-{suffix}-{collision}"
+                collision += 1
+            record.plan_id = plan_id
         _SCHEMATIC_PLANS[plan_id] = record
         _prune_schematic_plans(created_at)
 
@@ -3456,7 +3469,7 @@ def _apply_plan_multipage_locked(
                 if uuid_candidate is not None
                 else set()
             )
-            if sheet_matches and (label.startswith("SHEET:") or len(sheet_matches) > 0):
+            if sheet_matches and label.startswith("SHEET:"):
                 if len({key[0] for key in sheet_matches}) > 1:
                     return invalid(
                         f"override key {label!r} is ambiguous across pages; pass sheet_paths"
@@ -3843,8 +3856,8 @@ def _apply_plan_multipage_locked(
             page = prep["page"]
             backup = save_schematic(page.abs_path, prep["sch"])
             prep["backup_path"] = backup
-            prep["fingerprint_after"] = _fingerprint_file(page.abs_path)
             written.append(prep)
+            prep["fingerprint_after"] = _fingerprint_file(page.abs_path)
     except Exception as exc:
         written_paths = [w["page"].sheet_path for w in written]
         written_ids = {id(w) for w in written}

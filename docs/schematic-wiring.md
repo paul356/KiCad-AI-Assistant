@@ -39,11 +39,13 @@ always written only inside its own `.kicad_sch`.
 - Input may be the root `.kicad_sch` or a child page.  The root page is
   resolved from the project `.kicad_pro` `schematic.top_level_sheets[]` UUID
   (falling back to the root file's `(uuid ...)` for a standalone single-page
-  schematic or an empty project file).  Contradictory project metadata,
-  unreadable/missing children, cycles (`hierarchy_cycle`), and reuse of the
-  same child file by two sheet symbols (`sheet_reuse`) return
-  `{"error", "reason": "unsupported", "hierarchy_error": ...}` without a
-  plan.  Maximum depth is 10.
+  schematic or an empty project file).  A file with no owning `.kicad_pro`
+  and no `sheet` nodes is always treated as a standalone single-page root,
+  even when legacy kcaa versions wrote a non-`"/"` `sheet_instances` path in
+  it.  Contradictory project metadata, unreadable/missing children, cycles
+  (`hierarchy_cycle`), and reuse of the same child file by two sheet symbols
+  (`sheet_reuse`) return `{"error", "reason": "unsupported",
+  "hierarchy_error": ...}` without a plan.  Maximum depth is 10.
 - Root `sheet_path` is `"/<root-uuid>"`; a child is
   `"<parent-sheet_path>/<sheet-node-uuid>"`.  Pages are collected depth-first
   in each file's sheet-symbol order.  Each page records `sheet_file` relative
@@ -52,10 +54,17 @@ always written only inside its own `.kicad_sch`.
 - The hierarchy `fingerprint` is sha256 over all reachable page contents plus
   the project `.kicad_pro` bytes when present.  Any page or project change
   makes an existing plan `stale_plan` on apply and changes the next `plan_id`.
+  Multi-page `plan_id` values also bind the canonical root path, so
+  byte-identical hierarchies copied into different project directories never
+  share plan ids or cached plans.
 - Sheet symbols are opaque parent-page rectangles (`size`, sheet pins).  Sheet
-  pins are parsed relative to the sheet origin for fixtures using
-  sheet-relative coordinates, and absolute canvas coordinates for native
-  KiCad files (auto-detected) so both feed the same absolute pin geometry.
+  pins are stored as **absolute canvas coordinates** (KiCad 10 native format);
+  a sheet-relative pin is accepted only as a legacy hand-authored/fixture
+  fallback when that point lies outside the absolute sheet rectangle but
+  inside the sheet-size rectangle.  When both interpretations fit (including
+  the sheet origin, edges and boundary axes), absolute wins.  Moving a sheet
+  block translates its absolute pin `(at)` coordinates by the same delta so
+  pins stay attached; legacy relative pins keep their stored relative values.
   Child-page symbols and geometry never participate in parent routing.
 
 ## `schematic_plan_wiring`
@@ -140,7 +149,13 @@ Hierarchical labels and sheets are supported.
 
 - Local/hierarchical design net names are qualified as
   `"<sheet_path>/<name>"` (with a deterministic suffix if duplicate);
-  global and power names remain plain.  Each net carries `name`, `scope`
+  global and power names remain plain.  When a pending cross-page net needs
+  a generated global label and its base name collides with an existing global
+  or power name (or an already-used net name), the planner keeps the existing
+  net unchanged and gives the generated net `"<base>_GLOBAL"` (then
+  `"<base>_GLOBAL_2"`, ...); every generated label on that pending net uses
+  the chosen collision-free name, and the existing global net is never
+  merged with it.  Each net carries `name`, `scope`
   (`"local"`, `"hierarchical"`, `"global"`, `"power"` or `"unnamed"`),
   `name_source` (`"existing"` or `"generated"`), `sheet_paths[]`, and a
   `pages[]` list of per-page blocks (old per-net shape: `sheet_path`,
@@ -264,10 +279,13 @@ Validation order inside the locks:
    page; each affected page is saved with the shared atomic `save_schematic`
    plus a byte-exact `.kicad_sch.bak`.  Existing symbols, sheet symbols,
    wires, labels, junctions, properties and child files are untouched.
-8. Any page write failure rolls every already-written page back to its
-   original bytes and restores/removes `.bak` files to their pre-transaction
-   state, returning `{"error", "reason": "write_failed", "rolled_back": [...],
-   "pages_written": [...]}`; never a half-applied hierarchy.
+ 8. Any page write failure rolls every already-written page back to its
+    original bytes and restores/removes `.bak` files to their pre-transaction
+    state, returning `{"error", "reason": "write_failed", "rolled_back": [...],
+    "pages_written": [...]}`; never a half-applied hierarchy.  Each atomic
+    page save records the page as written before post-save fingerprinting or
+    response assembly, so an error in those later steps also triggers the
+    same full rollback.
 
 Single-page success responses are unchanged from #497: `applied` (`nets`,
 `items`, counts, `per_net`), `backup_path`, and before/after fingerprints.

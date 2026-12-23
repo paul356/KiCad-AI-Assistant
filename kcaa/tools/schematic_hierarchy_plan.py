@@ -20,9 +20,12 @@ Rules implemented here:
   ``max_depth = 10``.  Missing/unparseable child files, depth overflow,
   ancestor cycles and reuse of the same ``.kicad_sch`` by more than one sheet
   symbol are explicit ``unsupported`` errors naming the sheet paths.
-* KiCad 10 writes sheet-pin ``(at x y rot)`` coordinates relative to the
-  sheet symbol ``(at x y)`` origin; absolute pin positions add the sheet
-  origin.
+* KiCad 10 writes sheet-pin ``(at x y rot)`` coordinates as absolute canvas
+  coordinates.  Legacy hand-authored/fixture files may store sheet-relative
+  coordinates; those are accepted only as a fallback when the point cannot
+  lie inside the absolute sheet rectangle but lies inside the sheet-size
+  rectangle.  When both interpretations fit (including coordinates on the
+  origin or boundary axes), absolute coordinates win.
 """
 
 from __future__ import annotations
@@ -216,47 +219,23 @@ def _parse_sheet_symbol(
         target_rel = os.path.relpath(target_abs, root_dir).replace(os.sep, "/")
     except ValueError:
         target_rel = sheet_file
-    sheet_name = (
-        _sheet_property(node, "sheetname")
-        or _sheet_property(node, "sheet_name")
-        or _sheet_property(node, "sheetname")
-        or ""
-    )
+    sheet_name = _sheet_property(node, "sheetname") or _sheet_property(node, "sheet_name") or ""
     group = _sheet_property(node, "placementgroup")
     pins: list[SheetPinInfo] = []
     eps = 1e-6
 
-    def _near(value: float, target: float) -> bool:
-        return abs(value - target) <= eps
-
     def _pin_is_relative(px: float, py: float) -> bool:
         """Detect whether a sheet pin (at) is sheet-relative or absolute.
 
-        KiCad 10 files store absolute coordinates (and ``sheet_tools`` follows
-        that), while some fixtures/tests use sheet-relative coordinates.  A
-        pin coordinate lies on/inside exactly one of the two rectangles unless
-        the sheet sits near the origin, so choose by containment and boundary.
+        KiCad 10 stores absolute canvas coordinates.  A sheet-relative
+        coordinate is accepted only as a legacy fallback when the point is
+        outside the absolute sheet rectangle but inside the sheet-size
+        rectangle; ambiguous/overlapping/axis points remain absolute.
         """
-        if _near(at_x, 0.0) and _near(at_y, 0.0):
-            return True
-        in_rel = -eps <= px <= width + eps and -eps <= py <= height + eps
         in_abs = at_x - eps <= px <= at_x + width + eps and at_y - eps <= py <= at_y + height + eps
-        if in_rel and not in_abs:
-            return True
-        if in_abs and not in_rel:
+        if in_abs:
             return False
-        rel_edge = _near(px, 0.0) or _near(px, width) or _near(py, 0.0) or _near(py, height)
-        abs_edge = (
-            _near(px, at_x)
-            or _near(px, at_x + width)
-            or _near(py, at_y)
-            or _near(py, at_y + height)
-        )
-        if rel_edge and not abs_edge:
-            return True
-        if abs_edge and not rel_edge:
-            return False
-        return True
+        return -eps <= px <= width + eps and -eps <= py <= height + eps
 
     for pin_node in _children(node, "pin"):
         if len(pin_node) < 2:
@@ -620,9 +599,7 @@ def resolve_schematic_hierarchy(
 
     root_marker = bool(isinstance(tree, list) and _is_root_schematic(tree))
     has_sheets = bool(isinstance(tree, list) and any(_tag(i) == "sheet" for i in tree[1:]))
-    is_standalone_root = root_marker or (
-        project_file is None and not has_sheets and _child(tree, "sheet_instances") is None
-    )
+    is_standalone_root = root_marker or (project_file is None and not has_sheets)
 
     root_path: str | None = None
     root_uuid: str | None = None
@@ -741,25 +718,6 @@ def resolve_schematic_hierarchy(
     return model, None
 
 
-def verify_hierarchy_fingerprint(model: HierarchyModel) -> bool:
-    """Return True when every page and the project file still match *model*."""
-    for page in model.pages:
-        try:
-            with open(page.abs_path, "rb") as fh:
-                digest = hashlib.sha256(fh.read()).hexdigest()
-        except OSError:
-            return False
-        if digest != page.fingerprint:
-            return False
-    current_project = find_project_file(model.root_path)
-    if current_project != model.project_file:
-        return False
-    if model.project_file is not None:
-        if _project_fingerprint(model.project_file) != model.project_fingerprint:
-            return False
-    return True
-
-
 __all__ = [
     "HierarchyModel",
     "PageInfo",
@@ -767,5 +725,4 @@ __all__ = [
     "SheetSymbolInfo",
     "MAX_HIERARCHY_DEPTH",
     "resolve_schematic_hierarchy",
-    "verify_hierarchy_fingerprint",
 ]
