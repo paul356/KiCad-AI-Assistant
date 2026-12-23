@@ -14,7 +14,7 @@ import sexpdata
 
 from kcaa.utils import netlist_parser
 from kcaa.utils.kicad_cli import find_kicad_cli
-from kcaa.utils.netlist_parser import clear_netlist_cache
+from kcaa.utils.netlist_parser import clear_netlist_cache, parse_kicadsexpr_netlist
 from kcaa.utils.pcb_footprint_utils import (
     get_fp_property,
     get_fp_reference,
@@ -212,6 +212,39 @@ class TestFakeSyncDryRun:
             [str(tmp_path), os.path.expanduser("~")],
         )
 
+    def test_split_unit_ref_planned_once_at_global_position(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path, split_u10=True)
+        payload = _fake_export(monkeypatch, fx)
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        result = _sync(fx["root_path"], board)
+
+        assert result["success"] is True
+        assert result["errors"] == []
+        assert _board_bytes(board) == before
+        added = [item["ref"] for item in result["added"]]
+        assert added == EXPECTED_ADDED
+        assert added.count("U10") == 1
+        assert [tuple(item["position"]) for item in result["added"]] == [
+            (0.0, 10.0 * index) for index in range(len(EXPECTED_ADDED))
+        ]
+        u10 = next(item for item in result["added"] if item["ref"] == "U10")
+        assert u10["position"] == [0.0, 10.0 * EXPECTED_ADDED.index("U10")]
+        assert u10["footprint"] == "TestLib:DualR_Unit"
+        assert u10["pads"] == _expected_pad_map(_payload_pin_nets(payload), "U10")
+        assert set(u10["pads"]) == {"1", "2", "3", "4"}
+        assert u10["pads"]["4"] == "/Amp/U10_B"
+        assert u10["sheet_file"] == "root.kicad_sch"
+        assert u10["sheet_name"] == "Root"
+        assert u10["sheet_path"] == "/"
+        assert result["sheet_links"]["U10"] == fx["expected_sheet_links"]["U10"]
+        assert result["sheet_links"]["U10"] == {
+            "Sheetfile": "root.kicad_sch",
+            "Sheetname": "Root",
+            "path": "/",
+        }
+
     def test_fake_payload_shape_matches_fixture(self, tmp_path, monkeypatch):
         fx = build_sync_hierarchy_fixture(tmp_path)
         payload = _fake_export(monkeypatch, fx)
@@ -310,6 +343,40 @@ class TestFakeSyncApply:
         assert saves == []
         assert _board_bytes(board) == after_first
 
+    def test_split_unit_ref_added_once_linked_once_and_idempotent(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path, split_u10=True)
+        payload = _fake_export(monkeypatch, fx)
+        board = fx["board_path"]
+
+        result = _sync(fx["root_path"], board, dry_run=False)
+
+        assert result["success"] is True, result
+        assert result["errors"] == []
+        assert [item["ref"] for item in result["added"]] == EXPECTED_ADDED
+        refs = _refs(board)
+        after_list = [get_fp_reference(node) for node in iter_footprint_nodes(load_pcb(board))]
+        assert after_list.count("U10") == 1
+        assert _pad_nets(refs["U10"]) == _expected_pad_map(_payload_pin_nets(payload), "U10")
+        assert set(_pad_nets(refs["U10"])) == {"1", "2", "3", "4"}
+        assert get_fp_property(refs["U10"], "Sheetfile") == "root.kicad_sch"
+        assert get_fp_property(refs["U10"], "Sheetname") == "Root"
+        assert get_fp_property(refs["U10"], "path") == "/"
+        assert result["sheet_links"]["U10"] == {
+            "Sheetfile": "root.kicad_sch",
+            "Sheetname": "Root",
+            "path": "/",
+        }
+
+        after_first = _board_bytes(board)
+        second = _sync(fx["root_path"], board, dry_run=False)
+
+        assert second["success"] is True
+        assert second["added"] == []
+        assert second["updated"] == []
+        assert "U10" in second["unchanged"]
+        assert second["sheet_links"]["U10"] == result["sheet_links"]["U10"]
+        assert _board_bytes(board) == after_first
+
     def test_place_missing_false_leaves_missing_refs_unplaced(self, tmp_path, monkeypatch):
         fx = build_sync_hierarchy_fixture(tmp_path)
         _fake_export(monkeypatch, fx)
@@ -396,6 +463,25 @@ class TestFakeSyncErrorsAndPaths:
             assert _board_bytes(board) == before
             assert not Path(board + ".bak").exists()
             _assert_no_host_paths(result["errors"], [str(tmp_path)])
+
+    def test_overlapping_split_unit_duplicate_aborts_without_writing(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path, split_u10=True)
+        _fake_export(monkeypatch, fx)
+        amp = Path(fx["child2_path"])
+        text = amp.read_text(encoding="utf-8")
+        assert "(unit 2)" in text
+        amp.write_text(text.replace("(unit 2)", "(unit 1)"), encoding="utf-8")
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        result = _sync(fx["root_path"], board, dry_run=False)
+
+        assert result["success"] is False
+        assert any("duplicate component reference: U10" in error for error in result["errors"])
+        assert result["added"] == []
+        assert result["updated"] == []
+        assert _board_bytes(board) == before
+        assert not Path(board + ".bak").exists()
 
     def test_invalid_absolute_sheetfile_marks_only_that_ref_unmatched(self, tmp_path, monkeypatch):
         fx = build_sync_hierarchy_fixture(tmp_path)
@@ -530,6 +616,100 @@ def _raw_cli_pin_nets(schematic: str, output_dir: Path) -> dict[tuple[str, str],
 @pytest.mark.requires_kicad
 @pytest.mark.skipif(CLI is None, reason="kicad-cli not installed")
 class TestRealCliHierarchicalSync:
+    def test_split_unit_ref_sync_matches_raw_export(self, tmp_path):
+        fx = build_sync_hierarchy_fixture(tmp_path, split_u10=True)
+        clear_netlist_cache()
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        dry = _sync(fx["root_path"], board)
+
+        assert dry["success"] is True, dry
+        assert dry["errors"] == []
+        assert dry["dry_run"] is True
+        assert _board_bytes(board) == before
+        assert not Path(board + ".bak").exists()
+        added = [item["ref"] for item in dry["added"]]
+        assert added == EXPECTED_ADDED
+        assert added.count("U10") == 1
+        assert dry["sheet_links"]["U10"] == {
+            "Sheetfile": "root.kicad_sch",
+            "Sheetname": "Root",
+            "path": "/",
+        }
+
+        raw_path = tmp_path / "split-raw.net"
+        proc = subprocess.run(  # nosec B603 -- fixed argv built in the test
+            [
+                CLI,
+                "sch",
+                "export",
+                "netlist",
+                "--format",
+                "kicadsexpr",
+                "-o",
+                str(raw_path),
+                fx["root_path"],
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        raw = parse_kicadsexpr_netlist(raw_path.read_text(encoding="utf-8"))
+        assert raw["components"].count("U10") == 1
+        raw_u10 = raw["component_info"]["U10"]
+        raw_link = {
+            "Sheetfile": raw_u10["sheet_file"],
+            "Sheetname": raw_u10["sheet_name"],
+            "path": raw_u10["sheet_path"],
+        }
+        assert raw_link == {
+            "Sheetfile": "root.kicad_sch",
+            "Sheetname": "Root",
+            "path": "/",
+        }
+        assert dry["sheet_links"]["U10"] == raw_link
+        raw_map = {
+            (node["ref"], node["pin"]): net["name"] for net in raw["nets"] for node in net["nodes"]
+        }
+        expected_pads = {pin: name for (ref, pin), name in raw_map.items() if ref == "U10"}
+        assert set(expected_pads) == {"1", "2", "3", "4"}
+        assert expected_pads["1"] == "GX"
+        assert expected_pads["2"] == "/U10_A"
+        assert expected_pads["3"] == "CROSS"
+        assert expected_pads["4"] == "/Amp/U10_B"
+        u10_plan = next(item for item in dry["added"] if item["ref"] == "U10")
+        assert u10_plan["pads"] == expected_pads
+        assert u10_plan["position"] == [0.0, 10.0 * EXPECTED_ADDED.index("U10")]
+        assert u10_plan["sheet_file"] == raw_u10["sheet_file"]
+        assert u10_plan["sheet_name"] == raw_u10["sheet_name"]
+        assert u10_plan["sheet_path"] == raw_u10["sheet_path"]
+
+        clear_netlist_cache()
+        applied = _sync(fx["root_path"], board, dry_run=False)
+
+        assert applied["success"] is True, applied
+        assert applied["errors"] == []
+        refs = _refs(board)
+        after_list = [get_fp_reference(node) for node in iter_footprint_nodes(load_pcb(board))]
+        assert after_list.count("U10") == 1
+        assert _pad_nets(refs["U10"]) == expected_pads
+        assert get_fp_property(refs["U10"], "Sheetfile") == raw_u10["sheet_file"]
+        assert get_fp_property(refs["U10"], "Sheetname") == raw_u10["sheet_name"]
+        assert get_fp_property(refs["U10"], "path") == raw_u10["sheet_path"]
+
+        after_first = _board_bytes(board)
+        clear_netlist_cache()
+        second = _sync(fx["root_path"], board, dry_run=False)
+
+        assert second["success"] is True
+        assert second["added"] == []
+        assert second["updated"] == []
+        assert "U10" in second["unchanged"]
+        assert second["sheet_links"]["U10"] == raw_link
+        assert _board_bytes(board) == after_first
+
     def test_dry_run_apply_idempotent_and_matches_raw_export(self, tmp_path):
         fx = build_sync_hierarchy_fixture(tmp_path)
         clear_netlist_cache()

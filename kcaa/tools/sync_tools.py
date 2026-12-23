@@ -362,8 +362,13 @@ def register_sync_tools(mcp: FastMCP) -> None:
         Pad nets come from the full hierarchical export, so same-named local
         labels on different sub-pages stay separate while globals, power
         nets and hierarchical sheet-pin links connect as KiCad exports them.
-        New footprints are still laid out in one column numbered from 0 in
-        ascending global reference order across all pages.
+        A multi-unit symbol whose units are placed on different pages is
+        merged into one reference: it is placed or updated once, its pad
+        nets cover all units' pins from the export, and its single sheet
+        link uses the export's component association (first-page fallback
+        when export metadata is absent).  New footprints are still laid out
+        in one column numbered from 0 in ascending global reference order
+        across all pages.
 
         ``dry_run`` defaults to **True** and returns the plan without
         touching the board (bytes/mtime unchanged, no ``.bak``); only an

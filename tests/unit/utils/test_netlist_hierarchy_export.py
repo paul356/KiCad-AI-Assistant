@@ -244,6 +244,99 @@ class TestExtractHierarchyFakeExport:
         assert _net_map(result)[("C1", "1")] == "VCC"
         assert _net_map(result)[("R12", "1")] == "VCC"
 
+    def test_split_units_across_pages_merge_into_one_component(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path, split_u10=True)
+        payload = _fake_export(fx, monkeypatch)
+
+        result = extract_hierarchy_netlist(fx["root_path"])
+
+        assert "error" not in result
+        assert list(result["components"]).count("U10") == 1
+        assert result["component_count"] == len(result["components"])
+        u10 = result["components"]["U10"]
+        assert u10["reference"] == "U10"
+        assert set(u10["units"]) == {"1", "2"}
+        assert {pin["num"] for pin in u10["units"]["1"]["pins"]} == {"1", "2"}
+        assert {pin["num"] for pin in u10["units"]["2"]["pins"]} == {"3", "4"}
+        assert {pin["num"] for unit in u10["units"].values() for pin in unit.get("pins", [])} == {
+            "1",
+            "2",
+            "3",
+            "4",
+        }
+        assert u10["footprint"] == "TestLib:DualR_Unit"
+        assert u10["lib_id"] == "Device:DualR"
+
+        # Component-level sheet link uses KiCad's exported association (the
+        # root page for this fixture); each unit keeps its own page fields.
+        root_link = fx["expected_sheet_links"]["U10"]
+        assert u10["sheet_file"] == root_link["Sheetfile"] == "root.kicad_sch"
+        assert u10["sheet_name"] == root_link["Sheetname"] == "Root"
+        assert u10["sheet_path"] == root_link["path"] == "/"
+        assert u10["units"]["1"]["sheet_path"] == "/"
+        assert u10["units"]["1"]["sheet_file"] == "root.kicad_sch"
+        assert u10["units"]["1"]["sheet_name"] == "Root"
+        assert u10["units"]["2"]["sheet_path"] == f"/{fx['sheet2_uuid']}/"
+        assert u10["units"]["2"]["sheet_file"] == "amp.kicad_sch"
+        assert u10["units"]["2"]["sheet_name"] == "Amp"
+
+        net_map = _net_map(result)
+        assert net_map[("U10", "1")] == "GX"
+        assert net_map[("U10", "2")] == "/U10_A"
+        assert net_map[("U10", "3")] == "CROSS"
+        assert net_map[("U10", "4")] == "/Amp/U10_B"
+        assert _net_map(result) == _net_map(
+            {
+                "nets": {
+                    net["name"]: [
+                        {"component": node["ref"], "pin": node["pin"]} for node in net["nodes"]
+                    ]
+                    for net in payload["nets"]
+                }
+            }
+        )
+
+    def test_split_units_missing_export_metadata_falls_back_to_first_page(
+        self, tmp_path, monkeypatch
+    ):
+        fx = build_sync_hierarchy_fixture(tmp_path, split_u10=True)
+        payload = _fake_export(fx, monkeypatch)
+        del payload["component_info"]["U10"]
+
+        result = extract_hierarchy_netlist(fx["root_path"])
+
+        assert "error" not in result
+        u10 = result["components"]["U10"]
+        assert set(u10["units"]) == {"1", "2"}
+        assert u10["sheet_file"] == "root.kicad_sch"
+        assert u10["sheet_name"] == "Root"
+        assert u10["sheet_path"] == "/"
+        assert u10["units"]["2"]["sheet_file"] == "amp.kicad_sch"
+        assert u10["units"]["2"]["sheet_path"] == f"/{fx['sheet2_uuid']}/"
+        assert u10["units"]["2"]["sheet_name"] == "Amp"
+
+    def test_split_units_overlapping_or_mismatched_identity_still_duplicate(
+        self, tmp_path, monkeypatch
+    ):
+        cases = {
+            "overlap": ("(unit 2)", "(unit 1)"),
+            "footprint": ("TestLib:DualR_Unit", "OtherLib:Other"),
+        }
+        for case, (old, new) in cases.items():
+            root = tmp_path / case
+            fx = build_sync_hierarchy_fixture(root, split_u10=True)
+            _fake_export(fx, monkeypatch)
+            amp = Path(fx["child2_path"])
+            text = amp.read_text(encoding="utf-8")
+            assert old in text
+            amp.write_text(text.replace(old, new), encoding="utf-8")
+
+            result = extract_hierarchy_netlist(fx["root_path"])
+
+            assert "duplicate component reference: U10" in result["error"], result
+            assert result["components"] == {}
+            assert result["nets"] == {}
+
     def test_root_local_extract_netlist_view_is_unchanged(self, tmp_path, monkeypatch):
         fx = build_sync_hierarchy_fixture(tmp_path)
         _fake_export(fx, monkeypatch)

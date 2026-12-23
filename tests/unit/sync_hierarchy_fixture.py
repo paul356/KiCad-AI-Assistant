@@ -174,8 +174,13 @@ def _remove_backup(path: str) -> None:
         bak.unlink()
 
 
-def build_sync_hierarchy_fixture(tmp_path: Path) -> dict:
-    """Create the sync hierarchy fixture in *tmp_path* and return its paths."""
+def build_sync_hierarchy_fixture(tmp_path: Path, *, split_u10: bool = False) -> dict:
+    """Create the sync hierarchy fixture in *tmp_path* and return its paths.
+
+    When *split_u10* is true, ``U10`` unit 1 stays on the root page and unit
+    2 is placed on the ``Amp`` child page instead, producing the legal
+    cross-page multi-unit layout KiCad exports as a single component.
+    """
     tmp_path.mkdir(parents=True, exist_ok=True)
     info = build_hierarchy_fixture(
         tmp_path,
@@ -244,7 +249,8 @@ def build_sync_hierarchy_fixture(tmp_path: Path) -> dict:
     )
     sch.new_from_list(_label_node("NET_A", 40.64, 154.94))
 
-    for unit, x in ((1, 203.2), (2, 223.52)):
+    root_units = ((1, 203.2),) if split_u10 else ((1, 203.2), (2, 223.52))
+    for unit, x in root_units:
         sch.new_from_list(
             _build_placed_symbol(
                 "Device:DualR",
@@ -261,10 +267,34 @@ def build_sync_hierarchy_fixture(tmp_path: Path) -> dict:
         )
     sch.new_from_list(_label_node("GX", 203.2, 48.26, kind="global"))
     sch.new_from_list(_label_node("U10_A", 203.2, 53.34))
-    sch.new_from_list(_label_node("CROSS", 223.52, 48.26, kind="global"))
-    sch.new_from_list(_label_node("U10_B", 223.52, 53.34))
+    if not split_u10:
+        sch.new_from_list(_label_node("CROSS", 223.52, 48.26, kind="global"))
+        sch.new_from_list(_label_node("U10_B", 223.52, 53.34))
     save_schematic(info["root_path"], sch)
     _remove_backup(info["root_path"])
+
+    if split_u10:
+        amp_sch = safe_schematic(info["child2_path"])
+        child_dual_raw = sexpdata.loads(DUAL_LIB)
+        _add_lib_symbol(amp_sch.lib_symbols, child_dual_raw, "Device")
+        amp_sch.new_from_list(
+            _build_placed_symbol(
+                "Device:DualR",
+                223.52,
+                50.8,
+                0,
+                2,
+                "U10",
+                "DualR",
+                root_uuid,
+                project_name,
+                child_dual_raw,
+            )
+        )
+        amp_sch.new_from_list(_label_node("CROSS", 223.52, 48.26, kind="global"))
+        amp_sch.new_from_list(_label_node("U10_B", 223.52, 53.34))
+        save_schematic(info["child2_path"], amp_sch)
+        _remove_backup(info["child2_path"])
 
     # Local footprint library and table.
     lib_dir = tmp_path / "TestLib.pretty"
@@ -313,6 +343,7 @@ def build_sync_hierarchy_fixture(tmp_path: Path) -> dict:
         "footprints": dict(FOOTPRINTS),
         "real_refs": list(REAL_REFS),
         "expected_sheet_links": expected_links,
+        "split_u10": split_u10,
     }
 
 
@@ -332,7 +363,7 @@ def fake_export_payload(fx: dict) -> dict:
         ("U10", "2"): "/U10_A",
         ("U10", "3"): "CROSS",
         ("R25", "1"): "CROSS",
-        ("U10", "4"): "/U10_B",
+        ("U10", "4"): "/Amp/U10_B" if fx.get("split_u10") else "/U10_B",
         ("C1", "1"): "VCC",
         ("R10", "1"): "VCC",
         ("R11", "1"): "VCC",

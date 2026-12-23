@@ -614,7 +614,16 @@ def _attach_page_metadata(
     *,
     root_dir: str,
 ) -> dict[str, Any]:
-    """Merge export sheet metadata and hierarchy fallback onto *comp*."""
+    """Merge export sheet metadata and hierarchy fallback onto *comp*.
+
+    Component-level sheet fields use the exported association (falling back
+    to *page* when the export has no metadata for this reference).  Unit-level
+    fields always describe *page*, the sheet where that unit is placed; this
+    matters for a multi-unit symbol whose units live on different pages while
+    KiCad exports only one component-level association.  The cross-page merge
+    in :func:`extract_hierarchy_netlist` keeps the exported component fields
+    and each unit's own page fields.
+    """
     meta = export_meta or {}
 
     def pick(export_value: Any, fallback: str) -> str:
@@ -635,14 +644,73 @@ def _attach_page_metadata(
     comp["sheet_file"] = sheet_file
     comp["sheet_name"] = sheet_name
     comp["sheet_name_path"] = sheet_name_path
+    page_sheet_file = _normalize_sheet_file(page["sheet_file"], root_dir)
     units = comp.get("units")
     if isinstance(units, dict):
         for unit_data in units.values():
             if isinstance(unit_data, dict):
-                unit_data["sheet_path"] = sheet_path
-                unit_data["sheet_file"] = sheet_file
-                unit_data["sheet_name"] = sheet_name
+                unit_data["sheet_path"] = page["sheet_path"]
+                unit_data["sheet_file"] = page_sheet_file
+                unit_data["sheet_name"] = page["sheet_name"]
     return comp
+
+
+def _unit_sort_key(item: Any) -> tuple[int, int, str]:
+    """Sort numeric unit keys first in numeric order, then other keys."""
+    key = item[0] if isinstance(item, tuple) else item
+    try:
+        return (0, int(key), str(key))
+    except (TypeError, ValueError):
+        return (1, 0, str(key))
+
+
+def _compatible_component_field(first: Any, second: Any) -> tuple[bool, str]:
+    """Merge two optional identity fields; an empty side defers to the other."""
+    left = str(first or "").strip()
+    right = str(second or "").strip()
+    if left and right and left != right:
+        return False, ""
+    return True, left or right
+
+
+def _merge_split_unit_component(existing: dict[str, Any], other: dict[str, Any]) -> bool:
+    """Merge *other* into *existing* when they are distinct units of one part.
+
+    A reference may legally be placed on multiple sheets as different units
+    of the same multi-unit symbol.  ``existing`` keeps its component-level
+    sheet fields (KiCad export association, or first-page fallback) and the
+    units are merged into one mapping, each retaining its own page metadata.
+    Returns ``False`` for overlapping unit keys, mismatched ``lib_id`` or
+    ``footprint``, non-component entries, or missing unit maps.
+    """
+    if existing.get("type") == "sheet" or other.get("type") == "sheet":
+        return False
+    existing_units = existing.get("units")
+    other_units = other.get("units")
+    if (
+        not isinstance(existing_units, dict)
+        or not isinstance(other_units, dict)
+        or not existing_units
+        or not other_units
+        or set(existing_units) & set(other_units)
+    ):
+        return False
+    ok, lib_id = _compatible_component_field(existing.get("lib_id"), other.get("lib_id"))
+    if not ok:
+        return False
+    ok, footprint = _compatible_component_field(existing.get("footprint"), other.get("footprint"))
+    if not ok:
+        return False
+    if lib_id:
+        existing["lib_id"] = lib_id
+    if footprint:
+        existing["footprint"] = footprint
+    if not existing.get("value") and other.get("value"):
+        existing["value"] = other.get("value")
+    merged_units = dict(existing_units)
+    merged_units.update(other_units)
+    existing["units"] = dict(sorted(merged_units.items(), key=_unit_sort_key))
+    return True
 
 
 def extract_hierarchy_netlist(schematic_path: str) -> dict[str, Any]:
@@ -658,13 +726,22 @@ def extract_hierarchy_netlist(schematic_path: str) -> dict[str, Any]:
       ``"/<parent-uuid>/<child-uuid>/"``), ``sheet_file`` (POSIX path
       relative to the root schematic's directory) and ``sheet_name`` (the
       owning sheet's name; root components report ``"Root"``).  Each unit
-      entry also carries these three fields.  Per-component values from the
-      KiCad export (``(sheetpath …)`` / ``Sheetname`` / ``Sheetfile``) are
-      authoritative; missing export metadata falls back to the page values
-      derived from the sheet symbols.  An exported ``Sheetfile`` that is
+      entry carries these fields for the page where that unit is placed.
+      Per-component values from the KiCad export (``(sheetpath …)`` /
+      ``Sheetname`` / ``Sheetfile``) are authoritative; when export metadata
+      is missing the component falls back to the first page (page traversal
+      order) where the reference appears.  An exported ``Sheetfile`` that is
       absolute is converted relative to the root directory when inside its
       tree; if it cannot be made relative, ``sheet_file`` is left empty so
       the sync reports that reference unmatched without leaking host paths.
+    - a reference placed on multiple pages as different units of the same
+      multi-unit symbol (disjoint unit keys and compatible ``lib_id`` /
+      ``footprint``; an empty side defers to the other) is merged into one
+      component.  Its ``units`` mapping contains every unit with that unit's
+      own page fields, while the component-level sheet fields stay the
+      export association (or first-page fallback) so sync writes one sheet
+      link for the whole reference.  Overlapping unit keys, mismatched
+      identity, or non-unit duplicates still fail as duplicate references.
     - ``footprint`` prefers the schematic symbol's ``Footprint`` property
       and falls back to the export's ``(footprint …)`` atom.
     - ``nets`` is the full hierarchical export filtered to all collected
@@ -675,9 +752,10 @@ def extract_hierarchy_netlist(schematic_path: str) -> dict[str, Any]:
       ``{"sheet_path", "sheet_file", "sheet_name"}``.
     - ``component_count`` and ``net_count`` match the merged payload.
 
-    Missing/broken child files, cycles, duplicate real component references
-    and parse/export failures return an error dictionary (same shell as
-    :func:`extract_netlist`) and never a root-only fallback.
+    Missing/broken child files, cycles, overlapping-unit or incompatible
+    duplicate real component references and parse/export failures return an
+    error dictionary (same shell as :func:`extract_netlist`) and never a
+    root-only fallback.
     """
     error_payload: dict[str, Any] = {
         "error": "",
@@ -733,6 +811,8 @@ def extract_hierarchy_netlist(schematic_path: str) -> dict[str, Any]:
                         suffix += 1
                     key = f"{ref}#{suffix}"
                     annotated["reference"] = key
+                elif _merge_split_unit_component(merged[key], annotated):
+                    continue
                 else:
                     return fail(f"duplicate component reference: {ref}")
             merged[key] = annotated

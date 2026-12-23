@@ -50,8 +50,10 @@ tools: [create_project, validate_project, sync_pcb_from_schematic]
    the root `schematic_path` + `pcb_path`; single-page schematics keep the
    root-page sync, while hierarchical multi-sheet schematics sync every
    reachable page from the root (all real components, multi-unit symbols as
-   one reference, full hierarchical net names so same-named local labels on
-   different sub-pages stay separate and globals/power/hierarchical sheet
+   one reference — including units split across pages, placed once with pad
+   nets covering every unit's pins and one sheet link from KiCad's exported
+   association — and full hierarchical net names so same-named local labels
+   on different sub-pages stay separate and globals/power/hierarchical sheet
    pins connect as KiCad exports them).  `dry_run=True` (default) returns
    the plan (`added` / `updated` / `unchanged` / `unmatched` /
    `missing_nets`) without writing; only `dry_run=False` writes atomically
