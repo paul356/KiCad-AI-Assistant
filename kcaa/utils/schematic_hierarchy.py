@@ -240,7 +240,7 @@ def find_hierarchy_root(schematic_path: str) -> str:
                         if os.path.isfile(candidate) and candidate not in candidates:
                             candidates.append(candidate)
         except Exception:  # noqa: BLE001 - optional hint only
-            pass
+            record = None
 
     # Ancestor directory scan bounded to a few levels.
     directory = os.path.dirname(target)
