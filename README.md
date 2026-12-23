@@ -159,7 +159,7 @@ The short version of these instructions also ships inside the plugin zip (`kicad
 
 1. Open KiCad and load your project.
 2. Open the **PCB Editor**.
-3. Go to **Preferences → Plugins** and enable **Enable KiCad API**. The panel needs this IPC socket for **Reload PCB** and the `update_pcb_from_schematic` tool; without it those two fail, while file-based editing keeps working. This package does not declare the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
+3. Go to **Preferences → Plugins** and enable **Enable KiCad API**. The panel needs this IPC socket for **Reload PCB**; without it that feature fails, while file-based editing keeps working. This package does not declare the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
 4. Go to **Tools → External Plugins → Refresh Plugins**.
 5. Click **KiCad AI Assistant** in the plugin list to open the chat panel.
 6. Go to **Server → Settings** and enter your LLM API key.
@@ -285,9 +285,7 @@ kcaa
 |------|-------------|
 | `add_symbol_to_schematic` | Place a symbol on the schematic |
 | `create_symbol` | Define a new symbol into a symbol library (definition only — no schematic placement) |
-| `place_symbol_relative` | Place a symbol relative to an existing component |
 | `remove_symbol_from_schematic` | Remove placed symbol by reference |
-| `move_component` | Move and/or rotate a placed component |
 | `set_symbol_property` | Set property fields and DNP/BOM/board/simulation flags on a placed symbol |
 | `update_schematic_symbol_pin` | Rename a pin number and/or pin name in a schematic's cached `lib_symbols` copy |
 | `update_schematic_symbol_from_library` | Refresh a schematic's cached `lib_symbols` definition from the library (graphics, pins, unit sub-symbols and definition properties; placements keep their fields) |
@@ -309,19 +307,16 @@ kcaa
 | `list_no_connects` | List all no-connect flags |
 | `remove_no_connect` | Remove no-connect flag(s) by coordinate |
 | `get_schematic_sheet_info` | Get drawing area, paper size, and grid |
-| `find_free_area` | Find candidate areas for placing a block |
 
-### Schematic Groups
+### Schematic Placement
 
 | Tool | Description |
 |------|-------------|
 | `assign_symbols_to_group` | Assign symbols to a named placement group (stored as the `placement_group` property) |
 | `list_symbol_groups` | List all symbol placement groups with member counts and bounding boxes |
 | `get_symbol_group` | Get a group's members, positions, anchor and bounding box |
-| `score_symbol_group` | Score intra-group spacing (mean nearest-neighbour distance and spread) |
-| `place_symbol_group` | Arrange a group in a grid around its anchor and drop it in a free sheet area |
-| `move_symbol_group` | Translate a whole group to a new anchor position, keeping its internal layout |
-| `rotate_symbol_group` | Rotate a whole group rigidly around its anchor (counter-clockwise positive) |
+| `schematic_plan_placement` | Read-only deterministic flow-aware placement plan (groups, rows/cols, orientations, metrics, violations) |
+| `schematic_apply_placement_plan` | Apply a plan (full, subset or overrides) with fingerprint, wire and hard-constraint validation, atomic write + `.bak` |
 
 ### Schematic Analysis
 
@@ -395,7 +390,6 @@ kcaa
 | `set_footprint_text` | Set a footprint text field's size, thickness, position, rotation, alignment, or visibility |
 | `add_footprints_to_pcb` | Import footprints from footprint libraries onto the board at given positions, assigning every pad's net |
 | `remove_footprints_from_pcb` | Remove footprints from the board by reference designator (batch) |
-| `update_pcb_from_schematic` | Trigger *Update PCB from Schematic* via KiCad IPC |
 | `sync_pcb_from_schematic` | Headless pure-file sync of schematic components+nets into the board (dry-run by default) |
 
 ### PCB Routing

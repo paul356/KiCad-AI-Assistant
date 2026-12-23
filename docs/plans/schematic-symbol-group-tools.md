@@ -1,112 +1,79 @@
-# Schematic Symbol Group Placement Tools
+# Schematic Flow-Aware Placement Plan / Apply
 
 ## Overview
 
-Add group-based placement management for schematic symbols, mirroring the
-PCB footprint group system. Symbols can be assigned to named groups, then
-laid out, moved, rotated, and scored as rigid units.
+Schematic placement follows the same reviewable lifecycle as PCB placement:
 
-## Architecture
+**LLM groups → read-only plan → LLM reviews/adjusts → validated apply.**
 
-**New file**: `kcaa/tools/schematic_group_tools.py`
-**Modified**: `kcaa/server.py` — register new tools
-**Tests**: `tests/unit/tools/test_schematic_group_tools.py`
+The LLM owns semantic grouping and exceptions; the deterministic planner owns
+geometry. There are no random or annealing-based placement heuristics.
 
-## Data Storage
+## Files
 
-The group name is stored as a custom symbol property `placement_group`,
-exactly mirroring the PCB approach. This means:
-- Group assignments persist in the `.kicad_sch` file
-- Symbol properties are manipulated via the existing `_find_property_by_name`
-  and `set_symbol_property` clone mechanism
+- `kcaa/tools/schematic_placement_plan_tools.py` — new tools.
+- `kcaa/tools/schematic_group_tools.py` — group CRUD only
+  (`assign_symbols_to_group`, `list_symbol_groups`, `get_symbol_group`).
+- `kcaa/server.py` — registers the new tools in both profiles.
+- `tests/unit/tools/test_schematic_placement_plan_tools.py` — behavioral tests.
 
-## Seven Tools
+## Workflow
 
-| # | Tool | Description | Mirrors |
-|---|------|-------------|---------|
-| 1 | `assign_symbols_to_group` | Batch assign/unassign symbols to a named group | `assign_footprints_to_group` |
-| 2 | `list_symbol_groups` | List all groups with member count, anchor, bbox | `list_footprint_groups` |
-| 3 | `get_symbol_group` | Full member details: positions, rotations, pin counts, bboxes | `get_footprint_group` |
-| 4 | `score_symbol_group` | Proximity score: mean nearest-neighbor distance + centroid spread | (no PCB mirror after #419; board scoring: score_placement) |
-| 5 | `place_symbol_group` | Two-phase auto-layout: grid arrange + sheet free-area search | (no PCB mirror after #415) |
-| 6 | `move_symbol_group` | Rigid translate with automatic conflict avoidance | `move_footprint_group` |
-| 7 | `rotate_symbol_group` | Rigid rotate around anchor with collision check | `rotate_footprint_group` |
+1. **Group** — `assign_symbols_to_group` writes the existing
+   `placement_group` symbol property. Symbols without a group are returned as
+   `ungrouped` by the planner and are never auto-placed.
+2. **Plan** — `schematic_plan_placement(schematic_path, group_order?,
+   min_clearance_mm?)` is strictly read-only (no `.kicad_sch` write, unchanged
+   mtime, no `.bak`). It returns a deterministic `plan_id` (bound to the file
+   fingerprint and request options), `groups[]` (bbox, rows, cols, members),
+   per-unit `moves[]` with `from`/`to` `{x_mm, y_mm, rotation_deg}` plus
+   `group`/`row`/`col`/alignment/orientation rationale, `metrics`,
+   `violations` and `ungrouped`.
+   - Grid: 1.27 mm; clearance default 2.54 mm, minimum 1.27 mm, configurable
+     and finite.
+   - Usable page: page margins and the conservative default title block are
+     excluded (same semantics as `get_schematic_sheet_info`).
+   - Group level: `group_order` hint first, otherwise deterministic
+     connectivity-derived order; groups never overlap, avoid ungrouped
+     symbols and never leave the usable page. If they do not fit, the plan
+     returns `violations` and no moves.
+   - Intra-group: connectivity identifies series chains (one row, left to
+     right), parallel branches (rows above/below), shared power/GND rails
+     (rail column beside the group) and decoupling devices (next to their
+     power row). Local adjacent swaps reduce estimated crossings then
+     estimated wirelength with a fixed tie-break.
+   - Orientation: rotations 0/90/180/270 only; no automatic mirror. ICs /
+     multi-pin devices unify pin-1 direction, series 2-pin devices lie along
+     the row, parallel/decoupling devices are perpendicular to the trunk,
+     power symbols point up and GND symbols point down. Multi-unit parts are
+     planned per unit.
+   - Alignment: same-row members share anchor Y, same-column members share
+     anchor X. Reference/Value reflow uses the shared autoplace rule.
+   - Scope: single sheet only; hierarchical/multi-page schematics return an
+     unsupported error.
+3. **Review / adjust** — the LLM reads the report and may apply only a
+   `refs` / `units` subset and/or per-symbol `overrides` keyed by `"REF"` or
+   `"REF.UNIT"` (partial `x_mm` / `y_mm` / `rotation_deg`; coordinates snap to
+   the 1.27 mm grid and actual values are returned).
+4. **Apply** — `schematic_apply_placement_plan(plan_id, refs?, units?,
+   overrides?)` validates:
+   - plan exists and is not expired;
+   - schematic fingerprint still matches (`stale_plan` on external edits);
+   - overrides/selectors are valid (unknown refs, non-finite numbers, invalid
+     rotations and malformed entries are rejected without writing);
+   - pins of movers do not touch existing wires, junctions or labels
+     (`wired_symbols` refusal, 0.01 mm tolerance; wiring is never deleted);
+   - final merged layout stays inside the usable page, outside the title
+     block, and has no symbol or multi-unit bbox overlap (`violations`
+     refusal, no write).
 
-Issue #415 retired the PCB group placer (the group placement tool and its
-grid/board-search helpers).  Board-wide automatic placement is now the
-`start_placement_job` tool, which optimizes the shared board objective and
-legalizes the whole board rather than arranging members around a group anchor.
-The schematic group tools are unaffected: they remain group-scoped layout
-tools with their own grid/free-area model, so `place_symbol_group` has no PCB
-mirror.
+   Only selected symbols/units move; all others keep their exact parsed
+   position/rotation. The write uses the shared atomic schematic save with a
+   byte-exact `.bak` backup and never changes connectivity, pins, properties
+   or electrical content.
 
-## Key Differences from PCB
+## Non-goals
 
-| Aspect | PCB (Footprint) | Schematic (Symbol) |
-|--------|----------------|---------------------|
-| Collision detection | Courtyard model | body_bbox + margin |
-| Anchor selection | Tier (pin count × footprint type) | Symbol with most pins |
-| Grid layout | Pad-direction-guided + edge-to-edge routing distance | Bbox-based row/column grid + margin |
-| Board/sheet placement | Raster scan + HPWL optimization | `_find_free_area_impl()` spiral search with `prefer_near` |
-| Quality score | Intra-group HPWL (pad-to-net) | Mean nearest-neighbor distance + centroid spread |
-| Conflict on move/rotate | Reject with error | Auto-adjust to nearest free (soft strategy) |
-
-## Phase 1: Grid Layout Algorithm
-
-1. Identify anchor = symbol with highest pin count
-2. Sort non-anchor members by pin count descending
-3. Place members in a rectangular grid around the anchor:
-   - Right column (+X), then bottom row (+Y), alternating
-   - Spacing = max(anchor_bbox_dim, member_bbox_dim) / 2 + gap_mm
-4. Auto-rotate each member: if body_bbox width > height, rotate 90° for
-   more compact footprint
-5. All positions snapped to 1.27mm grid
-
-## Phase 2: Sheet Free-Area Search
-
-1. Start from anchor's current position
-2. Compute union bbox of all group members at relative layout
-3. Check conflict via `_has_position_conflict()`
-4. If no conflict → place at current anchor position
-5. If conflict → call `_find_free_area_impl(prefer_near=anchor_current_pos)`
-6. Translate entire group to the found free position
-
-## Helper Functions
-
-All internal to `schematic_group_tools.py`:
-
-- `_get_sym_property(sym, name)` → `str | None` — read a symbol property
-- `_set_sym_property(sym, name, value)` — update existing or add via clone
-- `_iter_symbols(sch)` → yield symbol objects
-- `_get_group_members(sch, group_name)` → list of member info dicts
-- `_find_anchor(members)` → member with most pins
-- `_collect_symbol_body_bboxes(schematic_path)` → occupied bboxes for collision
-- `_compute_group_union_bbox(members)` → group-level bounding box
-- `_grid_arrange_relative(anchor, non_anchor_members, gap_mm)` → relative positions
-- `_compute_proximity_score(members)` → nearest-neighbor + spread metrics
-
-## Development Tasks
-
-1. **implementing-property-helpers** — `_get_sym_property`, `_set_sym_property`,
-   `_iter_symbols` (symbol property read/write + iteration)
-
-2. **implementing-group-helpers** — `_get_group_members`, `_find_anchor`,
-   `_collect_symbol_body_bboxes`, `_compute_group_union_bbox`
-
-3. **implementing-grid-layout** — `_grid_arrange_relative` with bbox-based
-   row/column placement around anchor
-
-4. **implementing-assign-list-get-tools** — `assign_symbols_to_group`,
-   `list_symbol_groups`, `get_symbol_group`
-
-5. **implementing-score-tool** — `score_symbol_group` with proximity metrics
-
-6. **implementing-place-tool** — `place_symbol_group` two-phase layout
-
-7. **implementing-move-rotate-tools** — `move_symbol_group`,
-   `rotate_symbol_group`
-
-8. **registering-tools** — update `kcaa/server.py`, `kicad_plugin/tool_registry.py`,
-   `kicad_plugin/llm_client.py`
-
-9. **writing-tests** — unit tests for all 7 tools + helper functions
+No automatic wiring or labels, no multi-page auto-pagination, no automatic
+mirror, no ERC fixes, no simulation and no automatic topology/component
+choice.

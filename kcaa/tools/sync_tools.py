@@ -1,11 +1,9 @@
 """Schematic-to-PCB synchronisation tools for KiCad MCP server.
 
-``sync_pcb_from_schematic`` is the headless, pure-file counterpart of the
-IPC-based ``update_pcb_from_schematic`` (which opens the KiCad GUI's
-*Update PCB from Schematic* modal dialog).  It rewrites the ``.kicad_pcb``
-file directly from the schematic netlist with no running KiCad instance,
-so the result is a deterministic, assertable board state rather than a
-"dialog opened" acknowledgement.
+``sync_pcb_from_schematic`` is the sole schematic-to-board sync entry.  It
+rewrites the ``.kicad_pcb`` file directly from the schematic netlist with no
+running KiCad instance, so the result is a deterministic, assertable board
+state.
 """
 
 import os

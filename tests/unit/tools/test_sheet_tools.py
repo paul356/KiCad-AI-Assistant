@@ -210,7 +210,7 @@ class TestAddSheetSymbol:
         height = 50.8
         snapped_x = _align_to_grid(requested_x)
         snapped_y = _align_to_grid(requested_y)
-        candidate = PlacementHelpers.find_free_area(
+        candidate = PlacementHelpers.find_free_region(
             schematic_path=tmp_sch,
             width=_align_to_grid(width),
             height=_align_to_grid(height),

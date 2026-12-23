@@ -59,6 +59,7 @@ from kcaa.tools.project_tools import register_project_tools
 from kcaa.tools.render_board_tools import register_render_board_tools
 from kcaa.tools.review_tools import register_review_tools
 from kcaa.tools.schematic_group_tools import register_schematic_group_tools
+from kcaa.tools.schematic_placement_plan_tools import register_schematic_placement_plan_tools
 from kcaa.tools.sheet_tools import register_sheet_tools
 from kcaa.tools.skill_tools import register_skill_tools
 from kcaa.tools.symbol_edit_tools import register_symbol_edit_tools
@@ -161,6 +162,7 @@ def _register_plugin_profile(mcp: FastMCP) -> None:
     register_placement_gate_tools(mcp)
     register_pcb_group_tools(mcp)
     register_schematic_group_tools(mcp)
+    register_schematic_placement_plan_tools(mcp)
     register_pcb_zone_tools(mcp)
     register_pcb_routing_tools(mcp)
     register_pcb_workflow_tools(mcp)
@@ -216,6 +218,7 @@ def _register_full_profile(mcp: FastMCP) -> None:
     register_placement_gate_tools(mcp)
     register_pcb_group_tools(mcp)
     register_schematic_group_tools(mcp)
+    register_schematic_placement_plan_tools(mcp)
     register_pcb_zone_tools(mcp)
     register_pcb_routing_tools(mcp)
     register_pcb_workflow_tools(mcp)

@@ -6,7 +6,7 @@ This document records the **keep / defer / remove** classification for the tools
 
 ## 1. Tools
 
-### 1.1 Keep — plugin-facing surface (37 tools)
+### 1.1 Keep — plugin-facing surface (36 tools)
 
 Every tool listed here is registered by the plugin profile, grouped by area; the profile's other areas (e.g. PCB, sheets, no-connect, versioning, skills, ERC, KiCad IPC) are out of scope for this document and documented in the README. `run_drc_check` runs headless `kicad-cli pcb drc` (read-only by default; `persist_refill=True` on KiCad 10+ writes the refilled board); the rest edit files directly (skip or `sexpdata`; no `kicad-cli`).
 
@@ -46,7 +46,6 @@ These are read-only tools. They must be used when the LLM is asked to add a comp
 | `update_schematic_symbol_from_library` | Replace a schematic's cached `lib_symbols` definition with the current library version (definition only) |
 | `list_symbol_properties` | Read all properties and the DNP/BOM/board/simulation flags of one or more components (batch) |
 | `delete_symbol_property` | Remove a custom property |
-| `move_component` | Shift a component by a delta, optionally per unit |
 | `add_label_to_schematic` | Add a local, global, or hierarchical net label at a position; justify follows the angle |
 | `list_labels_in_schematic` | Enumerate all labels in a schematic |
 | `delete_label_from_schematic` | Remove a label by text and position |
@@ -132,7 +131,7 @@ These tools are excluded from the plugin profile: they depend on `kicad-cli` sub
 
 | Category | Keep | Defer | Remove |
 |----------|------|-------|--------|
-| Tools | 37 | 1 | 7 |
-| **Total** | **37** | **1** | **7** |
+| Tools | 36 | 1 | 7 |
+| **Total** | **36** | **1** | **7** |
 
-Section 1.1 holds 37 tools: 21 come from the original milestone-1 list — 18 keep their names and 3 were renamed in `820c1b9` (`set_symbol_property`, `list_symbol_properties`, `delete_symbol_property`). `create_symbol` and `connect_points_with_wire` came later (making 23 from that surface), as did the seven symbol- and footprint-library tools, the two pin-editing tools `update_library_symbol_pin` and `update_schematic_symbol_pin`, the definition-refresh tool `update_schematic_symbol_from_library`, the junction-cleanup tools `delete_junctions_from_schematic` and `prune_orphan_junctions`, and `get_project_structure` and `run_drc_check` were reclassified from §1.2/§1.3 once the plugin profile started exposing them.
+Section 1.1 holds 36 tools: 21 come from the original milestone-1 list — 18 keep their names and 3 were renamed in `820c1b9` (`set_symbol_property`, `list_symbol_properties`, `delete_symbol_property`). `create_symbol` and `connect_points_with_wire` came later (making 23 from that surface), as did the seven symbol- and footprint-library tools, the two pin-editing tools `update_library_symbol_pin` and `update_schematic_symbol_pin`, the definition-refresh tool `update_schematic_symbol_from_library`, the junction-cleanup tools `delete_junctions_from_schematic` and `prune_orphan_junctions`, and `get_project_structure` and `run_drc_check` were reclassified from §1.2/§1.3 once the plugin profile started exposing them.

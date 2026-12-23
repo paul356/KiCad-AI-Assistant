@@ -1197,8 +1197,8 @@ if _WX_AVAILABLE:
         def _check_kicad_ipc_environment(self) -> None:
             """Check that kipy is in the MCP venv and the KiCad IPC socket exists.
 
-            The "Reload PCB" feature and the ``update_pcb_from_schematic``
-            tool both depend on the kicad-python (kipy) module (installed in
+            The "Reload PCB" feature depends on the kicad-python (kipy)
+            module (installed in
             the plugin's .venv, *not* in KiCad's Python) and a live KiCad IPC
             socket (default ``/tmp/kicad/api.sock`` on Linux/macOS).
             If either is missing, surface a friendly warning in the
@@ -1229,8 +1229,7 @@ if _WX_AVAILABLE:
                         "text": (
                             "⚠ kicad-python (kipy) is not installed in the MCP "
                             "server's virtual environment. The 'Reload PCB' "
-                            "feature and the 'update_pcb_from_schematic' tool "
-                            "will be disabled. Run: "
+                            "feature will be disabled. Run: "
                             f".venv/bin/pip install kicad-python  "
                             f"(looked in {venv_site})"
                         ),
@@ -1290,8 +1289,7 @@ if _WX_AVAILABLE:
                         "type": "status",
                         "text": (
                             f"⚠ KiCad IPC API socket not available at {checked_path}. "
-                            "The 'Reload PCB' feature and 'update_pcb_from_schematic' "
-                            "tool require it. Enable it in KiCad: "
+                            "The 'Reload PCB' feature requires it. Enable it in KiCad: "
                             "Preferences → Preferences → Plugins → "
                             "'Enable KiCad API' (KiCad 10+)."
                         ),

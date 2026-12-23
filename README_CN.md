@@ -159,7 +159,7 @@ PCM 安装时，请在 `...\3rdparty\plugins\com_github_paul356_kicad-ai-assista
 
 1. 打开 KiCad 并加载你的项目。
 2. 打开 **PCB 编辑器**。
-3. 进入 **Preferences → Plugins**，启用 **Enable KiCad API**。面板需要该 IPC 套接字来执行 **Reload PCB** 和 `update_pcb_from_schematic` 工具；未启用时这两项会失败，但直接编辑文件的功能仍然可用。本安装包未声明 IPC 运行时，因此 KiCad 不会提示启用，请手动开启。
+3. 进入 **Preferences → Plugins**，启用 **Enable KiCad API**。面板需要该 IPC 套接字来执行 **Reload PCB**；未启用时该功能会失败，但直接编辑文件的功能仍然可用。本安装包未声明 IPC 运行时，因此 KiCad 不会提示启用，请手动开启。
 4. 依次点击 **Tools → External Plugins → Refresh Plugins**。
 5. 在插件列表中点击 **KiCad AI Assistant**，打开聊天面板。
 6. 进入 **Server → Settings**，输入你的 LLM API Key。
@@ -279,9 +279,7 @@ kcaa
 |------|------|
 | `add_symbol_to_schematic` | 在原理图上放置符号 |
 | `create_symbol` | 在符号库中定义新符号（仅定义，不在原理图中放置） |
-| `place_symbol_relative` | 相对于已有元件放置符号 |
 | `remove_symbol_from_schematic` | 按位号删除已放置的符号 |
-| `move_component` | 移动/旋转已放置的元件 |
 | `set_symbol_property` | 设置已放置符号的属性字段和 DNP/BOM/板级/仿真标志 |
 | `update_schematic_symbol_pin` | 修改原理图缓存 `lib_symbols` 中的引脚编号和/或引脚名称 |
 | `update_schematic_symbol_from_library` | 从符号库刷新原理图缓存 `lib_symbols` 中的符号定义（图形、引脚、单元子符号和定义属性；已放置元件保留自身字段） |
@@ -303,19 +301,16 @@ kcaa
 | `list_no_connects` | 列出所有不连接标志 |
 | `remove_no_connect` | 按坐标删除不连接标志 |
 | `get_schematic_sheet_info` | 获取图纸尺寸和网格信息 |
-| `find_free_area` | 查找可放置模块的候选区域 |
 
-### 原理图分组
+### 原理图摆放方案
 
 | 工具 | 说明 |
 |------|------|
 | `assign_symbols_to_group` | 将符号分配到命名摆放分组（保存在 `placement_group` 属性中） |
 | `list_symbol_groups` | 列出所有符号摆放分组及其成员数与边界框 |
 | `get_symbol_group` | 获取分组的成员、位置、锚点和边界框 |
-| `score_symbol_group` | 评估分组内间距质量（平均最近邻距离和离散程度） |
-| `place_symbol_group` | 以锚点为中心按网格排布分组，并自动放到图纸空白区域 |
-| `move_symbol_group` | 按新锚点位置整体平移分组，保持组内相对布局不变 |
-| `rotate_symbol_group` | 绕锚点整体旋转分组（逆时针为正） |
+| `schematic_plan_placement` | 只读、确定性的流向感知摆放方案（分组、行列、朝向、指标、违规项） |
+| `schematic_apply_placement_plan` | 应用方案（全量、子集或逐符号覆盖），校验指纹、导线与硬约束，原子写入并生成 `.bak` |
 
 ### 原理图分析
 
@@ -389,7 +384,6 @@ kcaa
 | `set_footprint_text` | 设置封装文本字段的字号、笔画宽、位置、角度、对齐或可见性 |
 | `add_footprints_to_pcb` | 从封装库批量导入封装并按焊盘逐一指定网络后放到板上 |
 | `remove_footprints_from_pcb` | 按位号从板上删除封装（支持批量） |
-| `update_pcb_from_schematic` | 通过 KiCad IPC 触发"从原理图更新 PCB" |
 | `sync_pcb_from_schematic` | 无界面纯文件方式将原理图元件+网络同步到板上（默认 dry-run） |
 
 ### PCB 布线

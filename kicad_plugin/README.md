@@ -17,7 +17,7 @@ KiCad (GUI)
             └─ settings_dialog.py ← Settings dialog
 
 kcaa MCP server (subprocess, streamable-http on localhost)
-  └─ Profile: "plugin" — 163 tools; 27 are the milestone-1 schematic/symbol core below
+  └─ Profile: "plugin" — 157 tools; 26 are the milestone-1 schematic/symbol core below
 ```
 
 ## Installation
@@ -100,9 +100,9 @@ PyPI copy back.
 ### 3. Enable the KiCad API
 
 **Preferences → Plugins → Enable KiCad API.** The panel uses this IPC socket for
-**Reload PCB** and the `update_pcb_from_schematic` tool; without it those two
-fail, while file-based editing keeps working. This package does not declare
-the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
+**Reload PCB**; without it that feature fails, while file-based editing keeps
+working. This package does not declare the IPC runtime, so KiCad does not prompt
+for the toggle — enable it manually.
 
 ### 4. Open KiCad
 
@@ -130,11 +130,11 @@ Settings are stored under `<config>/kicad/<ver>/kcaa/kicad_ai_assistant.json`:
 
 ## Available Tools (Milestone 1)
 
-The plugin registers 163 tools in total. The 27 tools below are the milestone-1 schematic/symbol core:
+The plugin registers 157 tools in total. The 26 tools below are the milestone-1 schematic/symbol core:
 
 - **Netlist inspection:** `extract_schematic_netlist`, `find_component_connections`
 - **Symbol search:** `search_library_symbols`, `get_library_symbol`, `list_symbol_libraries`, `get_library_symbol_pins` + 4 more
-- **Component editing:** `add_symbol_to_schematic`, `remove_symbol_from_schematic`, `move_component`, `set_symbol_property`, `get_symbol_text`, `set_symbol_text` + 6 more
+- **Component editing:** `add_symbol_to_schematic`, `remove_symbol_from_schematic`, `set_symbol_property`, `get_symbol_text`, `set_symbol_text` + 6 more
 - **Wire editing:** `connect_points_with_wire`, `connect_pins_with_wire`, `delete_wire_from_schematic`, `delete_junctions_from_schematic`, `prune_orphan_junctions`
 
 See `docs/plugin/tool_contract.md` for full documentation.

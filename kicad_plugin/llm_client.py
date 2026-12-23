@@ -416,7 +416,7 @@ QUERY_CATEGORY: dict[str, str] = {
     "get_footprint_group": "pcb_groups",
     "list_symbol_groups": "symbol_groups",
     "get_symbol_group": "symbol_groups",
-    "score_symbol_group": "symbol_groups",
+    "schematic_plan_placement": "placement",
     "list_zones": "pcb_zones",
     "list_pcb_checkpoints": "pcb_checkpoints",
 }
@@ -445,8 +445,7 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "update_library_symbol_pin": {"symbol_pins"},
     "rename_symbol": {"symbol_inventory"},
     "delete_symbol_property": {"symbol_properties"},
-    "move_component": {"symbol_inventory", "placement"},
-    "place_symbol_relative": {"symbol_inventory", "placement"},
+    "schematic_apply_placement_plan": {"symbol_inventory", "placement"},
     "add_label_to_schematic": {"labels"},
     "delete_label_from_schematic": {"labels"},
     "connect_points_with_wire": {"netlist"},
@@ -477,9 +476,6 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "move_footprint_group": {"pcb_inventory", "pcb_groups", "pcb_placement"},
     "rotate_footprint_group": {"pcb_inventory", "pcb_groups", "pcb_placement"},
     "assign_symbols_to_group": {"symbol_groups", "symbol_inventory"},
-    "place_symbol_group": {"symbol_inventory", "symbol_groups", "placement"},
-    "move_symbol_group": {"symbol_inventory", "symbol_groups", "placement"},
-    "rotate_symbol_group": {"symbol_inventory", "symbol_groups", "placement"},
     "add_zone": {"pcb_zones"},
     "delete_zone": {"pcb_zones"},
     "pcb_clear_affected_nets": {"pcb_nets", "pcb_inventory"},
@@ -1653,8 +1649,8 @@ _PROMPT_SCHEMATIC = """\
   Y-DOWN. You only ever reason in Y-DOWN.
 - Rotation in symbol (.kicad_sym) files is **counterclockwise (CCW)**.
   0°=unrotated, 90°=tilt left, 180°=flipped, 270°=tilt right.
-- The schematic grid is **1.27 mm (50 mil)**. add_symbol_to_schematic and
-  move_component snap automatically; rotation is restricted to 0/90/180/270.
+- The schematic grid is **1.27 mm (50 mil)**. Coordinates are snapped
+  automatically; rotation is restricted to 0/90/180/270.
 - Default sheet is **A4 (297 x 210 mm)**. For spatial changes, call
   get_schematic_sheet_info once to confirm the actual paper size and the
   recommended drawing area (title-block aware).
@@ -1667,8 +1663,9 @@ _PROMPT_SCHEMATIC = """\
 - Mutations auto-write a .kicad_sch.bak backup; the framework handles the
   version snapshot and final reload automatically.
 - Report errors clearly. Do not silently retry failed tool calls.
-- If find_free_area returns no candidates and no relative placement is
-  appropriate, ASK the engineer instead of guessing a position.\
+- For flow-aware layout, group symbols with assign_symbols_to_group, review
+  schematic_plan_placement (override if needed), then call
+  schematic_apply_placement_plan. If nothing fits, ask the engineer.\
 """
 
 _PROMPT_PCB = """\
