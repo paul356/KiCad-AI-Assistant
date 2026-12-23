@@ -35,7 +35,6 @@ from kcaa.tools.schematic_placement_plan_tools import (
     _build_geometry_union_find,
     _collect_units,
     _current_bbox,
-    _drawing_unsupported_reason,
     _extract_drawing_items,
     _fingerprint_file,
     _point_on_segment,
@@ -50,7 +49,9 @@ from kcaa.tools.wire_edit_tools import (
     _route_candidates,
     _segments_overlap,
 )
+from kcaa.utils.atomic_io import atomic_write_with
 from kcaa.utils.board_locks import route_lock_for
+from kcaa.utils.project_resolution import find_project_file
 from kcaa.utils.schematic_sexp_utils import save_schematic
 from kcaa.utils.skip_compat import safe_schematic
 from kcaa.utils.symbol_geometry import BBox
@@ -93,6 +94,12 @@ class _SchematicWiringPlan:
     selected_nets: list[str]
     payload: dict[str, Any]
     pin_snapshot: dict[tuple[str, int, str], dict[str, Any]] = field(default_factory=dict)
+    is_multipage: bool = False
+    source_path: str | None = None
+    root_path: str | None = None
+    project_file: str | None = None
+    project_fingerprint: str | None = None
+    pages: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _prune_wiring_plans(now: float | None = None) -> None:
@@ -115,9 +122,6 @@ def _prune_wiring_plans(now: float | None = None) -> None:
 
 
 def _wiring_unsupported_reason(tree: Any) -> str | None:
-    base = _drawing_unsupported_reason(tree)
-    if base:
-        return base.replace("schematic_plan_placement", "schematic_plan_wiring")
     if not isinstance(tree, list):
         return None
     for item in tree[1:]:
@@ -128,16 +132,10 @@ def _wiring_unsupported_reason(tree: Any) -> str | None:
             tag = head()
         else:
             tag = str(item[0])
-        if tag in ("hierarchical_label", "bus", "bus_entry", "bus_alias"):
-            if tag == "hierarchical_label":
-                return (
-                    "unsupported schematic: hierarchical labels are not supported; "
-                    "schematic_plan_wiring handles a single-sheet schematic without "
-                    "hierarchical/bus objects"
-                )
+        if tag in ("bus", "bus_entry", "bus_alias"):
             return (
                 f"unsupported schematic: bus objects ({tag}) are not supported by "
-                "schematic_plan_wiring v1"
+                "schematic_plan_wiring"
             )
     return None
 
@@ -150,7 +148,7 @@ def _extract_labels_full(tree: Any) -> list[dict[str, Any]]:
             continue
         head = getattr(item[0], "value", None)
         tag = head() if callable(head) else str(item[0])
-        if tag not in ("label", "global_label"):
+        if tag not in ("label", "global_label", "hierarchical_label"):
             continue
         text = str(item[1]) if len(item) > 1 else ""
         at = None
@@ -339,12 +337,16 @@ def _build_obstacles(
     drawing: dict[str, Any],
     full_labels: list[dict[str, Any]],
     usable: dict[str, float],
+    extra_bboxes: list[BBox] | None = None,
+    extra_pins: list[tuple[float, float]] | None = None,
 ) -> _ObstacleSet:
     bboxes = [_current_bbox(unit) for unit in units]
+    bboxes.extend(extra_bboxes or [])
     pins: list[tuple[float, float]] = []
     for unit in units:
         for pin in unit.current_pins:
             pins.append((float(pin["x"]), float(pin["y"])))
+    pins.extend(extra_pins or [])
     label_boxes: list[BBox] = []
     label_bbox_records: list[tuple[str | None, BBox]] = []
     for lbl in full_labels:
@@ -1332,6 +1334,457 @@ def _detect_junction_points(
     return out
 
 
+def _full_labels_from_drawing(drawing: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert drawing label tuples into full-label dictionaries."""
+    out: list[dict[str, Any]] = []
+    for x, y, text, kind in drawing.get("labels", []):
+        out.append(
+            {
+                "x": float(x),
+                "y": float(y),
+                "angle": 0.0,
+                "text": str(text),
+                "kind": str(kind),
+                "shape": None,
+            }
+        )
+    return out
+
+
+def _cluster_connected(cluster: dict[str, Any] | None) -> bool:
+    if cluster is None:
+        return False
+    if (
+        cluster["pins_all"]
+        or cluster["labels"]
+        or cluster["has_wire"]
+        or cluster["has_junction"]
+        or cluster["has_no_connect"]
+    ):
+        return True
+    return len(cluster["sheet_pins"]) > 1
+
+
+def _analyze_hierarchy_page(page: Any, drawing: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build page-local geometric clusters including sheet-pin anchors."""
+    if drawing is None:
+        drawing = _extract_drawing_items(page.tree)
+    units = _collect_units(safe_schematic(page.abs_path))
+    full_labels = _full_labels_from_drawing(drawing)
+    records = _build_pin_records(units, drawing)
+    pin_lookup = {rec["key"]: rec for rec in records}
+
+    sheet_pins: list[dict[str, Any]] = []
+    for sheet in getattr(page, "sheets", []):
+        for pin in sheet.pins:
+            sheet_pins.append(
+                {
+                    "sheet_uuid": sheet.uuid,
+                    "sheet_name": sheet.sheet_name,
+                    "target_sheet_file": sheet.target_sheet_file,
+                    "child_sheet_path": sheet.child_sheet_path,
+                    "name": pin.name,
+                    "x": float(pin.abs_x),
+                    "y": float(pin.abs_y),
+                    "angle": float(pin.angle),
+                    "electrical_type": pin.electrical_type,
+                }
+            )
+    extra_points = [(p["x"], p["y"]) for p in sheet_pins]
+    uf, _pin_points, _wires, _label_points, _junction_points = _build_geometry_union_find(
+        units, drawing, extra_points=extra_points
+    )
+
+    label_roots: dict[str, tuple[float, float]] = {}
+    labels_by_text: dict[str, list[tuple[float, float]]] = {}
+    for lbl in full_labels:
+        text = str(lbl.get("text") or "")
+        if not text:
+            continue
+        point = _pt(lbl["x"], lbl["y"])
+        labels_by_text.setdefault(text, []).append(point)
+        root = uf.find(point)
+        if text in label_roots:
+            uf.union(label_roots[text], root)
+        else:
+            label_roots[text] = root
+
+    # Power symbols declare a global net name; on the same page a label of
+    # that name joins the power net (KiCad connectivity).
+    for unit in units:
+        if not (unit.is_power and unit.value):
+            continue
+        text = str(unit.value)
+        points = [_pt(p["x"], p["y"]) for p in unit.current_pins] or [_pt(unit.x, unit.y)]
+        for point in points:
+            for lpt in labels_by_text.get(text, []):
+                uf.union(point, lpt)
+
+    clusters: dict[tuple[float, float], dict[str, Any]] = {}
+
+    def get_cluster(point: tuple[float, float]) -> dict[str, Any]:
+        root = uf.find(point)
+        cluster = clusters.get(root)
+        if cluster is None:
+            cluster = {
+                "root": root,
+                "sheet_path": page.sheet_path,
+                "sheet_file": page.sheet_file,
+                "page": page,
+                "pins_all": [],
+                "pins_active": [],
+                "labels": [],
+                "local_labels": set(),
+                "global_labels": set(),
+                "hier_labels": set(),
+                "power_values": set(),
+                "sheet_pins": [],
+                "has_pin": False,
+                "has_wire": False,
+                "has_junction": False,
+                "has_label": False,
+                "has_no_connect": False,
+                "has_power": False,
+                "has_sheet_pin": False,
+            }
+            clusters[root] = cluster
+        return cluster
+
+    for rec in records:
+        cluster = get_cluster(rec["point"])
+        cluster["pins_all"].append(rec)
+        if rec["role"] == "signal" and not rec["is_power"]:
+            cluster["pins_active"].append(rec)
+        cluster["has_pin"] = True
+
+    for unit in units:
+        if not (unit.is_power and unit.value):
+            continue
+        points = [_pt(p["x"], p["y"]) for p in unit.current_pins] or [_pt(unit.x, unit.y)]
+        for point in points:
+            cluster = get_cluster(point)
+            cluster["power_values"].add(str(unit.value))
+            cluster["has_power"] = True
+
+    for lbl in full_labels:
+        text = str(lbl.get("text") or "")
+        cluster = get_cluster(_pt(lbl["x"], lbl["y"]))
+        cluster["labels"].append(lbl)
+        cluster["has_label"] = True
+        if not text:
+            continue
+        kind = lbl.get("kind")
+        if kind == "global_label":
+            cluster["global_labels"].add(text)
+        elif kind == "hierarchical_label":
+            cluster["hier_labels"].add(text)
+        else:
+            cluster["local_labels"].add(text)
+
+    for x1, y1, x2, y2 in drawing.get("wires", []):
+        get_cluster(_pt(x1, y1))["has_wire"] = True
+        get_cluster(_pt(x2, y2))["has_wire"] = True
+    for x, y in drawing.get("junctions", []):
+        get_cluster(_pt(x, y))["has_junction"] = True
+    for x, y in drawing.get("no_connects", []):
+        get_cluster(_pt(x, y))["has_no_connect"] = True
+    for sp in sheet_pins:
+        cluster = get_cluster(_pt(sp["x"], sp["y"]))
+        cluster["sheet_pins"].append(sp)
+        cluster["has_sheet_pin"] = True
+
+    return {
+        "page": page,
+        "drawing": drawing,
+        "full_labels": full_labels,
+        "units": units,
+        "records": records,
+        "pin_lookup": pin_lookup,
+        "sheet_pins": sheet_pins,
+        "uf": uf,
+        "clusters": clusters,
+    }
+
+
+def _analyze_hierarchy_wiring(
+    model: Any,
+    *,
+    extra_drawings: dict[str, dict[str, Any]] | None = None,
+    include_pending: bool = False,
+) -> dict[str, Any]:
+    """Resolve cross-page connectivity across all pages of *model*."""
+    page_order = {page.sheet_path: idx for idx, page in enumerate(model.pages)}
+    page_analyses: dict[str, dict[str, Any]] = {}
+    for page in model.pages:
+        drawing = (extra_drawings or {}).get(page.sheet_path)
+        page_analyses[page.sheet_path] = _analyze_hierarchy_page(page, drawing)
+
+    parent_uf: dict[tuple[str, tuple[float, float]], tuple[str, tuple[float, float]]] = {}
+
+    def find(node: tuple[str, tuple[float, float]]) -> tuple[str, tuple[float, float]]:
+        parent_uf.setdefault(node, node)
+        root = node
+        while parent_uf[root] != root:
+            root = parent_uf[root]
+        cur = node
+        while parent_uf[cur] != root:
+            parent_uf[cur], cur = root, parent_uf[cur]
+        return root
+
+    def union(a: Any, b: Any) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent_uf[rb] = ra
+
+    all_nodes: list[tuple[str, tuple[float, float]]] = []
+    node_clusters: dict[tuple[str, tuple[float, float]], dict[str, Any]] = {}
+    for page in model.pages:
+        pa = page_analyses[page.sheet_path]
+        for root, cluster in pa["clusters"].items():
+            node = (page.sheet_path, root)
+            all_nodes.append(node)
+            node_clusters[node] = cluster
+            find(node)
+
+    # Global labels and power symbol values share the global net namespace.
+    global_owners: dict[str, Any] = {}
+    for node in all_nodes:
+        cluster = node_clusters[node]
+        for name in sorted(set(cluster["global_labels"]) | set(cluster["power_values"])):
+            owner = global_owners.get(name)
+            if owner is None:
+                global_owners[name] = node
+            else:
+                union(node, owner)
+
+    bridges: list[dict[str, Any]] = []
+    orphan_hier: list[dict[str, Any]] = []
+    unconnected_bridges: list[dict[str, Any]] = []
+    for page in model.pages:
+        pa = page_analyses[page.sheet_path]
+        if page.parent_sheet_path is None:
+            for root, cluster in pa["clusters"].items():
+                for name in sorted(cluster["hier_labels"]):
+                    orphan_hier.append(
+                        {
+                            "node": (page.sheet_path, root),
+                            "name": name,
+                            "page": page,
+                            "cluster": cluster,
+                            "reason": "missing_sheet_pin",
+                            "detail": "root sheet has no parent sheet symbol/pin",
+                        }
+                    )
+            continue
+        parent_page = next(p for p in model.pages if p.sheet_path == page.parent_sheet_path)
+        parent_pa = page_analyses[parent_page.sheet_path]
+        parent_sheet = next(
+            (s for s in parent_page.sheets if s.child_sheet_path == page.sheet_path),
+            None,
+        )
+        for root, cluster in pa["clusters"].items():
+            child_node = (page.sheet_path, root)
+            for name in sorted(cluster["hier_labels"]):
+                pin = None
+                if parent_sheet is not None:
+                    pin = next((p for p in parent_sheet.pins if p.name == name), None)
+                if pin is None:
+                    orphan_hier.append(
+                        {
+                            "node": child_node,
+                            "name": name,
+                            "page": page,
+                            "cluster": cluster,
+                            "reason": "missing_sheet_pin",
+                            "detail": (
+                                "parent sheet symbol for "
+                                f"{page.sheet_file!r} has no sheet pin {name!r}"
+                            ),
+                        }
+                    )
+                    continue
+                proot = parent_pa["uf"].find(_pt(pin.abs_x, pin.abs_y))
+                parent_node = (parent_page.sheet_path, proot)
+                union(child_node, parent_node)
+                pcluster = parent_pa["clusters"].get(proot)
+                connected = _cluster_connected(pcluster)
+                bridge = {
+                    "child_node": child_node,
+                    "parent_node": parent_node,
+                    "name": name,
+                    "child_page": page,
+                    "parent_page": parent_page,
+                    "parent_pin": pin,
+                    "parent_connected": connected,
+                    "sheet_uuid": parent_sheet.uuid if parent_sheet is not None else None,
+                }
+                bridges.append(bridge)
+                if not connected:
+                    unconnected_bridges.append(bridge)
+
+    pending_links: list[dict[str, Any]] = []
+    missing_hier: list[dict[str, Any]] = []
+    for parent_page in model.pages:
+        parent_pa = page_analyses[parent_page.sheet_path]
+        for sheet in getattr(parent_page, "sheets", []):
+            child_page = model.page_by_path.get(sheet.child_sheet_path)
+            if child_page is None:
+                continue
+            child_pa = page_analyses[child_page.sheet_path]
+            child_hier_names: set[str] = set()
+            for cluster in child_pa["clusters"].values():
+                child_hier_names |= cluster["hier_labels"]
+            for sheet_pin in sheet.pins:
+                name = sheet_pin.name
+                if name in child_hier_names:
+                    continue
+                proot = parent_pa["uf"].find(_pt(sheet_pin.abs_x, sheet_pin.abs_y))
+                parent_node = (parent_page.sheet_path, proot)
+                pcluster = parent_pa["clusters"].get(proot)
+                matches: list[tuple[str, tuple[float, float]]] = []
+                for root, cluster in child_pa["clusters"].items():
+                    if (
+                        name in cluster["local_labels"]
+                        or name in cluster["global_labels"]
+                        or name in cluster["power_values"]
+                    ):
+                        matches.append((child_page.sheet_path, root))
+                if matches:
+                    cordnode = sorted(set(matches))[0]
+                    if include_pending:
+                        union(parent_node, cordnode)
+                    pending_links.append(
+                        {
+                            "parent_node": parent_node,
+                            "child_node": cordnode,
+                            "name": name,
+                            "parent_page": parent_page,
+                            "child_page": child_page,
+                            "sheet_pin": sheet_pin,
+                            "sheet_uuid": sheet.uuid,
+                            "parent_connected": (
+                                _cluster_connected(pcluster) if pcluster else False
+                            ),
+                        }
+                    )
+                elif pcluster is not None and _cluster_connected(pcluster):
+                    missing_hier.append(
+                        {
+                            "node": parent_node,
+                            "name": name,
+                            "parent_page": parent_page,
+                            "child_page": child_page,
+                            "sheet_pin": sheet_pin,
+                            "sheet_uuid": sheet.uuid,
+                        }
+                    )
+
+    groups: dict[Any, list[tuple[str, tuple[float, float]]]] = {}
+    for node in all_nodes:
+        groups.setdefault(find(node), []).append(node)
+
+    def node_sort(node: tuple[str, tuple[float, float]]) -> tuple[Any, ...]:
+        return (page_order.get(node[0], 0), node[1][0], node[1][1])
+
+    ordered_groups = sorted(groups.values(), key=lambda nodes: min(node_sort(n) for n in nodes))
+    design_nets: list[dict[str, Any]] = []
+    node_to_design: dict[tuple[str, tuple[float, float]], int] = {}
+    for did, nodes in enumerate(ordered_groups):
+        ordered_nodes = sorted(set(nodes), key=node_sort)
+        for node in ordered_nodes:
+            node_to_design[node] = did
+        clusters = [node_clusters[node] for node in ordered_nodes]
+        pins_all: list[dict[str, Any]] = []
+        pins_active: list[dict[str, Any]] = []
+        for cluster in clusters:
+            for rec in cluster["pins_all"]:
+                enriched = dict(rec)
+                enriched["sheet_path"] = cluster["sheet_path"]
+                enriched["sheet_file"] = cluster["sheet_file"]
+                pins_all.append(enriched)
+            for rec in cluster["pins_active"]:
+                enriched = dict(rec)
+                enriched["sheet_path"] = cluster["sheet_path"]
+                enriched["sheet_file"] = cluster["sheet_file"]
+                pins_active.append(enriched)
+        design_nets.append(
+            {
+                "id": did,
+                "nodes": ordered_nodes,
+                "clusters": clusters,
+                "sheet_paths": sorted(
+                    {c["sheet_path"] for c in clusters},
+                    key=lambda sp: page_order.get(sp, 0),
+                ),
+                "pins_all": pins_all,
+                "pins_active": pins_active,
+                "local_labels": sorted({text for c in clusters for text in c["local_labels"]}),
+                "global_labels": sorted({text for c in clusters for text in c["global_labels"]}),
+                "hier_labels": sorted({text for c in clusters for text in c["hier_labels"]}),
+                "power_values": sorted({v for c in clusters for v in c["power_values"]}),
+                "bridges": [],
+                "pending_links": [],
+                "orphan_hier": [],
+                "unconnected_bridges": [],
+                "missing_hier": [],
+            }
+        )
+
+    def node_design(node: Any) -> int | None:
+        return node_to_design.get(node)
+
+    for bridge in bridges:
+        did = node_design(bridge["child_node"])
+        if did is None:
+            did = node_design(bridge["parent_node"])
+        if did is not None:
+            design_nets[did]["bridges"].append(bridge)
+    for item in orphan_hier:
+        did = node_design(item["node"])
+        if did is not None:
+            design_nets[did]["orphan_hier"].append(item)
+    for bridge in unconnected_bridges:
+        did = node_design(bridge["child_node"])
+        if did is not None:
+            design_nets[did]["unconnected_bridges"].append(bridge)
+    for link in pending_links:
+        did = node_design(link["parent_node"])
+        if did is None:
+            did = node_design(link["child_node"])
+        if did is not None:
+            design_nets[did]["pending_links"].append(link)
+    for item in missing_hier:
+        did = node_design(item["node"])
+        if did is not None:
+            design_nets[did]["missing_hier"].append(item)
+
+    pin_to_design: dict[tuple[str, str, int, str], int] = {}
+    for did, info in enumerate(design_nets):
+        for rec in info["pins_all"]:
+            key = (
+                rec["sheet_path"],
+                str(rec["ref"]),
+                int(rec["unit"]),
+                str(rec["pin"]),
+            )
+            pin_to_design[key] = did
+
+    return {
+        "page_analyses": page_analyses,
+        "design_nets": design_nets,
+        "node_to_design": node_to_design,
+        "node_clusters": node_clusters,
+        "pin_to_design": pin_to_design,
+        "global_owners": global_owners,
+        "bridges": bridges,
+        "orphan_hier": orphan_hier,
+        "unconnected_bridges": unconnected_bridges,
+        "pending_links": pending_links,
+        "missing_hier": missing_hier,
+        "page_order": page_order,
+    }
+
+
 def _compute_wiring_core(
     schematic_path: str,
     *,
@@ -1341,6 +1794,7 @@ def _compute_wiring_core(
     use_global_labels: bool,
     net_strategy_overrides: dict[str, str] | None = None,
     label_name_overrides: dict[str, str] | None = None,
+    page_sheets: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Compute the wiring plan core or return an error dictionary."""
     try:
@@ -1432,7 +1886,27 @@ def _compute_wiring_core(
         root = uf.find(_pt(float(lbl["x"]), float(lbl["y"])))
         labels_by_root.setdefault(root, []).append(lbl)
 
-    obstacles_base = _build_obstacles(units, drawing, full_labels, usable)
+    extra_bboxes: list[BBox] = []
+    extra_pins: list[tuple[float, float]] = []
+    for sheet in page_sheets or []:
+        extra_bboxes.append(
+            BBox(
+                float(sheet.at_x),
+                float(sheet.at_y),
+                float(sheet.at_x) + float(sheet.width),
+                float(sheet.at_y) + float(sheet.height),
+            )
+        )
+        for pin in sheet.pins:
+            extra_pins.append((float(pin.abs_x), float(pin.abs_y)))
+    obstacles_base = _build_obstacles(
+        units,
+        drawing,
+        full_labels,
+        usable,
+        extra_bboxes=extra_bboxes,
+        extra_pins=extra_pins,
+    )
     existing_wire_segments = [tuple(float(v) for v in w) for w in drawing.get("wires", [])]
     existing_junctions = [_pt(x, y) for x, y in drawing.get("junctions", [])]
 
@@ -2051,6 +2525,850 @@ def _compute_wiring_core(
     }
 
 
+def _page_sheet_obstacles(
+    page: Any,
+    page_analysis: dict[str, Any],
+    usable: dict[str, float],
+) -> _ObstacleSet:
+    extra_bboxes: list[BBox] = []
+    extra_pins: list[tuple[float, float]] = []
+    for sheet in getattr(page, "sheets", []):
+        extra_bboxes.append(
+            BBox(
+                float(sheet.at_x),
+                float(sheet.at_y),
+                float(sheet.at_x) + float(sheet.width),
+                float(sheet.at_y) + float(sheet.height),
+            )
+        )
+        for pin in sheet.pins:
+            extra_pins.append((float(pin.abs_x), float(pin.abs_y)))
+    full_labels = _full_labels_from_drawing(page_analysis["drawing"])
+    return _build_obstacles(
+        page_analysis["units"],
+        page_analysis["drawing"],
+        full_labels,
+        usable,
+        extra_bboxes=extra_bboxes,
+        extra_pins=extra_pins,
+    )
+
+
+def _pins_from_cluster(cluster: dict[str, Any]) -> list[dict[str, Any]]:
+    pins = list(cluster.get("pins_active") or cluster.get("pins_all") or [])
+    if pins:
+        return pins
+    pseudo: list[dict[str, Any]] = []
+    for lbl in cluster.get("labels", []):
+        pseudo.append(
+            {
+                "ref": "SHEET",
+                "unit": 1,
+                "pin": str(lbl.get("text") or "L"),
+                "x": float(lbl["x"]),
+                "y": float(lbl["y"]),
+                "angle": float(lbl.get("angle", 0.0)),
+                "group": None,
+            }
+        )
+    for sp in cluster.get("sheet_pins", []):
+        pseudo.append(
+            {
+                "ref": f"SHEET:{sp.get('sheet_uuid')}",
+                "unit": 1,
+                "pin": str(sp.get("name") or "P"),
+                "x": float(sp["x"]),
+                "y": float(sp["y"]),
+                "angle": float(sp.get("angle", 0.0)),
+                "group": None,
+            }
+        )
+    return pseudo
+
+
+def _design_name_and_flags(
+    info: dict[str, Any],
+    *,
+    use_global_labels: bool,
+    page_order: dict[str, int],
+) -> dict[str, Any]:
+    blocking = bool(info["orphan_hier"] or info["unconnected_bridges"] or info["missing_hier"])
+    pending = info["pending_links"]
+    all_parent_connected = all(link["parent_connected"] for link in pending) if pending else False
+    gen_ok = bool(use_global_labels) and bool(pending) and all_parent_connected and not blocking
+    global_power_names = sorted(set(info["global_labels"]) | set(info["power_values"]))
+    if global_power_names:
+        base = global_power_names[0]
+        scope = "global" if base in info["global_labels"] else "power"
+        name_source = "existing"
+        is_generated_global = False
+    elif gen_ok:
+        first_pending = sorted(
+            pending,
+            key=lambda link: (
+                page_order.get(link["parent_page"].sheet_path, 0),
+                link["name"],
+                link["child_page"].sheet_path,
+            ),
+        )[0]
+        base = str(first_pending["name"])
+        scope = "global"
+        has_existing = bool(
+            info["local_labels"]
+            or info["hier_labels"]
+            or info["global_labels"]
+            or info["power_values"]
+        )
+        name_source = "existing" if has_existing else "generated"
+        is_generated_global = True
+    elif info["hier_labels"]:
+        pairs = sorted(
+            {
+                (cluster["sheet_path"], text)
+                for cluster in info["clusters"]
+                for text in cluster["hier_labels"]
+            }
+        )
+        base = f"{pairs[0][0]}/{pairs[0][1]}"
+        scope = "hierarchical"
+        name_source = "existing"
+        is_generated_global = False
+    elif info["local_labels"]:
+        pairs = sorted(
+            {
+                (cluster["sheet_path"], text)
+                for cluster in info["clusters"]
+                for text in cluster["local_labels"]
+            }
+        )
+        base = f"{pairs[0][0]}/{pairs[0][1]}"
+        scope = "local"
+        name_source = "existing"
+        is_generated_global = False
+    else:
+        pins = info["pins_all"] or info["pins_active"]
+        if pins:
+            lowest = sorted(
+                pins,
+                key=lambda p: (
+                    str(p["ref"]),
+                    int(p["unit"]),
+                    str(p["pin"]),
+                    str(p.get("sheet_path", "")),
+                ),
+            )[0]
+            base = (
+                f"NET_{_sanitize_name_part(str(lowest['ref']))}_"
+                f"{_sanitize_name_part(str(lowest['pin']))}"
+            )
+        else:
+            base = "NET_1"
+        scope = "unnamed"
+        name_source = "generated"
+        is_generated_global = False
+    return {
+        "base_name": base,
+        "scope": scope,
+        "name_source": name_source,
+        "gen_ok": gen_ok,
+        "is_generated_global": is_generated_global,
+        "blocking": blocking,
+    }
+
+
+def _design_unresolved_entries(
+    info: dict[str, Any],
+    *,
+    model: Any,
+    analysis: dict[str, Any],
+    use_global_labels: bool,
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    node_clusters = analysis["node_clusters"]
+
+    def pad(entry: dict[str, Any], sheet_path: str) -> dict[str, Any]:
+        page = model.page_by_path.get(sheet_path)
+        entry.setdefault("sheet_path", sheet_path)
+        entry.setdefault("sheet_file", page.sheet_file if page is not None else "")
+        entry.setdefault("pins", [])
+        return entry
+
+    def pins_of(cluster: dict[str, Any]) -> list[dict[str, Any]]:
+        pins = list(cluster.get("pins_active") or cluster.get("pins_all") or [])
+        return [
+            {
+                "ref": str(p["ref"]),
+                "unit": int(p["unit"]),
+                "pin": str(p["pin"]),
+            }
+            for p in pins
+        ]
+
+    for item in info["orphan_hier"]:
+        cluster = item["cluster"]
+        entries.append(
+            pad(
+                {
+                    "pins": pins_of(cluster),
+                    "reason": "missing_sheet_pin",
+                    "detail": item.get("detail", ""),
+                    "sheet_pin": item.get("name"),
+                },
+                cluster["sheet_path"],
+            )
+        )
+    for bridge in info["unconnected_bridges"]:
+        child_cluster = node_clusters.get(bridge["child_node"])
+        if child_cluster is not None:
+            entries.append(
+                pad(
+                    {
+                        "pins": pins_of(child_cluster),
+                        "reason": "parent_pin_unconnected",
+                        "detail": (
+                            f"parent sheet pin {bridge['name']!r} on "
+                            f"{bridge['parent_page'].sheet_file!r} has no parent-side connection"
+                        ),
+                        "sheet_pin": bridge["name"],
+                        "parent_sheet_path": bridge["parent_page"].sheet_path,
+                        "parent_sheet_file": bridge["parent_page"].sheet_file,
+                    },
+                    child_cluster["sheet_path"],
+                )
+            )
+    for item in info["missing_hier"]:
+        cluster = node_clusters.get(item["node"])
+        if cluster is not None:
+            entries.append(
+                pad(
+                    {
+                        "pins": pins_of(cluster),
+                        "reason": "missing_hierarchical_label",
+                        "detail": (
+                            f"child sheet {item['child_page'].sheet_file!r} has no "
+                            f"hierarchical label {item['name']!r} for the parent sheet pin"
+                        ),
+                        "sheet_pin": item["name"],
+                        "child_sheet_path": item["child_page"].sheet_path,
+                        "child_sheet_file": item["child_page"].sheet_file,
+                    },
+                    cluster["sheet_path"],
+                )
+            )
+    gen_ok = (
+        bool(use_global_labels)
+        and bool(info["pending_links"])
+        and all(link["parent_connected"] for link in info["pending_links"])
+        and not (info["orphan_hier"] or info["unconnected_bridges"] or info["missing_hier"])
+    )
+    if not gen_ok:
+        for link in info["pending_links"]:
+            if not link["parent_connected"]:
+                reason = "parent_pin_unconnected"
+                detail = (
+                    f"parent sheet pin {link['name']!r} on "
+                    f"{link['parent_page'].sheet_file!r} has no parent-side connection"
+                )
+            elif not use_global_labels:
+                reason = "cross_page_requires_global_label"
+                detail = (
+                    f"child sheet {link['child_page'].sheet_file!r} has no hierarchical "
+                    f"label {link['name']!r} and use_global_labels is False"
+                )
+            else:
+                reason = "missing_hierarchical_label"
+                detail = (
+                    f"child sheet {link['child_page'].sheet_file!r} has no hierarchical "
+                    f"label {link['name']!r}"
+                )
+            for node in (link["parent_node"], link["child_node"]):
+                cluster = node_clusters.get(node)
+                if cluster is None:
+                    continue
+                entries.append(
+                    pad(
+                        {
+                            "pins": pins_of(cluster),
+                            "reason": reason,
+                            "detail": detail,
+                            "sheet_pin": link["name"],
+                            "parent_sheet_path": link["parent_page"].sheet_path,
+                            "child_sheet_path": link["child_page"].sheet_path,
+                        },
+                        cluster["sheet_path"],
+                    )
+                )
+    return entries
+
+
+def _merge_multipage_wiring(
+    model: Any,
+    analysis: dict[str, Any],
+    page_cores: dict[str, dict[str, Any]],
+    *,
+    nets_filter: list[str] | None,
+    cross_group: str,
+    use_power_symbols: bool,
+    use_global_labels: bool,
+    net_strategy_overrides: dict[str, str] | None = None,
+    label_name_overrides: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    import copy
+
+    page_order = analysis["page_order"]
+    page_point_design: dict[tuple[str, float, float], int] = {}
+    for sheet_path, pa in analysis["page_analyses"].items():
+        for rec in pa["records"]:
+            did = analysis["pin_to_design"].get(
+                (sheet_path, str(rec["ref"]), int(rec["unit"]), str(rec["pin"]))
+            )
+            if did is not None:
+                page_point_design[
+                    (sheet_path, round(float(rec["x"]), 4), round(float(rec["y"]), 4))
+                ] = did
+
+    entries_by_did: dict[int, list[dict[str, Any]]] = {}
+    page_net_to_design: dict[tuple[str, str], int] = {}
+    for page in model.pages:
+        core = page_cores[page.sheet_path]
+        for net in core.get("nets", []):
+            dids: set[int] = set()
+            for p in net.get("pins", []):
+                did = page_point_design.get(
+                    (
+                        page.sheet_path,
+                        round(float(p.get("x_mm", 0.0)), 4),
+                        round(float(p.get("y_mm", 0.0)), 4),
+                    )
+                )
+                if did is not None:
+                    dids.add(did)
+            if not dids:
+                continue
+            did = min(dids)
+            entries_by_did.setdefault(did, []).append(
+                {"sheet_path": page.sheet_path, "page": page, "net": net}
+            )
+            page_net_to_design[(page.sheet_path, str(net.get("net")))] = did
+
+    included_ids: list[int] = []
+    for info in analysis["design_nets"]:
+        did = info["id"]
+        if (
+            did in entries_by_did
+            or info["pins_all"]
+            or info["pins_active"]
+            or info["orphan_hier"]
+            or info["unconnected_bridges"]
+            or info["missing_hier"]
+            or info["pending_links"]
+            or info["global_labels"]
+            or info["power_values"]
+            or info["hier_labels"]
+            or info["local_labels"]
+        ):
+            included_ids.append(did)
+
+    name_info: dict[int, dict[str, Any]] = {}
+    raw_global_names: set[str] = set()
+    for did in included_ids:
+        info = analysis["design_nets"][did]
+        flags = _design_name_and_flags(
+            info, use_global_labels=use_global_labels, page_order=page_order
+        )
+        name_info[did] = flags
+        raw_global_names |= set(info["global_labels"]) | set(info["power_values"])
+
+    used_names: set[str] = set()
+    design_names: dict[int, str] = {}
+    for did in sorted(included_ids):
+        flags = name_info[did]
+        base = flags["base_name"]
+        candidate = base
+        if flags["is_generated_global"]:
+            if candidate in raw_global_names or candidate in used_names:
+                candidate = f"{base}_GLOBAL"
+                suffix = 2
+                while candidate in raw_global_names or candidate in used_names:
+                    candidate = f"{base}_GLOBAL_{suffix}"
+                    suffix += 1
+        elif candidate in used_names:
+            suffix = 2
+            while f"{candidate}_{suffix}" in used_names:
+                suffix += 1
+            candidate = f"{candidate}_{suffix}"
+        used_names.add(candidate)
+        design_names[did] = candidate
+
+    prefix_map: dict[int, str] = {}
+    used_prefix: dict[str, int] = {}
+    for did in sorted(included_ids):
+        base_prefix = _sanitize_net_code(design_names[did])
+        count = used_prefix.get(base_prefix, 0) + 1
+        used_prefix[base_prefix] = count
+        prefix_map[did] = base_prefix if count == 1 else f"{base_prefix}_{count}"
+
+    net_payloads: list[dict[str, Any]] = []
+    unresolved_all: list[dict[str, Any]] = []
+    for did in sorted(included_ids):
+        info = analysis["design_nets"][did]
+        flags = name_info[did]
+        name = design_names[did]
+        prefix = prefix_map[did]
+        counters = {"S": 0, "J": 0, "L": 0, "E": 0, "C": 0}
+        blocks: dict[str, dict[str, Any]] = {}
+
+        def ensure_block(
+            sheet_path: str, _blocks: dict[str, dict[str, Any]] = blocks
+        ) -> dict[str, Any]:
+            block = _blocks.get(sheet_path)
+            if block is None:
+                page = model.page_by_path.get(sheet_path)
+                block = {
+                    "sheet_path": sheet_path,
+                    "sheet_file": page.sheet_file if page is not None else "",
+                    "pins": [],
+                    "spans": [],
+                    "edges": [],
+                    "segments": [],
+                    "junctions": [],
+                    "labels": [],
+                    "skipped": [],
+                    "conflicts": [],
+                    "unresolved": [],
+                }
+                _blocks[sheet_path] = block
+            return block
+
+        page_entries = sorted(
+            entries_by_did.get(did, []),
+            key=lambda entry: (
+                page_order.get(entry["sheet_path"], 0),
+                str(entry["net"].get("net", "")),
+            ),
+        )
+        for entry in page_entries:
+            net = copy.deepcopy(entry["net"])
+            for key, letter in (
+                ("edges", "E"),
+                ("segments", "S"),
+                ("junctions", "J"),
+                ("labels", "L"),
+                ("conflicts", "C"),
+            ):
+                for item in net.get(key, []):
+                    item["id"] = f"{prefix}/{letter}{counters[letter]}"
+                    counters[letter] += 1
+            block = ensure_block(entry["sheet_path"])
+            for key in (
+                "pins",
+                "spans",
+                "edges",
+                "segments",
+                "junctions",
+                "labels",
+                "skipped",
+                "conflicts",
+            ):
+                block[key].extend(net.get(key, []))
+
+        # Resolve pending missing-hierarchy links with generated global labels.
+        if flags["gen_ok"]:
+            obstacles_cache: dict[str, _ObstacleSet] = {}
+            usable_cache: dict[str, dict[str, float]] = {}
+            planned_wires_cache: dict[str, list[tuple[float, float, float, float]]] = {}
+
+            def page_planned_wires(
+                sheet_path: str,
+                _cache: dict[str, list[tuple[float, float, float, float]]] = (planned_wires_cache),
+            ) -> list[tuple[float, float, float, float]]:
+                if sheet_path not in _cache:
+                    pa = analysis["page_analyses"][sheet_path]
+                    wires = [tuple(float(v) for v in w) for w in pa["drawing"].get("wires", [])]
+                    for net in page_cores[sheet_path].get("nets", []):
+                        for seg in net.get("segments", []):
+                            wires.append(
+                                (
+                                    float(seg["x1"]),
+                                    float(seg["y1"]),
+                                    float(seg["x2"]),
+                                    float(seg["y2"]),
+                                )
+                            )
+                    _cache[sheet_path] = wires
+                return _cache[sheet_path]
+
+            for link in sorted(
+                info["pending_links"],
+                key=lambda lk: (
+                    page_order.get(lk["parent_page"].sheet_path, 0),
+                    lk["name"],
+                    lk["child_page"].sheet_path,
+                ),
+            ):
+                for node in (link["parent_node"], link["child_node"]):
+                    cluster = analysis["node_clusters"].get(node)
+                    if cluster is None:
+                        continue
+                    sheet_path = cluster["sheet_path"]
+                    page = cluster["page"]
+                    block = ensure_block(sheet_path)
+                    if sheet_path not in obstacles_cache:
+                        usable, _title = _usable_area_for(page.abs_path)
+                        usable_cache[sheet_path] = usable
+                        obstacles_cache[sheet_path] = _page_sheet_obstacles(
+                            page,
+                            analysis["page_analyses"][sheet_path],
+                            usable,
+                        )
+                    pins_for_label = _pins_from_cluster(cluster)
+                    if not pins_for_label:
+                        continue
+                    label_obj, stub_seg, conflict_obj = _place_label_for_component(
+                        pins_for_label,
+                        name,
+                        "global",
+                        obstacles_cache[sheet_path],
+                        page_planned_wires(sheet_path),
+                    )
+                    if conflict_obj is not None:
+                        cid = f"{prefix}/C{counters['C']}"
+                        counters["C"] += 1
+                        block["conflicts"].append(
+                            {
+                                "id": cid,
+                                "x_mm": conflict_obj.get("x_mm"),
+                                "y_mm": conflict_obj.get("y_mm"),
+                                "reason": conflict_obj.get("reason", "label_no_space"),
+                                "pins": conflict_obj.get("pins", []),
+                                "detail": conflict_obj.get("detail", ""),
+                            }
+                        )
+                        continue
+                    if label_obj is None:
+                        continue
+                    lid = f"{prefix}/L{counters['L']}"
+                    counters["L"] += 1
+                    block["labels"].append(
+                        {
+                            "id": lid,
+                            "text": label_obj["text"],
+                            "x": label_obj["x"],
+                            "y": label_obj["y"],
+                            "angle": label_obj["angle"],
+                            "label_type": "global",
+                            "shape": label_obj["shape"],
+                            "pin": label_obj["pin"],
+                        }
+                    )
+                    if stub_seg is not None:
+                        sid = f"{prefix}/S{counters['S']}"
+                        counters["S"] += 1
+                        seg_tuple = (
+                            round(float(stub_seg[0]), 4),
+                            round(float(stub_seg[1]), 4),
+                            round(float(stub_seg[2]), 4),
+                            round(float(stub_seg[3]), 4),
+                        )
+                        block["segments"].append(
+                            {
+                                "id": sid,
+                                "x1": seg_tuple[0],
+                                "y1": seg_tuple[1],
+                                "x2": seg_tuple[2],
+                                "y2": seg_tuple[3],
+                                "role": "stub",
+                            }
+                        )
+                        page_planned_wires(sheet_path).append(seg_tuple)
+
+        unresolved_entries = _design_unresolved_entries(
+            info,
+            model=model,
+            analysis=analysis,
+            use_global_labels=use_global_labels,
+        )
+        for entry in unresolved_entries:
+            enriched = dict(entry)
+            enriched["net"] = name
+            enriched["name"] = name
+            sheet_path = str(enriched.get("sheet_path", ""))
+            if sheet_path:
+                ensure_block(sheet_path)["unresolved"].append(enriched)
+            unresolved_all.append(enriched)
+
+        ordered_blocks = sorted(blocks.values(), key=lambda b: page_order.get(b["sheet_path"], 0))
+        effective_cross = (net_strategy_overrides or {}).get(name, cross_group)
+        strategy = {"within_group": "wire", "cross_group": effective_cross}
+
+        def aggregate(
+            key: str, _blocks: list[dict[str, Any]] = ordered_blocks
+        ) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for block in _blocks:
+                for item in block.get(key, []):
+                    enriched = dict(item)
+                    enriched.setdefault("sheet_path", block["sheet_path"])
+                    enriched.setdefault("sheet_file", block["sheet_file"])
+                    out.append(enriched)
+            return out
+
+        net_unresolved = [dict(e) for e in unresolved_entries]
+        for entry in net_unresolved:
+            entry["net"] = name
+            entry["name"] = name
+        net_payload = {
+            "net": name,
+            "name": name,
+            "name_source": flags["name_source"],
+            "strategy": strategy,
+            "scope": flags["scope"],
+            "sheet_paths": [block["sheet_path"] for block in ordered_blocks],
+            "pins": aggregate("pins"),
+            "spans": aggregate("spans"),
+            "edges": aggregate("edges"),
+            "segments": aggregate("segments"),
+            "junctions": aggregate("junctions"),
+            "labels": aggregate("labels"),
+            "skipped": aggregate("skipped"),
+            "conflicts": aggregate("conflicts"),
+            "unresolved": net_unresolved,
+            "pages": ordered_blocks,
+        }
+        net_payloads.append(net_payload)
+
+    net_payloads.sort(key=lambda net: str(net["net"]))
+    all_names = [str(net["net"]) for net in net_payloads]
+    if nets_filter:
+        unknown = sorted(set(nets_filter) - set(all_names))
+        if unknown:
+            return {
+                "error": f"Unknown net name(s): {', '.join(unknown)}",
+                "reason": "invalid_argument",
+                "unknown_nets": unknown,
+            }
+        selected_set = set(nets_filter)
+    else:
+        selected_set = set(all_names)
+    selected_payloads = [net for net in net_payloads if net["net"] in selected_set]
+    selected_nets = [net["net"] for net in selected_payloads]
+
+    top_conflicts: list[dict[str, Any]] = []
+    total_spans = total_segments = total_junctions = total_labels = total_skipped = 0
+    total_unresolved = 0
+    for net in selected_payloads:
+        total_spans += len(net["spans"])
+        total_segments += len(net["segments"])
+        total_junctions += len(net["junctions"])
+        total_labels += len(net["labels"])
+        total_skipped += len(net["skipped"])
+        total_unresolved += len(net["unresolved"])
+        for conflict in net["conflicts"]:
+            flat = dict(conflict)
+            flat["net"] = net["net"]
+            top_conflicts.append(flat)
+
+    metrics = {
+        "net_count": len(selected_payloads),
+        "span_count": total_spans,
+        "segment_count": total_segments,
+        "junction_count": total_junctions,
+        "label_count": total_labels,
+        "skipped_count": total_skipped,
+        "conflict_count": len(top_conflicts),
+        "unresolved_count": total_unresolved,
+    }
+
+    page_snapshots: list[dict[str, Any]] = []
+    for page in model.pages:
+        core = page_cores[page.sheet_path]
+        snapshot: dict[str, Any] = {}
+        for key, value in core.get("pin_snapshot", {}).items():
+            snapshot[str(key)] = value
+        page_snapshots.append(
+            {
+                "sheet_path": page.sheet_path,
+                "sheet_file": page.sheet_file,
+                "sheet_name": page.sheet_name,
+                "is_root": page.is_root,
+                "fingerprint": page.fingerprint,
+                "abs_path": page.abs_path,
+                "pin_snapshot": snapshot,
+            }
+        )
+
+    return {
+        "success": True,
+        "schematic_path": model.root_path,
+        "fingerprint": model.fingerprint,
+        "parameters": {
+            "nets": sorted(nets_filter) if nets_filter is not None else None,
+            "cross_group": cross_group,
+            "use_power_symbols": use_power_symbols,
+            "use_global_labels": use_global_labels,
+            "grid_mm": GRID_MM,
+            "sheet_paths": model.page_paths(),
+        },
+        "nets": selected_payloads,
+        "metrics": metrics,
+        "conflicts": top_conflicts,
+        "selected_nets": selected_nets,
+        "unresolved": unresolved_all,
+        "page_snapshots": page_snapshots,
+        "page_net_to_design": {
+            f"{sheet_path}\x1f{local_name}": analysis["design_nets"][did]["id"]
+            for (sheet_path, local_name), did in page_net_to_design.items()
+        },
+        "_page_net_to_design_raw": page_net_to_design,
+        "_design_ids_to_names": design_names,
+        "_analysis": {
+            "pin_to_design": analysis["pin_to_design"],
+            "page_order": page_order,
+        },
+    }
+
+
+def _compute_wiring_multipage_core(
+    model: Any,
+    *,
+    nets_filter: list[str] | None,
+    cross_group: str,
+    use_power_symbols: bool,
+    use_global_labels: bool,
+    net_strategy_overrides: dict[str, str] | None = None,
+    label_name_overrides: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    analysis = _analyze_hierarchy_wiring(model, include_pending=True)
+    page_cores: dict[str, dict[str, Any]] = {}
+    for page in model.pages:
+        core = _compute_wiring_core(
+            page.abs_path,
+            nets_filter=None,
+            cross_group=cross_group,
+            use_power_symbols=use_power_symbols,
+            use_global_labels=use_global_labels,
+            net_strategy_overrides=None,
+            label_name_overrides=None,
+            page_sheets=page.sheets,
+        )
+        if core.get("error"):
+            return core
+        page_cores[page.sheet_path] = core
+
+    merged = _merge_multipage_wiring(
+        model,
+        analysis,
+        page_cores,
+        nets_filter=None,
+        cross_group=cross_group,
+        use_power_symbols=use_power_symbols,
+        use_global_labels=use_global_labels,
+        net_strategy_overrides=net_strategy_overrides,
+        label_name_overrides=label_name_overrides,
+    )
+    if merged.get("error"):
+        return merged
+
+    if net_strategy_overrides or label_name_overrides:
+        # Map multi-page design names to the page-local net names produced by
+        # the per-page cores, then re-plan only affected pages with overrides.
+        design_names = merged["_design_ids_to_names"]
+        page_net_to_design = merged["_page_net_to_design_raw"]
+        per_page_strategy: dict[str, dict[str, str]] = {}
+        per_page_label: dict[str, dict[str, str]] = {}
+        for (sheet_path, local_name), did in page_net_to_design.items():
+            public_name = design_names.get(did)
+            if public_name is None:
+                continue
+            if net_strategy_overrides and public_name in net_strategy_overrides:
+                per_page_strategy.setdefault(sheet_path, {})[local_name] = net_strategy_overrides[
+                    public_name
+                ]
+            if label_name_overrides and public_name in label_name_overrides:
+                per_page_label.setdefault(sheet_path, {})[local_name] = label_name_overrides[
+                    public_name
+                ]
+        if per_page_strategy or per_page_label:
+            rerun_cores = dict(page_cores)
+            for page in model.pages:
+                page_strategy = per_page_strategy.get(page.sheet_path)
+                page_label = per_page_label.get(page.sheet_path)
+                if not page_strategy and not page_label:
+                    continue
+                core = _compute_wiring_core(
+                    page.abs_path,
+                    nets_filter=None,
+                    cross_group=cross_group,
+                    use_power_symbols=use_power_symbols,
+                    use_global_labels=use_global_labels,
+                    net_strategy_overrides=page_strategy,
+                    label_name_overrides=page_label,
+                    page_sheets=page.sheets,
+                )
+                if core.get("error"):
+                    return core
+                rerun_cores[page.sheet_path] = core
+            analysis = _analyze_hierarchy_wiring(model, include_pending=True)
+            merged = _merge_multipage_wiring(
+                model,
+                analysis,
+                rerun_cores,
+                nets_filter=None,
+                cross_group=cross_group,
+                use_power_symbols=use_power_symbols,
+                use_global_labels=use_global_labels,
+                net_strategy_overrides=net_strategy_overrides,
+                label_name_overrides=label_name_overrides,
+            )
+            if merged.get("error"):
+                return merged
+
+    # Apply requested net filter after names are final.
+    if nets_filter:
+        all_names = [str(net["net"]) for net in merged["nets"]]
+        unknown = sorted(set(nets_filter) - set(all_names))
+        if unknown:
+            return {
+                "error": f"Unknown net name(s): {', '.join(unknown)}",
+                "reason": "invalid_argument",
+                "unknown_nets": unknown,
+            }
+        selected_set = set(nets_filter)
+        selected = [net for net in merged["nets"] if net["net"] in selected_set]
+        merged["nets"] = selected
+        merged["selected_nets"] = [net["net"] for net in selected]
+        conflicts: list[dict[str, Any]] = []
+        total_spans = total_segments = total_junctions = total_labels = total_skipped = 0
+        total_unresolved = 0
+        for net in selected:
+            total_spans += len(net["spans"])
+            total_segments += len(net["segments"])
+            total_junctions += len(net["junctions"])
+            total_labels += len(net["labels"])
+            total_skipped += len(net["skipped"])
+            total_unresolved += len(net["unresolved"])
+            for conflict in net["conflicts"]:
+                flat = dict(conflict)
+                flat["net"] = net["net"]
+                conflicts.append(flat)
+        merged["conflicts"] = conflicts
+        merged["unresolved"] = [
+            entry for entry in merged.get("unresolved", []) if entry.get("net") in selected_set
+        ]
+        merged["metrics"] = {
+            "net_count": len(selected),
+            "span_count": total_spans,
+            "segment_count": total_segments,
+            "junction_count": total_junctions,
+            "label_count": total_labels,
+            "skipped_count": total_skipped,
+            "conflict_count": len(conflicts),
+            "unresolved_count": total_unresolved,
+        }
+    merged["parameters"]["nets"] = sorted(nets_filter) if nets_filter is not None else None
+    return merged
+
+
 class _UnionFindLite:
     def __init__(self, n: int) -> None:
         self.parent = list(range(n))
@@ -2087,6 +3405,82 @@ def _public_plan_payload(
 # ---------------------------------------------------------------------------
 # Public planning computation (read-only)
 # ---------------------------------------------------------------------------
+
+
+def _public_multipage_plan_payload(
+    core: dict[str, Any], plan_id: str, created_at: float, expires_at: float
+) -> dict[str, Any]:
+    nets = core["nets"]
+    page_order = [str(snapshot["sheet_path"]) for snapshot in core.get("page_snapshots", [])]
+    page_file_map = {
+        str(snapshot["sheet_path"]): str(snapshot.get("sheet_file", ""))
+        for snapshot in core.get("page_snapshots", [])
+    }
+    page_map: dict[str, dict[str, Any]] = {
+        sheet_path: {
+            "sheet_path": sheet_path,
+            "sheet_file": page_file_map.get(sheet_path, ""),
+            "nets": [],
+            "conflicts": [],
+            "unresolved": [],
+        }
+        for sheet_path in page_order
+    }
+    for net in nets:
+        for block in net.get("pages", []):
+            sheet_path = block["sheet_path"]
+            page_entry = page_map.setdefault(
+                sheet_path,
+                {
+                    "sheet_path": sheet_path,
+                    "sheet_file": block.get("sheet_file", ""),
+                    "nets": [],
+                    "conflicts": [],
+                    "unresolved": [],
+                },
+            )
+            page_net = {
+                "net": net["net"],
+                "name": net["name"],
+                "name_source": net["name_source"],
+                "strategy": net["strategy"],
+                "scope": net["scope"],
+                "sheet_paths": [sheet_path],
+                "pins": block["pins"],
+                "spans": block["spans"],
+                "edges": block["edges"],
+                "segments": block["segments"],
+                "junctions": block["junctions"],
+                "labels": block["labels"],
+                "skipped": block["skipped"],
+                "conflicts": block["conflicts"],
+                "unresolved": block["unresolved"],
+            }
+            page_entry["nets"].append(page_net)
+            for conflict in block["conflicts"]:
+                flat = dict(conflict)
+                flat["net"] = net["net"]
+                page_entry["conflicts"].append(flat)
+            page_entry["unresolved"].extend(block["unresolved"])
+    order_index = {sheet_path: idx for idx, sheet_path in enumerate(page_order)}
+    pages_payload = [
+        page_map[k]
+        for k in sorted(page_map, key=lambda key: (order_index.get(key, len(order_index)), key))
+    ]
+    return {
+        "success": True,
+        "plan_id": plan_id,
+        "schematic_path": core["schematic_path"],
+        "fingerprint": core["fingerprint"],
+        "created_at": created_at,
+        "expires_at": expires_at,
+        "parameters": core["parameters"],
+        "nets": nets,
+        "metrics": core["metrics"],
+        "conflicts": core["conflicts"],
+        "unresolved": core.get("unresolved", []),
+        "pages": pages_payload,
+    }
 
 
 def _build_wiring_plan_payload(
@@ -2128,6 +3522,77 @@ def _build_wiring_plan_payload(
                 "reason": "invalid_argument",
             }
     norm_nets = list(nets) if nets else None
+
+    from kcaa.tools.schematic_hierarchy_plan import resolve_schematic_hierarchy
+
+    model, hierarchy_error = resolve_schematic_hierarchy(schematic_path)
+    if hierarchy_error is not None:
+        return hierarchy_error
+
+    if model.is_multi_page:
+        core = _compute_wiring_multipage_core(
+            model,
+            nets_filter=norm_nets,
+            cross_group=cross_group,
+            use_power_symbols=use_power_symbols,
+            use_global_labels=use_global_labels,
+        )
+        if core.get("error"):
+            return core
+        params_for_id = {
+            "kind": "schematic-wiring-hierarchy-v1",
+            "root_path": model.root_path,
+            "fingerprint": core["fingerprint"],
+            "nets": sorted(core["selected_nets"]),
+            "cross_group": cross_group,
+            "use_power_symbols": use_power_symbols,
+            "use_global_labels": use_global_labels,
+            "grid_mm": GRID_MM,
+            "sheet_paths": core["parameters"].get("sheet_paths", []),
+        }
+        digest = hashlib.sha256(
+            json.dumps(params_for_id, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:24]
+        plan_id = f"wiringplan-{digest}"
+        now = _plan_now()
+        with _WIRING_PLANS_LOCK:
+            existing = _WIRING_PLANS.get(plan_id)
+            if existing is not None and existing.root_path != model.root_path:
+                # Never reuse or overwrite another root's cached plan.
+                base_plan_id = plan_id
+                suffix = hashlib.sha256(model.root_path.encode("utf-8")).hexdigest()[:12]
+                plan_id = f"{base_plan_id}-{suffix}"
+                collision = 2
+                while (
+                    existing := _WIRING_PLANS.get(plan_id)
+                ) is not None and existing.root_path != model.root_path:
+                    plan_id = f"{base_plan_id}-{suffix}-{collision}"
+                    collision += 1
+            if existing is not None and now - existing.created_at <= _WIRING_PLAN_TTL_SECONDS:
+                return existing.payload
+            if existing is not None:
+                _WIRING_PLANS.pop(plan_id, None)
+            expires_at = now + _WIRING_PLAN_TTL_SECONDS
+            payload = _public_multipage_plan_payload(core, plan_id, now, expires_at)
+            record = _SchematicWiringPlan(
+                plan_id=plan_id,
+                schematic_path=model.root_path,
+                fingerprint=model.fingerprint,
+                created_at=now,
+                expires_at=expires_at,
+                parameters=core["parameters"],
+                selected_nets=list(core["selected_nets"]),
+                payload=payload,
+                is_multipage=True,
+                source_path=model.source_path,
+                root_path=model.root_path,
+                project_file=model.project_file,
+                project_fingerprint=model.project_fingerprint,
+                pages=core["page_snapshots"],
+            )
+            _WIRING_PLANS[plan_id] = record
+            _prune_wiring_plans(now)
+        return payload
 
     core = _compute_wiring_core(
         schematic_path,
@@ -2645,6 +4110,41 @@ def _select_recomputed_objects(
     return out
 
 
+def _append_selected_nodes(
+    sch: Any,
+    plan_id: str,
+    selected: list[dict[str, Any]],
+) -> None:
+    for net_obj in selected:
+        for seg in net_obj["segments"]:
+            uid = _deterministic_uuid(plan_id, str(seg["id"]))
+            sch.new_from_list(
+                _wire_node(
+                    float(seg["x1"]),
+                    float(seg["y1"]),
+                    float(seg["x2"]),
+                    float(seg["y2"]),
+                    uid,
+                )
+            )
+        for j in net_obj["junctions"]:
+            uid = _deterministic_uuid(plan_id, str(j["id"]))
+            sch.new_from_list(_junction_node(float(j["x"]), float(j["y"]), uid))
+        for lbl in net_obj["labels"]:
+            uid = _deterministic_uuid(plan_id, str(lbl["id"]))
+            sch.new_from_list(
+                _label_node(
+                    str(lbl["text"]),
+                    float(lbl["x"]),
+                    float(lbl["y"]),
+                    int(lbl.get("angle", 0)),
+                    str(lbl.get("label_type", "local")),
+                    lbl.get("shape"),
+                    uid,
+                )
+            )
+
+
 def _write_selected_objects(
     path: str,
     plan_id: str,
@@ -2659,40 +4159,723 @@ def _write_selected_objects(
     except Exception as exc:
         return None, f"Failed to open schematic for writing: {exc}"
     try:
-        for net_obj in selected:
-            for seg in net_obj["segments"]:
-                uid = _deterministic_uuid(plan_id, str(seg["id"]))
-                sch.new_from_list(
-                    _wire_node(
-                        float(seg["x1"]),
-                        float(seg["y1"]),
-                        float(seg["x2"]),
-                        float(seg["y2"]),
-                        uid,
-                    )
-                )
-            for j in net_obj["junctions"]:
-                uid = _deterministic_uuid(plan_id, str(j["id"]))
-                sch.new_from_list(_junction_node(float(j["x"]), float(j["y"]), uid))
-            for lbl in net_obj["labels"]:
-                uid = _deterministic_uuid(plan_id, str(lbl["id"]))
-                sch.new_from_list(
-                    _label_node(
-                        str(lbl["text"]),
-                        float(lbl["x"]),
-                        float(lbl["y"]),
-                        int(lbl.get("angle", 0)),
-                        str(lbl.get("label_type", "local")),
-                        lbl.get("shape"),
-                        uid,
-                    )
-                )
+        _append_selected_nodes(sch, plan_id, selected)
         backup = save_schematic(path, sch)
         return backup, None
     except OSError as exc:
         return None, f"Failed to write schematic: {exc}"
     except Exception as exc:
         return None, f"Failed to apply wiring plan: {exc}"
+
+
+def _select_multipage_objects(
+    recomputed: dict[str, Any],
+    selected_nets_filter: set[str] | None,
+    item_filter: set[str] | None,
+    strategies: dict[str, str],
+    sheet_paths_filter: set[str] | None,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for net in recomputed.get("nets", []):
+        net_name = str(net["net"])
+        if selected_nets_filter is not None and net_name not in selected_nets_filter:
+            continue
+        cross = strategies.get(net_name, (net.get("strategy") or {}).get("cross_group", "label"))
+        for block in net.get("pages", []):
+            sheet_path = str(block["sheet_path"])
+            if sheet_paths_filter is not None and sheet_path not in sheet_paths_filter:
+                continue
+            segs = [
+                s
+                for s in block.get("segments", [])
+                if item_filter is None or str(s["id"]) in item_filter
+            ]
+            juncs = [
+                j
+                for j in block.get("junctions", [])
+                if item_filter is None or str(j["id"]) in item_filter
+            ]
+            labels = [
+                l
+                for l in block.get("labels", [])
+                if item_filter is None or str(l["id"]) in item_filter
+            ]
+            if not (segs or juncs or labels):
+                continue
+            out.append(
+                {
+                    "sheet_path": sheet_path,
+                    "sheet_file": str(block.get("sheet_file", "")),
+                    "net": net_name,
+                    "segments": segs,
+                    "junctions": juncs,
+                    "labels": labels,
+                    "cross_group": cross,
+                }
+            )
+    return out
+
+
+def _multipage_after_drawings(
+    model: Any, selected_entries: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    by_page: dict[str, list[dict[str, Any]]] = {}
+    for entry in selected_entries:
+        by_page.setdefault(entry["sheet_path"], []).append(entry)
+    drawings: dict[str, dict[str, Any]] = {}
+    for page in model.pages:
+        base = _extract_drawing_items(page.tree)
+        drawing = {
+            "wires": list(base.get("wires", [])),
+            "junctions": list(base.get("junctions", [])),
+            "labels": list(base.get("labels", [])),
+            "no_connects": list(base.get("no_connects", [])),
+        }
+        for entry in by_page.get(page.sheet_path, []):
+            for seg in entry["segments"]:
+                drawing["wires"].append(
+                    (
+                        float(seg["x1"]),
+                        float(seg["y1"]),
+                        float(seg["x2"]),
+                        float(seg["y2"]),
+                    )
+                )
+            for j in entry["junctions"]:
+                drawing["junctions"].append((float(j["x"]), float(j["y"])))
+            for lbl in entry["labels"]:
+                kind = (
+                    "global_label" if str(lbl.get("label_type", "local")) == "global" else "label"
+                )
+                drawing["labels"].append(
+                    (
+                        float(lbl["x"]),
+                        float(lbl["y"]),
+                        str(lbl["text"]),
+                        kind,
+                    )
+                )
+        drawings[page.sheet_path] = drawing
+    return drawings
+
+
+def _partition_from_analysis(analysis: dict[str, Any]) -> list[frozenset[tuple[Any, ...]]]:
+    groups: dict[int, set[tuple[Any, ...]]] = {}
+    for (sheet_path, ref, unit, pin), did in analysis["pin_to_design"].items():
+        if str(ref).startswith("#"):
+            continue
+        groups.setdefault(did, set()).add((sheet_path, str(ref), int(unit), str(pin)))
+    return [frozenset(pins) for pins in groups.values()]
+
+
+def _check_multipage_legality(
+    model: Any, selected_entries: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    before_drawings = {page.sheet_path: _extract_drawing_items(page.tree) for page in model.pages}
+    after_drawings = _multipage_after_drawings(model, selected_entries)
+    before = _analyze_hierarchy_wiring(model, extra_drawings=before_drawings, include_pending=False)
+    intent = _analyze_hierarchy_wiring(model, extra_drawings=before_drawings, include_pending=True)
+    after = _analyze_hierarchy_wiring(model, extra_drawings=after_drawings, include_pending=False)
+    before_groups = _partition_from_analysis(before)
+    after_groups = _partition_from_analysis(after)
+    pin_to_after_idx: dict[tuple[Any, ...], int] = {}
+    for idx, group in enumerate(after_groups):
+        for pin in group:
+            pin_to_after_idx[pin] = idx
+    for group in before_groups:
+        idxs = {pin_to_after_idx.get(pin) for pin in group}
+        if None in idxs or len(idxs) > 1:
+            return {
+                "error": (
+                    "Applying the selected wiring plan would split or change the "
+                    "schematic's pin connectivity partition; nothing written."
+                ),
+                "reason": "legality_failed",
+                "detail": {
+                    "before_net_count": len(before_groups),
+                    "after_net_count": len(after_groups),
+                    "split_pins": sorted(
+                        [list(pin) for pin in group if pin not in pin_to_after_idx]
+                    )[:20],
+                },
+            }
+    intent_pin: dict[tuple[Any, ...], int] = {}
+    for (sheet_path, ref, unit, pin), did in intent["pin_to_design"].items():
+        if str(ref).startswith("#"):
+            continue
+        intent_pin[(sheet_path, str(ref), int(unit), str(pin))] = did
+    for group in after_groups:
+        intent_ids = {intent_pin.get(pin) for pin in group}
+        if None in intent_ids or len(intent_ids) > 1:
+            return {
+                "error": (
+                    "Applying the selected wiring plan would merge nets across pages or "
+                    "split different local nets; nothing written."
+                ),
+                "reason": "legality_failed",
+                "detail": {
+                    "before_net_count": len(before_groups),
+                    "after_net_count": len(after_groups),
+                    "merged_pins": sorted([list(pin) for pin in group])[:20],
+                },
+            }
+    return None
+
+
+def _restore_wiring_bytes(path: str, data: bytes) -> None:
+    def _writer(tmp_path: str) -> None:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+
+    atomic_write_with(path, _writer)
+
+
+def _apply_wiring_plan_multipage(
+    plan_id: str,
+    record: Any,
+    schematic_path: str,
+    nets: list[str] | None,
+    items: list[str] | None,
+    net_strategies: dict[str, str] | None,
+    label_names: dict[str, str] | None,
+    sheet_paths: list[str] | None,
+) -> dict[str, Any]:
+    from kcaa.tools.schematic_hierarchy_plan import resolve_schematic_hierarchy
+
+    requested_real = os.path.realpath(os.path.abspath(schematic_path))
+    allowed_paths = {record.root_path}
+    if record.source_path:
+        allowed_paths.add(record.source_path)
+    if requested_real not in allowed_paths:
+        return {
+            "error": (
+                f"schematic_path {schematic_path!r} does not match the root/input path "
+                f"recorded in plan {plan_id!r}"
+            ),
+            "reason": "invalid_argument",
+        }
+
+    lock_paths = sorted({record.root_path or ""} | {str(page["abs_path"]) for page in record.pages})
+    lock_paths = [path for path in lock_paths if path]
+    locks = []
+    for path in lock_paths:
+        lock = route_lock_for(path)
+        if not lock.acquire(timeout=_WIRING_LOCK_TIMEOUT_S):
+            for acquired in reversed(locks):
+                acquired.release()
+            return {
+                "error": f"Timed out waiting for the schematic file lock on {path!r}",
+                "reason": "busy",
+            }
+        locks.append(lock)
+    try:
+        with _WIRING_PLANS_LOCK:
+            current = _WIRING_PLANS.get(plan_id)
+            if current is None:
+                return {
+                    "error": f"Unknown schematic wiring plan {plan_id!r}; create a new plan.",
+                    "reason": "plan_not_found",
+                }
+            if _plan_now() - current.created_at > _WIRING_PLAN_TTL_SECONDS:
+                _WIRING_PLANS.pop(plan_id, None)
+                return {
+                    "error": f"Schematic wiring plan {plan_id!r} has expired; create a new plan.",
+                    "reason": "plan_expired",
+                }
+            if current.root_path != record.root_path:
+                return {
+                    "error": (
+                        f"Schematic wiring plan {plan_id!r} changed root after lookup; "
+                        "nothing written."
+                    ),
+                    "reason": "stale_plan",
+                }
+            record_copy = current
+
+        # Verify every page + project fingerprint before any planning.
+        for snapshot in record_copy.pages:
+            path = str(snapshot["abs_path"])
+            if not os.path.isfile(path):
+                return {
+                    "error": f"Planned sheet file {path!r} no longer exists; nothing written.",
+                    "reason": "stale_plan",
+                }
+            try:
+                fp = _fingerprint_file(path)
+            except OSError as exc:
+                return {"error": f"Failed to read schematic sheet: {exc}", "reason": "stale_plan"}
+            if fp != snapshot["fingerprint"]:
+                return {
+                    "error": (
+                        f"Sheet {snapshot.get('sheet_file', path)!r} changed since the wiring "
+                        "plan was created; nothing written. Create a new plan."
+                    ),
+                    "reason": "stale_plan",
+                }
+        current_project = (
+            find_project_file(record_copy.root_path) if record_copy.root_path else None
+        )
+        if current_project != record_copy.project_file:
+            return {
+                "error": (
+                    "The project file association changed since the wiring plan was "
+                    "created; nothing written."
+                ),
+                "reason": "stale_plan",
+            }
+        if record_copy.project_file is not None:
+            try:
+                project_fp = _fingerprint_file(record_copy.project_file)
+            except OSError as exc:
+                return {"error": f"Failed to read project file: {exc}", "reason": "stale_plan"}
+            if project_fp != record_copy.project_fingerprint:
+                return {
+                    "error": (
+                        "The project file changed since the wiring plan was created; "
+                        "nothing written."
+                    ),
+                    "reason": "stale_plan",
+                }
+
+        model, hierarchy_error = resolve_schematic_hierarchy(record_copy.root_path)
+        if hierarchy_error is not None:
+            return {
+                "error": (hierarchy_error.get("error") or "Hierarchy can no longer be resolved"),
+                "reason": "stale_plan",
+                "hierarchy_error": hierarchy_error.get("hierarchy_error"),
+            }
+        if model.fingerprint != record_copy.fingerprint:
+            return {
+                "error": "Hierarchy changed since the wiring plan was created; nothing written.",
+                "reason": "stale_plan",
+            }
+
+        # Validate per-page pin snapshots.
+        for snapshot in record_copy.pages:
+            page = model.page_by_path.get(snapshot["sheet_path"])
+            if page is None:
+                return {
+                    "error": "A planned sheet is no longer part of the hierarchy; create a new plan.",
+                    "reason": "stale_plan",
+                }
+            try:
+                units = _collect_units(safe_schematic(page.abs_path))
+            except Exception as exc:
+                return {
+                    "error": f"Failed to open sheet {page.sheet_file!r}: {exc}",
+                    "reason": "stale_plan",
+                }
+            expected: dict[tuple[str, int, str], dict[str, Any]] = {}
+            for key, value in snapshot.get("pin_snapshot", {}).items():
+                parts = str(key).split("\x1f")
+                if len(parts) != 3:
+                    continue
+                expected[(parts[0], int(parts[1]), parts[2])] = value
+            temp_record = _SchematicWiringPlan(
+                plan_id=plan_id,
+                schematic_path=str(snapshot["abs_path"]),
+                fingerprint=str(snapshot["fingerprint"]),
+                created_at=record_copy.created_at,
+                expires_at=record_copy.expires_at,
+                parameters=record_copy.parameters,
+                selected_nets=[],
+                payload={},
+                pin_snapshot=expected,
+            )
+            snapshot_error = _validate_pin_snapshot(temp_record, units)
+            if snapshot_error is not None:
+                snapshot_error = dict(snapshot_error)
+                snapshot_error["sheet_path"] = snapshot["sheet_path"]
+                snapshot_error["sheet_file"] = snapshot.get("sheet_file", "")
+                return snapshot_error
+
+        # Validate sheet_paths filter.
+        known_sheet_paths = {page["sheet_path"] for page in record_copy.pages}
+        if sheet_paths is not None:
+            if (
+                not isinstance(sheet_paths, list)
+                or not sheet_paths
+                or not all(isinstance(p, str) and p for p in sheet_paths)
+            ):
+                return {
+                    "error": "sheet_paths must be a non-empty list of planned sheet_path strings",
+                    "reason": "invalid_argument",
+                }
+            if len(set(sheet_paths)) != len(sheet_paths):
+                return {
+                    "error": "sheet_paths must not contain duplicate entries",
+                    "reason": "invalid_argument",
+                }
+            unknown_pages = sorted(set(sheet_paths) - known_sheet_paths)
+            if unknown_pages:
+                return {
+                    "error": f"Unknown sheet_path(s): {', '.join(unknown_pages)}",
+                    "reason": "invalid_argument",
+                }
+            sheet_paths_filter: set[str] | None = set(sheet_paths)
+        else:
+            sheet_paths_filter = None
+
+        error, parsed = _validate_apply_args(
+            record_copy.payload, nets, items, net_strategies, label_names
+        )
+        if error is not None:
+            return error
+
+        recomputed = _compute_wiring_multipage_core(
+            model,
+            nets_filter=list(record_copy.selected_nets),
+            cross_group=str(record_copy.parameters.get("cross_group", "label")),
+            use_power_symbols=bool(record_copy.parameters.get("use_power_symbols", True)),
+            use_global_labels=bool(record_copy.parameters.get("use_global_labels", False)),
+            net_strategy_overrides=parsed["strategies"],
+            label_name_overrides=parsed["label_names"],
+        )
+        if recomputed.get("error"):
+            return recomputed
+
+        selected_filter = parsed["selected_nets_filter"]
+        item_filter = parsed["item_filter"]
+
+        if item_filter is not None:
+            recomputed_all_ids = {
+                str(item["id"])
+                for net in recomputed.get("nets", [])
+                for key in ("segments", "junctions", "labels")
+                for item in net.get(key, [])
+            }
+            missing_after_override = sorted(
+                item_id for item_id in item_filter if item_id not in recomputed_all_ids
+            )
+            if missing_after_override:
+                return {
+                    "error": (
+                        "Item id(s) not available after overrides: "
+                        + ", ".join(missing_after_override)
+                    ),
+                    "reason": "invalid_argument",
+                }
+
+        selected_entries = _select_multipage_objects(
+            recomputed,
+            selected_filter,
+            item_filter,
+            parsed["strategies"],
+            sheet_paths_filter,
+        )
+        if item_filter is not None and not selected_entries:
+            return {
+                "error": "selection matches no items; nothing written",
+                "reason": "invalid_argument",
+            }
+
+        # Conflict / unresolved scope.
+        if item_filter is not None:
+            selected_names_for_check = {entry["net"] for entry in selected_entries}
+        elif selected_filter is not None:
+            selected_names_for_check = set(selected_filter)
+        elif sheet_paths_filter is not None:
+            selected_names_for_check = {entry["net"] for entry in selected_entries}
+        else:
+            selected_names_for_check = {str(net.get("net")) for net in recomputed.get("nets", [])}
+        relevant_unresolved = [
+            entry
+            for entry in recomputed.get("unresolved", [])
+            if str(entry.get("net") or entry.get("name")) in selected_names_for_check
+        ]
+        if relevant_unresolved:
+            return {
+                "error": (
+                    f"Wiring plan has {len(relevant_unresolved)} unresolved cross-page "
+                    "connection(s) on the selected net(s); nothing written."
+                ),
+                "reason": "unresolved",
+                "unresolved": relevant_unresolved,
+            }
+        relevant_conflicts = []
+        for conflict in recomputed.get("conflicts", []):
+            if str(conflict.get("net")) not in selected_names_for_check:
+                continue
+            if (
+                sheet_paths_filter is not None
+                and str(conflict.get("sheet_path")) not in sheet_paths_filter
+            ):
+                continue
+            relevant_conflicts.append(conflict)
+        if relevant_conflicts:
+            return {
+                "error": (
+                    f"Wiring plan has {len(relevant_conflicts)} conflict(s) on the "
+                    "selected net(s); nothing written."
+                ),
+                "reason": "conflicts",
+                "conflicts": relevant_conflicts,
+            }
+
+        # Check label name overrides do not collide with existing labels/nets.
+        before_drawings = {
+            page.sheet_path: _extract_drawing_items(page.tree) for page in model.pages
+        }
+        existing_label_texts: set[str] = set()
+        for drawing in before_drawings.values():
+            for _x, _y, text, _kind in drawing.get("labels", []):
+                existing_label_texts.add(str(text))
+        for net_name, text in parsed["label_names"].items():
+            if text == net_name:
+                continue
+            if text in existing_label_texts:
+                return {
+                    "error": (
+                        f"label name {text!r} for net {net_name!r} is already used by an "
+                        "existing schematic net"
+                    ),
+                    "reason": "invalid_argument",
+                }
+
+        legality_error = _check_multipage_legality(model, selected_entries)
+        if legality_error is not None:
+            return legality_error
+
+        if not selected_entries:
+            fingerprints = {
+                page["sheet_path"]: {
+                    "before": page["fingerprint"],
+                    "after": page["fingerprint"],
+                }
+                for page in record_copy.pages
+            }
+            return {
+                "success": True,
+                "plan_id": plan_id,
+                "schematic_path": record_copy.schematic_path,
+                "applied": {
+                    "nets": [],
+                    "items": [],
+                    "segments": 0,
+                    "junctions": 0,
+                    "labels": 0,
+                    "per_net": [],
+                    "pages": [],
+                },
+                "backup_path": None,
+                "backup_paths": {},
+                "fingerprints": fingerprints,
+            }
+
+        # Group selected entries by page and append nodes in memory.
+        entries_by_page: dict[str, list[dict[str, Any]]] = {}
+        for entry in selected_entries:
+            entries_by_page.setdefault(entry["sheet_path"], []).append(entry)
+        prepared: list[dict[str, Any]] = []
+        for page in model.pages:
+            page_entries = entries_by_page.get(page.sheet_path)
+            if not page_entries:
+                continue
+            try:
+                sch = safe_schematic(page.abs_path)
+                _append_selected_nodes(sch, plan_id, page_entries)
+            except Exception as exc:
+                return {
+                    "error": f"Failed to prepare wiring objects for {page.sheet_file!r}: {exc}",
+                    "reason": "write_failed",
+                }
+            with open(page.abs_path, "rb") as fh:
+                original_bytes = fh.read()
+            bak_path = page.abs_path + ".bak"
+            bak_before = None
+            if os.path.isfile(bak_path):
+                with open(bak_path, "rb") as fh:
+                    bak_before = fh.read()
+            prepared.append(
+                {
+                    "page": page,
+                    "sch": sch,
+                    "entries": page_entries,
+                    "original_bytes": original_bytes,
+                    "backup_path_target": bak_path,
+                    "bak_before": bak_before,
+                }
+            )
+
+        # Re-check all file + project fingerprints immediately before writing.
+        for snapshot in record_copy.pages:
+            if _fingerprint_file(str(snapshot["abs_path"])) != snapshot["fingerprint"]:
+                return {
+                    "error": (
+                        "A planned schematic sheet changed while the wiring plan was being "
+                        "applied; nothing written."
+                    ),
+                    "reason": "stale_plan",
+                }
+        if record_copy.root_path:
+            current_project_now = find_project_file(record_copy.root_path)
+            if current_project_now != record_copy.project_file:
+                return {
+                    "error": (
+                        "The project association changed while the wiring plan was being "
+                        "applied; nothing written."
+                    ),
+                    "reason": "stale_plan",
+                }
+            if record_copy.project_file is not None:
+                if _fingerprint_file(record_copy.project_file) != record_copy.project_fingerprint:
+                    return {
+                        "error": (
+                            "The project file changed while the wiring plan was being "
+                            "applied; nothing written."
+                        ),
+                        "reason": "stale_plan",
+                    }
+
+        written: list[dict[str, Any]] = []
+        try:
+            for prep in prepared:
+                page = prep["page"]
+                backup = save_schematic(page.abs_path, prep["sch"])
+                prep["backup_path"] = backup
+                written.append(prep)
+                prep["fingerprint_before"] = page.fingerprint
+                prep["fingerprint_after"] = _fingerprint_file(page.abs_path)
+        except Exception as exc:
+            written_ids = {id(w) for w in written}
+            rolled: list[str] = []
+            written_paths = [w["page"].sheet_path for w in written]
+            for prep in reversed(prepared):
+                page = prep["page"]
+                try:
+                    if id(prep) in written_ids:
+                        _restore_wiring_bytes(page.abs_path, prep["original_bytes"])
+                    bak_path = prep["backup_path_target"]
+                    if prep["bak_before"] is None:
+                        if os.path.isfile(bak_path):
+                            os.unlink(bak_path)
+                    else:
+                        _restore_wiring_bytes(bak_path, prep["bak_before"])
+                    if id(prep) in written_ids:
+                        rolled.append(page.sheet_path)
+                except Exception:
+                    log.warning("Failed to roll back %s", page.abs_path, exc_info=True)
+            return {
+                "error": f"Failed to write schematic sheet(s): {exc}",
+                "reason": "write_failed",
+                "rolled_back": rolled,
+                "pages_written": written_paths,
+            }
+
+        # Assemble per-page and aggregate results.
+        backup_paths: dict[str, str | None] = {}
+        fingerprint_map: dict[str, dict[str, Any]] = {}
+        pages_applied: list[dict[str, Any]] = []
+        total_segments = total_junctions = total_labels = 0
+        all_items: list[str] = []
+        all_nets: set[str] = set()
+        per_net_agg: dict[str, dict[str, Any]] = {}
+        for prep in prepared:
+            page = prep["page"]
+            backup_paths[page.sheet_path] = prep.get("backup_path")
+            fingerprint_map[page.sheet_path] = {
+                "before": prep["fingerprint_before"],
+                "after": prep["fingerprint_after"],
+            }
+            page_items: list[str] = []
+            page_per_net: list[dict[str, Any]] = []
+            page_segments = page_junctions = page_labels = 0
+            for entry in sorted(prep["entries"], key=lambda e: str(e["net"])):
+                segs = entry["segments"]
+                juncs = entry["junctions"]
+                labels = entry["labels"]
+                page_segments += len(segs)
+                page_junctions += len(juncs)
+                page_labels += len(labels)
+                page_items.extend(str(s["id"]) for s in segs)
+                page_items.extend(str(j["id"]) for j in juncs)
+                page_items.extend(str(l["id"]) for l in labels)
+                label_names = sorted({str(l["text"]) for l in labels})
+                page_per_net.append(
+                    {
+                        "net": entry["net"],
+                        "segments": len(segs),
+                        "junctions": len(juncs),
+                        "labels": len(labels),
+                        "label_names": label_names,
+                        "cross_group": entry["cross_group"],
+                    }
+                )
+                agg = per_net_agg.setdefault(
+                    entry["net"],
+                    {
+                        "net": entry["net"],
+                        "segments": 0,
+                        "junctions": 0,
+                        "labels": 0,
+                        "label_names": set(),
+                        "cross_group": entry["cross_group"],
+                    },
+                )
+                agg["segments"] += len(segs)
+                agg["junctions"] += len(juncs)
+                agg["labels"] += len(labels)
+                agg["label_names"].update(label_names)
+                all_nets.add(entry["net"])
+            all_items.extend(page_items)
+            total_segments += page_segments
+            total_junctions += page_junctions
+            total_labels += page_labels
+            pages_applied.append(
+                {
+                    "sheet_path": page.sheet_path,
+                    "sheet_file": page.sheet_file,
+                    "items": sorted(page_items),
+                    "segments": page_segments,
+                    "junctions": page_junctions,
+                    "labels": page_labels,
+                    "per_net": page_per_net,
+                    "backup_path": prep.get("backup_path"),
+                    "fingerprint_before": prep["fingerprint_before"],
+                    "fingerprint_after": prep["fingerprint_after"],
+                }
+            )
+        per_net_payload = [
+            {
+                "net": net_name,
+                "segments": agg["segments"],
+                "junctions": agg["junctions"],
+                "labels": agg["labels"],
+                "label_names": sorted(agg["label_names"]),
+                "cross_group": agg["cross_group"],
+            }
+            for net_name, agg in sorted(per_net_agg.items())
+        ]
+        root_backup = next(
+            (
+                backup_paths.get(prep["page"].sheet_path)
+                for prep in prepared
+                if prep["page"].is_root
+            ),
+            None,
+        )
+        if root_backup is None and pages_applied:
+            root_backup = pages_applied[0]["backup_path"]
+        return {
+            "success": True,
+            "plan_id": plan_id,
+            "schematic_path": record_copy.schematic_path,
+            "applied": {
+                "nets": sorted(all_nets),
+                "items": sorted(all_items),
+                "segments": total_segments,
+                "junctions": total_junctions,
+                "labels": total_labels,
+                "per_net": per_net_payload,
+                "pages": pages_applied,
+            },
+            "backup_path": root_backup,
+            "backup_paths": backup_paths,
+            "fingerprints": fingerprint_map,
+        }
+    finally:
+        for lock in reversed(locks):
+            lock.release()
 
 
 def _apply_wiring_plan(
@@ -2702,6 +4885,7 @@ def _apply_wiring_plan(
     items: list[str] | None,
     net_strategies: dict[str, str] | None,
     label_names: dict[str, str] | None,
+    sheet_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(plan_id, str) or not plan_id:
         return {"error": "plan_id must be a non-empty string", "reason": "invalid_argument"}
@@ -2725,8 +4909,30 @@ def _apply_wiring_plan(
                 "error": f"Schematic wiring plan {plan_id!r} has expired; create a new plan.",
                 "reason": "plan_expired",
             }
-        plan_path = record.schematic_path
-        expected_fp = record.fingerprint
+        if record.is_multipage:
+            multipage_record = record
+        else:
+            multipage_record = None
+            plan_path = record.schematic_path
+            expected_fp = record.fingerprint
+
+    if multipage_record is not None:
+        return _apply_wiring_plan_multipage(
+            plan_id,
+            multipage_record,
+            schematic_path,
+            nets,
+            items,
+            net_strategies,
+            label_names,
+            sheet_paths,
+        )
+
+    if sheet_paths is not None:
+        return {
+            "error": "sheet_paths filter only applies to multi-page wiring plans",
+            "reason": "invalid_argument",
+        }
 
     if os.path.realpath(os.path.abspath(schematic_path)) != plan_path:
         return {
@@ -3006,9 +5212,25 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         """Plan net-based schematic wiring without writing the schematic.
 
         Read-only: the ``.kicad_sch`` bytes, mtime and backups are untouched
-        and no ``.bak`` is created.  v1 handles a single-sheet schematic
-        without hierarchical labels or buses; unsupported objects return an
-        explicit ``unsupported`` error.
+        and no ``.bak`` is created.  Flat (non-hierarchical) input keeps the
+        original single-page payload exactly; a root or child ``.kicad_sch`` in a
+        hierarchical design resolves all reachable pages through the project
+        root and plans every page independently.  Every page carries its
+        ``sheet_path``/``sheet_file``; geometry (wires/junctions) is only
+        generated within a page.  Cross-page connectivity follows KiCad
+        hierarchy semantics: same-page local labels connect only within that
+        page, hierarchical labels join the matching parent sheet-symbol pin,
+        and global labels/power symbols join design-wide.  Pages with a sheet
+        symbol treat its bbox/sheet pins as obstacles.  Missing hierarchy
+        endpoints (no matching parent sheet pin, unconnected parent sheet pin,
+        or a parent pin with no child hierarchical label) are reported in
+        ``unresolved`` and never auto-created.  Without ``use_global_labels``
+        a pending cross-page local/power net is unresolved
+        (``cross_page_requires_global_label``); with
+        ``use_global_labels=True`` a global label is generated on each side
+        when all pending links are safe.  Bus objects remain ``unsupported``;
+        unresolvable hierarchies return ``unsupported`` with
+        ``hierarchy_error``.
 
         Nets are enumerated with pure-Python KiCad connectivity (existing
         wires, junctions, same-name local/global labels and power symbols);
@@ -3033,7 +5255,13 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         ``grid_mm: 1.27``), per-net
         ``pins``/``spans``/``edges``/``segments``/``junctions``/``labels``/
         ``skipped``/``conflicts``, aggregate ``metrics`` and flattened
-        top-level ``conflicts``.          Routes and label/stub placement avoid symbol bodies (including
+        top-level ``conflicts``.  Multi-page plans additionally include
+        ``parameters.sheet_paths``, per-net ``name``/``scope``/
+        ``sheet_paths``/``pages[]``/``unresolved`` (with flattened
+        page-attributed items), top-level ``unresolved`` and ``pages[]``
+        containing per-page net objects; deterministic design net names use
+        ``<sheet_path>/<name>`` for local/hierarchical nets and the plain name
+        for global/power nets.  Routes and label/stub placement avoid symbol bodies (including
         degenerate boxes), pins, existing wires/junctions/labels/no-connects,
         all planned wires/labels from earlier nets, page margins and the title
         block.  When a route or label has no collision-free placement the edge is
@@ -3059,6 +5287,7 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         items: list[str] | None = None,
         net_strategies: dict[str, str] | None = None,
         label_names: dict[str, str] | None = None,
+        sheet_paths: list[str] | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Apply a reviewed schematic wiring plan, appending only new objects.
@@ -3073,7 +5302,18 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         given the result is their intersection, and when neither is given
         the whole plan's successful objects are applied.  Explicit empty
         ``nets``/``items`` lists and an empty nets/items intersection return
-        ``invalid_argument``.
+        ``invalid_argument``.  For multi-page plans ``schematic_path`` may be
+        the plan's root or originally supplied child path (canonicalized),
+        and optional ``sheet_paths`` filters the affected pages (explicit
+        empty/unknown/duplicate list → ``invalid_argument``).  All page and
+        project fingerprints are checked first; selected net objects with
+        ``conflicts`` or ``unresolved`` return ``conflicts`` or
+        ``unresolved`` without writing (unselected nets do not block).
+        Multi-page writes are transactional across affected pages with
+        per-page ``save_schematic``/``.bak`` and rollback of already-written
+        pages on failure (``write_failed`` with ``rolled_back``/
+        ``pages_written``); success adds ``applied.pages[]``, ``backup_paths``
+        and per-page fingerprints while single-page responses stay unchanged.
 
         ``net_strategies`` overrides ``cross_group`` per net (``"label"`` or
         ``"wire"``).  ``label_names`` overrides label text only for anonymous
@@ -3090,10 +5330,11 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         schematic save with a ``.kicad_sch.bak`` backup.
 
         Returns ``applied`` counts and per-net summary, ``backup_path`` and
-        before/after fingerprints.  Errors use ``{"error": ..., "reason":
-        <code>}`` with ``invalid_argument``, ``plan_not_found``,
-        ``plan_expired``, ``stale_plan``, ``conflicts``, ``legality_failed``,
-        ``busy`` or ``write_failed``.
+        before/after fingerprints (single-page); multi-page adds per-page
+        applied summaries, ``backup_paths`` and ``fingerprints``.  Errors use
+        ``{"error": ..., "reason": <code>}`` with ``invalid_argument``,
+        ``plan_not_found``, ``plan_expired``, ``stale_plan``, ``conflicts``,
+        ``unresolved``, ``legality_failed``, ``busy`` or ``write_failed``.
         """
         return _apply_wiring_plan(
             plan_id,
@@ -3102,4 +5343,5 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
             items,
             net_strategies,
             label_names,
+            sheet_paths,
         )

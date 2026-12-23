@@ -48,8 +48,8 @@
 | `add_label_to_schematic` | `symbol_edit_tools` | Place a net label at specific coordinates |
 | `list_labels_in_schematic` | `symbol_edit_tools` | Return all net labels and their positions |
 | `delete_label_from_schematic` | `symbol_edit_tools` | Remove a net label by text and coordinates |
-| `schematic_plan_wiring` | `schematic_wiring_plan_tools` | Read-only deterministic net-based wiring plan (routes, junctions, labels, conflicts) |
-| `schematic_apply_wiring_plan` | `schematic_wiring_plan_tools` | Apply a reviewed wiring plan (subset/strategy/label overrides) with conflict and netlist-equivalence checks |
+| `schematic_plan_wiring` | `schematic_wiring_plan_tools` | Read-only deterministic net-based wiring plan for single-page or hierarchical multi-sheet schematics (per-page routes, junctions, labels, conflicts, unresolved cross-page links) |
+| `schematic_apply_wiring_plan` | `schematic_wiring_plan_tools` | Apply a reviewed wiring plan (subset/page filter/strategy/label overrides) with conflict, unresolved and hierarchy netlist-equivalence checks; transactional multi-page atomic writes with rollback |
 | `delete_wire_from_schematic` | `wire_edit_tools` | Remove a wire segment matching given start/end coordinates |
 | `delete_junctions_from_schematic` | `wire_edit_tools` | Remove junction dots matching given coordinates |
 | `prune_orphan_junctions` | `wire_edit_tools` | Delete unreferenced junction dots — no pin or label and at most one wire or bus (dry run by default) |
@@ -622,12 +622,21 @@ only; multi-pin pin-1 direction accounts for an existing mirror without
 changing it. Alignment/orientation metrics are verified against independent
 layout anchors/geometry and the role rule table. All coordinates are on the
 1.27 mm grid inside the usable page area (margins and title block excluded).
-Returns `plan_id` (bound to the file fingerprint and options), `groups`,
-per-unit `moves`, `metrics`, `violations` and `ungrouped`.
-Multi-sheet/hierarchical schematics are refused; the planner never returns an
-out-of-bounds plan. The file bytes, mtime and backups are untouched.
+Returns `plan_id` (bound to the file/hierarchy fingerprint and options),
+`groups`, per-unit `moves`, `metrics`, `violations` and `ungrouped`.
+Single-page payloads keep that schema exactly. For hierarchical multi-sheet
+input (root or child page) every reachable page is planned independently;
+the payload adds `pages[]`, flattens top-level items with `sheet_path`/
+`sheet_file`, aggregates `metrics.page_count`/`per_page`, and adds
+`parameters.sheet_paths`. Parent sheet symbols become opaque
+`sheet_symbol`/`sheet_block` movers (bbox plus sheet pins; translation only,
+never rotation or child expansion) in their `placement_group` or implicit
+`sheets` group. Cycles, reused child files (`sheet_reuse`), missing children
+and contradictory project metadata return `unsupported` with
+`hierarchy_error`. The planner never returns an out-of-bounds plan; the file
+bytes, mtime and backups are untouched.
 
-#### `schematic_apply_placement_plan(plan_id, refs=None, units=None, overrides=None)`
+#### `schematic_apply_placement_plan(plan_id, refs=None, units=None, overrides=None, sheet_paths=None, sheet_blocks=None)`
 
 **Purpose:** Applies a reviewed plan, optionally to a `refs`/`units` subset
 and with per-symbol `overrides` keyed by `"REF"` or `"REF.UNIT"` (partial
@@ -641,8 +650,19 @@ destination pins landing within 0.01 mm of existing wires, junctions, labels
 or no-connect flags belonging to another net or with an unresolved net
 (`pin_wire_collision` / `pin_label_collision` /
 `pin_no_connect_collision`; any violation returns `legality_failed` and
-writes nothing). Only selected symbols move; the write uses the shared atomic
-save plus a byte-exact `.bak` backup and never changes electrical content.
+writes nothing). Multi-page plans accept `sheet_paths` page filters and
+`sheet_blocks` (`SHEET:<uuid>` or bare uuid) sheet-symbol selectors, plus
+`{"SHEET:<uuid>": {"x_mm": ..., "y_mm": ...}}` translation overrides (rotation
+is rejected). Explicit empty/unknown/duplicate selectors, ambiguous
+references across pages without `sheet_paths`, and selections matching no
+mover return `invalid_argument`. All page and project fingerprints are
+checked before any write (`stale_plan`); per-page revalidation and writes are
+transactional, and a multi-file write failure rolls already-written pages and
+`.bak` files back (`write_failed` with `rolled_back`/`pages_written`). Only
+selected symbols/sheet blocks move; each written page uses the shared atomic
+save plus its own byte-exact `.bak` backup and never changes electrical
+content or child files. Multi-page success adds per-page `pages[]` and
+`backup_paths`; single-page responses are unchanged.
 
 ---
 
@@ -694,13 +714,13 @@ All tools in this group write `.kicad_sch.bak` before saving.
 
 #### `schematic_plan_wiring(schematic_path, nets=None, cross_group="label", use_power_symbols=True, use_global_labels=False)`
 
-**Purpose:** Strictly read-only net-based wiring plan on the 1.27 mm grid. Returns a deterministic `plan_id` bound to the file fingerprint and sorted parameters, per-net pins/spans/edges/segments/junctions/labels/skipped/conflicts, aggregate metrics and flattened conflicts. Same-name labels connect pins logically; same-group pins use orthogonal wires while cross-group/ungrouped pins use one label per group-connected cluster by default (`cross_group="wire"` routes wires instead), avoiding all planned wires/labels and degenerate symbol boxes. Nets containing power-symbol pins are skipped only when `use_power_symbols=True` (never by name substrings). Unsupported hierarchical/multi-sheet/bus schematics return `unsupported`.
+**Purpose:** Strictly read-only net-based wiring plan on the 1.27 mm grid for a single-page schematic or any page of a hierarchical multi-sheet design. Returns a deterministic `plan_id` bound to the file/hierarchy fingerprint and sorted parameters, per-net pins/spans/edges/segments/junctions/labels/skipped/conflicts, aggregate metrics and flattened conflicts. Wires/junctions only stay within a page. Same-page local labels connect only on that page (same local name on different child pages stays separate); hierarchical labels join matching parent sheet-symbol pins; global labels and power symbols join design-wide. Parent sheet blocks/pins are routing obstacles; sheet reuse (`sheet_reuse`), cycles, missing children and contradictions return `unsupported` with `hierarchy_error`; bus objects remain `unsupported`. Same-group pins use orthogonal wires while cross-group/ungrouped pins use one label per group-connected cluster by default (`cross_group="wire"` routes wires instead), avoiding obstacles, planned wires/labels and degenerate boxes. Nets containing power-symbol pins are skipped only when `use_power_symbols=True` (never by name substrings). Missing hierarchical endpoints and pending cross-page nets that need global labels are reported in `unresolved` (no fake local/global connectivity); `use_global_labels=True` generates safe global labels. Single-page payloads keep the old schema exactly; multi-page adds `pages[]`, flattened `sheet_path`/`sheet_file` items, qualified design net names/`scope`/`sheet_paths`/per-page blocks, `parameters.sheet_paths`, top-level `unresolved` and `pages`.
 
 ---
 
-#### `schematic_apply_wiring_plan(plan_id, schematic_path, *, nets=None, items=None, net_strategies=None, label_names=None)`
+#### `schematic_apply_wiring_plan(plan_id, schematic_path, *, nets=None, items=None, net_strategies=None, label_names=None, sheet_paths=None)`
 
-**Purpose:** Applies a reviewed wiring plan inside the per-file lock after checking existence/expiry, canonical path, fingerprint, unchanged pin geometry, selected-net conflicts, valid non-empty selections, anonymous-only `label_names` overrides, and pure-Python pin-partition plus existing-named-net preservation. Only selected new wire/junction/label nodes are appended atomically with a `.kicad_sch.bak` backup; existing objects are untouched. See `docs/schematic-wiring.md`.
+**Purpose:** Applies a reviewed wiring plan inside fixed-order file locks after checking existence/expiry, canonical root-or-originally-supplied-child path, all page and project fingerprints, unchanged per-page pin geometry, valid non-empty selections/page filter, anonymous-only `label_names` overrides, selected-net conflicts and `unresolved` entries (`conflicts`/`unresolved` reasons reject without writing; unselected nets do not block), and pure-Python legality: per-page pin partitions plus existing named nets and design-level cross-page pin grouping under the hierarchy connectivity model must be preserved (no split, no unintended cross-page local-net merge). Only selected new wire/junction/label nodes are appended per page atomically with each page's `.kicad_sch.bak`; any multi-file write failure rolls already-written pages/backups back (`write_failed`, `rolled_back`/`pages_written`). Existing objects, sheet symbols and child files are untouched. Multi-page success returns `applied.pages[]`/`backup_paths`/`fingerprints`; single-page responses are unchanged. See `docs/schematic-wiring.md`.
 
 ---
 

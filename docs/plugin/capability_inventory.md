@@ -71,8 +71,8 @@ Empty-only deletion refuses to remove a library that still holds definitions. On
 
 | Tool | Purpose |
 |------|---------|
-| `schematic_plan_wiring` | Read-only net-based wiring plan (orthogonal routes, junctions, labels, conflicts) |
-| `schematic_apply_wiring_plan` | Apply reviewed plan subsets/overrides with conflict and netlist-equivalence checks |
+| `schematic_plan_wiring` | Read-only net-based wiring plan for single-page or hierarchical multi-sheet schematics (per-page orthogonal routes, junctions, labels, local/global/hierarchical rules, conflicts and unresolved cross-page links) |
+| `schematic_apply_wiring_plan` | Apply reviewed plan subsets/overrides/page filters with conflict, unresolved and hierarchy netlist-equivalence checks; transactional per-page atomic writes with rollback |
 | `delete_wire_from_schematic` | Remove a wire segment by start/end coordinates |
 | `delete_junctions_from_schematic` | Remove junction dots at the given coordinates |
 | `prune_orphan_junctions` | Delete unreferenced junction dots — no pin or label and at most one wire or bus (dry run by default) |

@@ -25,6 +25,21 @@ The LLM owns groups and exceptions; the planner owns geometry.
    raise the clearance, or change the page/request instead. Groups never
    leave the usable page or overlap; grid is 1.27 mm; default clearance
    2.54 mm (minimum 1.27).
+   - **Hierarchical / multi-page** — the input may be the root or a child
+     `.kicad_sch` of a project hierarchy. Every reachable page is planned
+     independently using its own paper, title block and `placement_group`
+     values; page order is depth-first and each move/item carries its
+     `sheet_path`/`sheet_file`. Parent sheet symbols become opaque
+     `sheet_symbol`/`sheet_block` movers (bbox plus sheet pins, in their
+     `placement_group` or implicit `"sheets"` group) and are translated
+     only — never rotated, resized, or expanded into child geometry. Child
+     pages never move with a parent sheet block. Cycles, reused child files
+     (`sheet_reuse`), missing children and contradictory project metadata
+     return `reason: "unsupported"` with `hierarchy_error`.
+     Multi-page payloads add `pages[]` (per-page plan objects), flattened
+     top-level items with `sheet_path`/`sheet_file`, aggregate
+     `metrics.page_count`/`per_page`, and `parameters.sheet_paths`;
+     single-page payloads keep the old schema exactly.
 3. **Review / adjust** — read `moves`, `metrics` and `violations`. The
    planner orders series chains left-to-right in one row, puts parallel
    2-pin branches (shared two signal nets, including multi-connection nets)
@@ -33,25 +48,35 @@ The LLM owns groups and exceptions; the planner owns geometry.
    existing mirror) and keeps power up / GND down (rotations 0/90/180/270
    only, never auto-mirror). Alignment and orientation metrics are checked
    against independent layout anchors/geometry and the role rule table. The
-   LLM may adjust exceptional symbols with `refs` / `units` subsets and `overrides`
-   (`{"REF": {"x_mm": ...}}` or `{"REF.UNIT": {"rotation_deg": ...}}`;
-   partial fields allowed, values snap to 1.27 mm).
+   LLM may adjust exceptional symbols with `refs` / `units` subsets and
+   `overrides` (`{"REF": {"x_mm": ...}}`, `{"REF.UNIT": {"rotation_deg": ...}}`
+   or `{"SHEET:<uuid>": {"x_mm": ..., "y_mm": ...}}` for sheet blocks;
+   partial fields allowed, snapped to 1.27 mm; sheet block rotation is
+   rejected).
 4. **Apply** — `schematic_apply_placement_plan(plan_id, refs?, units?,
-   overrides?)`. Only selected symbols/units move; all others keep their
-    exact position. The tool re-validates the file fingerprint (external edit
-    → `stale_plan`), refuses pins already touching a wire/junction/label
-    (`wired_symbols`; clean up wiring and re-plan, never auto-delete), and
-   checks the final merged layout for page/title-block bounds, bbox overlap
-   and destination pins landing within 0.01 mm on existing wires, junctions,
-   labels or no-connect flags belonging to another net or with an unresolved
-   net (`pin_wire_collision` / `pin_label_collision` /
-   `pin_no_connect_collision`; any violation writes nothing). Writes use the
-   atomic save with a byte-exact `.kicad_sch.bak` and do not change
-   electrical content.
+   overrides?, sheet_paths?, sheet_blocks?)`. Multi-page plans accept
+   `sheet_paths` page filters and `sheet_blocks` (`SHEET:<uuid>` or bare
+   uuid) sheet-symbol selectors; explicit empty/unknown selectors or a
+   selection matching no mover are rejected. Only selected symbols/sheet
+   blocks move; all others keep their exact position. All page and project
+   fingerprints are checked first (`stale_plan` on external edits, nothing
+   written); wired sheet blocks whose pins touch existing wires/junctions/
+   labels/no-connects are refused (`wired_symbols`). The final merged layout
+   is checked for page/title-block bounds, bbox overlap, and destination pins
+   landing within 0.01 mm on other-net/unresolved wires, junctions, labels or
+   no-connect flags (`pin_wire_collision` / `pin_label_collision` /
+   `pin_no_connect_collision`; anything invalid writes nothing). Each affected
+   page is written with atomic save + its own `.kicad_sch.bak`; a multi-file
+   write failure rolls already-written pages/backups back (`write_failed`
+   with `rolled_back`/`pages_written`). Multi-page success adds per-page
+   results and `backup_paths`; single-page responses are unchanged. Sheet
+   block moves change only parent-page sheet position (never child files,
+   size, pins or metadata).
 5. **Wire next** — after placement is applied, call `schematic_plan_wiring`
-   (read-only) to review nets/strategies/conflicts, then
-   `schematic_apply_wiring_plan` to append the selected wires, junctions and
-   labels; see the `schematic-wiring` skill and `run_erc` afterwards.
+   (read-only) to review nets/strategies/conflicts/unresolved cross-page
+   links, then `schematic_apply_wiring_plan` to append the selected wires,
+   junctions and labels per page; see the `schematic-wiring` skill and
+   `run_erc` afterwards.
 
 # Adding and fixing symbols
 - `add_symbol_to_schematic` places a library symbol on the 1.27 mm grid and

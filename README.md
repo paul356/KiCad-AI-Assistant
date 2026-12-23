@@ -295,8 +295,8 @@ kcaa
 | `set_symbol_text` | Set a placed symbol property's text-field geometry (position, rotation, justify, visibility) |
 | `delete_symbol_property` | Delete a property from a placed symbol |
 | `check_reference_conflicts` | Check for duplicate reference designators |
-| `schematic_plan_wiring` | Read-only deterministic net-based wiring plan (spans, orthogonal routes, junctions, labels, skipped items, conflicts) |
-| `schematic_apply_wiring_plan` | Apply a wiring plan (subsets, strategy/label overrides, conflict/legality checks, atomic write + `.bak`) |
+| `schematic_plan_wiring` | Read-only deterministic net-based wiring plan (single-page or hierarchical multi-sheet: per-page routes, junctions, labels, local/global/hierarchical semantics, skipped items, conflicts, unresolved cross-page links) |
+| `schematic_apply_wiring_plan` | Apply a wiring plan (subsets, page filter, strategy/label overrides, conflict/unresolved/legality checks, per-page atomic write + `.bak` with multi-file rollback) |
 | `delete_wire_from_schematic` | Remove wire segments by endpoints |
 | `delete_junctions_from_schematic` | Remove junction dots by coordinate |
 | `prune_orphan_junctions` | Delete unreferenced junction dots (no pin or label, at most one wire or bus) |
@@ -315,8 +315,8 @@ kcaa
 | `assign_symbols_to_group` | Assign symbols to a named placement group (stored as the `placement_group` property) |
 | `list_symbol_groups` | List all symbol placement groups with member counts and bounding boxes |
 | `get_symbol_group` | Get a group's members, positions, anchor and bounding box |
-| `schematic_plan_placement` | Read-only deterministic flow-aware placement plan (groups, rows/cols, orientations, metrics, violations) |
-| `schematic_apply_placement_plan` | Apply a plan (full, subset or overrides) with fingerprint, wire and hard-constraint validation, atomic write + `.bak` |
+| `schematic_plan_placement` | Read-only deterministic flow-aware placement plan (single-page or hierarchical multi-sheet: per-page groups/rows/cols/orientations, opaque sheet-block moves, metrics, violations) |
+| `schematic_apply_placement_plan` | Apply a plan (full, subset, page/sheet-block selectors or overrides) with hierarchy fingerprint, wire and hard-constraint validation, per-page atomic write + `.bak` with multi-file rollback |
 
 ### Schematic Analysis
 

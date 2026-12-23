@@ -57,16 +57,22 @@ geometry. There are no random or annealing-based placement heuristics.
      independent layout anchors/geometry baselines and the published role
      rule table rather than copied move values. Reference/Value reflow uses
      the shared autoplace rule.
-   - Scope: single sheet only; hierarchical/multi-page schematics return an
-     unsupported error.
+   - Scope: single-page and hierarchical multi-sheet designs (issue #502):
+     every reachable page is planned independently, parent sheet symbols are
+     opaque translation-only sheet blocks, and payloads add per-page results
+     with `sheet_path`/`sheet_file`; cycles/reused children/missing children
+     return `unsupported` with `hierarchy_error`. Single-page payloads keep
+     the original schema.
 3. **Review / adjust** — the LLM reads the report and may apply only a
    `refs` / `units` subset and/or per-symbol `overrides` keyed by `"REF"` or
    `"REF.UNIT"` (partial `x_mm` / `y_mm` / `rotation_deg`; coordinates snap to
    the 1.27 mm grid and actual values are returned).
 4. **Apply** — `schematic_apply_placement_plan(plan_id, refs?, units?,
-   overrides?)` validates:
+   overrides?, sheet_paths?, sheet_blocks?)` validates:
    - plan exists and is not expired;
-   - schematic fingerprint still matches (`stale_plan` on external edits);
+   - hierarchy/project/page fingerprints still match (`stale_plan` on external
+     edits; multi-page plans additionally accept page and sheet-block selectors
+     and roll back already-written pages on write failure);
    - overrides/selectors are valid (unknown refs, non-finite numbers, invalid
      rotations and malformed entries are rejected without writing);
    - pins of movers do not touch existing wires, junctions or labels

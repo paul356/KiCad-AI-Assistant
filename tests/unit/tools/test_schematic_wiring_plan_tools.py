@@ -1115,7 +1115,7 @@ def test_real_erc_no_new_errors_after_apply(tmp_path, monkeypatch):
     assert len(_unconnected(after)) <= len(_unconnected(before))
 
 
-def test_unsupported_hierarchy_and_unknown_nets(tmp_path):
+def test_hierarchical_label_supported_bus_unsupported_unknown_nets(tmp_path):
     path = _make_fixture(
         tmp_path,
         resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8)],
@@ -1133,6 +1133,28 @@ def test_unsupported_hierarchy_and_unknown_nets(tmp_path):
             "H1",
             [sexpdata.Symbol("shape"), sexpdata.Symbol("input")],
             [sexpdata.Symbol("at"), 90.0, 90.0, 0],
+            [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+        ]
+    )
+    save_schematic(path, sch)
+    _remove_backup(path)
+    hier_ok = _plan(schematic_path=path)
+    assert hier_ok["success"] is True, hier_ok
+
+    sch = safe_schematic(path)
+    sch.new_from_list(
+        [
+            sexpdata.Symbol("bus"),
+            [
+                sexpdata.Symbol("pts"),
+                [sexpdata.Symbol("xy"), 20.0, 20.0],
+                [sexpdata.Symbol("xy"), 30.0, 20.0],
+            ],
+            [
+                sexpdata.Symbol("stroke"),
+                [sexpdata.Symbol("width"), 0],
+                [sexpdata.Symbol("type"), sexpdata.Symbol("default")],
+            ],
             [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
         ]
     )
