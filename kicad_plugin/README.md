@@ -137,6 +137,11 @@ The plugin registers 161 tools in total (the full profile adds 6 kicad-cli-depen
 - **Component editing:** `add_symbol_to_schematic`, `remove_symbol_from_schematic`, `set_symbol_property`, `get_symbol_text`, `set_symbol_text` + 6 more
 - **Wire planning/editing:** `schematic_plan_wiring`, `schematic_apply_wiring_plan` (single-page and hierarchical multi-sheet, per-page atomic writes with rollback), `schematic_review_placement`, `delete_wire_from_schematic`, `delete_junctions_from_schematic`, `prune_orphan_junctions`
 
+The reviewed schematic → PCB agent loop (sync → placement plan/apply →
+route plan/execute → reviews/DRC → checkpoints) is documented in
+[`docs/pcb-workflow.md`](../docs/pcb-workflow.md) and exercised end to end by
+`tests/integration/test_sch_to_pcb_workflow.py`.
+
 See `docs/plugin/tool_contract.md` for full documentation.
 
 ## Safety
