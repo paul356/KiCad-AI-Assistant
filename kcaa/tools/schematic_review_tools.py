@@ -828,6 +828,7 @@ def _placement_review_sheet(
     schematic_path: str,
     groups: list[str] | None,
     min_clearance_mm: float,
+    resolved_groups: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if groups is not None:
         if not isinstance(groups, list) or any(
@@ -865,10 +866,20 @@ def _placement_review_sheet(
 
     all_groups = sorted({u.group for u in component_units if u.group})
     groups_filter: list[str] | None = None
+    groups_filter_active = False
     unmatched_groups: list[str] = []
     matched_groups: set[str] = set()
     filter_matched = True
-    if groups:
+    if resolved_groups is not None:
+        # Hierarchy-wide resolution: a group absent on this sheet is not
+        # unmatched as long as it exists on another sheet in the selected scope.
+        groups_filter_active = bool(resolved_groups.get("filter_active", True))
+        groups_filter = list(resolved_groups["matched"]) if groups_filter_active else None
+        unmatched_groups = list(resolved_groups["unmatched"])
+        matched_groups = set(resolved_groups["matched"])
+        filter_matched = bool(matched_groups or not groups_filter_active)
+    elif groups:
+        groups_filter_active = True
         groups_filter = _dedupe(list(groups))
         for name in groups_filter:
             if name in all_groups:
@@ -880,13 +891,13 @@ def _placement_review_sheet(
     selected = [
         u
         for u in component_units
-        if not groups_filter or (u.group is not None and u.group in matched_groups)
+        if not groups_filter_active or (u.group is not None and u.group in matched_groups)
     ]
     selected.sort(key=lambda u: u.key)
     selected_sheets = [
         u
         for u in sheet_units_all
-        if not groups_filter or (u.group is not None and u.group in matched_groups)
+        if not groups_filter_active or (u.group is not None and u.group in matched_groups)
     ]
     selected_sheets.sort(key=lambda u: u.key)
     all_units = sorted(selected + selected_sheets, key=lambda u: u.key)
@@ -1381,9 +1392,34 @@ def _placement_review(
         sheet_filter_matched = bool(matched)
         selected_entries = [entry for entry in hierarchy.sheets if entry.sheet_path in matched]
 
+    resolved_groups: dict[str, Any] | None = None
+    groups_filter_global: list[str] | None = None
+    unmatched_groups_global: list[str] = []
+    groups_filter_matched = True
+    if groups:
+        requested_groups = _dedupe(list(groups))
+        available_groups: set[str] = set()
+        for entry in selected_entries:
+            sheet_ctx, sheet_err = _load_context(entry.abs_path)
+            if sheet_err is None and sheet_ctx is not None:
+                available_groups.update(u.group for u in sheet_ctx["units"] if u.group)
+        matched_groups_global = [name for name in requested_groups if name in available_groups]
+        unmatched_groups_global = [
+            name for name in requested_groups if name not in available_groups
+        ]
+        groups_filter_global = matched_groups_global
+        groups_filter_matched = bool(matched_groups_global)
+        resolved_groups = {
+            "filter_active": True,
+            "matched": matched_groups_global,
+            "unmatched": unmatched_groups_global,
+        }
+
     sheets: list[dict[str, Any]] = []
     for entry in selected_entries:
-        sheet_report = _placement_review_sheet(entry.abs_path, groups, clearance)
+        sheet_report = _placement_review_sheet(
+            entry.abs_path, groups, clearance, resolved_groups=resolved_groups
+        )
         sheet_report.pop("schematic_path", None)
         sheet_report["sheet_path"] = entry.sheet_path
         sheet_report["sheet_file"] = entry.sheet_file
@@ -1397,20 +1433,11 @@ def _placement_review(
             _tag_sheet_items(sheet_report, entry.sheet_path, entry.sheet_file)
         sheets.append(sheet_report)
 
-    filters = [s.get("groups_filter") for s in sheets if s.get("success")]
-    groups_filter = filters[0] if filters else (list(groups) if groups else None)
-    unmatched_groups = sorted(
-        {
-            name
-            for s in sheets
-            for name in (s.get("unmatched_groups") or [])
-            if isinstance(name, str)
-        }
-    )
-    filter_matched = bool(
-        sheet_filter_matched and all(s.get("filter_matched", True) for s in sheets)
-    )
+    groups_filter = groups_filter_global if groups else None
+    unmatched_groups = sorted(unmatched_groups_global)
+    filter_matched = bool(sheet_filter_matched and groups_filter_matched)
     root_entry = hierarchy.sheets[0]
+
     if len(sheets) == 1 and sheets[0].get("success"):
         report = dict(sheets[0])
         report.pop("_abs_path", None)
@@ -1419,7 +1446,15 @@ def _placement_review(
         report["sheets"] = [dict(sheets[0])]
         report["sheet_paths_filter"] = requested_paths
         report["unmatched_sheet_paths"] = unmatched_sheet_paths
+        report["groups_filter"] = groups_filter
+        report["unmatched_groups"] = unmatched_groups
+        report["unmatched"] = unmatched_groups
         report["filter_matched"] = filter_matched
+        if not filter_matched:
+            report["clean"] = False
+            report["summary"] = dict(report.get("summary") or {})
+            report["summary"]["clean"] = False
+            report["summary"]["filter_matched"] = False
     else:
         all_violations = sorted(
             (item for s in sheets for item in s.get("violations", [])),
@@ -1647,6 +1682,7 @@ async def _wiring_review_sheet(
     baseline_raw_override: dict[str, Any] | None = None,
     global_net_pin_counts: dict[str, int] | None = None,
     erc_raw_override: dict[str, Any] | None = None,
+    resolved_net_filter: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if nets is not None:
         if not isinstance(nets, list) or any(
@@ -1769,7 +1805,16 @@ async def _wiring_review_sheet(
     filter_active = False
     selected_canon: set[str] = set()
     filter_matched = True
-    if nets:
+    if resolved_net_filter is not None:
+        # Hierarchy-wide resolution: absence from this sheet alone does not
+        # make a requested net unmatched.
+        filter_active = bool(resolved_net_filter.get("active"))
+        matched_input = list(resolved_net_filter.get("matched_input") or [])
+        unmatched_nets = list(resolved_net_filter.get("unmatched_nets") or [])
+        selected_canon = set(resolved_net_filter.get("selected_canon") or set())
+        nets_filter = matched_input if filter_active else None
+        filter_matched = bool(matched_input) if filter_active else True
+    elif nets:
         filter_active = True
         for raw_name in _dedupe(list(nets)):
             canon = _canonical_net(raw_name)
@@ -2889,10 +2934,322 @@ def _erc_subset_for_sheet(
     return subset
 
 
+def _hierarchy_cross_sheet_issues(
+    hierarchy: SchematicHierarchy,
+    raw_trees: dict[str, list],
+    full_raw: dict[str, Any] | None,
+    hierarchy_issues: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compare full logical hierarchy connectivity with actual sheet links."""
+    unconnected: list[dict[str, Any]] = []
+    extras: list[dict[str, Any]] = []
+
+    def _issue_as_unconnected(issue: dict[str, Any]) -> dict[str, Any]:
+        related = issue.get("parent_sheet_path") or issue.get("child_sheet_path")
+        related_file = issue.get("parent_sheet_file") or issue.get("child_sheet_file")
+        return {
+            "rule": "cross_sheet_unconnected",
+            "type": "cross_sheet_unconnected",
+            "kind": str(issue.get("rule") or ""),
+            "sheet_path": issue.get("sheet_path"),
+            "sheet_file": issue.get("sheet_file"),
+            "sheet_paths": [issue.get("sheet_path")] if issue.get("sheet_path") else [],
+            "related_sheet_path": related,
+            "related_sheet_file": related_file,
+            "net": issue.get("text"),
+            "text": issue.get("text"),
+            "x_mm": issue.get("x_mm"),
+            "y_mm": issue.get("y_mm"),
+            "message": issue.get("message"),
+        }
+
+    for issue in hierarchy_issues:
+        unconnected.append(_issue_as_unconnected(issue))
+
+    if len(hierarchy.sheets) <= 1:
+        return unconnected, extras
+
+    # Build real hierarchical connectivity: per-sheet geometry union-find plus
+    # global-label same-name links and hierarchical-label <-> parent sheet-pin
+    # links. Local labels are never joined across sheets.
+    gparent: dict[Any, Any] = {}
+
+    def gfind(token: Any) -> Any:
+        if token not in gparent:
+            gparent[token] = token
+            return token
+        root = token
+        while gparent[root] != root:
+            root = gparent[root]
+        while gparent[token] != root:
+            gparent[token], token = root, gparent[token]
+        return root
+
+    def gunion(a: Any, b: Any) -> None:
+        ra, rb = gfind(a), gfind(b)
+        if ra != rb:
+            gparent[ra] = rb
+
+    sheet_state: dict[str, dict[str, Any]] = {}
+    records: list[dict[str, Any]] = []
+    global_tokens: dict[str, list[Any]] = {}
+    hier_label_tokens: dict[str, dict[str, list[Any]]] = {}
+    parent_pin_tokens: dict[str, dict[tuple[str, str], Any]] = {}
+
+    for entry in hierarchy.sheets:
+        ctx, err = _load_context(entry.abs_path)
+        if err is not None or ctx is None:
+            continue
+        units = sorted(
+            ctx["units"] + _sheet_symbol_units(ctx.get("sheet_symbols") or []),
+            key=lambda u: u.key,
+        )
+        uf, _pin_to_net, _net_pins, _power_nets, _named = _build_wiring_connectivity(
+            units, ctx["drawing"]
+        )
+        state = {"ctx": ctx, "units": units, "uf": uf}
+        sheet_state[entry.sheet_path] = state
+
+        def token_at(sheet_path: str, uf_obj: Any, x: float, y: float) -> Any:
+            return (sheet_path, uf_obj.find(_pt(float(x), float(y))))
+
+        for lbl in ctx.get("full_labels") or []:
+            text = str(lbl.get("text") or "")
+            if not text:
+                continue
+            tok = token_at(entry.sheet_path, uf, lbl.get("x", 0.0), lbl.get("y", 0.0))
+            kind = str(lbl.get("kind") or "label")
+            if kind == "global_label":
+                global_tokens.setdefault(_canonical_net(text), []).append(tok)
+            elif kind == "hierarchical_label":
+                hier_label_tokens.setdefault(entry.sheet_path, {}).setdefault(text, []).append(tok)
+
+        for unit in ctx["units"]:
+            for pin in unit.current_pins:
+                tok = token_at(entry.sheet_path, uf, pin["x"], pin["y"])
+                records.append(
+                    {
+                        "sheet_path": entry.sheet_path,
+                        "sheet_file": entry.sheet_file,
+                        "ref": str(unit.ref),
+                        "unit": unit.unit,
+                        "pin": str(pin["number"]),
+                        "x_mm": _round4(float(pin["x"])),
+                        "y_mm": _round4(float(pin["y"])),
+                        "token": tok,
+                    }
+                )
+        pin_tokens: dict[tuple[str, str], Any] = {}
+        for unit in units:
+            if not unit.extra.get("is_sheet_symbol"):
+                continue
+            uuid = str(unit.extra.get("sheet_uuid") or "")
+            for pin in unit.current_pins:
+                name = str(pin.get("name") or pin.get("number") or "")
+                tok = token_at(entry.sheet_path, uf, pin["x"], pin["y"])
+                pin_tokens[(uuid, name)] = tok
+        parent_pin_tokens[entry.sheet_path] = pin_tokens
+
+    for tokens in global_tokens.values():
+        if len(tokens) > 1:
+            first = tokens[0]
+            for tok in tokens[1:]:
+                gunion(first, tok)
+
+    for entry in hierarchy.sheets:
+        if entry.is_root or not entry.parent_sheet_path:
+            continue
+        child_labels = hier_label_tokens.get(entry.sheet_path) or {}
+        parent_pins = parent_pin_tokens.get(entry.parent_sheet_path) or {}
+        symbol_uuid = str(entry.sheet_symbol_uuid or "")
+        for name, tokens in child_labels.items():
+            parent_tok = parent_pins.get((symbol_uuid, name))
+            if parent_tok is None:
+                continue
+            for tok in tokens:
+                gunion(tok, parent_tok)
+
+    for rec in records:
+        rec["global_root"] = gfind(rec["token"])
+
+    logical_nets: dict[str, list[tuple[str, str]]] = {}
+    member_nets: dict[tuple[str, str], set[str]] = {}
+    if isinstance(full_raw, dict):
+        for raw_name, members in sorted((full_raw.get("nets") or {}).items()):
+            pairs: list[tuple[str, str]] = []
+            for member in members or []:
+                if not isinstance(member, dict):
+                    continue
+                ref = str(member.get("component") or "")
+                pin = str(member.get("pin") or "")
+                if ref and pin:
+                    pairs.append((ref, pin))
+            if pairs:
+                logical_nets[str(raw_name)] = pairs
+            for pair in pairs:
+                member_nets.setdefault(pair, set()).add(str(raw_name))
+
+    records_by_rp: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for rec in records:
+        records_by_rp.setdefault((rec["ref"], rec["pin"]), []).append(rec)
+
+    # Logical net spans sheets but actual hierarchy links do not realize it.
+    for raw_name, members in sorted(logical_nets.items()):
+        if any(len(records_by_rp.get(pair, [])) > 1 for pair in members):
+            # Reused child instances share refs/pins; the KiCad netlist export
+            # cannot distinguish those instances by ref/pin alone.
+            continue
+        member_records: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for pair in members:
+            for rec in records_by_rp.get(pair, []):
+                if id(rec) not in seen_ids:
+                    seen_ids.add(id(rec))
+                    member_records.append(rec)
+        if not member_records:
+            continue
+        sheet_paths = sorted({rec["sheet_path"] for rec in member_records})
+        if len(sheet_paths) <= 1:
+            continue
+        roots = {rec["global_root"] for rec in member_records}
+        if len(roots) <= 1:
+            continue
+        by_root: dict[Any, list[dict[str, Any]]] = {}
+        for rec in member_records:
+            by_root.setdefault(rec["global_root"], []).append(rec)
+        first = sorted(
+            member_records,
+            key=lambda r: (r["sheet_path"], r["ref"], r["pin"], r["unit"]),
+        )[0]
+        sheet_files = sorted({rec["sheet_file"] for rec in member_records})
+        unconnected.append(
+            {
+                "rule": "cross_sheet_unconnected",
+                "type": "cross_sheet_unconnected",
+                "kind": "logical_net_not_realized",
+                "net": raw_name,
+                "canonical_net": _canonical_net(raw_name),
+                "sheet_path": first["sheet_path"],
+                "sheet_file": first["sheet_file"],
+                "sheet_paths": sheet_paths,
+                "sheet_files": sheet_files,
+                "refs": sorted({rec["ref"] for rec in member_records}),
+                "pins": [
+                    {
+                        "sheet_path": rec["sheet_path"],
+                        "sheet_file": rec["sheet_file"],
+                        "ref": rec["ref"],
+                        "unit": rec["unit"],
+                        "pin": rec["pin"],
+                        "x_mm": rec["x_mm"],
+                        "y_mm": rec["y_mm"],
+                    }
+                    for rec in sorted(
+                        member_records,
+                        key=lambda r: (r["sheet_path"], r["ref"], r["pin"], r["unit"]),
+                    )
+                ],
+                "disconnected_group_count": len(by_root),
+                "x_mm": first["x_mm"],
+                "y_mm": first["y_mm"],
+                "message": (
+                    f"logical net {raw_name!r} spans {len(sheet_paths)} sheets but its "
+                    f"pins form {len(by_root)} disconnected geometric/link groups"
+                ),
+            }
+        )
+
+    # Actual cross-sheet link joins pins whose logical netlist names differ.
+    if logical_nets:
+        root_groups: dict[Any, list[dict[str, Any]]] = {}
+        for rec in records:
+            root_groups.setdefault(rec["global_root"], []).append(rec)
+        for _root, recs in sorted(root_groups.items(), key=lambda item: str(item[0])):
+            sheet_paths = sorted({rec["sheet_path"] for rec in recs})
+            if len(sheet_paths) <= 1:
+                continue
+            mapped: list[tuple[dict[str, Any], str]] = []
+            ambiguous = False
+            for rec in recs:
+                candidates = member_nets.get((rec["ref"], rec["pin"]), set())
+                if len(candidates) == 1:
+                    mapped.append((rec, next(iter(candidates))))
+                elif len(candidates) > 1:
+                    ambiguous = True
+            if ambiguous:
+                continue
+            names = sorted({name for _rec, name in mapped})
+            if len(names) <= 1:
+                continue
+            first_rec = sorted(
+                (rec for rec, _name in mapped),
+                key=lambda r: (r["sheet_path"], r["ref"], r["pin"], r["unit"]),
+            )[0]
+            extras.append(
+                {
+                    "rule": "cross_sheet_extra_connection",
+                    "type": "cross_sheet_extra_connection",
+                    "kind": "logical_nets_short",
+                    "nets": names,
+                    "sheet_path": first_rec["sheet_path"],
+                    "sheet_file": first_rec["sheet_file"],
+                    "sheet_paths": sheet_paths,
+                    "sheet_files": sorted({rec["sheet_file"] for rec in recs}),
+                    "refs": sorted({rec["ref"] for rec in recs}),
+                    "pins": [
+                        {
+                            "sheet_path": rec["sheet_path"],
+                            "sheet_file": rec["sheet_file"],
+                            "ref": rec["ref"],
+                            "unit": rec["unit"],
+                            "pin": rec["pin"],
+                            "x_mm": rec["x_mm"],
+                            "y_mm": rec["y_mm"],
+                            "logical_net": name,
+                        }
+                        for rec, name in sorted(
+                            mapped,
+                            key=lambda pair: (
+                                pair[0]["sheet_path"],
+                                pair[0]["ref"],
+                                pair[0]["pin"],
+                                pair[0]["unit"],
+                            ),
+                        )
+                    ],
+                    "x_mm": first_rec["x_mm"],
+                    "y_mm": first_rec["y_mm"],
+                    "message": (
+                        "actual global/hierarchical wiring joins pins from distinct logical "
+                        f"nets {names} across sheets"
+                    ),
+                }
+            )
+
+    unconnected.sort(
+        key=lambda item: (
+            str(item.get("sheet_path") or ""),
+            str(item.get("kind") or ""),
+            str(item.get("net") or ""),
+            str(item.get("message") or ""),
+        )
+    )
+    extras.sort(
+        key=lambda item: (
+            str(item.get("sheet_path") or ""),
+            str(item.get("kind") or ""),
+            json.dumps(item.get("nets") or [], sort_keys=True),
+            str(item.get("message") or ""),
+        )
+    )
+    return unconnected, extras
+
+
 def _hierarchy_review_metadata(
     hierarchy: SchematicHierarchy,
     reports_by_path: dict[str, dict[str, Any]],
     raw_trees: dict[str, list],
+    full_raw: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Attach hierarchical-label/sheet-pin checks and return hierarchy metadata."""
     issues: list[dict[str, Any]] = []
@@ -2926,8 +3283,6 @@ def _hierarchy_review_metadata(
             continue
         child_report = reports_by_path.get(entry.sheet_path)
         parent_report = reports_by_path.get(entry.parent_sheet_path)
-        if child_report is None or parent_report is None:
-            continue
         child_labels = [
             lbl
             for lbl in _labels_with_hierarchical(raw_trees.get(entry.sheet_path) or [])
@@ -2966,8 +3321,9 @@ def _hierarchy_review_metadata(
                     ),
                 }
                 issues.append(issue)
-                child_report.setdefault("label_issues", []).append(issue)
-                child_report.setdefault("hierarchy_issues", []).append(issue)
+                if child_report is not None:
+                    child_report.setdefault("label_issues", []).append(issue)
+                    child_report.setdefault("hierarchy_issues", []).append(issue)
             else:
                 pin = parent_by_name[name]
                 connections.append(
@@ -3003,8 +3359,9 @@ def _hierarchy_review_metadata(
                         ),
                     }
                     issues.append(issue)
-                    child_report.setdefault("label_issues", []).append(issue)
-                    child_report.setdefault("hierarchy_issues", []).append(issue)
+                    if child_report is not None:
+                        child_report.setdefault("label_issues", []).append(issue)
+                        child_report.setdefault("hierarchy_issues", []).append(issue)
         for name, pin in sorted(parent_by_name.items()):
             if not name:
                 continue
@@ -3026,8 +3383,9 @@ def _hierarchy_review_metadata(
                     ),
                 }
                 issues.append(issue)
-                parent_report.setdefault("label_issues", []).append(issue)
-                parent_report.setdefault("hierarchy_issues", []).append(issue)
+                if parent_report is not None:
+                    parent_report.setdefault("label_issues", []).append(issue)
+                    parent_report.setdefault("hierarchy_issues", []).append(issue)
 
     for text, bucket in sorted(global_labels.items()):
         bucket["sheet_paths"].sort()
@@ -3043,6 +3401,31 @@ def _hierarchy_review_metadata(
                     "matched": True,
                 }
             )
+
+    cross_unconnected, cross_extra = _hierarchy_cross_sheet_issues(
+        hierarchy, raw_trees, full_raw, issues
+    )
+    for _sheet_path, report in reports_by_path.items():
+        sheet_path = report.get("sheet_path")
+        touched_unconnected = [
+            item
+            for item in cross_unconnected
+            if sheet_path in (item.get("sheet_paths") or [item.get("sheet_path")])
+        ]
+        touched_extra = [
+            item
+            for item in cross_extra
+            if sheet_path in (item.get("sheet_paths") or [item.get("sheet_path")])
+        ]
+        report["cross_sheet_unconnected"] = touched_unconnected
+        report["cross_sheet_extra_connections"] = touched_extra
+        report["summary"]["cross_sheet_unconnected_count"] = len(touched_unconnected)
+        report["summary"]["cross_sheet_extra_connection_count"] = len(touched_extra)
+        report.setdefault("hierarchy_issues", [])
+        if touched_unconnected or touched_extra:
+            report["clean"] = False
+            report["summary"]["clean"] = False
+            _tag_sheet_items(report, report["sheet_path"], report["sheet_file"])
 
     # Refresh label counts and clean flags after adding hierarchy issues.
     for sheet_path, report in reports_by_path.items():
@@ -3074,10 +3457,32 @@ def _hierarchy_review_metadata(
         "global_label_scope": {k: global_labels[k] for k in sorted(global_labels)},
         "local_label_scopes": {k: local_label_scopes[k] for k in sorted(local_label_scopes)},
         "local_label_semantics": "local labels connect only within their own sheet",
-        "cross_sheet_unconnected": [],
-        "cross_sheet_extra_connections": [],
+        "cross_sheet_unconnected": cross_unconnected,
+        "cross_sheet_extra_connections": cross_extra,
     }
     return metadata, issues
+
+
+def _wiring_entry_known_nets(entry: Any, baseline_raw: dict[str, Any] | None) -> set[str]:
+    """Known canonical net names on one sheet for hierarchy-wide filter matching."""
+    ctx, err = _load_context(entry.abs_path)
+    if err is not None or ctx is None:
+        return set()
+    units = sorted(
+        ctx["units"] + _sheet_symbol_units(ctx.get("sheet_symbols") or []),
+        key=lambda u: u.key,
+    )
+    drawing = ctx["drawing"]
+    _uf, pin_to_net, _net_pins, power_nets, _named = _build_wiring_connectivity(units, drawing)
+    known: set[str] = set()
+    known.update(_canonical_net(name) for name in pin_to_net.values())
+    known.update(_canonical_net(str(lbl.get("text", ""))) for lbl in ctx.get("full_labels") or [])
+    known.update(_canonical_net(name) for name in power_nets)
+    if isinstance(baseline_raw, dict) and baseline_raw.get("nets"):
+        _logical_pin, logical_nets = _baseline_logical_maps(baseline_raw, units)
+        known.update(logical_nets)
+    known.discard("")
+    return known
 
 
 def _wiring_aggregate_metrics(sheets: list[dict[str, Any]]) -> dict[str, Any]:
@@ -3152,7 +3557,23 @@ def _wiring_aggregate_report(
     requested_paths: list[str] | None,
     unmatched_sheet_paths: list[str],
     sheet_filter_matched: bool,
+    global_filter: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    def _selected_unique(field: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for sheet in sheets:
+            for item in sheet.get(field) or []:
+                key = json.dumps(item, sort_keys=True, default=str)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(item)
+        return out
+
+    selected_hierarchy_issues = _selected_unique("hierarchy_issues")
+    selected_cross_unconnected = _selected_unique("cross_sheet_unconnected")
+    selected_cross_extra = _selected_unique("cross_sheet_extra_connections")
+
     if len(sheets) == 1 and sheets[0].get("success"):
         report = dict(sheets[0])
         report.pop("_abs_path", None)
@@ -3213,13 +3634,20 @@ def _wiring_aggregate_report(
         all_labels = [item for s in sheets for item in (s.get("label_issues") or [])]
         metrics = _wiring_aggregate_metrics(sheets)
         erc = _merge_erc_blocks(sheets)
-        unmatched_nets = sorted({name for s in sheets for name in (s.get("unmatched_nets") or [])})
-        nets_filter_values = [
-            s.get("nets_filter") for s in sheets if s.get("nets_filter") is not None
-        ]
-        filter_matched = bool(
-            sheet_filter_matched and all(s.get("filter_matched", True) for s in sheets)
-        )
+        if global_filter is not None:
+            unmatched_nets = list(global_filter.get("unmatched_nets") or [])
+            nets_filter_value = global_filter.get("nets_filter")
+            nets_filter_matched = bool(global_filter.get("filter_matched", True))
+        else:
+            unmatched_nets = sorted(
+                {name for s in sheets for name in (s.get("unmatched_nets") or [])}
+            )
+            nets_filter_values = [
+                s.get("nets_filter") for s in sheets if s.get("nets_filter") is not None
+            ]
+            nets_filter_value = nets_filter_values[0] if nets_filter_values else None
+            nets_filter_matched = bool(all(s.get("filter_matched", True) for s in sheets))
+        filter_matched = bool(sheet_filter_matched and nets_filter_matched)
         clean = bool(filter_matched and bool(sheets) and all(s.get("clean") for s in sheets))
         summary_keys = (
             "unconnected_pin_count",
@@ -3254,11 +3682,13 @@ def _wiring_aggregate_report(
             {net for s in sheets for net in (s.get("summary", {}).get("affected_nets") or [])}
         )
         summary["affected_nets"] = affected
+        summary["cross_sheet_unconnected_count"] = len(selected_cross_unconnected)
+        summary["cross_sheet_extra_connection_count"] = len(selected_cross_extra)
         report = {
             "success": True,
             "schematic_path": schematic_path,
             "root_schematic_path": hierarchy.root_path,
-            "nets_filter": nets_filter_values[0] if nets_filter_values else None,
+            "nets_filter": nets_filter_value,
             "unmatched_nets": unmatched_nets,
             "sheet_paths_filter": requested_paths,
             "unmatched_sheet_paths": unmatched_sheet_paths,
@@ -3267,12 +3697,25 @@ def _wiring_aggregate_report(
             "summary": summary,
             "connectivity": connectivity,
             "label_issues": all_labels,
-            "hierarchy_issues": hierarchy_meta["hierarchical_issues"],
+            "hierarchy_issues": selected_hierarchy_issues,
+            "cross_sheet_unconnected": selected_cross_unconnected,
+            "cross_sheet_extra_connections": selected_cross_extra,
             "metrics": metrics,
             "erc": erc,
             "render": {"rendered": False, "output_path": None, "reason": None},
         }
     report["schematic_path"] = schematic_path
+    if global_filter is not None:
+        report["nets_filter"] = global_filter.get("nets_filter")
+        report["unmatched_nets"] = list(global_filter.get("unmatched_nets") or [])
+        report["filter_matched"] = bool(
+            sheet_filter_matched and global_filter.get("filter_matched", True)
+        )
+        if not report["filter_matched"]:
+            report["clean"] = False
+            if isinstance(report.get("summary"), dict):
+                report["summary"]["clean"] = False
+                report["summary"]["filter_matched"] = False
     report["sheet_paths_filter"] = requested_paths
     report["unmatched_sheet_paths"] = unmatched_sheet_paths
     report["sheet_paths"] = [entry.sheet_path for entry in hierarchy.sheets]
@@ -3281,16 +3724,18 @@ def _wiring_aggregate_report(
     report["hierarchy_cycles"] = hierarchy.cycles
     report["hierarchy"] = hierarchy_meta
     report["hierarchical_issues"] = hierarchy_meta["hierarchical_issues"]
+    report["hierarchy_issues"] = selected_hierarchy_issues
+    report["cross_sheet_unconnected"] = selected_cross_unconnected
+    report["cross_sheet_extra_connections"] = selected_cross_extra
+    if isinstance(report.get("summary"), dict):
+        report["summary"]["cross_sheet_unconnected_count"] = len(selected_cross_unconnected)
+        report["summary"]["cross_sheet_extra_connection_count"] = len(selected_cross_extra)
     report["hierarchical_connections"] = hierarchy_meta["hierarchical_connections"]
     report["global_labels"] = hierarchy_meta["global_labels"]
     report.pop("_abs_path", None)
     report["sheets"] = sheets
     report["sheet_path"] = hierarchy.sheets[0].sheet_path
     report["sheet_file"] = hierarchy.sheets[0].sheet_file
-    if len(sheets) != 1:
-        report["filter_matched"] = bool(
-            sheet_filter_matched and all(s.get("filter_matched", True) for s in sheets)
-        )
     return report
 
 
@@ -3364,7 +3809,9 @@ async def _wiring_review(
         report["hierarchy_issues"] = []
         report["_abs_path"] = entry.abs_path
         _tag_sheet_items(report, entry.sheet_path, entry.sheet_file)
-        meta, _issues = _hierarchy_review_metadata(hierarchy, {entry.sheet_path: report}, raw_trees)
+        meta, _issues = _hierarchy_review_metadata(
+            hierarchy, {entry.sheet_path: report}, raw_trees, full_raw=None
+        )
         return _wiring_aggregate_report(
             schematic_path,
             hierarchy,
@@ -3388,6 +3835,43 @@ async def _wiring_review(
     except Exception as exc:  # noqa: BLE001
         erc_root = {"success": False, "error": f"ERC failed: {exc}"}
 
+    # Resolve the nets filter once across the selected hierarchy scope so a
+    # net present on only one sheet is not reported unmatched on other sheets.
+    resolved_net_filter: dict[str, Any] = {
+        "active": False,
+        "matched_input": [],
+        "unmatched_nets": [],
+        "selected_canon": set(),
+    }
+    if nets:
+        known_global: set[str] = set()
+        for entry in selected_entries:
+            known_global.update(_wiring_entry_known_nets(entry, full_raw))
+        matched_input: list[str] = []
+        unmatched_nets: list[str] = []
+        for raw_name in _dedupe(list(nets)):
+            canon = _canonical_net(raw_name)
+            if canon and (canon in known_global or raw_name in known_global):
+                matched_input.append(raw_name)
+            else:
+                unmatched_nets.append(raw_name)
+        resolved_net_filter = {
+            "active": True,
+            "matched_input": matched_input,
+            "unmatched_nets": unmatched_nets,
+            "selected_canon": {_canonical_net(name) for name in matched_input},
+        }
+    global_filter = {
+        "filter_matched": bool(
+            not resolved_net_filter["active"] or resolved_net_filter["matched_input"]
+        ),
+        "matched_input": list(resolved_net_filter["matched_input"]),
+        "unmatched_nets": list(resolved_net_filter["unmatched_nets"]),
+        "nets_filter": (
+            list(resolved_net_filter["matched_input"]) if resolved_net_filter["active"] else None
+        ),
+    }
+
     sheet_reports: list[dict[str, Any]] = []
     for entry in selected_entries:
         subset_erc = _erc_subset_for_sheet(erc_root, hierarchy, entry.sheet_path)
@@ -3397,6 +3881,7 @@ async def _wiring_review(
             baseline_raw_override=full_raw,
             global_net_pin_counts=global_counts,
             erc_raw_override=subset_erc,
+            resolved_net_filter=resolved_net_filter,
         )
         if not report.get("success"):
             return report
@@ -3415,7 +3900,9 @@ async def _wiring_review(
     reports_by_path = {s["sheet_path"]: s for s in sheet_reports}
     # Need parent reports for cross-sheet issues even if filtered out.
     all_reports_by_path = dict(reports_by_path)
-    meta, _issues = _hierarchy_review_metadata(hierarchy, all_reports_by_path, raw_trees)
+    meta, _issues = _hierarchy_review_metadata(
+        hierarchy, all_reports_by_path, raw_trees, full_raw=full_raw
+    )
     return _wiring_aggregate_report(
         schematic_path,
         hierarchy,
@@ -3424,6 +3911,7 @@ async def _wiring_review(
         requested_paths,
         unmatched_sheet_paths,
         sheet_filter_matched,
+        global_filter,
     )
 
 

@@ -368,7 +368,6 @@ def enumerate_schematic_hierarchy(
         root_dir=root_dir,
         root_sheet_path=root_sheet_path,
     )
-    visited_real: set[str] = set()
 
     def _sheet_file_for(path: str) -> str:
         rel = os.path.relpath(path, root_dir)
@@ -383,7 +382,9 @@ def enumerate_schematic_hierarchy(
         parent_sheet_file: str | None,
         sheet_symbol_uuid: str | None,
         tree_override: list | None = None,
+        ancestors: frozenset[str] | None = None,
     ) -> None:
+        ancestors = ancestors or frozenset()
         real = os.path.realpath(path)
         entry = HierarchySheet(
             sheet_path=sheet_path,
@@ -397,7 +398,7 @@ def enumerate_schematic_hierarchy(
             depth=depth,
         )
         hierarchy.sheets.append(entry)
-        visited_real.add(real)
+        ancestors = ancestors | {real}
         if depth >= max_depth:
             entry.readable = False
             entry.error = f"hierarchy depth limit {max_depth} reached"
@@ -415,7 +416,7 @@ def enumerate_schematic_hierarchy(
             child_path = _resolve_child(real, child_file)
             child_uuid = str(symbol.get("uuid") or os.path.splitext(child_file)[0])
             child_sheet_path = f"{sheet_path}/{child_uuid}"
-            if child_path in visited_real:
+            if child_path in ancestors:
                 hierarchy.cycles.append(
                     {
                         "sheet_path": child_sheet_path,

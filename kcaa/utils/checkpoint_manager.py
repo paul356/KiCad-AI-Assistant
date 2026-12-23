@@ -327,7 +327,9 @@ def _save_pcb_record(
     }
 
 
-def _collect_schematic_files(path_arg: str) -> tuple[str, list[dict[str, Any]]]:
+def _collect_schematic_files(
+    path_arg: str,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
     try:
         hierarchy = enumerate_schematic_hierarchy(path_arg)
     except FileNotFoundError as exc:
@@ -336,7 +338,8 @@ def _collect_schematic_files(path_arg: str) -> tuple[str, list[dict[str, Any]]]:
         raise CheckpointError(
             f"Failed to enumerate schematic hierarchy: {exc}", "invalid_argument"
         ) from exc
-    files: list[dict[str, Any]] = []
+    files_by_rel: dict[str, dict[str, Any]] = {}
+    sheet_instances: list[dict[str, Any]] = []
     root_dir = os.path.realpath(hierarchy.root_dir)
     for entry in hierarchy.sheets:
         if not entry.readable:
@@ -351,6 +354,13 @@ def _collect_schematic_files(path_arg: str) -> tuple[str, list[dict[str, Any]]]:
                 f"Schematic sheet lies outside the hierarchy root: {rel!r}",
                 "hierarchy_outside_root",
             )
+        instance = entry.public_dict()
+        sheet_instances.append(instance)
+        if rel in files_by_rel:
+            # Reused child referenced by multiple sheet-symbol instances: one
+            # byte payload, with every sheet_path instance recorded.
+            files_by_rel[rel]["sheet_paths"].append(entry.sheet_path)
+            continue
         try:
             with open(target, "rb") as fh:
                 payload = fh.read()
@@ -358,19 +368,19 @@ def _collect_schematic_files(path_arg: str) -> tuple[str, list[dict[str, Any]]]:
             raise CheckpointError(
                 f"Cannot read schematic sheet {rel}: {exc}", "schematic_not_found"
             ) from exc
-        files.append(
-            {
-                "sheet_path": entry.sheet_path,
-                "sheet_file": rel,
-                "relative_path": rel,
-                "sha256": _sha256_bytes(payload),
-                "size_bytes": len(payload),
-                "payload": payload,
-                "abs_path": target,
-                "is_root": entry.is_root,
-            }
-        )
-    return hierarchy.root_path, files
+        files_by_rel[rel] = {
+            "sheet_path": entry.sheet_path,
+            "sheet_paths": [entry.sheet_path],
+            "sheet_file": rel,
+            "relative_path": rel,
+            "sha256": _sha256_bytes(payload),
+            "size_bytes": len(payload),
+            "payload": payload,
+            "abs_path": target,
+            "is_root": entry.is_root,
+        }
+    files = sorted(files_by_rel.values(), key=lambda item: item["relative_path"])
+    return hierarchy.root_path, files, sheet_instances
 
 
 def _save_schematic_record(
@@ -382,7 +392,7 @@ def _save_schematic_record(
     keep_value: int,
     storage_dir: str | None,
 ) -> dict[str, Any]:
-    root_path, file_records = _collect_schematic_files(path_arg)
+    root_path, file_records, sheet_instances = _collect_schematic_files(path_arg)
     root_record = next((r for r in file_records if r["is_root"]), file_records[0])
     root_sha = root_record["sha256"]
     manifest_parts = [
@@ -422,14 +432,16 @@ def _save_schematic_record(
         "files": [
             {
                 "sheet_path": r["sheet_path"],
+                "sheet_paths": r.get("sheet_paths") or [r["sheet_path"]],
                 "sheet_file": r["sheet_file"],
                 "relative_path": r["relative_path"],
                 "sha256": r["sha256"],
                 "size_bytes": r["size_bytes"],
                 "content_b64": base64.b64encode(r["payload"]).decode("ascii"),
             }
-            for r in sorted(file_records, key=lambda x: x["relative_path"])
+            for r in file_records
         ],
+        "sheets": sheet_instances,
     }
     checkpoint_path = os.path.join(bdir, f"{checkpoint_id}.json")
     try:
@@ -447,13 +459,15 @@ def _save_schematic_record(
         "files": [
             {
                 "sheet_path": r["sheet_path"],
+                "sheet_paths": r.get("sheet_paths") or [r["sheet_path"]],
                 "sheet_file": r["sheet_file"],
                 "relative_path": r["relative_path"],
                 "sha256": r["sha256"],
                 "size_bytes": r["size_bytes"],
             }
-            for r in sorted(file_records, key=lambda x: x["relative_path"])
+            for r in file_records
         ],
+        "sheets": sheet_instances,
         "created_at": created_at,
         "schematic_path": os.path.abspath(path_arg),
         "root_schematic_path": root_path,
@@ -565,6 +579,7 @@ def _metadata_from_record(record: dict[str, Any], kind: str) -> dict[str, Any]:
             clean_files = [
                 {
                     "sheet_path": f.get("sheet_path"),
+                    "sheet_paths": f.get("sheet_paths") or [f.get("sheet_path")],
                     "sheet_file": f.get("sheet_file"),
                     "relative_path": f.get("relative_path"),
                     "sha256": f.get("sha256"),
@@ -581,6 +596,7 @@ def _metadata_from_record(record: dict[str, Any], kind: str) -> dict[str, Any]:
             metadata["sheet_files"] = [record.get("pcb_name")]
         metadata["root_file"] = record.get("root_file") or record.get("pcb_name")
         metadata["manifest_sha256"] = record.get("manifest_sha256")
+        metadata["sheets"] = record.get("sheets") or []
     return metadata
 
 
@@ -923,6 +939,7 @@ def _restore_checkpoint(
         "files": [
             {
                 "sheet_path": entry.get("sheet_path"),
+                "sheet_paths": entry.get("sheet_paths") or [entry.get("sheet_path")],
                 "sheet_file": entry.get("sheet_file"),
                 "relative_path": entry.get("relative_path"),
                 "sha256": entry.get("sha256"),

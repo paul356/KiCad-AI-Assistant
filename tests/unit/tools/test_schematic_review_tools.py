@@ -207,6 +207,8 @@ def _make_hierarchy_fixture(
     *,
     child2_pin: str = "IN",
     overlap_sheets: bool = False,
+    child1_groups: dict[str, str] | None = None,
+    child2_groups: dict[str, str] | None = None,
 ) -> dict:
     """Root + two child sheets: hier labels, globals, repeated local SIG labels."""
     c1 = _make_schematic(
@@ -225,6 +227,7 @@ def _make_hierarchy_fixture(
             ("SIG", 66.04, 50.8, 180, "label"),
             ("GLB", 86.36, 50.8, 0, "global_label"),
         ],
+        groups=child1_groups,
     )
     c2 = _make_schematic(
         tmp_path,
@@ -242,6 +245,7 @@ def _make_hierarchy_fixture(
             ("SIG", 66.04, 50.8, 180, "label"),
             ("GLB", 86.36, 50.8, 0, "global_label"),
         ],
+        groups=child2_groups,
     )
     root = _make_schematic(tmp_path, name="root.kicad_sch", placements=[])
     s1 = _add_sheet_symbol(
@@ -1081,6 +1085,14 @@ def test_hierarchy_wiring_review_attribution_scope_and_missing_pin(tmp_path, mon
         for i in issues
     )
     assert child2["clean"] is False and root_sheet["clean"] is False
+    cross = result["hierarchy"]["cross_sheet_unconnected"]
+    assert {item["kind"] for item in cross} >= {
+        "hierarchical_label_missing_sheet_pin",
+        "sheet_pin_missing_hierarchical_label",
+    }
+    assert result["cross_sheet_unconnected"] == cross
+    assert all(item.get("sheet_path") in result["sheet_paths"] for item in cross)
+    assert result["hierarchy"]["cross_sheet_extra_connections"] == []
     assert all(item.get("sheet_path") in result["sheet_paths"] for item in result["label_issues"])
     for sheet in result["sheets"]:
         assert sheet["erc"]["available"] is True
@@ -1148,6 +1160,236 @@ def test_hierarchy_sheet_filter_and_per_sheet_overlay(tmp_path, monkeypatch):
     for p, snap in before.items():
         assert _snapshot(str(p)) == snap
         assert not Path(p + ".bak").exists()
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_hierarchy_global_nets_and_groups_filters(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    fx = _make_hierarchy_fixture(tmp_path, child1_groups={"R1": "g1"})
+    wiring = _tools()["schematic_review_wiring"]
+
+    # SIG exists only on child sheets (absent on root) and is still matched.
+    sig = _run(wiring(schematic_path=fx["root"], nets=["SIG"]))
+    assert sig["success"] is True
+    assert sig["filter_matched"] is True
+    assert sig["nets_filter"] == ["SIG"]
+    assert sig["unmatched_nets"] == []
+    assert sig["clean"] is True
+    assert all(sheet["filter_matched"] for sheet in sig["sheets"])
+    assert all(sheet["nets_filter"] == ["SIG"] for sheet in sig["sheets"])
+
+    # GLB is a global label on children only; partial match keeps unmatched
+    # names global rather than per-sheet.
+    glb = _run(wiring(schematic_path=fx["root"], nets=["GLB", "NOPE"]))
+    assert glb["success"] is True
+    assert glb["filter_matched"] is True
+    assert glb["nets_filter"] == ["GLB"]
+    assert glb["unmatched_nets"] == ["NOPE"]
+    assert glb["clean"] is True
+
+    unmatched = _run(wiring(schematic_path=fx["root"], nets=["NOPE"]))
+    assert unmatched["success"] is True
+    assert unmatched["filter_matched"] is False
+    assert unmatched["clean"] is False
+    assert unmatched["nets_filter"] == []
+    assert unmatched["unmatched_nets"] == ["NOPE"]
+    assert unmatched["connectivity"]["unconnected_pins"] == []
+
+    placement = _tools()["schematic_review_placement"]
+    grouped = _run(placement(schematic_path=fx["root"], groups=["g1", "ghost"]))
+    assert grouped["success"] is True
+    assert grouped["filter_matched"] is True
+    assert grouped["groups_filter"] == ["g1"]
+    assert grouped["unmatched_groups"] == ["ghost"]
+    assert grouped["unmatched"] == ["ghost"]
+    assert grouped["sheets"][1]["summary"]["symbol_count"] == 1
+    assert grouped["sheets"][2]["summary"]["symbol_count"] == 0
+
+    no_group = _run(placement(schematic_path=fx["root"], groups=["ghost"]))
+    assert no_group["success"] is True
+    assert no_group["filter_matched"] is False
+    assert no_group["clean"] is False
+    assert no_group["groups_filter"] == []
+    assert no_group["unmatched_groups"] == ["ghost"]
+    assert all(sheet["summary"]["symbol_count"] == 0 for sheet in no_group["sheets"])
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_hierarchy_sheet_filter_preserves_cross_sheet_issue_scope(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    fx = _make_hierarchy_fixture(tmp_path, child2_pin="OUT")
+    wiring = _tools()["schematic_review_wiring"]
+
+    full = _run(wiring(schematic_path=fx["root"]))
+    root_path, child1_path, child2_path = [sheet["sheet_path"] for sheet in full["sheets"]]
+    assert len(full["hierarchy_issues"]) == 2
+
+    root_only = _run(wiring(schematic_path=fx["root"], sheet_paths=[root_path]))
+    assert root_only["success"] is True
+    assert root_only["filter_matched"] is True
+    assert len(root_only["sheets"]) == 1
+    assert root_only["sheets"][0]["clean"] is False
+    assert root_only["clean"] is False
+    assert [item["rule"] for item in root_only["hierarchy_issues"]] == [
+        "sheet_pin_missing_hierarchical_label"
+    ]
+    assert root_only["hierarchy_issues"][0]["sheet_path"] == root_path
+
+    child2_only = _run(wiring(schematic_path=fx["root"], sheet_paths=[child2_path]))
+    assert child2_only["success"] is True
+    assert child2_only["filter_matched"] is True
+    assert child2_only["sheets"][0]["clean"] is False
+    assert child2_only["clean"] is False
+    assert [item["rule"] for item in child2_only["hierarchy_issues"]] == [
+        "hierarchical_label_missing_sheet_pin"
+    ]
+    assert child2_only["hierarchy_issues"][0]["sheet_path"] == child2_path
+
+    child1_only = _run(wiring(schematic_path=fx["root"], sheet_paths=[child1_path]))
+    assert child1_only["success"] is True
+    assert child1_only["filter_matched"] is True
+    assert child1_only["hierarchy_issues"] == []
+    assert child1_only["sheets"][0]["clean"] is True
+    assert child1_only["clean"] is True
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_hierarchy_cross_sheet_logical_net_and_extra_connection(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    fx = _make_hierarchy_fixture(tmp_path)
+    wiring = _tools()["schematic_review_wiring"]
+    clean = _run(wiring(schematic_path=fx["root"]))
+    assert clean["hierarchy"]["cross_sheet_unconnected"] == []
+    assert clean["hierarchy"]["cross_sheet_extra_connections"] == []
+    assert clean["cross_sheet_unconnected"] == []
+    assert clean["cross_sheet_extra_connections"] == []
+
+    # Force the Kicad baseline to keep the two GLB pins in distinct logical
+    # nets while the actual global labels join them across child sheets.
+    real_export = review_tools.export_kicad_netlist
+
+    def _split_glb_export(path):
+        exported = real_export(path)
+        nets = []
+        for net in exported["nets"]:
+            if net["name"] == "GLB":
+                for index, node in enumerate(net["nodes"]):
+                    nets.append({"name": f"GLB_LOGICAL_{index}", "nodes": [node]})
+            else:
+                nets.append(net)
+        return {"components": exported["components"], "nets": nets}
+
+    monkeypatch.setattr(review_tools, "export_kicad_netlist", _split_glb_export)
+    extra = _run(wiring(schematic_path=fx["root"]))
+    assert extra["success"] is True
+    extra_items = extra["hierarchy"]["cross_sheet_extra_connections"]
+    assert len(extra_items) == 1
+    item = extra_items[0]
+    assert item["rule"] == "cross_sheet_extra_connection"
+    assert item["kind"] == "logical_nets_short"
+    assert item["nets"] == ["GLB_LOGICAL_0", "GLB_LOGICAL_1"]
+    assert set(item["sheet_paths"]) == {
+        extra["sheets"][1]["sheet_path"],
+        extra["sheets"][2]["sheet_path"],
+    }
+    assert {pin["ref"] for pin in item["pins"]} == {"R2", "R4"}
+    assert extra["clean"] is False
+    assert extra["summary"]["cross_sheet_extra_connection_count"] == 1
+    assert all(sheet["clean"] is False for sheet in extra["sheets"][1:])
+
+    # Break the actual parent link while the logical baseline still says the
+    # two child pins share one net.
+    root = Path(fx["root"])
+    sch = safe_schematic(str(root))
+    for wire in list(sch.wire):
+        wire.delete()
+    save_schematic(str(root), sch)
+    _remove_backup(str(root))
+
+    def _clean_baseline(path):
+        return {
+            "components": ["R1", "R2", "R3", "R4"],
+            "nets": [
+                {
+                    "name": "/Sheet1/IN",
+                    "nodes": [
+                        {"ref": "R1", "pin": "1"},
+                        {"ref": "R3", "pin": "1"},
+                    ],
+                },
+                {
+                    "name": "/Sheet1/SIG",
+                    "nodes": [
+                        {"ref": "R1", "pin": "2"},
+                        {"ref": "R2", "pin": "1"},
+                    ],
+                },
+                {
+                    "name": "/Sheet2/SIG",
+                    "nodes": [
+                        {"ref": "R3", "pin": "2"},
+                        {"ref": "R4", "pin": "1"},
+                    ],
+                },
+                {
+                    "name": "GLB",
+                    "nodes": [
+                        {"ref": "R2", "pin": "2"},
+                        {"ref": "R4", "pin": "2"},
+                    ],
+                },
+            ],
+        }
+
+    monkeypatch.setattr(review_tools, "export_kicad_netlist", _clean_baseline)
+    broken = _run(wiring(schematic_path=fx["root"]))
+    logical = [
+        issue
+        for issue in broken["hierarchy"]["cross_sheet_unconnected"]
+        if issue["kind"] == "logical_net_not_realized"
+    ]
+    assert len(logical) == 1
+    assert logical[0]["net"] == "/Sheet1/IN"
+    assert set(logical[0]["sheet_paths"]) == {
+        broken["sheets"][1]["sheet_path"],
+        broken["sheets"][2]["sheet_path"],
+    }
+    assert {pin["ref"] for pin in logical[0]["pins"]} == {"R1", "R3"}
+    assert broken["clean"] is False
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_reused_child_sheet_instances_are_not_cycles(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    shared = _make_clean(tmp_path, "shared.kicad_sch")
+    assert Path(shared).is_file()
+    root = _make_schematic(tmp_path, name="reused_root.kicad_sch", placements=[])
+    s1 = _add_sheet_symbol(root, "S1", "shared.kicad_sch", 100.33, 49.53, 39.37, 30.48, [])
+    s2 = _add_sheet_symbol(root, "S2", "shared.kicad_sch", 199.39, 49.53, 39.37, 30.48, [])
+    assert s1["sheet_uuid"] != s2["sheet_uuid"]
+    wiring = _run(_tools()["schematic_review_wiring"](schematic_path=root))
+    assert wiring["success"] is True
+    assert wiring["hierarchy_sheet_count"] == 3
+    assert wiring["hierarchy_cycles"] == []
+    assert len(wiring["sheets"]) == 3
+    reused = wiring["sheets"][1:]
+    assert {sheet["sheet_file"] for sheet in reused} == {"shared.kicad_sch"}
+    assert len({sheet["sheet_path"] for sheet in reused}) == 2
+    assert all(sheet["clean"] for sheet in wiring["sheets"])
+    assert wiring["hierarchy"]["cross_sheet_unconnected"] == []
+    assert wiring["hierarchy"]["cross_sheet_extra_connections"] == []
+    placement = _run(_tools()["schematic_review_placement"](schematic_path=root))
+    assert placement["success"] is True
+    assert placement["hierarchy_sheet_count"] == 3
+    assert len(placement["sheets"]) == 3
 
 
 @pytest.mark.parametrize(

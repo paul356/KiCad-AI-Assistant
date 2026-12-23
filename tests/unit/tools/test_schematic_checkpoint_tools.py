@@ -524,13 +524,22 @@ def test_restore_hierarchy_write_failure_rolls_back_every_file(tmp_path, monkeyp
     for p, data in edited.items():
         p.write_bytes(data)
 
+    pre_existing_root_backup = b"pre-existing root backup bytes"
+    _backup(root).write_bytes(pre_existing_root_backup)
     real_write = checkpoint_manager.atomic_write_with
-    failed = {"done": False}
+    write_calls: list[str] = []
 
     def _flaky_atomic(path, writer, *, create_backup=False):
-        if str(path).endswith("child.kicad_sch") and not failed["done"]:
-            failed["done"] = True
-            raise OSError("simulated disk full")
+        if create_backup:
+            write_calls.append(str(path))
+            if len(write_calls) == 2:
+                # The first sorted target (child) has already been overwritten
+                # and backed up; fail on the second write (root) to exercise
+                # real rollback of a completed write.
+                assert Path(str(path)).name == "root.kicad_sch"
+                assert Path(child).read_bytes() == original[child]
+                assert _backup(child).read_bytes() == edited[child]
+                raise OSError("simulated disk full on second file")
         return real_write(path, writer, create_backup=create_backup)
 
     monkeypatch.setattr(checkpoint_manager, "atomic_write_with", _flaky_atomic)
@@ -544,8 +553,13 @@ def test_restore_hierarchy_write_failure_rolls_back_every_file(tmp_path, monkeyp
     assert result["success"] is False
     assert result["reason"] == "write_failed"
     assert result["written"] is False
+    assert len(write_calls) == 2
+    assert Path(write_calls[0]).name == "child.kicad_sch"
     assert {p: p.read_bytes() for p in (root, child)} == edited
-    assert not _backup(root).exists() and not _backup(child).exists()
+    # The first write's new backup is removed and the pre-existing backup is restored.
+    assert not _backup(child).exists()
+    assert _backup(root).read_bytes() == pre_existing_root_backup
+    assert not list(root.parent.glob("*.tmp"))
 
 
 def test_restore_format_version_mismatch_rejected_for_schematic_and_pcb(tmp_path):
@@ -640,6 +654,63 @@ def test_restore_legacy_format_version_1_schematic_record(tmp_path):
     assert schematic_path.read_bytes() == original
     assert _backup(schematic_path).read_bytes() == edited
     assert restored["file_count"] == 1
+
+
+def test_reused_child_instances_dedup_checkpoint_files(tmp_path):
+    from tests.unit.tools.test_schematic_review_tools import (
+        _add_sheet_symbol,
+        _make_clean,
+        _make_schematic,
+    )
+
+    shared = _make_clean(tmp_path, "shared.kicad_sch")
+    root = _make_schematic(tmp_path, name="reused_root.kicad_sch", placements=[])
+    s1 = _add_sheet_symbol(root, "S1", "shared.kicad_sch", 100.33, 49.53, 39.37, 30.48, [])
+    s2 = _add_sheet_symbol(root, "S2", "shared.kicad_sch", 199.39, 49.53, 39.37, 30.48, [])
+    assert s1["sheet_uuid"] != s2["sheet_uuid"]
+    root_path, shared_path = Path(root), Path(shared)
+    original = {p: p.read_bytes() for p in (root_path, shared_path)}
+    storage = tmp_path / "store"
+    tools = _tools()
+    saved = _run(tools["save_schematic_checkpoint"](schematic_path=root, storage_dir=str(storage)))
+    assert saved["success"] is True
+    assert saved["file_count"] == 2
+    assert len(saved["files"]) == 2
+    assert [f["relative_path"] for f in saved["files"]] == [
+        "reused_root.kicad_sch",
+        "shared.kicad_sch",
+    ]
+    assert len(saved["sheets"]) == 3
+    shared_file = next(f for f in saved["files"] if f["relative_path"] == "shared.kicad_sch")
+    assert len(set(shared_file["sheet_paths"])) == 2
+    shared_instances = [s for s in saved["sheets"] if s["sheet_file"] == "shared.kicad_sch"]
+    assert len(shared_instances) == 2
+    assert len({s["sheet_path"] for s in shared_instances}) == 2
+    assert saved["manifest_sha256"]
+
+    listed = _run(
+        tools["list_schematic_checkpoints"](schematic_path=root, storage_dir=str(storage))
+    )
+    entry = listed["checkpoints"][0]
+    assert entry["file_count"] == 2
+    assert len(entry["sheets"]) == 3
+    assert len(entry["files"]) == 2
+
+    for path, payload in original.items():
+        path.write_bytes(payload + b"; edited")
+    changed = {p: p.read_bytes() for p in (root_path, shared_path)}
+    restored = _run(
+        tools["restore_schematic_checkpoint"](
+            schematic_path=root,
+            checkpoint_id=saved["checkpoint_id"],
+            storage_dir=str(storage),
+        )
+    )
+    assert restored["success"] is True
+    assert restored["file_count"] == 2
+    assert {p: p.read_bytes() for p in (root_path, shared_path)} == original
+    assert _backup(root_path).read_bytes() == changed[root_path]
+    assert _backup(shared_path).read_bytes() == changed[shared_path]
 
 
 def test_schematic_checkpoint_tools_policies():
