@@ -11,6 +11,7 @@ and full hierarchical net names.
 from collections.abc import Iterable
 import os
 import re
+import tempfile
 from typing import Any
 import uuid
 
@@ -21,6 +22,7 @@ from kcaa.tools.pcb_library_tools import (
     _find_footprint_mod_path,
     _place_many_footprints,
 )
+from kcaa.utils import netlist_parser
 from kcaa.utils.netlist_parser import (
     extract_hierarchy_netlist,
     extract_netlist,
@@ -255,37 +257,32 @@ _SHORT_SYSTEM_ROOT_NAMES = (
     "root",
     "data",
 )
-# Path text stops at whitespace/punctuation; the only interior space allowed
-# is the fixed macOS phrase "Application Support", modeled as one segment.
-_PATH_SEGMENT_ATOM = r"(?:Application Support|[^/\s;,:()\[\]{}='\"<>]+)"
-_PATH_REST_SEGMENTS = r"(?:/" + _PATH_SEGMENT_ATOM + r")*"
-_PATH_FULL = r"/" + _PATH_SEGMENT_ATOM + _PATH_REST_SEGMENTS
-_PATH_BOUNDARY = r"(?=$|[\s;,:()\[\]{}='\"<>])"
+# Path grammar shared by POSIX/Windows patterns: an ordinary segment may
+# contain interior dots but never ends with sentence punctuation.  A phrase
+# of space-separated segments is only part of a path when another separator
+# follows it; the final segment never absorbs trailing prose.  A suffix may
+# anchor a spaced file name (e.g. "My pretty.pretty").
+_PATH_SEG = r"[^\s/;,:()\[\]{}='\"<>!?]*[^\s/;,:()\[\]{}='\"<>!?.]"
+_PATH_SPACED = _PATH_SEG + r"(?: " + _PATH_SEG + r")+"
+_PATH_MIDDLE = r"(?:" + _PATH_SPACED + r"|" + _PATH_SEG + r")/"
+_PATH_TAIL_ANY = r"(?:" + _PATH_MIDDLE + r")*" + _PATH_SEG + r"/?"
+_PATH_TAIL_MIN2 = r"(?:" + _PATH_MIDDLE + r")+" + _PATH_SEG + r"/?"
+_PATH_BOUNDARY = r"(?=$|[\s;,:()\[\]{}='\"<>!?]|\.(?!\w))"
 _POSIX_ROOT_PARTS: list[str] = []
-# Fixed multi-word macOS directory; the phrase is explicit and only consumes
-# following path segments, so trailing diagnostics prose is never eaten.
+# Fixed multi-word macOS directory; the phrase is explicit and its optional
+# tail only consumes path segments, so trailing diagnostics prose is never
+# eaten.
 _POSIX_ROOT_PARTS.append(
     re.escape("/Library/Application Support")
-    + r"(?:/"
-    + _PATH_SEGMENT_ATOM
-    + _PATH_REST_SEGMENTS
-    + r")?"
-    + r"/?"
+    + r"(?:/(?:"
+    + _PATH_TAIL_ANY
+    + r")?)?"
     + _PATH_BOUNDARY
 )
 for _name in _SHORT_SYSTEM_ROOT_NAMES:
-    _POSIX_ROOT_PARTS.append(
-        re.escape(f"/{_name}/")
-        + _PATH_SEGMENT_ATOM
-        + r"/"
-        + _PATH_SEGMENT_ATOM
-        + _PATH_REST_SEGMENTS
-        + r"/?"
-    )
+    _POSIX_ROOT_PARTS.append(re.escape(f"/{_name}/") + _PATH_TAIL_MIN2 + _PATH_BOUNDARY)
 for _name in _SYSTEM_ROOT_NAMES:
-    _POSIX_ROOT_PARTS.append(
-        re.escape(f"/{_name}/") + _PATH_SEGMENT_ATOM + _PATH_REST_SEGMENTS + r"/?"
-    )
+    _POSIX_ROOT_PARTS.append(re.escape(f"/{_name}/") + _PATH_TAIL_ANY + _PATH_BOUNDARY)
 _POSIX_PATH_PATTERN = re.compile(r"(?<![\w.>:/])(?:" + "|".join(_POSIX_ROOT_PARTS) + r")")
 # Software/library/project suffixes identify host paths regardless of parent
 # root.  Text suffixes (.md/.txt) are deliberately excluded so hierarchical
@@ -319,56 +316,171 @@ _FILE_PATH_SUFFIXES = (
 _SUFFIX_ALTERNATION = "|".join(
     re.escape(suffix) for suffix in sorted(_FILE_PATH_SUFFIXES, key=len, reverse=True)
 )
+_PATH_FINAL_SPACED = r"(?:" + _PATH_SPACED + r"|" + _PATH_SEG + r")"
 _SUFFIXED_PATH_PATTERN = re.compile(
-    r"(?<![\w.>:/])(?:"
-    + _PATH_FULL
-    + r"\.app/"
-    + _PATH_REST_SEGMENTS
-    + r"|"
-    + _PATH_FULL
+    r"(?<![\w.>:/])/(?:"
+    + _PATH_MIDDLE
+    + r")*"
+    + _PATH_FINAL_SPACED
     + r"\.(?:"
     + _SUFFIX_ALTERNATION
     + r")"
-    + r")"
     + _PATH_BOUNDARY
 )
-# Windows paths with spaces are limited to the fixed Program Files roots;
-# extra spaces in a Windows path are not consumed as generic prose.
-_WINDOWS_PROGRAM_FILES_PATTERN = re.compile(
-    r"(?<![\w/:])[A-Za-z]:[\\/]Program Files(?: \(x86\))?[\\/]" + r"[^\s;,:()\[\]{}='\"<>]*"
+_APP_PATH_PATTERN = re.compile(
+    r"(?<![\w.>:/])/(?:"
+    + _PATH_MIDDLE
+    + r")*"
+    + _PATH_FINAL_SPACED
+    + r"\.app/"
+    + r"(?:"
+    + _PATH_MIDDLE
+    + r")*(?:"
+    + _PATH_SEG
+    + r"/?)?"
+    + _PATH_BOUNDARY
 )
-_DRIVE_PATH_PATTERN = re.compile(r"(?<![\w/:])[A-Za-z]:[\\/][^\s;,:()\[\]{}='\"<>]*")
+# Windows path grammar mirrors the POSIX intermediate-space rule; the fixed
+# Program Files roots are handled explicitly (including bare forms).
+_WIN_SEG = r"[^\s/\\;,:()\[\]{}='\"<>!?]*[^\s/\\;,:()\[\]{}='\"<>!?.]"
+_WIN_SPACED = _WIN_SEG + r"(?: " + _WIN_SEG + r")+"
+_WIN_MIDDLE = r"(?:" + _WIN_SPACED + r"|" + _WIN_SEG + r")[\\/]"
+_WIN_TAIL_ANY = r"(?:" + _WIN_MIDDLE + r")*" + _WIN_SEG + r"[\\/]?"
+_WINDOWS_PROGRAM_FILES_PATTERN = re.compile(
+    r"(?<![\w/:])[A-Za-z]:[\\/]Program Files(?: \(x86\))?"
+    + r"(?:[\\/](?:"
+    + _WIN_TAIL_ANY
+    + r")?)?"
+    + _PATH_BOUNDARY
+)
+_DRIVE_PATH_PATTERN = re.compile(r"(?<![\w/:])[A-Za-z]:[\\/]" + _WIN_TAIL_ANY + _PATH_BOUNDARY)
 # UNC paths only at a token start (not after ':' or '/', so http://, https://
 # and file:// URLs stay intact).
 _UNC_PATH_PATTERN = re.compile(r"(?<![\w.>:/])(?:\\\\|//)[^\s;,:()\[\]{}='\"<>]+")
 
 
 def _collect_local_path_roots(schematic_path: str, pcb_path: str) -> tuple[str, ...]:
-    """Collect project and library roots used by multi-page diagnostics.
+    """Collect literal host paths/roots that may appear in diagnostics.
 
-    Only reads input-adjacent configuration: the schematic/PCB project
-    directories and any ``fp-lib-table`` reachable from them (including
-    optional user/global tables via the existing helper).  Resolved absolute
-    library URIs are added so custom roots outside the known system prefixes
-    can be redacted too.  Any failure is ignored: diagnostics must still be
-    produced when configuration is missing or malformed.
+    Only reads input-adjacent state: input schematic/PCB files and their
+    directories, all reachable hierarchy pages, project files, home and the
+    temp directory, expanded ``fp-lib-table`` library URIs (``${KIPRJMOD}`` /
+    ``${KICAD*}`` with spaces allowed), and the resolved ``kicad-cli`` path,
+    its directory and its ``Contents``/``.app`` bundle roots when derivable.
+    Longest-first literal replacement then redacts whole paths (including
+    spaced ones) before any regex runs.  Any lookup failure is ignored so
+    diagnostics are still produced with missing or malformed configuration.
     """
     roots: set[str] = set()
+
+    def add_candidate(value: object) -> None:
+        if not value:
+            return
+        text = str(value)
+        if not text or text == os.sep:
+            return
+        roots.add(text)
+        try:
+            real = os.path.realpath(text)
+        except OSError:
+            real = ""
+        if real and real != text:
+            roots.add(real)
+        if os.path.isfile(text):
+            parent = os.path.dirname(text)
+            if parent:
+                roots.add(parent)
+
+    input_paths = [path for path in (schematic_path, pcb_path) if path]
+    for path in input_paths:
+        add_candidate(path)
+        abs_path = os.path.abspath(path)
+        add_candidate(abs_path)
+        add_candidate(os.path.dirname(abs_path))
+        try:
+            add_candidate(os.path.dirname(os.path.realpath(abs_path)))
+        except OSError:
+            pass
+
+    try:
+        pages, _page_errors = netlist_parser._collect_hierarchy_pages(schematic_path)
+    except Exception:
+        pages = []
+    for page in pages:
+        page_file = page.get("file")
+        if page_file:
+            add_candidate(page_file)
+            add_candidate(os.path.abspath(page_file))
+            try:
+                add_candidate(os.path.realpath(page_file))
+            except OSError:
+                pass
+
     project_files: list[str] = []
-    for path in (schematic_path, pcb_path):
+    for path in input_paths:
         try:
             project_file = find_project_file(path)
         except Exception:
             project_file = None
         if project_file:
             project_files.append(project_file)
+            add_candidate(project_file)
+            add_candidate(os.path.abspath(project_file))
+            try:
+                add_candidate(os.path.realpath(project_file))
+            except OSError:
+                pass
+            add_candidate(os.path.dirname(os.path.abspath(project_file)))
+
     scopes = {
         os.path.dirname(os.path.abspath(schematic_path)),
         os.path.dirname(os.path.abspath(pcb_path)),
     }
     for project_file in project_files:
         scopes.add(os.path.dirname(os.path.abspath(project_file)))
-    roots.update(scopes)
+    for scope in scopes:
+        add_candidate(scope)
+        try:
+            add_candidate(os.path.realpath(scope))
+        except OSError:
+            pass
+
+    home = os.path.expanduser("~")
+    if home:
+        add_candidate(home)
+        try:
+            add_candidate(os.path.realpath(home))
+        except OSError:
+            pass
+    temp_dir = tempfile.gettempdir()
+    if temp_dir:
+        add_candidate(temp_dir)
+        try:
+            add_candidate(os.path.realpath(temp_dir))
+        except OSError:
+            pass
+
+    env = {key: value for key, value in os.environ.items() if key.startswith("KICAD")}
+
+    def expand_uri(raw: str, scope: str) -> str:
+        value = os.path.expanduser(str(raw or "").strip())
+        if not value or "${" not in value:
+            return value
+        local_env = dict(env)
+        local_env["KIPRJMOD"] = scope
+
+        def replace(match: re.Match[str]) -> str:
+            name = match.group(1)
+            return local_env.get(name, match.group(0))
+
+        return re.sub(r"\$\{([^}]+)\}", replace, value)
+
+    def is_absolute_path(value: str) -> bool:
+        return bool(
+            os.path.isabs(value)
+            or value.startswith(("\\\\", "//"))
+            or re.match(r"^[A-Za-z]:[\\/]", value)
+        )
 
     for scope in scopes:
         try:
@@ -376,25 +488,65 @@ def _collect_local_path_roots(schematic_path: str, pcb_path: str) -> tuple[str, 
         except Exception:
             libraries = []
         for library in libraries:
-            raw_uri = str(library.get("uri") or "").strip()
-            if not raw_uri or "${" in raw_uri:
-                continue
-            if not (
-                os.path.isabs(raw_uri)
-                or raw_uri.startswith(("\\\\", "//"))
-                or re.match(r"^[A-Za-z]:[\\/]", raw_uri)
-            ):
-                continue
-            normalized = os.path.normpath(raw_uri)
-            roots.update((raw_uri, normalized))
-            try:
-                real_uri = os.path.realpath(normalized)
-            except OSError:
-                real_uri = ""
-            if real_uri:
-                roots.add(real_uri)
-            if os.path.isfile(normalized):
-                roots.add(os.path.dirname(normalized))
+            for key in ("uri", "raw_uri"):
+                raw = str(library.get(key) or "").strip()
+                if not raw:
+                    continue
+                expanded = expand_uri(raw, scope)
+                if "${" in expanded or not is_absolute_path(expanded):
+                    continue
+                normalized = os.path.normpath(expanded)
+                add_candidate(expanded)
+                add_candidate(normalized)
+                try:
+                    add_candidate(os.path.realpath(normalized))
+                except OSError:
+                    pass
+                if os.path.isfile(normalized):
+                    add_candidate(os.path.dirname(normalized))
+
+    def add_cli_candidates(cli_path: object) -> None:
+        raw = str(cli_path or "").strip()
+        if not raw or not is_absolute_path(raw):
+            return
+        variants = {raw}
+        try:
+            variants.add(os.path.abspath(raw))
+        except OSError:
+            pass
+        try:
+            variants.add(os.path.realpath(raw))
+        except OSError:
+            pass
+        for variant in variants:
+            add_candidate(variant)
+            current = os.path.dirname(variant)
+            add_candidate(current)
+            for _ in range(8):
+                if not current or current == os.sep:
+                    break
+                base = os.path.basename(current)
+                lower_base = base.lower()
+                if base in ("Contents", "MacOS", "Resources", "Frameworks") or lower_base.endswith(
+                    ".app"
+                ):
+                    add_candidate(current)
+                if lower_base.endswith(".app"):
+                    add_candidate(os.path.join(current, "Contents"))
+                    add_candidate(os.path.join(current, "Contents", "MacOS"))
+                    break
+                parent = os.path.dirname(current)
+                if parent == current:
+                    break
+                current = parent
+
+    cli_path = None
+    try:
+        cli_path = netlist_parser.find_kicad_cli()
+    except Exception:
+        cli_path = None
+    add_cli_candidates(cli_path)
+
     return tuple(
         sorted(
             (root for root in roots if root and root != os.sep),
@@ -417,10 +569,11 @@ def _redact_local_paths(
     hierarchical net names, URLs, or ordinary text:
 
     1. Known schematic/PCB directories, their realpaths and the user's home
-       directory are replaced with ``.``; project and library roots collected
-       from input-adjacent config (``extra_roots``) are replaced with
-       ``<path>``.  Longest candidates are replaced first so nested project
-       roots cannot leak through a shorter home prefix.
+       directory are replaced with ``.``; all literal root/path candidates
+       collected from input-adjacent state (``extra_roots`` — pages, project
+       files, libraries, temp directory, CLI/bundle roots) are replaced with
+       ``<path>``.  Longest candidates are replaced first so nested or spaced
+       paths cannot leak fragments.
     2. Remaining tokens are redacted at a token boundary (not after a letter,
        digit, ``.``, ``:`` or ``/``) when they are:
        - a known case-sensitive POSIX root.  Explicit system roots (``/tmp``,
@@ -428,17 +581,25 @@ def _redact_local_paths(
          need one segment; short collision-prone roots (``/Library``,
          ``/lib``, ``/bin``, ``/sbin``, ``/System``, ``/opt``, ``/srv``,
          ``/data``, ``/root``) need at least two segments, so
-         ``/Library/CLK`` and ``/lib/SIG`` stay net names.  Only the fixed
-         multi-word roots ``/Library/Application Support`` and Windows
-         ``Program Files`` / ``Program Files (x86)`` allow a literal space;
-         all other path tokens stop at whitespace/punctuation, so trailing
-         prose (``Some Text``, ``The schematic is broken``, ``NOTE``) is kept;
+         ``/Library/CLK`` and ``/lib/SIG`` stay net names.  Arbitrary
+         space-joined phrase segments are part of a path only when a
+         separator follows them (``/Users/John Doe/proj/...``,
+         ``/Applications/Google Chrome.app/...``,
+         ``/Library/Application Support/My Vendor/...``,
+         ``/custom/My Libs/My pretty.pretty``); the final segment never
+         absorbs trailing prose (``Some Text``, ``The schematic is broken``,
+         ``NOTE``).  The fixed ``/Library/Application Support`` and Windows
+         ``Program Files`` / ``Program Files (x86)`` roots match even bare or
+         followed by sentence punctuation;
        - a path ending in the software/library/project suffix whitelist
          (``.pretty``, ``.kicad_*``, ``.py``, ``.so``, ``.app``, …;
-         ``.md``/``.txt`` are excluded) at token end, or containing ``.app/``;
-       - a Windows drive path (with fixed ``Program Files`` handling) or
-         UNC path at token start (``http://``, ``https://``, ``file://`` are
-         not rewritten).
+         ``.md``/``.txt`` are excluded) with sentence punctuation ``. ! ?``
+         left outside the path, or containing ``.app/`` followed by arbitrary
+         segments (including ``Contents/MacOS/...``);
+       - a Windows drive path (same intermediate-space rule, plus fixed
+         ``Program Files`` handling including the bare root) or a UNC path at
+         token start (``http://``, ``https://``, ``file://`` are not
+         rewritten).
 
     Net names such as ``/Power/LOCAL``, ``/Amp/LOCAL``, ``/CROSS/``,
     ``/SIG``, ``/Power/LOCAL.md`` and ``/U10_A`` remain intact.
@@ -470,6 +631,7 @@ def _redact_local_paths(
         text = text.replace(candidate, replacements[candidate])
     text = _WINDOWS_PROGRAM_FILES_PATTERN.sub("<path>", text)
     text = _POSIX_PATH_PATTERN.sub("<path>", text)
+    text = _APP_PATH_PATTERN.sub("<path>", text)
     text = _SUFFIXED_PATH_PATTERN.sub("<path>", text)
     text = _DRIVE_PATH_PATTERN.sub("<path>", text)
     return _UNC_PATH_PATTERN.sub("<path>", text)
@@ -673,7 +835,16 @@ def register_sync_tools(mcp: FastMCP) -> None:
             _collect_local_path_roots(schematic_path, pcb_path) if hierarchical else ()
         )
         if hierarchical:
-            netlist = extract_hierarchy_netlist(schematic_path)
+            try:
+                netlist = extract_hierarchy_netlist(schematic_path)
+            except Exception as exc:
+                message = _redact_local_paths(
+                    str(exc),
+                    schematic_path,
+                    pcb_path,
+                    extra_roots=redaction_roots,
+                )
+                return _result(False, dry_run, errors=[message])
         else:
             netlist = extract_netlist(schematic_path)
         if netlist.get("error"):

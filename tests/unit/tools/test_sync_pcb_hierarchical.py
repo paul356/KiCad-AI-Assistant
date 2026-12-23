@@ -518,6 +518,124 @@ class TestFakeSyncErrorsAndPaths:
             [str(tmp_path), os.path.expanduser("~"), custom_uri],
         )
 
+    def test_spaced_cli_path_redacted_from_errors(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        cli = "/Applications/KiCad Nightly (7.0)/KiCad.app/Contents/MacOS/kicad-cli"
+        monkeypatch.setattr(
+            netlist_parser,
+            "find_kicad_cli",
+            lambda *_args, **_kwargs: cli,
+        )
+
+        def fail_export(_path):
+            raise netlist_parser.NetlistExportError(
+                f"cannot start CLI at {cli} for {fx['nested_path']}: boom"
+            )
+
+        monkeypatch.setattr(netlist_parser, "export_kicad_netlist", fail_export)
+        clear_netlist_cache()
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        result = _sync(fx["root_path"], board, dry_run=False)
+
+        assert result["success"] is False
+        assert _board_bytes(board) == before
+        joined = "\n".join(result["errors"])
+        assert "<path>" in joined
+        for fragment in (
+            "/Applications",
+            "KiCad Nightly",
+            "KiCad.app",
+            "Contents",
+            "MacOS",
+            "Nightly",
+            "(7.0)",
+            str(tmp_path),
+            fx["nested_path"],
+        ):
+            assert fragment not in joined, f"leaked {fragment!r} in {joined!r}"
+        _assert_no_host_paths(result["errors"], [str(tmp_path), cli, "/Applications"])
+
+    def test_raised_hierarchy_error_paths_redacted(self, tmp_path, monkeypatch):
+        import kcaa.tools.sync_tools as sync_tools
+
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        cli = "/Applications/KiCad Nightly (7.0)/KiCad.app/Contents/MacOS/kicad-cli"
+
+        def raise_hierarchy(_path):
+            raise RuntimeError(f"failed page {fx['nested_path']} via {cli}")
+
+        monkeypatch.setattr(sync_tools, "extract_hierarchy_netlist", raise_hierarchy)
+        monkeypatch.setattr(
+            netlist_parser,
+            "find_kicad_cli",
+            lambda *_args, **_kwargs: cli,
+        )
+        clear_netlist_cache()
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        result = _sync(fx["root_path"], board, dry_run=False)
+
+        assert result["success"] is False
+        assert _board_bytes(board) == before
+        joined = "\n".join(result["errors"])
+        assert "<path>" in joined
+        for fragment in (
+            str(tmp_path),
+            fx["nested_path"],
+            "/Applications",
+            "KiCad Nightly",
+            "KiCad.app",
+            "Contents",
+            "MacOS",
+            "Nightly",
+            "(7.0)",
+        ):
+            assert fragment not in joined, f"leaked {fragment!r} in {joined!r}"
+        _assert_no_host_paths(result["errors"], [str(tmp_path), cli, "/Applications"])
+
+    def test_spaced_project_and_custom_library_path_redacted(self, tmp_path, monkeypatch):
+        project_dir = tmp_path / "proj with space"
+        fx = build_sync_hierarchy_fixture(project_dir)
+        _fake_export(monkeypatch, fx)
+        custom_uri = str(tmp_path / "Custom Libs" / "My Secret.pretty")
+        table_path = Path(fx["fp_lib_table"])
+        table = table_path.read_text(encoding="utf-8").rstrip()
+        assert table.endswith(")")
+        table_path.write_text(
+            table[:-1]
+            + '\t(lib (name "CustomLib") (type "KiCad") '
+            + f'(uri "{custom_uri}") (options "") (descr ""))\n)\n',
+            encoding="utf-8",
+        )
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        result = _sync(fx["root_path"], board)
+
+        assert result["success"] is True
+        assert result["errors"] == []
+        assert _board_bytes(board) == before
+        unmatched = {item["ref"]: item for item in result["unmatched"]}
+        reason = unmatched["R17"]["reason"]
+        assert "<path>" in reason
+        serialized = json.dumps(result, default=str)
+        for fragment in (
+            str(project_dir),
+            str(tmp_path),
+            "proj with space",
+            "Custom Libs",
+            "My Secret",
+            "My Secret.pretty",
+        ):
+            assert fragment not in serialized, f"leaked {fragment!r} in {serialized!r}"
+        _assert_no_host_paths(
+            result,
+            [str(project_dir), str(tmp_path), custom_uri, "proj with space", "Custom Libs"],
+        )
+
     def test_invalid_absolute_sheetfile_marks_only_that_ref_unmatched(self, tmp_path, monkeypatch):
         fx = build_sync_hierarchy_fixture(tmp_path)
         payload = fake_export_payload(fx)
@@ -652,6 +770,40 @@ class TestRedactLocalPaths:
             "/root/foo/bar",
         ):
             assert _redact_local_paths(f"bad {host_path} end", schematic, board) == "bad <path> end"
+        # P2-8: arbitrary space-joined intermediate directory segments (only
+        # when another separator follows), .app/ continuation, sentence
+        # punctuation boundaries, and Windows spaced/bare Program Files.
+        for host_path in (
+            "/custom/MyApp.app/Contents/MacOS/x",
+            "/Applications/Google Chrome.app/Contents/MacOS/x",
+            "/Applications/KiCad Nightly/KiCad.app/Contents/MacOS/kicad-cli",
+            "/custom/Google Chrome.app/Contents/MacOS/x",
+            "/Library/Application Support/My Vendor/x",
+            "/Users/John Doe/proj/root.kicad_sch",
+            "/custom/My Libs/My.pretty",
+            "/custom/My Libs/My pretty.pretty",
+            r"C:\Users\John Doe\proj\x",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\Program Files\KiCad\x",
+            r"C:\Program Files (x86)\KiCad\x",
+        ):
+            assert _redact_local_paths(f"bad {host_path} end", schematic, board) == (
+                "bad <path> end"
+            )
+        assert (
+            _redact_local_paths(r"bad C:\foo Some Text end", schematic, board)
+            == r"bad <path> Some Text end"
+        )
+        for sentence in (
+            ("bad /Library/Application Support.", "bad <path>."),
+            ("bad /Library/Application Support!", "bad <path>!"),
+            ("bad /Library/Application Support?", "bad <path>?"),
+            ("bad /custom/lib/My.pretty.", "bad <path>."),
+            ("bad /tmp/x.", "bad <path>."),
+        ):
+            source, expected = sentence
+            assert _redact_local_paths(source, schematic, board) == expected
         # URLs are not rewritten; real UNC paths still are.
         for url in (
             "http://example.com/x",
