@@ -15,9 +15,11 @@ import sexpdata
 
 from kcaa.tools import erc_tools
 from kcaa.tools import schematic_review_tools as review_tools
+from kcaa.tools.schematic_checkpoint_tools import register_schematic_checkpoint_tools
 from kcaa.tools.schematic_group_tools import _GROUP_PROPERTY, _set_sym_property
 from kcaa.tools.schematic_review_tools import register_schematic_review_tools
 from kcaa.tools.symbol_edit_tools import (
+    _add_lib_symbol,
     _build_placed_symbol,
     _cached_lib_symbol_raw,
 )
@@ -282,6 +284,72 @@ def _make_hierarchy_fixture(
         "sheet1_uuid": s1["sheet_uuid"],
         "sheet2_uuid": s2["sheet_uuid"],
     }
+
+
+_POWER_LIB_TEMPLATE = """
+(symbol "{name}"
+  (power)
+  (property "Reference" "#PWR" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+  (property "Value" "{name}" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+  (symbol "{name}_0_1")
+  (symbol "{name}_1_1"
+    (pin power_in line (at 0 0 90) (length 0)
+      (name "{name}" (effects (font (size 1.27 1.27))))
+      (number "1" (effects (font (size 1.27 1.27))))))
+)
+"""
+
+
+def _add_power_symbols(path: str, entries: list[tuple[str, str, float, float]]) -> None:
+    """Add ``(ref, value, x, y)`` power symbols (VCC/GND) to a schematic."""
+    sch = safe_schematic(path)
+    for ref, value, x, y in entries:
+        raw = sexpdata.loads(_POWER_LIB_TEMPLATE.replace("{name}", value))
+        _add_lib_symbol(sch.lib_symbols, raw, "power")
+        sch.new_from_list(
+            _build_placed_symbol(
+                f"power:{value}",
+                x,
+                y,
+                0,
+                1,
+                ref,
+                value,
+                _ROOT_UUID,
+                "fixture",
+                raw,
+            )
+        )
+    save_schematic(path, sch)
+    _remove_backup(path)
+
+
+def _make_power_hierarchy_fixture(tmp_path: Path) -> dict:
+    """Root + two children sharing VCC/GND rails through power symbols."""
+    page_cfg = {
+        "root.kicad_sch": ("R0", "#PWR01", "#PWR02"),
+        "child1.kicad_sch": ("R1", "#PWR11", "#PWR12"),
+        "child2.kicad_sch": ("R2", "#PWR21", "#PWR22"),
+    }
+    pages: dict[str, str] = {}
+    for file_name, (ref, vcc_ref, gnd_ref) in page_cfg.items():
+        pages[file_name] = _make_schematic(
+            tmp_path,
+            name=file_name,
+            placements=[(ref, 50.8, 50.8, 0)],
+            wires=[
+                (40.64, 48.26, 50.8, 48.26),
+                (40.64, 53.34, 50.8, 53.34),
+            ],
+        )
+        _add_power_symbols(
+            pages[file_name],
+            [(vcc_ref, "VCC", 40.64, 48.26), (gnd_ref, "GND", 40.64, 53.34)],
+        )
+    root = pages["root.kicad_sch"]
+    _add_sheet_symbol(root, "Sheet1", "child1.kicad_sch", 100.33, 49.53, 39.37, 30.48, [])
+    _add_sheet_symbol(root, "Sheet2", "child2.kicad_sch", 199.39, 49.53, 39.37, 30.48, [])
+    return pages
 
 
 def _make_clean(tmp_path: Path, name: str = "clean.kicad_sch") -> str:
@@ -1366,6 +1434,97 @@ def test_hierarchy_cross_sheet_logical_net_and_extra_connection(tmp_path, monkey
 
 @_REQUIRES_KICAD_CLI
 @pytest.mark.real_netlist_export
+def test_hierarchy_true_cycle_stops_at_back_edge(tmp_path, monkeypatch):
+    from kcaa.utils.schematic_hierarchy import enumerate_schematic_hierarchy
+
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    root = _make_schematic(tmp_path, name="cycle_root.kicad_sch", placements=[])
+    child = _make_schematic(tmp_path, name="cycle_child.kicad_sch", placements=[])
+    s_root = _add_sheet_symbol(
+        root, "Child", "cycle_child.kicad_sch", 100.33, 49.53, 39.37, 30.48, []
+    )
+    s_back = _add_sheet_symbol(
+        child, "BackToRoot", "cycle_root.kicad_sch", 100.33, 49.53, 39.37, 30.48, []
+    )
+
+    hierarchy = enumerate_schematic_hierarchy(root)
+    assert [e.sheet_file for e in hierarchy.sheets] == [
+        "cycle_root.kicad_sch",
+        "cycle_child.kicad_sch",
+    ]
+    root_sheet_path = hierarchy.sheets[0].sheet_path
+    child_sheet_path = root_sheet_path + "/" + s_root["sheet_uuid"]
+    assert hierarchy.sheets[1].sheet_path == child_sheet_path
+    assert len(hierarchy.cycles) == 1
+    cycle = hierarchy.cycles[0]
+    # Back edge is child -> root: the cycle entry identifies the offending
+    # child via parent_sheet_path/sheet_symbol_uuid and the repeated root.
+    assert cycle["sheet_file"] == "cycle_root.kicad_sch"
+    assert cycle["parent_sheet_path"] == child_sheet_path
+    assert cycle["sheet_symbol_uuid"] == s_back["sheet_uuid"]
+    assert cycle["sheet_path"] == child_sheet_path + "/" + s_back["sheet_uuid"]
+    assert all(e.readable for e in hierarchy.sheets)
+    assert not any("depth limit" in str(e.error or "") for e in hierarchy.sheets)
+
+    placement = _run(_tools()["schematic_review_placement"](schematic_path=root))
+    assert placement["success"] is True
+    assert len(placement["sheets"]) == 2
+    wiring = _run(_tools()["schematic_review_wiring"](schematic_path=root))
+    assert wiring["success"] is True
+    assert len(wiring["sheets"]) == 2
+
+    ckpt_mock = _MockMCP()
+    register_schematic_checkpoint_tools(ckpt_mock)
+    saved = _run(
+        ckpt_mock.tools["save_schematic_checkpoint"](
+            schematic_path=root, storage_dir=str(tmp_path / "cycle_store")
+        )
+    )
+    assert saved["success"] is True
+    assert saved["file_count"] == 2
+    assert all(Path(item["relative_path"]).name for item in saved["files"])
+    assert any(
+        Path(e.abs_path).name == "cycle_child.kicad_sch" and e.readable for e in hierarchy.sheets
+    )
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_hierarchy_shared_power_symbols_are_global_links(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    pages = _make_power_hierarchy_fixture(tmp_path)
+    result = _run(_tools()["schematic_review_wiring"](schematic_path=pages["root.kicad_sch"]))
+    assert result["success"] is True
+    assert len(result["sheets"]) == 3
+    assert result["hierarchy"]["cross_sheet_unconnected"] == []
+    assert result["hierarchy"]["cross_sheet_extra_connections"] == []
+    assert result["cross_sheet_unconnected"] == []
+    assert result["cross_sheet_extra_connections"] == []
+    assert result["clean"] is True, result["sheets"]
+    assert result["summary"]["cross_sheet_unconnected_count"] == 0
+    assert result["summary"]["cross_sheet_extra_connection_count"] == 0
+    for sheet in result["sheets"]:
+        assert sheet["clean"] is True
+        assert sheet["connectivity"]["unconnected_pins"] == []
+        assert sheet["connectivity"]["unconnected_nets"] == []
+        assert sheet["erc"]["available"] is True
+
+    # Removing a power symbol from one child leaves that pin unconnected on
+    # that sheet and must still produce a real cross-sheet/logical mismatch.
+    c1 = pages["child1.kicad_sch"]
+    sch = safe_schematic(c1)
+    for sym in list(sch.symbol):
+        if sym.property.Reference.value == "#PWR11":
+            sym.delete()
+    save_schematic(c1, sch)
+    _remove_backup(c1)
+    broken = _run(_tools()["schematic_review_wiring"](schematic_path=pages["root.kicad_sch"]))
+    assert broken["success"] is True
+    assert broken["clean"] is False
+
+
 def test_reused_child_sheet_instances_are_not_cycles(tmp_path, monkeypatch):
     fake_erc, _calls = _fake_erc_ok()
     monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)

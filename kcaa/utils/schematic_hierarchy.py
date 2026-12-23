@@ -271,13 +271,17 @@ def find_hierarchy_root(schematic_path: str) -> str:
     reaching = [cand for cand in candidates if os.path.isfile(cand) and _can_reach(cand, target)]
     if not reaching:
         return target
-    # A root is not itself referenced by another reaching candidate.
+    # A root is not itself referenced by another reaching candidate.  When
+    # every reaching candidate is referenced (a true cycle has no root), keep
+    # the caller-supplied target so cycle detection walks from that page.
     top = [
         cand
         for cand in reaching
         if not any(other != cand and cand in _direct_references(other) for other in reaching)
     ]
-    pool = top or reaching
+    if not top:
+        return target
+    pool = top
 
     # Prefer a file next to `.kicad_pro`, then a shallow path, then lexical order.
     def _key(path: str) -> tuple[int, int, str]:
@@ -450,6 +454,7 @@ def enumerate_schematic_hierarchy(
                 sheet_path,
                 entry.sheet_file,
                 child_uuid,
+                ancestors=ancestors,
             )
 
     _walk(
