@@ -22,6 +22,8 @@ from typing import Any
 
 import sexpdata
 
+from kcaa.utils.project_resolution import PROJECT_SUFFIX
+
 _MAX_SCAN_CANDIDATES = 200
 _MAX_ANCESTOR_LEVELS = 8
 _MAX_DEPTH = 32
@@ -259,8 +261,8 @@ def find_hierarchy_root(schematic_path: str) -> str:
             candidate = os.path.realpath(os.path.join(directory, name))
             if candidate not in candidates and os.path.isfile(candidate):
                 candidates.append(candidate)
-        if os.path.isfile(os.path.join(directory, ".kicad_pro")) or any(
-            name.endswith(".kicad_pro") for name in names
+        if os.path.isfile(os.path.join(directory, PROJECT_SUFFIX)) or any(
+            name.endswith(PROJECT_SUFFIX) for name in names
         ):
             break
         parent = os.path.dirname(directory)
@@ -283,11 +285,11 @@ def find_hierarchy_root(schematic_path: str) -> str:
         return target
     pool = top
 
-    # Prefer a file next to `.kicad_pro`, then a shallow path, then lexical order.
+    # Prefer a file next to the project file, then a shallow path, then lexical order.
     def _key(path: str) -> tuple[int, int, str]:
         directory_name = os.path.dirname(path)
         has_project = any(
-            name.endswith(".kicad_pro") for name in (os.listdir(directory_name) or [])
+            name.endswith(PROJECT_SUFFIX) for name in (os.listdir(directory_name) or [])
         )
         return (0 if has_project else 1, path.count(os.sep), path)
 
