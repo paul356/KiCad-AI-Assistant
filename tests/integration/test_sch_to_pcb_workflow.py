@@ -589,11 +589,9 @@ def _build_schematic_project(tools: dict[str, Any], base: Path) -> tuple[dict[st
     assert root_uuid is not None
     root_uuid_text = root_uuid.group(1)
     pro_data = json.loads(project_file.read_text(encoding="utf-8"))
-    # create_project currently leaves schematic.top_level_sheets unset (gap
-    # #507); the deterministic fixture supplies the same metadata KiCad writes
-    # for the root sheet so the real sheet tools work from an empty project.
-    pro_data["schematic"] = {"top_level_sheets": [{"filename": root.name, "uuid": root_uuid_text}]}
-    project_file.write_text(json.dumps(pro_data, indent=2) + "\n", encoding="utf-8")
+    assert pro_data["schematic"]["top_level_sheets"] == [
+        {"filename": root.name, "uuid": root_uuid_text}
+    ]
 
     symbols = _symbol_defs()
     _write_libraries(project, symbols)
