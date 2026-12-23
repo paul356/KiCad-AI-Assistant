@@ -33,6 +33,7 @@ from kcaa.tools.schematic_group_tools import (
     _get_sym_property,
     _iter_symbols,
 )
+from kcaa.tools.sheet_tools import _normalize_collection
 from kcaa.tools.symbol_edit_tools import (
     _cached_lib_symbol_raw,
     _placement_at_value,
@@ -3165,10 +3166,12 @@ def _raw_at_node(node: Any) -> list[Any] | None:
 def _sheet_raw_nodes(sch: Any) -> dict[str, list[Any]]:
     nodes: dict[str, list[Any]] = {}
     try:
-        wrappers = list(sch.sheet)
-    except Exception:
-        wrappers = []
-    for wrapper in wrappers:
+        raw_sheets = sch.sheet
+    except AttributeError:
+        raw_sheets = None
+    # skip exposes a lone sheet as a single ``SheetWrapper`` and multiple
+    # sheets as a list; normalize both (and None) into a list of wrappers.
+    for wrapper in _normalize_collection(raw_sheets):
         pv = getattr(wrapper, "_pv", None)
         tree = getattr(pv, "_tree", None)
         uid = _raw_uuid_node(tree)
