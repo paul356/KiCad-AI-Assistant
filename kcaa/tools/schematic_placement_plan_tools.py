@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -38,6 +39,9 @@ from kcaa.tools.symbol_edit_tools import (
     _raw_placement_unit_style,
     _reposition_symbol_fields,
 )
+from kcaa.utils.atomic_io import atomic_write_with
+from kcaa.utils.board_locks import route_lock_for
+from kcaa.utils.project_resolution import find_project_file
 from kcaa.utils.schematic_sexp_utils import save_schematic
 from kcaa.utils.skip_compat import safe_schematic
 from kcaa.utils.skip_helpers import sym_pin_world_coords
@@ -60,6 +64,7 @@ MIN_CLEARANCE_FLOOR_MM = 1.27
 PAGE_MARGIN_MM = 10.0
 WIRE_TOLERANCE_MM = 0.01
 ALIGNMENT_TOLERANCE_MM = 0.01
+_PLACEMENT_LOCK_TIMEOUT_S = 3.0
 
 _VALID_ROTATIONS = (0, 90, 180, 270)
 
@@ -89,6 +94,31 @@ class _SchematicPlacementPlan:
     min_clearance_mm: float
     row_anchors: dict[tuple[str, int], float] = field(default_factory=dict)
     col_anchors: dict[tuple[str, int], float] = field(default_factory=dict)
+    is_multipage: bool = False
+    root_path: str | None = None
+    source_path: str | None = None
+    project_file: str | None = None
+    project_fingerprint: str | None = None
+    pages: list[Any] = field(default_factory=list)
+
+
+@dataclass
+class _PagePlacementPlan:
+    """Per-page placement snapshot stored in a multi-page plan."""
+
+    sheet_path: str
+    sheet_file: str
+    sheet_name: str
+    is_root: bool
+    fingerprint: str
+    abs_path: str
+    usable_area: dict[str, float]
+    title_block: dict[str, float]
+    targets: dict[tuple[Any, ...], dict[str, Any]] = field(default_factory=dict)
+    row_anchors: dict[tuple[str, int], float] = field(default_factory=dict)
+    col_anchors: dict[tuple[str, int], float] = field(default_factory=dict)
+    payload: dict[str, Any] = field(default_factory=dict)
+    sheets: list[Any] = field(default_factory=list)
 
 
 _SCHEMATIC_PLANS: dict[str, _SchematicPlacementPlan] = {}
@@ -199,27 +229,6 @@ def _read_raw_schematic(path: str) -> tuple[str, str, Any]:
     text = data.decode("utf-8-sig")
     tree = sexpdata.loads(text)
     return fingerprint, text, tree
-
-
-def _drawing_unsupported_reason(tree: Any) -> str | None:
-    """Return an error string for multi-sheet/hierarchical schematics."""
-    if not isinstance(tree, list) or not tree:
-        return None
-    for item in tree[1:]:
-        tag = _tag(item)
-        if tag == "sheet":
-            return (
-                "unsupported schematic: hierarchical sheets are not supported; "
-                "schematic_plan_placement handles a single-sheet schematic only"
-            )
-        if tag == "sheet_instances":
-            paths = _children(item, "path")
-            if len(paths) > 1:
-                return (
-                    "unsupported schematic: multiple sheet instances / pages are not "
-                    "supported; only a single-sheet schematic can be planned"
-                )
-    return None
 
 
 def _extract_drawing_items(tree: Any) -> dict[str, Any]:
@@ -345,6 +354,12 @@ class _SymUnit:
     plan_bbox: BBox | None = None
     # populated during plan/apply metrics
     extra: dict[str, Any] = field(default_factory=dict)
+    # Hierarchical sheet symbols are opaque rectangular units in the parent
+    # page layout (they are never expanded into their child page contents).
+    is_sheet: bool = False
+    sheet_uuid: str | None = None
+    sheet_name: str | None = None
+    target_sheet_file: str | None = None
 
     @property
     def key(self) -> tuple[str, int]:
@@ -571,6 +586,74 @@ def _collect_units(sch: Any) -> list[_SymUnit]:
     return raw_units
 
 
+def _collect_sheet_units(page: Any) -> list[_SymUnit]:
+    """Build opaque block units for the sheet symbols declared on *page*.
+
+    Each sheet symbol is laid out as a rectangle at its ``(at)`` origin with
+    its ``(size)``; its sheet pins become pins (absolute coordinates in
+    ``current_pins`` and sheet-relative coordinates in ``lib_pins``).  The
+    symbol is translation-only: rotation is preserved and never changed.
+    """
+    sheets = getattr(page, "sheets", None)
+    if not sheets:
+        return []
+    units: list[_SymUnit] = []
+    for sheet in sheets:
+        lib_pins: list[dict[str, Any]] = []
+        current_pins: list[dict[str, Any]] = []
+        for pin in sheet.pins:
+            lib_pins.append(
+                {
+                    "number": pin.name,
+                    "name": pin.name,
+                    "electrical": pin.electrical_type,
+                    "x": pin.abs_x - sheet.at_x,
+                    "y": pin.abs_y - sheet.at_y,
+                    "angle": pin.angle,
+                    "length": 0.0,
+                }
+            )
+            current_pins.append(
+                {
+                    "number": pin.name,
+                    "name": pin.name,
+                    "electrical": pin.electrical_type,
+                    "x": pin.abs_x,
+                    "y": pin.abs_y,
+                    "angle": pin.angle,
+                }
+            )
+        rotation = sheet.rotation
+        units.append(
+            _SymUnit(
+                ref=f"SHEET:{sheet.uuid}",
+                unit=1,
+                sym=None,
+                lib_id="",
+                lib_raw=None,
+                value=sheet.sheet_name or sheet.target_sheet_file or sheet.sheet_file,
+                group=sheet.group or "sheets",
+                x=sheet.at_x,
+                y=sheet.at_y,
+                rotation=rotation,
+                rot_int=int(round(rotation)) % 360,
+                mirror=None,
+                body_style=1,
+                lib_bbox=BBox(0.0, 0.0, sheet.width, sheet.height),
+                lib_pins=lib_pins,
+                current_pins=current_pins,
+                is_power=False,
+                is_ground=False,
+                role="sheet_block",
+                is_sheet=True,
+                sheet_uuid=sheet.uuid,
+                sheet_name=sheet.sheet_name,
+                target_sheet_file=sheet.target_sheet_file,
+            )
+        )
+    return units
+
+
 def _rel_bbox(unit: _SymUnit, rotation: int) -> BBox:
     """World bbox of *unit* relative to its anchor at *rotation*."""
     if unit.lib_bbox is not None:
@@ -678,7 +761,9 @@ def _point_segment_distance(
 
 
 def _build_geometry_union_find(
-    units: list[_SymUnit], drawing: dict[str, Any]
+    units: list[_SymUnit],
+    drawing: dict[str, Any],
+    extra_points: list[tuple[float, float]] | None = None,
 ) -> tuple[
     _UnionFind,
     list[tuple[tuple[str, int, str], tuple[float, float]]],
@@ -694,6 +779,8 @@ def _build_geometry_union_find(
             point = _pt(pin["x"], pin["y"])
             uf.find(point)
             pin_points.append(((unit.ref, unit.unit, pin["number"]), point))
+    for extra in extra_points or []:
+        uf.find(_pt(extra[0], extra[1]))
 
     wire_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
     for x1, y1, x2, y2 in drawing.get("wires", []):
@@ -705,7 +792,12 @@ def _build_geometry_union_find(
     # Anchor points: pins, labels, junctions.
     label_points = [_pt(x, y) for x, y, _text, _kind in drawing.get("labels", [])]
     junction_points = [_pt(x, y) for x, y in drawing.get("junctions", [])]
-    anchors = set(label_points) | set(junction_points) | {point for _key, point in pin_points}
+    anchors = (
+        set(label_points)
+        | set(junction_points)
+        | {point for _key, point in pin_points}
+        | {_pt(x, y) for x, y in (extra_points or [])}
+    )
     for point in anchors:
         uf.find(point)
         for a, b in wire_segments:
@@ -868,6 +960,8 @@ def _two_pin_rule_rotation(unit: _SymUnit, role: str) -> int:
 
 def _expected_rotation_for_role(unit: _SymUnit, role: str) -> int:
     """Published orientation rule table, independent of a computed move."""
+    if unit.is_sheet:
+        return unit.rot_int % 360
     if unit.is_power or role in ("power", "ground"):
         return _upright_rotation(unit)[0]
     pin_count = len(unit.lib_pins)
@@ -879,6 +973,8 @@ def _expected_rotation_for_role(unit: _SymUnit, role: str) -> int:
 
 
 def _choose_rotation(unit: _SymUnit, role: str) -> tuple[int, str]:
+    if unit.is_sheet:
+        return unit.rot_int % 360, "sheet block kept at its existing rotation; translation only"
     if unit.is_power:
         return _upright_rotation(unit)
     rotation = _expected_rotation_for_role(unit, role)
@@ -904,6 +1000,9 @@ def _classify_roles(
     by_key = {unit.key: unit for unit in members}
     signal_pairs: dict[tuple[str, str], list[tuple[str, int]]] = {}
     for unit in members:
+        if unit.is_sheet:
+            unit.role = "sheet_block"
+            continue
         if unit.is_power:
             unit.role = "ground" if (unit.is_ground or _is_ground_name(unit.value)) else "power"
             continue
@@ -988,7 +1087,7 @@ def _assign_rows(
 
     by_key = {u.key: u for u in units}
     non_power = [u for u in units if not u.is_power]
-    chain_nodes = {u.key for u in non_power if u.role in ("series", "ic", "other")}
+    chain_nodes = {u.key for u in non_power if u.role in ("series", "ic", "other", "sheet_block")}
 
     adj: dict[tuple[str, int], set[tuple[str, int]]] = {k: set() for k in chain_nodes}
     for net, pins in sorted(net_pins.items()):
@@ -1554,71 +1653,21 @@ def _plan_for_group(
     }
 
 
-def _build_plan_payload(
-    schematic_path: str,
+def _move_sort_key(move: dict[str, Any]) -> tuple[str, int]:
+    if "key" in move:
+        return (str(move["key"]), 0)
+    return (str(move["ref"]), int(move["unit"]))
+
+
+def _plan_page_core(
+    units: list[_SymUnit],
+    drawing: dict[str, Any],
+    usable_area: dict[str, float],
+    title_block: dict[str, float],
     group_order: list[str] | None,
-    min_clearance_mm: float,
+    clearance: float,
 ) -> dict[str, Any]:
-    """Read-only plan computation; returns the public payload or an error."""
-    if not isinstance(schematic_path, str) or not schematic_path.endswith(".kicad_sch"):
-        return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
-    if not os.path.isfile(schematic_path):
-        return {"error": f"Schematic not found: {schematic_path}"}
-
-    if isinstance(min_clearance_mm, bool) or not isinstance(min_clearance_mm, (int, float)):
-        return {"error": f"min_clearance_mm must be a finite number (got {min_clearance_mm!r})"}
-    clearance = float(min_clearance_mm)
-    if not math.isfinite(clearance):
-        return {"error": f"min_clearance_mm must be finite (got {min_clearance_mm!r})"}
-    if clearance < MIN_CLEARANCE_FLOOR_MM - 1e-9:
-        return {
-            "error": (f"min_clearance_mm must be >= {MIN_CLEARANCE_FLOOR_MM} mm (got {clearance})")
-        }
-
-    if group_order is not None:
-        if not isinstance(group_order, list) or not all(
-            isinstance(name, str) and name.strip() for name in group_order
-        ):
-            return {"error": "group_order must be a list of non-empty group names"}
-
-    try:
-        fingerprint_before, _text, raw_tree = _read_raw_schematic(schematic_path)
-    except Exception as exc:
-        return {"error": f"Failed to read schematic: {exc}"}
-
-    unsupported = _drawing_unsupported_reason(raw_tree)
-    if unsupported:
-        return {"error": unsupported, "reason": "unsupported_schematic"}
-
-    drawing = _extract_drawing_items(raw_tree)
-
-    try:
-        sch = safe_schematic(schematic_path)
-    except Exception as exc:
-        return {"error": f"Failed to open schematic: {exc}"}
-
-    units = _collect_units(sch)
-    if not units:
-        return {
-            "error": "Schematic contains no placed symbols to plan",
-            "reason": "empty_schematic",
-        }
-
-    usable_area, title_block = _usable_area_for(schematic_path)
-    if usable_area["max_x"] <= usable_area["min_x"] or usable_area["max_y"] <= usable_area["min_y"]:
-        return {
-            "error": "Usable page area is empty (page margins and title block leave no room)",
-            "reason": "does_not_fit",
-            "violations": [
-                {
-                    "type": "usable_area_empty",
-                    "message": "page margins and title block leave no usable placement area",
-                }
-            ],
-            "groups": [],
-            "moves": [],
-        }
-
+    """Plan one page independently (symbols + opaque sheet-symbol blocks)."""
     pin_to_net, net_pins, power_nets, ground_nets = _build_connectivity(units, drawing)
 
     grouped: dict[str, list[_SymUnit]] = {}
@@ -1644,8 +1693,6 @@ def _build_plan_payload(
                 continue
             effective_order.append(name)
 
-    # Inter-group flow weighting uses only signal nets; shared power/GND rails
-    # connect every group and would otherwise drown out signal connectivity.
     units_by_key_for_groups = {(u.ref, u.unit): u for u in units}
     signal_group_nets: dict[str, set[str]] = {name: set() for name in group_names}
     for net, pins in net_pins.items():
@@ -1677,7 +1724,6 @@ def _build_plan_payload(
             clearance,
         )
 
-    # Obstacles for group-level placement: ungrouped symbols (cleared later).
     obstacle_boxes = [_current_bbox(u) for u in ungrouped_units]
     placed_boxes: list[BBox] = []
     page_placements: dict[str, dict[str, Any]] = {}
@@ -1773,22 +1819,13 @@ def _build_plan_payload(
 
     if violations:
         return {
-            "error": "Schematic placement plan violates page constraints; no plan created.",
-            "reason": "does_not_fit",
+            "ok": False,
             "violations": violations,
             "groups": [],
             "moves": [],
             "ungrouped": ungrouped_payload,
             "warnings": warnings,
-            "parameters": {
-                "group_order": list(group_order) if group_order is not None else None,
-                "effective_group_order": effective_order,
-                "min_clearance_mm": clearance,
-                "grid_mm": GRID_MM,
-                "usable_area": usable_area,
-                "title_block": title_block,
-                "fingerprint": fingerprint_before,
-            },
+            "effective_group_order": effective_order,
         }
 
     groups_payload: list[dict[str, Any]] = []
@@ -1800,6 +1837,7 @@ def _build_plan_payload(
     canonical_col_anchors: dict[tuple[str, int], float] = {}
     units_by_key = {u.key: u for u in units}
     total_symbol_area = 0.0
+    move_keys: list[tuple[str, int]] = []
 
     for name in effective_order:
         plan = group_plans[name]
@@ -1832,38 +1870,71 @@ def _build_plan_payload(
                 "y_mm": _round4(unit.y),
                 "rotation_deg": _finite_rotation(unit.rotation),
             }
-            move = {
-                "ref": unit.ref,
-                "unit": unit.unit,
-                "from": from_pos,
-                "to": to,
-                "group": name,
-                "row": row,
-                "col": col,
-                "role": unit.role,
-                "alignment": alignment_rationale,
-                "orientation": orientation_rationale,
-                "moved": (
-                    abs(unit.x - ax) > 1e-6 or abs(unit.y - ay) > 1e-6 or unit.rot_int != rot
-                ),
-            }
-            moves.append(move)
-            member_payload.append(
-                {
-                    "ref": unit.ref,
-                    "unit": unit.unit,
-                    "value": unit.value,
-                    "role": unit.role,
+            moved = abs(unit.x - ax) > 1e-6 or abs(unit.y - ay) > 1e-6 or unit.rot_int != rot
+            if unit.is_sheet:
+                move = {
+                    "key": unit.ref,
+                    "kind": "sheet_symbol",
+                    "sheet_uuid": unit.sheet_uuid,
+                    "sheet_name": unit.sheet_name,
+                    "target_sheet_file": unit.target_sheet_file,
+                    "from": from_pos,
+                    "to": to,
+                    "group": name,
                     "row": row,
                     "col": col,
-                    "x_mm": _round4(ax),
-                    "y_mm": _round4(ay),
-                    "rotation_deg": rot,
+                    "role": "sheet_block",
+                    "alignment": alignment_rationale,
+                    "orientation": orientation_rationale,
+                    "moved": moved,
                 }
-            )
+                member_payload.append(
+                    {
+                        "key": unit.ref,
+                        "kind": "sheet_symbol",
+                        "sheet_uuid": unit.sheet_uuid,
+                        "sheet_name": unit.sheet_name,
+                        "target_sheet_file": unit.target_sheet_file,
+                        "role": unit.role,
+                        "row": row,
+                        "col": col,
+                        "x_mm": _round4(ax),
+                        "y_mm": _round4(ay),
+                        "rotation_deg": rot,
+                    }
+                )
+            else:
+                move = {
+                    "ref": unit.ref,
+                    "unit": unit.unit,
+                    "from": from_pos,
+                    "to": to,
+                    "group": name,
+                    "row": row,
+                    "col": col,
+                    "role": unit.role,
+                    "alignment": alignment_rationale,
+                    "orientation": orientation_rationale,
+                    "moved": moved,
+                }
+                member_payload.append(
+                    {
+                        "ref": unit.ref,
+                        "unit": unit.unit,
+                        "value": unit.value,
+                        "role": unit.role,
+                        "row": row,
+                        "col": col,
+                        "x_mm": _round4(ax),
+                        "y_mm": _round4(ay),
+                        "rotation_deg": rot,
+                    }
+                )
+            moves.append(move)
+            move_keys.append(key)
             abs_bbox = _world_bbox_at(unit, ax, ay, rot)
             total_symbol_area += abs_bbox.width * abs_bbox.height
-            targets[key] = {
+            target: dict[str, Any] = {
                 "x_mm": _round4(ax),
                 "y_mm": _round4(ay),
                 "rotation_deg": rot,
@@ -1875,6 +1946,12 @@ def _build_plan_payload(
                 "alignment": alignment_rationale,
                 "orientation": orientation_rationale,
             }
+            if unit.is_sheet:
+                target["kind"] = "sheet_symbol"
+                target["sheet_uuid"] = unit.sheet_uuid
+                target["sheet_name"] = unit.sheet_name
+                target["target_sheet_file"] = unit.target_sheet_file
+            targets[key] = target
 
         rows_payload = []
         for rid in sorted(plan["row_members"]):
@@ -1888,7 +1965,14 @@ def _build_plan_payload(
                 {
                     "row": rank,
                     "y_mm": _round4(anchor_y),
-                    "members": [{"ref": u.ref, "unit": u.unit} for u in members_in_row],
+                    "members": [
+                        (
+                            {"key": u.ref, "kind": "sheet_symbol"}
+                            if u.is_sheet
+                            else {"ref": u.ref, "unit": u.unit}
+                        )
+                        for u in members_in_row
+                    ],
                 }
             )
         cols_payload = []
@@ -1902,13 +1986,12 @@ def _build_plan_payload(
                 "bbox": bbox.to_dict(),
                 "rows": rows_payload,
                 "cols": cols_payload,
-                "members": sorted(member_payload, key=lambda m: (m["ref"], m["unit"])),
+                "members": sorted(member_payload, key=_move_sort_key),
             }
         )
 
-    moves.sort(key=lambda m: (m["ref"], m["unit"]))
+    moves.sort(key=_move_sort_key)
 
-    # Metrics on the final planned layout (all units: planned groups + ungrouped).
     placements_for_metrics: dict[tuple[str, int], tuple[float, float]] = {}
     rotations_for_metrics: dict[tuple[str, int], int] = {}
     for unit in units:
@@ -1934,9 +2017,8 @@ def _build_plan_payload(
     )
     orientation_inconsistency = sum(
         1
-        for move in moves
-        if move["to"]["rotation_deg"]
-        != targets[(move["ref"], move["unit"])]["expected_rotation_deg"]
+        for key, move in zip(move_keys, moves)
+        if move["to"]["rotation_deg"] != targets[key]["expected_rotation_deg"]
     )
     usable_area_mm2 = (usable_area["max_x"] - usable_area["min_x"]) * (
         usable_area["max_y"] - usable_area["min_y"]
@@ -1958,6 +2040,440 @@ def _build_plan_payload(
         "moved_count": sum(1 for move in moves if move["moved"]),
     }
 
+    return {
+        "ok": True,
+        "groups": groups_payload,
+        "moves": moves,
+        "violations": [],
+        "ungrouped": ungrouped_payload,
+        "warnings": warnings,
+        "metrics": metrics,
+        "targets": targets,
+        "row_anchors": canonical_row_anchors,
+        "col_anchors": canonical_col_anchors,
+        "effective_group_order": effective_order,
+        "pins_for_metrics": placements_for_metrics,
+    }
+
+
+def _zero_page_metrics(usable_area: dict[str, float]) -> dict[str, Any]:
+    usable_area_mm2 = (usable_area["max_x"] - usable_area["min_x"]) * (
+        usable_area["max_y"] - usable_area["min_y"]
+    )
+    return {
+        "alignment_violations": 0,
+        "orientation_inconsistency_count": 0,
+        "estimated_crossings": 0,
+        "estimated_wirelength_mm": 0.0,
+        "fill_ratio": 0.0,
+        "blank_ratio": 1.0,
+        "total_symbol_area_mm2": 0.0,
+        "usable_area_mm2": round(usable_area_mm2, 2),
+        "group_count": 0,
+        "placed_symbol_count": 0,
+        "moved_count": 0,
+    }
+
+
+def _decorate_page_items(
+    items: list[dict[str, Any]], sheet_path: str, sheet_file: str
+) -> list[dict[str, Any]]:
+    return [{**item, "sheet_path": sheet_path, "sheet_file": sheet_file} for item in items]
+
+
+def _build_multipage_plan_payload(
+    model: Any,
+    source_path: str,
+    group_order: list[str] | None,
+    clearance: float,
+) -> dict[str, Any]:
+    """Plan every reachable page independently and assemble a hierarchy plan."""
+    page_payloads: list[dict[str, Any]] = []
+    page_records: list[_PagePlacementPlan] = []
+    all_groups: list[dict[str, Any]] = []
+    all_moves: list[dict[str, Any]] = []
+    all_ungrouped: list[dict[str, Any]] = []
+    all_violations: list[dict[str, Any]] = []
+    all_warnings: list[str] = []
+    any_violation = False
+    root_usable: dict[str, float] = {}
+    root_title: dict[str, float] = {}
+    root_effective_order: list[str] = []
+    aggregated: dict[str, Any] = {
+        "alignment_violations": 0,
+        "orientation_inconsistency_count": 0,
+        "estimated_crossings": 0,
+        "estimated_wirelength_mm": 0.0,
+        "total_symbol_area_mm2": 0.0,
+        "usable_area_mm2": 0.0,
+        "group_count": 0,
+        "placed_symbol_count": 0,
+        "moved_count": 0,
+    }
+    per_page_metrics: dict[str, dict[str, Any]] = {}
+
+    for page in model.pages:
+        usable, title_block = _usable_area_for(page.abs_path)
+        if page.is_root:
+            root_usable = usable
+            root_title = title_block
+        page_violations: list[dict[str, Any]] = []
+        core: dict[str, Any] | None = None
+        if usable["max_x"] <= usable["min_x"] or usable["max_y"] <= usable["min_y"]:
+            page_violations = [
+                {
+                    "type": "usable_area_empty",
+                    "message": "page margins and title block leave no usable placement area",
+                }
+            ]
+            core = {
+                "ok": False,
+                "violations": page_violations,
+                "groups": [],
+                "moves": [],
+                "ungrouped": [],
+                "warnings": [],
+                "effective_group_order": [],
+            }
+        else:
+            try:
+                sch = safe_schematic(page.abs_path)
+                symbol_units = _collect_units(sch)
+            except Exception as exc:
+                return {
+                    "error": f"Failed to open schematic {os.path.basename(page.abs_path)!r}: {exc}",
+                    "reason": "unsupported",
+                    "hierarchy_error": "parse_error",
+                    "sheet_path": page.sheet_path,
+                }
+            sheet_units = _collect_sheet_units(page)
+            units = symbol_units + sheet_units
+            if not units:
+                core = {
+                    "ok": True,
+                    "groups": [],
+                    "moves": [],
+                    "violations": [],
+                    "ungrouped": [],
+                    "warnings": [],
+                    "metrics": _zero_page_metrics(usable),
+                    "targets": {},
+                    "row_anchors": {},
+                    "col_anchors": {},
+                    "effective_group_order": [],
+                }
+            else:
+                drawing = _extract_drawing_items(page.tree)
+                core = _plan_page_core(units, drawing, usable, title_block, group_order, clearance)
+            if not core["ok"]:
+                page_violations = list(core["violations"])
+
+        if page.is_root and core is not None:
+            root_effective_order = list(core.get("effective_group_order", []))
+        warnings = list(core.get("warnings", [])) if core is not None else []
+        if page_violations or (core is not None and not core["ok"]):
+            any_violation = True
+            page_violations = _decorate_page_items(
+                page_violations, page.sheet_path, page.sheet_file
+            )
+            all_violations.extend(page_violations)
+            ungrouped_page = _decorate_page_items(
+                list(core.get("ungrouped", [])) if core is not None else [],
+                page.sheet_path,
+                page.sheet_file,
+            )
+            page_metrics = _zero_page_metrics(usable)
+            page_payload = {
+                "sheet_path": page.sheet_path,
+                "sheet_file": page.sheet_file,
+                "sheet_name": page.sheet_name,
+                "is_root": page.is_root,
+                "fingerprint": page.fingerprint,
+                "groups": [],
+                "moves": [],
+                "violations": page_violations,
+                "metrics": page_metrics,
+                "ungrouped": ungrouped_page,
+                "warnings": warnings,
+            }
+            page_payloads.append(page_payload)
+            per_page_metrics[page.sheet_path] = page_metrics
+            all_ungrouped.extend(ungrouped_page)
+            all_warnings.extend(warnings)
+            page_records.append(
+                _PagePlacementPlan(
+                    sheet_path=page.sheet_path,
+                    sheet_file=page.sheet_file,
+                    sheet_name=page.sheet_name,
+                    is_root=page.is_root,
+                    fingerprint=page.fingerprint,
+                    abs_path=page.abs_path,
+                    usable_area=usable,
+                    title_block=title_block,
+                    payload=page_payload,
+                    sheets=list(page.sheets),
+                )
+            )
+            continue
+
+        groups_page = _decorate_page_items(core["groups"], page.sheet_path, page.sheet_file)
+        moves_page = _decorate_page_items(core["moves"], page.sheet_path, page.sheet_file)
+        ungrouped_page = _decorate_page_items(core["ungrouped"], page.sheet_path, page.sheet_file)
+        page_metrics = core["metrics"]
+        page_payload = {
+            "sheet_path": page.sheet_path,
+            "sheet_file": page.sheet_file,
+            "sheet_name": page.sheet_name,
+            "is_root": page.is_root,
+            "fingerprint": page.fingerprint,
+            "groups": groups_page,
+            "moves": moves_page,
+            "violations": [],
+            "metrics": page_metrics,
+            "ungrouped": ungrouped_page,
+            "warnings": warnings,
+        }
+        page_payloads.append(page_payload)
+        per_page_metrics[page.sheet_path] = page_metrics
+        all_groups.extend(groups_page)
+        all_moves.extend(moves_page)
+        all_ungrouped.extend(ungrouped_page)
+        all_warnings.extend(warnings)
+        for key in (
+            "alignment_violations",
+            "orientation_inconsistency_count",
+            "estimated_crossings",
+            "estimated_wirelength_mm",
+            "total_symbol_area_mm2",
+            "usable_area_mm2",
+            "group_count",
+            "placed_symbol_count",
+            "moved_count",
+        ):
+            aggregated[key] += page_metrics.get(key, 0)
+
+        internal_targets: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for key, target in core["targets"].items():
+            if key[0].startswith("SHEET:"):
+                internal_targets[("sheet", key[0].split(":", 1)[1])] = dict(target)
+            else:
+                internal_targets[("symbol", key[0], int(key[1]))] = dict(target)
+        page_records.append(
+            _PagePlacementPlan(
+                sheet_path=page.sheet_path,
+                sheet_file=page.sheet_file,
+                sheet_name=page.sheet_name,
+                is_root=page.is_root,
+                fingerprint=page.fingerprint,
+                abs_path=page.abs_path,
+                usable_area=usable,
+                title_block=title_block,
+                targets=internal_targets,
+                row_anchors=dict(core["row_anchors"]),
+                col_anchors=dict(core["col_anchors"]),
+                payload=page_payload,
+                sheets=list(page.sheets),
+            )
+        )
+
+    root_usable_value = root_usable
+    if not root_usable_value:
+        root_usable_value = _usable_area_for(source_path)[0]
+    params = {
+        "group_order": list(group_order) if group_order is not None else None,
+        "effective_group_order": root_effective_order,
+        "min_clearance_mm": clearance,
+        "grid_mm": GRID_MM,
+        "usable_area": root_usable_value,
+        "title_block": root_title,
+        "fingerprint": model.fingerprint,
+        "sheet_paths": model.page_paths(),
+    }
+
+    if any_violation:
+        return {
+            "error": "Schematic placement plan violates page constraints; no plan created.",
+            "reason": "does_not_fit",
+            "violations": all_violations,
+            "groups": [],
+            "moves": [],
+            "ungrouped": all_ungrouped,
+            "warnings": all_warnings,
+            "parameters": params,
+            "pages": page_payloads,
+        }
+
+    total_area = aggregated["total_symbol_area_mm2"]
+    usable_area_mm2 = aggregated["usable_area_mm2"]
+    fill_ratio = (total_area / usable_area_mm2) if usable_area_mm2 > 0 else 0.0
+    blank_ratio = max(0.0, 1.0 - fill_ratio)
+    metrics: dict[str, Any] = {
+        "alignment_violations": aggregated["alignment_violations"],
+        "orientation_inconsistency_count": aggregated["orientation_inconsistency_count"],
+        "estimated_crossings": aggregated["estimated_crossings"],
+        "estimated_wirelength_mm": round(aggregated["estimated_wirelength_mm"], 3),
+        "fill_ratio": round(fill_ratio, 6),
+        "blank_ratio": round(blank_ratio, 6),
+        "total_symbol_area_mm2": round(total_area, 2),
+        "usable_area_mm2": round(usable_area_mm2, 2),
+        "group_count": aggregated["group_count"],
+        "placed_symbol_count": aggregated["placed_symbol_count"],
+        "moved_count": aggregated["moved_count"],
+        "page_count": len(page_payloads),
+        "per_page": per_page_metrics,
+    }
+
+    params_for_id = {
+        "kind": "schematic-placement-hierarchy-v1",
+        "fingerprint": model.fingerprint,
+        "group_order": list(group_order) if group_order is not None else None,
+        "min_clearance_mm": clearance,
+    }
+    digest = hashlib.sha256(
+        json.dumps(params_for_id, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:24]
+    plan_id = f"schplan-{digest}"
+    created_at = _plan_now()
+    source_real = os.path.realpath(os.path.abspath(source_path))
+    record = _SchematicPlacementPlan(
+        plan_id=plan_id,
+        schematic_path=source_real,
+        fingerprint=model.fingerprint,
+        created_at=created_at,
+        parameters=params,
+        targets={},
+        usable_area=root_usable_value,
+        title_block=root_title,
+        min_clearance_mm=clearance,
+        row_anchors={},
+        col_anchors={},
+        is_multipage=True,
+        root_path=model.root_path,
+        source_path=source_real,
+        project_file=model.project_file,
+        project_fingerprint=model.project_fingerprint,
+        pages=page_records,
+    )
+    with _SCHEMATIC_PLANS_LOCK:
+        _SCHEMATIC_PLANS[plan_id] = record
+        _prune_schematic_plans(created_at)
+
+    return {
+        "success": True,
+        "plan_id": plan_id,
+        "schematic_path": record.schematic_path,
+        "fingerprint": model.fingerprint,
+        "parameters": record.parameters,
+        "groups": all_groups,
+        "moves": all_moves,
+        "metrics": metrics,
+        "violations": [],
+        "ungrouped": all_ungrouped,
+        "warnings": all_warnings,
+        "pages": page_payloads,
+    }
+
+
+def _build_plan_payload(
+    schematic_path: str,
+    group_order: list[str] | None,
+    min_clearance_mm: float,
+) -> dict[str, Any]:
+    """Read-only plan computation; returns the public payload or an error."""
+    if not isinstance(schematic_path, str) or not schematic_path.endswith(".kicad_sch"):
+        return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
+    if not os.path.isfile(schematic_path):
+        return {"error": f"Schematic not found: {schematic_path}"}
+
+    if isinstance(min_clearance_mm, bool) or not isinstance(min_clearance_mm, (int, float)):
+        return {"error": f"min_clearance_mm must be a finite number (got {min_clearance_mm!r})"}
+    clearance = float(min_clearance_mm)
+    if not math.isfinite(clearance):
+        return {"error": f"min_clearance_mm must be finite (got {min_clearance_mm!r})"}
+    if clearance < MIN_CLEARANCE_FLOOR_MM - 1e-9:
+        return {
+            "error": (f"min_clearance_mm must be >= {MIN_CLEARANCE_FLOOR_MM} mm (got {clearance})")
+        }
+
+    if group_order is not None:
+        if not isinstance(group_order, list) or not all(
+            isinstance(name, str) and name.strip() for name in group_order
+        ):
+            return {"error": "group_order must be a list of non-empty group names"}
+
+    from kcaa.tools.schematic_hierarchy_plan import resolve_schematic_hierarchy
+
+    model, hierarchy_error = resolve_schematic_hierarchy(schematic_path)
+    if hierarchy_error is not None:
+        return hierarchy_error
+
+    if model.is_multi_page:
+        return _build_multipage_plan_payload(model, schematic_path, group_order, clearance)
+
+    try:
+        fingerprint_before, _text, raw_tree = _read_raw_schematic(schematic_path)
+    except Exception as exc:
+        return {"error": f"Failed to read schematic: {exc}"}
+
+    drawing = _extract_drawing_items(raw_tree)
+
+    try:
+        sch = safe_schematic(schematic_path)
+    except Exception as exc:
+        return {"error": f"Failed to open schematic: {exc}"}
+
+    units = _collect_units(sch)
+    if not units:
+        return {
+            "error": "Schematic contains no placed symbols to plan",
+            "reason": "empty_schematic",
+        }
+
+    usable_area, title_block = _usable_area_for(schematic_path)
+    if usable_area["max_x"] <= usable_area["min_x"] or usable_area["max_y"] <= usable_area["min_y"]:
+        return {
+            "error": "Usable page area is empty (page margins and title block leave no room)",
+            "reason": "does_not_fit",
+            "violations": [
+                {
+                    "type": "usable_area_empty",
+                    "message": "page margins and title block leave no usable placement area",
+                }
+            ],
+            "groups": [],
+            "moves": [],
+        }
+
+    core = _plan_page_core(units, drawing, usable_area, title_block, group_order, clearance)
+    effective_order = core["effective_group_order"]
+    warnings = core["warnings"]
+    if not core["ok"]:
+        return {
+            "error": "Schematic placement plan violates page constraints; no plan created.",
+            "reason": "does_not_fit",
+            "violations": core["violations"],
+            "groups": [],
+            "moves": [],
+            "ungrouped": core["ungrouped"],
+            "warnings": warnings,
+            "parameters": {
+                "group_order": list(group_order) if group_order is not None else None,
+                "effective_group_order": effective_order,
+                "min_clearance_mm": clearance,
+                "grid_mm": GRID_MM,
+                "usable_area": usable_area,
+                "title_block": title_block,
+                "fingerprint": fingerprint_before,
+            },
+        }
+
+    groups_payload = core["groups"]
+    moves = core["moves"]
+    targets = core["targets"]
+    metrics = core["metrics"]
+    ungrouped_payload = core["ungrouped"]
+    canonical_row_anchors = core["row_anchors"]
+    canonical_col_anchors = core["col_anchors"]
     fingerprint_after = _fingerprint_file(schematic_path)
     if fingerprint_after != fingerprint_before:
         return {
@@ -2084,7 +2600,10 @@ def _alignment_violations(
         row_baselines: dict[tuple[str, int], list[float]] = {}
         col_baselines: dict[tuple[str, int], list[float]] = {}
         for move in moves:
-            unit = units_by_key.get((move["ref"], move["unit"]))
+            if "key" in move:
+                unit = units_by_key.get((str(move["key"]), 1))
+            else:
+                unit = units_by_key.get((move["ref"], move["unit"]))
             if unit is None:
                 continue
             to = move["to"]
@@ -2546,11 +3065,935 @@ def _apply_final_metrics(
     }
 
 
+def _detect_wired_sheet_blocks(
+    sheet_units: list[_SymUnit], drawing: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Return sheet-block pins at their current position touching existing wiring."""
+    wires = drawing.get("wires", [])
+    junctions = drawing.get("junctions", [])
+    labels = drawing.get("labels", [])
+    no_connects = drawing.get("no_connects", [])
+    tol = WIRE_TOLERANCE_MM
+    wired: list[dict[str, Any]] = []
+    for unit in sorted(sheet_units, key=lambda u: u.key):
+        for pin in unit.current_pins:
+            px, py = float(pin["x"]), float(pin["y"])
+            hit: dict[str, Any] | None = None
+            for x1, y1, x2, y2 in wires:
+                if _point_segment_distance(px, py, x1, y1, x2, y2) <= tol:
+                    hit = {
+                        "connection": "wire",
+                        "wire": {
+                            "start": {"x_mm": _round4(x1), "y_mm": _round4(y1)},
+                            "end": {"x_mm": _round4(x2), "y_mm": _round4(y2)},
+                        },
+                    }
+                    break
+            if hit is None:
+                for jx, jy in junctions:
+                    if math.hypot(px - jx, py - jy) <= tol:
+                        hit = {"connection": "junction"}
+                        break
+            if hit is None:
+                for lx, ly, text, kind in labels:
+                    if math.hypot(px - lx, py - ly) <= tol:
+                        hit = {
+                            "connection": "label",
+                            "label_type": kind,
+                            "label_text": text,
+                        }
+                        break
+            if hit is None:
+                for nx, ny in no_connects:
+                    if math.hypot(px - nx, py - ny) <= tol:
+                        hit = {"connection": "no_connect"}
+                        break
+            if hit is not None:
+                entry = {
+                    "key": unit.ref,
+                    "kind": "sheet_symbol",
+                    "sheet_uuid": unit.sheet_uuid,
+                    "pin": pin["number"],
+                    "x_mm": _round4(px),
+                    "y_mm": _round4(py),
+                }
+                entry.update(hit)
+                wired.append(entry)
+    return wired
+
+
+def _raw_uuid_node(node: Any) -> str | None:
+    if not isinstance(node, list):
+        return None
+    for item in node[1:]:
+        if (
+            isinstance(item, list)
+            and len(item) > 1
+            and getattr(item[0], "value", lambda: "")() == "uuid"
+            and isinstance(item[1], str)
+        ):
+            return item[1]
+    return None
+
+
+def _raw_at_node(node: Any) -> list[Any] | None:
+    if not isinstance(node, list):
+        return None
+    for item in node[1:]:
+        if (
+            isinstance(item, list)
+            and len(item) > 2
+            and getattr(item[0], "value", lambda: "")() == "at"
+        ):
+            return item
+    return None
+
+
+def _sheet_raw_nodes(sch: Any) -> dict[str, list[Any]]:
+    nodes: dict[str, list[Any]] = {}
+    try:
+        wrappers = list(sch.sheet)
+    except Exception:
+        wrappers = []
+    for wrapper in wrappers:
+        pv = getattr(wrapper, "_pv", None)
+        tree = getattr(pv, "_tree", None)
+        uid = _raw_uuid_node(tree)
+        if uid is not None and isinstance(tree, list):
+            nodes[uid] = tree
+    return nodes
+
+
+def _restore_bytes_atomic(path: str, data: bytes) -> None:
+    def _writer(tmp_path: str) -> None:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+
+    atomic_write_with(path, _writer)
+
+
+def _multipage_stale(record: Any, message: str) -> dict[str, Any]:
+    return {"error": message, "reason": "stale_plan"}
+
+
+def _check_record_fingerprints(record: Any) -> dict[str, Any] | None:
+    for page in record.pages:
+        if not os.path.isfile(page.abs_path):
+            return _multipage_stale(
+                record,
+                f"Planned sheet file {page.sheet_file!r} no longer exists; nothing written.",
+            )
+        try:
+            digest = _fingerprint_file(page.abs_path)
+        except OSError as exc:
+            return _multipage_stale(record, f"Failed to read {page.abs_path!r}: {exc}")
+        if digest != page.fingerprint:
+            return _multipage_stale(
+                record,
+                (
+                    f"Sheet {page.sheet_file!r} (sheet_path {page.sheet_path!r}) changed "
+                    "since the placement plan was created; nothing written. Create a new plan."
+                ),
+            )
+    current_project = find_project_file(record.root_path) if record.root_path else None
+    if current_project != record.project_file:
+        return _multipage_stale(
+            record,
+            "The project file association changed since the placement plan was created; "
+            "nothing written. Create a new plan.",
+        )
+    if record.project_file is not None:
+        try:
+            project_fp = _fingerprint_file(record.project_file)
+        except OSError as exc:
+            return _multipage_stale(record, f"Failed to read project file: {exc}")
+        if project_fp != record.project_fingerprint:
+            return _multipage_stale(
+                record,
+                "The project file changed since the placement plan was created; "
+                "nothing written. Create a new plan.",
+            )
+    return None
+
+
+def _normalize_sheet_uuid(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    text = value[6:] if value.startswith("SHEET:") else value
+    return text or None
+
+
+def _aggregate_applied_metrics(page_metrics: list[dict[str, Any]]) -> dict[str, Any]:
+    totals: dict[str, Any] = {
+        "alignment_violations": 0,
+        "orientation_inconsistency_count": 0,
+        "estimated_crossings": 0,
+        "estimated_wirelength_mm": 0.0,
+        "total_symbol_area_mm2": 0.0,
+        "usable_area_mm2": 0.0,
+        "applied_count": 0,
+    }
+    per_page: dict[str, dict[str, Any]] = {}
+    for entry in page_metrics:
+        metrics = entry["metrics"]
+        per_page[entry["sheet_path"]] = metrics
+        for key in (
+            "alignment_violations",
+            "orientation_inconsistency_count",
+            "estimated_crossings",
+            "estimated_wirelength_mm",
+            "total_symbol_area_mm2",
+            "usable_area_mm2",
+            "applied_count",
+        ):
+            totals[key] += metrics.get(key, 0)
+    total_area = totals["total_symbol_area_mm2"]
+    usable_area = totals["usable_area_mm2"]
+    fill_ratio = (total_area / usable_area) if usable_area > 0 else 0.0
+    totals["fill_ratio"] = round(fill_ratio, 6)
+    totals["blank_ratio"] = round(max(0.0, 1.0 - fill_ratio), 6)
+    totals["estimated_wirelength_mm"] = round(totals["estimated_wirelength_mm"], 3)
+    totals["total_symbol_area_mm2"] = round(total_area, 2)
+    totals["usable_area_mm2"] = round(usable_area, 2)
+    totals["per_page"] = per_page
+    return totals
+
+
+def _apply_plan_multipage_locked(
+    plan_id: str,
+    record: Any,
+    refs: list[str] | None,
+    units_arg: list[str | int] | None,
+    overrides: dict[str, dict[str, Any]] | None,
+    sheet_paths_arg: list[str] | None,
+    sheet_blocks_arg: list[str] | None,
+) -> dict[str, Any]:
+    def invalid(message: str) -> dict[str, Any]:
+        return {"error": message, "reason": "invalid_argument"}
+
+    stale = _check_record_fingerprints(record)
+    if stale is not None:
+        return stale
+
+    # --- page filter -------------------------------------------------------
+    known_paths = [page.sheet_path for page in record.pages]
+    if sheet_paths_arg is not None:
+        if (
+            not isinstance(sheet_paths_arg, list)
+            or not sheet_paths_arg
+            or not all(isinstance(p, str) and p for p in sheet_paths_arg)
+        ):
+            return invalid("sheet_paths must be a non-empty list of planned sheet_path strings")
+        if len(set(sheet_paths_arg)) != len(sheet_paths_arg):
+            return invalid("sheet_paths must not contain duplicate entries")
+        unknown = sorted(set(sheet_paths_arg) - set(known_paths))
+        if unknown:
+            return invalid(f"Unknown sheet_path(s): {', '.join(unknown)}")
+        affected_paths = set(sheet_paths_arg)
+        affected_pages = [p for p in record.pages if p.sheet_path in affected_paths]
+    else:
+        affected_pages = list(record.pages)
+
+    # --- gather target tables ---------------------------------------------
+    symbol_targets: dict[tuple[str, str, int], dict[str, Any]] = {}
+    sheet_targets: dict[tuple[str, str], dict[str, Any]] = {}
+    for page in affected_pages:
+        for key, target in page.targets.items():
+            if key[0] == "symbol":
+                symbol_targets[(page.sheet_path, str(key[1]), int(key[2]))] = target
+            elif key[0] == "sheet":
+                sheet_targets[(page.sheet_path, str(key[1]))] = target
+
+    ref_pages: dict[str, set[str]] = {}
+    for sheet_path, ref, _unit in symbol_targets:
+        ref_pages.setdefault(ref, set()).add(sheet_path)
+
+    # --- symbol selectors (refs / units) ----------------------------------
+    ref_selected: set[tuple[str, str, int]] | None = None
+    refs_provided = refs is not None
+    if refs_provided:
+        if not isinstance(refs, list) or not refs:
+            return invalid("refs must be a non-empty list of reference designators")
+        if not all(isinstance(r, str) and r for r in refs):
+            return invalid("refs must contain non-empty strings")
+        if len(set(refs)) != len(refs):
+            return invalid("refs must not contain duplicate references")
+        matched_ref: set[tuple[str, str, int]] = set()
+        unknown_refs: list[str] = []
+        ambiguous_refs: list[str] = []
+        for ref in refs:
+            pages_with_ref = ref_pages.get(ref, set())
+            if not pages_with_ref:
+                unknown_refs.append(ref)
+                continue
+            if len(pages_with_ref) > 1:
+                ambiguous_refs.append(ref)
+                continue
+            matched_ref |= {key for key in symbol_targets if key[1] == ref}
+        if unknown_refs:
+            return invalid(
+                "refs must name movable symbols from this plan; unknown or ungrouped: "
+                + ", ".join(sorted(unknown_refs))
+            )
+        if ambiguous_refs:
+            return invalid(
+                "ambiguous reference designator(s) present on multiple pages; pass "
+                "sheet_paths to disambiguate: " + ", ".join(sorted(ambiguous_refs))
+            )
+        ref_selected = matched_ref
+
+    unit_selected: set[tuple[str, str, int]] | None = None
+    units_provided = units_arg is not None
+    if units_provided:
+        if not isinstance(units_arg, list) or not units_arg:
+            return invalid("units must be a non-empty list of unit selectors")
+        matched_units: set[tuple[str, str, int]] = set()
+        for entry in units_arg:
+            if isinstance(entry, bool):
+                return invalid("units entries must be 'REF.UNIT' strings or positive integers")
+            if isinstance(entry, int):
+                if entry < 1:
+                    return invalid(f"unit number must be positive (got {entry})")
+                candidates = {key for key in symbol_targets if key[2] == entry}
+                if not candidates:
+                    return invalid(f"no plan mover has unit {entry}")
+                matched_units |= candidates
+            elif isinstance(entry, str) and entry:
+                if "." not in entry:
+                    return invalid(
+                        f"unit selector {entry!r} must be formatted 'REF.UNIT' (for example 'U1.2')"
+                    )
+                ref_part, unit_part = entry.rsplit(".", 1)
+                if not ref_part or not unit_part.isdigit() or int(unit_part) < 1:
+                    return invalid(f"invalid unit selector {entry!r}; expected 'REF.UNIT'")
+                matches = {
+                    key for key in symbol_targets if key[1] == ref_part and key[2] == int(unit_part)
+                }
+                if not matches:
+                    return invalid(f"unit selector {entry!r} matches no movable unit in this plan")
+                if len({key[0] for key in matches}) > 1:
+                    return invalid(
+                        f"unit selector {entry!r} is ambiguous across pages; pass sheet_paths"
+                    )
+                matched_units |= matches
+            else:
+                return invalid(
+                    f"units entries must be 'REF.UNIT' strings or positive integers, got {entry!r}"
+                )
+        if not matched_units:
+            return invalid("units selection matches no movable units in this plan")
+        unit_selected = matched_units
+
+    sheet_selected: set[tuple[str, str]] | None = None
+    sheets_provided = sheet_blocks_arg is not None
+    if sheets_provided:
+        if not isinstance(sheet_blocks_arg, list) or not sheet_blocks_arg:
+            return invalid("sheet_blocks must be a non-empty list of 'SHEET:<uuid>' selectors")
+        normalized_uuids: list[str] = []
+        for entry in sheet_blocks_arg:
+            uuid_value = _normalize_sheet_uuid(entry)
+            if uuid_value is None:
+                return invalid(
+                    "sheet_blocks entries must be non-empty 'SHEET:<uuid>' or uuid strings"
+                )
+            normalized_uuids.append(uuid_value)
+        if len(set(normalized_uuids)) != len(normalized_uuids):
+            return invalid("sheet_blocks must not contain duplicate entries")
+        matched_sheets: set[tuple[str, str]] = set()
+        unknown_sheets: list[str] = []
+        for uuid_value in normalized_uuids:
+            matches = {key for key in sheet_targets if key[1] == uuid_value}
+            if not matches:
+                unknown_sheets.append(f"SHEET:{uuid_value}")
+                continue
+            if len({key[0] for key in matches}) > 1:
+                return invalid(
+                    f"sheet block SHEET:{uuid_value} is ambiguous across pages; pass sheet_paths"
+                )
+            matched_sheets |= matches
+        if unknown_sheets:
+            return invalid(
+                "sheet_blocks must name movable sheet symbols from this plan; unknown: "
+                + ", ".join(sorted(unknown_sheets))
+            )
+        sheet_selected = matched_sheets
+
+    any_symbol_filter = refs_provided or units_provided
+    if any_symbol_filter:
+        if refs_provided and units_provided:
+            selected_symbols = (ref_selected or set()) & (unit_selected or set())
+        elif refs_provided:
+            selected_symbols = set(ref_selected or set())
+        else:
+            selected_symbols = set(unit_selected or set())
+    else:
+        selected_symbols = set() if sheets_provided else set(symbol_targets)
+
+    if sheets_provided:
+        selected_sheets = set(sheet_selected or set())
+    else:
+        selected_sheets = set() if any_symbol_filter else set(sheet_targets)
+
+    selected_all = {("symbol",) + key for key in selected_symbols} | {
+        ("sheet",) + key for key in selected_sheets
+    }
+    if not selected_all:
+        return invalid("the requested selection matches no movable units/sheet blocks in this plan")
+
+    # --- overrides ---------------------------------------------------------
+    override_map: dict[tuple[Any, ...], dict[str, Any]] = {}
+    if overrides is not None:
+        if not isinstance(overrides, dict):
+            return invalid("overrides must be an object keyed by reference or SHEET:<uuid>")
+        for label, payload in overrides.items():
+            if not isinstance(label, str) or not label:
+                return invalid("override keys must be non-empty strings")
+            if not isinstance(payload, dict) or not payload:
+                return invalid(f"override for {label!r} must be a non-empty object")
+            uuid_candidate = _normalize_sheet_uuid(label)
+            sheet_matches = (
+                {key for key in sheet_targets if key[1] == uuid_candidate}
+                if uuid_candidate is not None
+                else set()
+            )
+            if sheet_matches and (label.startswith("SHEET:") or len(sheet_matches) > 0):
+                if len({key[0] for key in sheet_matches}) > 1:
+                    return invalid(
+                        f"override key {label!r} is ambiguous across pages; pass sheet_paths"
+                    )
+                selected_sheet_keys = sheet_matches & selected_sheets
+                if not selected_sheet_keys:
+                    return invalid(
+                        f"override key {label!r} targets a sheet block that is not in the "
+                        "selected movement subset"
+                    )
+                allowed_fields = {"x_mm", "y_mm"}
+                if "rotation_deg" in payload:
+                    return invalid(
+                        f"sheet block {label!r} does not support rotation_deg overrides; "
+                        "sheet blocks only translate"
+                    )
+                unknown_fields = sorted(set(payload) - allowed_fields)
+                if unknown_fields:
+                    return invalid(
+                        f"unknown override field(s) for {label!r}: " + ", ".join(unknown_fields)
+                    )
+                cleaned: dict[str, Any] = {}
+                for field_name, raw_value in payload.items():
+                    numeric, err = _validate_override_value(field_name, label, raw_value)
+                    if err:
+                        return invalid(err)
+                    cleaned[field_name] = _snap_grid(numeric)
+                target_key = ("sheet", next(iter(selected_sheet_keys))[0], uuid_candidate)
+                if target_key in override_map:
+                    return invalid(f"duplicate override for {label!r}")
+                override_map[target_key] = cleaned
+                continue
+
+            # Symbol override key: REF or REF.UNIT.
+            matches: set[tuple[str, str, int]] = set()
+            if "." in label:
+                ref_part, unit_part = label.rsplit(".", 1)
+                if not ref_part or not unit_part.isdigit() or int(unit_part) < 1:
+                    return invalid(
+                        f"unknown override key {label!r}; use 'REF', 'REF.UNIT' or 'SHEET:<uuid>'"
+                    )
+                matches = {
+                    key for key in symbol_targets if key[1] == ref_part and key[2] == int(unit_part)
+                }
+            else:
+                matches = {key for key in symbol_targets if key[1] == label and key[2] == 1}
+            if not matches:
+                return invalid(
+                    f"unknown override key {label!r}; use 'REF', 'REF.UNIT' or 'SHEET:<uuid>' "
+                    "from the plan"
+                )
+            if len({key[0] for key in matches}) > 1:
+                return invalid(
+                    f"override key {label!r} is ambiguous across pages; pass sheet_paths"
+                )
+            selected_match = matches & selected_symbols
+            if not selected_match:
+                return invalid(
+                    f"override key {label!r} targets a symbol that is not in the selected subset"
+                )
+            allowed_fields = {"x_mm", "y_mm", "rotation_deg"}
+            unknown_fields = sorted(set(payload) - allowed_fields)
+            if unknown_fields:
+                return invalid(
+                    f"unknown override field(s) for {label!r}: " + ", ".join(unknown_fields)
+                )
+            cleaned = {}
+            for field_name, raw_value in payload.items():
+                numeric, err = _validate_override_value(field_name, label, raw_value)
+                if err:
+                    return invalid(err)
+                if field_name == "rotation_deg":
+                    if numeric not in _VALID_ROTATIONS:
+                        return invalid(
+                            f"override rotation_deg for {label!r} must be one of "
+                            f"0, 90, 180, 270 (got {raw_value!r})"
+                        )
+                    cleaned[field_name] = int(numeric)
+                else:
+                    cleaned[field_name] = _snap_grid(numeric)
+            sheet_path, ref, unit_no = next(iter(selected_match))
+            target_key = ("symbol", sheet_path, ref, unit_no)
+            if target_key in override_map:
+                return invalid(f"duplicate override for {label!r}")
+            override_map[target_key] = cleaned
+
+    # --- validate every affected page in memory ---------------------------
+    selected_by_page: dict[str, set[tuple[Any, ...]]] = {}
+    for kind, sheet_path, ident, *rest in selected_all:
+        selected_by_page.setdefault(sheet_path, set()).add((kind, ident, *rest))
+    prepared: list[dict[str, Any]] = []
+    for page in record.pages:
+        page_selection = selected_by_page.get(page.sheet_path)
+        if not page_selection:
+            continue
+        try:
+            raw_fp, _text, raw_tree = _read_raw_schematic(page.abs_path)
+            sch = safe_schematic(page.abs_path)
+            symbol_units = _collect_units(sch)
+        except Exception as exc:
+            return invalid(f"Failed to open sheet {page.sheet_file!r}: {exc}")
+        sheet_units = _collect_sheet_units(page)
+        units = symbol_units + sheet_units
+        units_by_key = {unit.key: unit for unit in units}
+        symbol_units_by_key = {(u.ref, u.unit): u for u in symbol_units}
+        sheet_units_by_uuid = {u.sheet_uuid: u for u in sheet_units if u.sheet_uuid}
+
+        # Missing plan targets are an invalid/stale state.
+        for key in page.targets:
+            if key[0] == "symbol":
+                if (str(key[1]), int(key[2])) not in symbol_units_by_key:
+                    return invalid(
+                        f"plan references a symbol missing from sheet {page.sheet_file!r}: "
+                        f"{key[1]}.{key[2]}"
+                    )
+            elif key[0] == "sheet":
+                if str(key[1]) not in sheet_units_by_uuid:
+                    return invalid(
+                        f"plan references a sheet symbol missing from sheet "
+                        f"{page.sheet_file!r}: SHEET:{key[1]}"
+                    )
+
+        final_state: dict[tuple[str, int], tuple[float, float, int]] = {}
+        for unit in units:
+            final_state[unit.key] = (unit.x, unit.y, unit.rot_int)
+        selected_unit_keys: set[tuple[str, int]] = set()
+        selected_sheet_units: list[_SymUnit] = []
+        selected_symbol_units: list[_SymUnit] = []
+        page_override: dict[tuple[str, int], dict[str, Any]] = {}
+        for sel in page_selection:
+            kind = sel[0]
+            if kind == "symbol":
+                ref, unit_no = str(sel[1]), int(sel[2])
+                unit = symbol_units_by_key[(ref, unit_no)]
+                if unit.key not in units_by_key:
+                    continue
+                target = page.targets[("symbol", ref, unit_no)]
+                x = float(target["x_mm"])
+                y = float(target["y_mm"])
+                rot = int(target["rotation_deg"])
+                ov = override_map.get(("symbol", page.sheet_path, ref, unit_no), {})
+                x = float(ov.get("x_mm", x))
+                y = float(ov.get("y_mm", y))
+                rot = int(ov.get("rotation_deg", rot))
+                final_state[unit.key] = (x, y, rot)
+                selected_unit_keys.add(unit.key)
+                selected_symbol_units.append(unit)
+                if ov:
+                    page_override[unit.key] = ov
+            elif kind == "sheet":
+                uuid_value = str(sel[1])
+                unit = sheet_units_by_uuid[uuid_value]
+                target = page.targets[("sheet", uuid_value)]
+                x = float(target["x_mm"])
+                y = float(target["y_mm"])
+                ov = override_map.get(("sheet", page.sheet_path, uuid_value), {})
+                x = float(ov.get("x_mm", x))
+                y = float(ov.get("y_mm", y))
+                final_state[unit.key] = (x, y, unit.rot_int)
+                selected_unit_keys.add(unit.key)
+                selected_sheet_units.append(unit)
+                if ov:
+                    page_override[unit.key] = ov
+
+        drawing = _extract_drawing_items(raw_tree)
+        wired_sym = _detect_wired_symbols(
+            {(u.ref, u.unit) for u in selected_symbol_units}, units_by_key, drawing
+        )
+        wired_sheet = _detect_wired_sheet_blocks(selected_sheet_units, drawing)
+        if wired_sym or wired_sheet:
+            combined = wired_sym + wired_sheet
+            labels = []
+            for entry in combined:
+                if "ref" in entry:
+                    labels.append(f"{entry['ref']}.{entry['unit']}")
+                else:
+                    labels.append(str(entry.get("key", "sheet")))
+            return {
+                "error": (
+                    "Refusing to move symbols/sheet blocks with existing wires/junctions/"
+                    "labels/no-connects on their pins: "
+                    + ", ".join(sorted(set(labels)))
+                    + ". Remove or clean up the wiring first, then re-plan."
+                ),
+                "reason": "wired_symbols",
+                "wired_symbols": combined,
+            }
+
+        pin_to_net, _net_pins, _power_nets, _ground_nets = _build_connectivity(units, drawing)
+        violations = _layout_violations(
+            units,
+            final_state,
+            page.usable_area,
+            page.title_block,
+            selected_keys=selected_unit_keys,
+            drawing=drawing,
+            pin_to_net=pin_to_net,
+        )
+        if violations:
+            decorated = _decorate_page_items(violations, page.sheet_path, page.sheet_file)
+            return {
+                "error": (
+                    f"Final layout violates {len(decorated)} hard constraint(s); nothing written."
+                ),
+                "reason": "legality_failed",
+                "violations": decorated,
+            }
+
+        original_bytes = Path(page.abs_path).read_bytes()
+        bak_path = page.abs_path + ".bak"
+        bak_before = Path(bak_path).read_bytes() if os.path.isfile(bak_path) else None
+        prepared.append(
+            {
+                "page": page,
+                "sch": sch,
+                "raw_tree": raw_tree,
+                "raw_fp": raw_fp,
+                "units": units,
+                "units_by_key": units_by_key,
+                "selected_unit_keys": selected_unit_keys,
+                "selected_symbol_units": selected_symbol_units,
+                "selected_sheet_units": selected_sheet_units,
+                "final_state": final_state,
+                "page_override": page_override,
+                "pin_to_net": pin_to_net,
+                "original_bytes": original_bytes,
+                "bak_path": bak_path,
+                "bak_before": bak_before,
+                "applied_moves": [],
+            }
+        )
+
+    if not prepared:
+        return invalid("the requested selection matches no movable units in this plan")
+
+    # --- mutate in-memory trees (no disk write yet) -----------------------
+    for prep in prepared:
+        page = prep["page"]
+        for unit in prep["selected_symbol_units"]:
+            key = unit.key
+            target = page.targets[("symbol", unit.ref, unit.unit)]
+            new_x, new_y, new_rot = prep["final_state"][key]
+            old_x, old_y, old_rot_int = unit.x, unit.y, unit.rot_int
+            override = prep["page_override"].get(key, {})
+            prep["applied_moves"].append(
+                {
+                    "ref": unit.ref,
+                    "unit": unit.unit,
+                    "from": {
+                        "x_mm": _round4(old_x),
+                        "y_mm": _round4(old_y),
+                        "rotation_deg": _finite_rotation(unit.rotation),
+                    },
+                    "to": {
+                        "x_mm": _round4(new_x),
+                        "y_mm": _round4(new_y),
+                        "rotation_deg": int(new_rot),
+                    },
+                    "group": target["group"],
+                    "row": target["row"],
+                    "col": target["col"],
+                    "role": target["role"],
+                    "alignment": target["alignment"],
+                    "orientation": target["orientation"],
+                    "override_applied": bool(override),
+                    "sheet_path": page.sheet_path,
+                    "sheet_file": page.sheet_file,
+                }
+            )
+            old_at = list(unit.sym.at.value)
+            unit.sym.at.value = _placement_at_value(old_at, new_x, new_y, float(new_rot))
+            try:
+                lib_raw = unit.lib_raw
+                mirror_val = unit.mirror
+                unit_no, body_style = _raw_placement_unit_style(unit.sym._pv._tree)
+                _reposition_symbol_fields(
+                    unit.sym._pv._tree,
+                    old_x=old_x,
+                    old_y=old_y,
+                    old_rot=float(old_rot_int),
+                    new_x=new_x,
+                    new_y=new_y,
+                    new_rot=float(new_rot),
+                    lib_sym_raw=lib_raw if lib_raw is not None else [],
+                    unit=unit_no,
+                    body_style=body_style,
+                    mirror=mirror_val,
+                    reflow_fields=True,
+                )
+            except Exception:
+                log.debug(
+                    "schematic_apply_placement_plan: failed to reposition fields for %s.%s",
+                    unit.ref,
+                    unit.unit,
+                    exc_info=True,
+                )
+        sheet_nodes = _sheet_raw_nodes(prep["sch"])
+        for unit in prep["selected_sheet_units"]:
+            key = unit.key
+            uuid_value = str(unit.sheet_uuid)
+            target = page.targets[("sheet", uuid_value)]
+            new_x, new_y, _new_rot = prep["final_state"][key]
+            override = prep["page_override"].get(key, {})
+            prep["applied_moves"].append(
+                {
+                    "key": unit.ref,
+                    "kind": "sheet_symbol",
+                    "sheet_uuid": uuid_value,
+                    "sheet_name": unit.sheet_name,
+                    "target_sheet_file": unit.target_sheet_file,
+                    "from": {
+                        "x_mm": _round4(unit.x),
+                        "y_mm": _round4(unit.y),
+                        "rotation_deg": _finite_rotation(unit.rotation),
+                    },
+                    "to": {
+                        "x_mm": _round4(new_x),
+                        "y_mm": _round4(new_y),
+                        "rotation_deg": _finite_rotation(unit.rotation),
+                    },
+                    "group": target["group"],
+                    "row": target["row"],
+                    "col": target["col"],
+                    "role": "sheet_block",
+                    "alignment": target["alignment"],
+                    "orientation": target["orientation"],
+                    "override_applied": bool(override),
+                    "sheet_path": page.sheet_path,
+                    "sheet_file": page.sheet_file,
+                }
+            )
+            tree = sheet_nodes.get(uuid_value)
+            if tree is None:
+                return invalid(f"sheet symbol SHEET:{uuid_value} could not be located for writing")
+            at_node = _raw_at_node(tree)
+            if at_node is None:
+                return invalid(f"sheet symbol SHEET:{uuid_value} has no (at ...) node")
+            old_sheet_x, old_sheet_y = unit.x, unit.y
+            at_node[1] = _round4(new_x)
+            at_node[2] = _round4(new_y)
+            sheet_info = next(
+                (s for s in getattr(page, "sheets", []) if s.uuid == uuid_value),
+                None,
+            )
+            if sheet_info is not None:
+                delta_x = new_x - old_sheet_x
+                delta_y = new_y - old_sheet_y
+                pin_nodes: dict[str, list[Any]] = {}
+                ordered_pin_nodes: list[list[Any]] = []
+                for child in tree[1:]:
+                    if not isinstance(child, list) or not child:
+                        continue
+                    child_head = getattr(child[0], "value", None)
+                    child_tag = child_head() if callable(child_head) else str(child[0])
+                    if child_tag != "pin":
+                        continue
+                    ordered_pin_nodes.append(child)
+                    pin_uuid = _raw_uuid_node(child)
+                    if pin_uuid is not None:
+                        pin_nodes[pin_uuid] = child
+                for index, pin_info in enumerate(sheet_info.pins):
+                    if pin_info.relative:
+                        continue
+                    pin_node = pin_nodes.get(pin_info.uuid) if pin_info.uuid else None
+                    if pin_node is None and index < len(ordered_pin_nodes):
+                        pin_node = ordered_pin_nodes[index]
+                    if pin_node is None:
+                        continue
+                    pin_at_node = _raw_at_node(pin_node)
+                    if pin_at_node is None:
+                        continue
+                    pin_at_node[1] = _round4(float(pin_at_node[1]) + delta_x)
+                    pin_at_node[2] = _round4(float(pin_at_node[2]) + delta_y)
+
+    # Re-check fingerprints immediately before writing.
+    stale = _check_record_fingerprints(record)
+    if stale is not None:
+        return stale
+
+    # --- transactional write ----------------------------------------------
+    written: list[dict[str, Any]] = []
+    try:
+        for prep in prepared:
+            page = prep["page"]
+            backup = save_schematic(page.abs_path, prep["sch"])
+            prep["backup_path"] = backup
+            prep["fingerprint_after"] = _fingerprint_file(page.abs_path)
+            written.append(prep)
+    except Exception as exc:
+        written_paths = [w["page"].sheet_path for w in written]
+        written_ids = {id(w) for w in written}
+        rolled: list[str] = []
+        # Restore target bytes only for pages that were actually written; also
+        # restore backup files to their pre-transaction state for every
+        # prepared page (the failing page may already have been backed up).
+        for prep in reversed(prepared):
+            page = prep["page"]
+            try:
+                if id(prep) in written_ids:
+                    _restore_bytes_atomic(page.abs_path, prep["original_bytes"])
+                bak_path = prep["bak_path"]
+                if prep["bak_before"] is None:
+                    if os.path.isfile(bak_path):
+                        os.unlink(bak_path)
+                else:
+                    _restore_bytes_atomic(bak_path, prep["bak_before"])
+                if id(prep) in written_ids:
+                    rolled.append(page.sheet_path)
+            except Exception:
+                log.warning(
+                    "Failed to roll back sheet %s after write failure",
+                    page.abs_path,
+                    exc_info=True,
+                )
+        return {
+            "error": f"Failed to write schematic sheet(s): {exc}",
+            "reason": "write_failed",
+            "rolled_back": rolled,
+            "pages_written": written_paths,
+        }
+
+    # --- assemble response ------------------------------------------------
+    all_moves: list[dict[str, Any]] = []
+    pages_payload: list[dict[str, Any]] = []
+    backup_paths: dict[str, str | None] = {}
+    metrics_entries: list[dict[str, Any]] = []
+    for prep in prepared:
+        page = prep["page"]
+        all_moves.extend(prep["applied_moves"])
+        backup_paths[page.sheet_path] = prep.get("backup_path")
+        page_metrics = _apply_final_metrics(
+            prep["units"],
+            prep["selected_unit_keys"],
+            prep["final_state"],
+            _PageLikePlan(record, page),
+            prep["applied_moves"],
+            prep["pin_to_net"],
+        )
+        metrics_entries.append({"sheet_path": page.sheet_path, "metrics": page_metrics})
+        pages_payload.append(
+            {
+                "sheet_path": page.sheet_path,
+                "sheet_file": page.sheet_file,
+                "applied_count": len(prep["applied_moves"]),
+                "moves": prep["applied_moves"],
+                "backup_path": prep.get("backup_path"),
+                "fingerprint_before": page.fingerprint,
+                "fingerprint_after": prep["fingerprint_after"],
+            }
+        )
+
+    total_applied = len(all_moves)
+    root_backup = next(
+        (backup_paths.get(prep["page"].sheet_path) for prep in prepared if prep["page"].is_root),
+        None,
+    )
+    if root_backup is None and pages_payload:
+        root_backup = pages_payload[0]["backup_path"]
+    return {
+        "success": True,
+        "plan_id": plan_id,
+        "schematic_path": record.schematic_path,
+        "applied_count": total_applied,
+        "moves": all_moves,
+        "metrics": _aggregate_applied_metrics(metrics_entries),
+        "backup_path": root_backup,
+        "backup_paths": backup_paths,
+        "pages": pages_payload,
+    }
+
+
+def _apply_plan_multipage(
+    plan_id: str,
+    record: Any,
+    refs: list[str] | None,
+    units_arg: list[str | int] | None,
+    overrides: dict[str, dict[str, Any]] | None,
+    sheet_paths_arg: list[str] | None,
+    sheet_blocks_arg: list[str] | None,
+) -> dict[str, Any]:
+    lock_paths = sorted(
+        {page.abs_path for page in record.pages}
+        | ({record.root_path} if record.root_path else set())
+    )
+    locks: list[Any] = []
+    for lock_path in lock_paths:
+        lock = route_lock_for(lock_path)
+        if not lock.acquire(timeout=_PLACEMENT_LOCK_TIMEOUT_S):
+            for acquired in reversed(locks):
+                acquired.release()
+            return {
+                "error": f"Timed out waiting for the schematic file lock on {lock_path!r}",
+                "reason": "busy",
+            }
+        locks.append(lock)
+    try:
+        return _apply_plan_multipage_locked(
+            plan_id,
+            record,
+            refs,
+            units_arg,
+            overrides,
+            sheet_paths_arg,
+            sheet_blocks_arg,
+        )
+    finally:
+        for acquired in reversed(locks):
+            acquired.release()
+
+
+class _PageLikePlan:
+    """Adapter exposing per-page anchors/usable area to ``_apply_final_metrics``."""
+
+    def __init__(self, record: Any, page: Any) -> None:
+        self._record = record
+        self._page = page
+        self.usable_area = page.usable_area
+        self.title_block = page.title_block
+        self.min_clearance_mm = record.min_clearance_mm
+        targets: dict[tuple[str, int], dict[str, Any]] = {}
+        for key, target in page.targets.items():
+            if key[0] == "symbol":
+                targets[(str(key[1]), int(key[2]))] = target
+            elif key[0] == "sheet":
+                targets[(f"SHEET:{key[1]}", 1)] = target
+        self.targets = targets
+        self.row_anchors = page.row_anchors
+        self.col_anchors = page.col_anchors
+
+
 def _apply_plan(
     plan_id: str,
     refs: list[str] | None,
     units_arg: list[str | int] | None,
     overrides: dict[str, dict[str, Any]] | None,
+    sheet_paths: list[str] | None = None,
+    sheet_blocks: list[str] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(plan_id, str) or not plan_id:
         return {"error": "plan_id must be a non-empty string", "reason": "invalid_argument"}
@@ -2569,12 +4012,35 @@ def _apply_plan(
                 "error": f"Schematic placement plan {plan_id!r} has expired; create a new plan.",
                 "reason": "plan_expired",
             }
-        # Copy references/params we need after releasing the store lock.
-        plan_path = record.schematic_path
-        expected_fp = record.fingerprint
-        plan_keys = set(record.targets)
-        usable_area = dict(record.usable_area)
-        title_block = dict(record.title_block)
+        if record.is_multipage:
+            multipage_record = record
+        else:
+            multipage_record = None
+            # Copy references/params we need after releasing the store lock.
+            plan_path = record.schematic_path
+            expected_fp = record.fingerprint
+            plan_keys = set(record.targets)
+            usable_area = dict(record.usable_area)
+            title_block = dict(record.title_block)
+
+    if multipage_record is not None:
+        return _apply_plan_multipage(
+            plan_id,
+            multipage_record,
+            refs,
+            units_arg,
+            overrides,
+            sheet_paths,
+            sheet_blocks,
+        )
+
+    if sheet_paths is not None or sheet_blocks is not None:
+        return {
+            "error": (
+                "sheet_paths/sheet_blocks only apply to multi-page hierarchical placement plans"
+            ),
+            "reason": "invalid_argument",
+        }
 
     if not os.path.isfile(plan_path):
         return {
@@ -2863,8 +4329,17 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
         and no ``.bak`` is created.  Groups come from the existing
         ``placement_group`` symbol property; symbols without a group are
         reported under ``ungrouped`` and are not moved automatically (assign
-        them with ``assign_symbols_to_group`` first).  The schematic must be a
-        single-sheet schematic; hierarchical/multi-page drawings are refused.
+        them with ``assign_symbols_to_group`` first).  The input may be a root
+        or child ``.kicad_sch``; a hierarchical design is resolved through the
+        project/root-marker metadata and every reachable page is planned
+        independently from its own paper size, title block and
+        ``placement_group`` values.  Parent page sheet symbols are treated as
+        opaque ``sheet_block`` units (bbox plus sheet pins; translation only,
+        never rotation) in their ``placement_group`` (or the implicit
+        ``"sheets"`` group), never expanded into child geometry.  Child pages
+        are never moved by parent moves.  Unresolvable hierarchies (cycles,
+        reused child files, missing/invalid children, contradictory project
+        metadata) return ``reason: "unsupported"`` with ``hierarchy_error``.
 
         Deterministic layout rules:
           * All output coordinates are snapped to the 1.27 mm grid and kept
@@ -2913,6 +4388,7 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
                 bboxes in mm (default 2.54, must be >= 1.27 and finite).
 
         Returns:
+            Single-page payloads keep the original keys exactly:
             ``{"success": True, "plan_id", "schematic_path", "fingerprint",
             "parameters", "groups", "moves", "metrics", "violations",
             "ungrouped", "warnings"}``.  Each ``groups[]`` entry has
@@ -2923,9 +4399,20 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
             ``alignment``, ``orientation`` and ``moved``.  ``metrics`` carries
             ``alignment_violations``, ``orientation_inconsistency_count``,
             ``estimated_crossings``, ``estimated_wirelength_mm``,
-            ``fill_ratio`` and ``blank_ratio``.  A refused plan returns
-            ``{"error", "reason", "violations", "groups": [], "moves": []}``
-            without a ``plan_id``.
+            ``fill_ratio`` and ``blank_ratio``.  Multi-page plans add
+            ``pages[]`` (per-page ``sheet_path``, ``sheet_file``,
+            ``sheet_name``, ``is_root``, ``fingerprint``, ``groups``,
+            ``moves``, ``violations``, ``metrics``, ``ungrouped``,
+            ``warnings``), flatten top-level ``moves``/``groups``/
+            ``ungrouped``/``violations`` with ``sheet_path``/``sheet_file``,
+            aggregate ``metrics`` with ``page_count``/``per_page``, and add
+            ``sheet_paths`` to ``parameters``.  Sheet block moves use
+            ``key: "SHEET:<uuid>"``, ``kind: "sheet_symbol"``, ``sheet_uuid``,
+            ``sheet_name``, ``target_sheet_file``, ``role: "sheet_block"`` and
+            no ``ref``/``unit``; groups/rows members identify them with
+            ``{"key", "kind": "sheet_symbol"}``.  A refused plan returns
+            ``{"error", "reason", ...}`` without a ``plan_id`` (``violations``
+            for layout failures, ``hierarchy_error`` for ``unsupported``).
         """
         return _build_plan_payload(schematic_path, group_order, min_clearance_mm)
 
@@ -2935,6 +4422,8 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
         refs: list[str] | None = None,
         units: list[str | int] | None = None,
         overrides: dict[str, dict[str, float]] | None = None,
+        sheet_paths: list[str] | None = None,
+        sheet_blocks: list[str] | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Apply a schematic placement plan (full, subset, or overrides) atomically.
@@ -2948,21 +4437,36 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
         unit is applied.  ``refs`` selects reference designators (all planned
         units of each); ``units`` selects ``"REF.UNIT"`` strings (for example
         ``"U1.2"``) or positive integer unit numbers (combined with ``refs``
-        when both are supplied, acting as an intersection).  Any selector
-        that names no planned mover is rejected.  Only selected symbols move;
-        all other symbols keep their exact current position and rotation, and
-        constraints are checked on the final merged layout.
+        when both are supplied, acting as an intersection).  Multi-page plans
+        additionally accept ``sheet_paths`` (restrict to planned pages) and
+        ``sheet_blocks`` (``"SHEET:<uuid>"`` or bare uuid sheet-symbol
+        selectors); explicit empty/unknown/duplicate selectors, ambiguous
+        references present on multiple pages without ``sheet_paths``, and any
+        selection matching no mover return ``invalid_argument``.  Only
+        selected symbols/sheet blocks move; all other symbols keep their exact
+        current position and rotation, and constraints are checked on the
+        final merged layout (sheet blocks remain translation-only).  On
+        multi-page plans every affected page and the project file are
+        fingerprinted first (any change -> ``stale_plan`` with nothing
+        written); per-page validation and writes are transactional, any write
+        failure rolls already-written pages and ``.bak`` files back to their
+        pre-transaction state and returns ``write_failed`` with
+        ``rolled_back``/``pages_written``.  Multi-page success adds
+        ``pages[]`` (per-page applied count/moves/backup/fingerprints) and
+        ``backup_paths`` (``{sheet_path: path}``); single-page responses are
+        unchanged.
 
         Overrides: ``overrides`` is an object keyed by ``"REF"`` (meaning
         unit 1 / a single-unit symbol) or ``"REF.UNIT"`` (for example
-        ``{"U1": {"x_mm": 50.8}, "U1.2": {"rotation_deg": 90}}``).  Each
-        value may contain any subset of ``x_mm``, ``y_mm`` and
-        ``rotation_deg``; numbers must be finite and rotations must be one of
-        0/90/180/270.  Coordinates are snapped to the 1.27 mm grid and the
-        actual snapped values are returned.  Overrides must target selected
-        movers; unknown keys/fields or malformed entries are rejected before
-        any write.  A rotation-only override still counts as moving the
-        symbol.
+        ``{"U1": {"x_mm": 50.8}, "U1.2": {"rotation_deg": 90}}``), or by
+        ``"SHEET:<uuid>"`` for a sheet block (translation fields ``x_mm``/
+        ``y_mm`` only; ``rotation_deg`` is rejected).  Each value may contain
+        any subset of ``x_mm``, ``y_mm`` and ``rotation_deg``; numbers must be
+        finite and rotations must be one of 0/90/180/270.  Coordinates are
+        snapped to the 1.27 mm grid and the actual snapped values are
+        returned.  Overrides must target selected movers; unknown keys/fields
+        or malformed entries are rejected before any write.  A rotation-only
+        override still counts as moving the symbol.
 
         Validation: the final bbox of every symbol is recomputed and checked
         against the usable page area and title block; symbol bboxes must not
@@ -3005,4 +4509,11 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
             ``stale_plan``, ``wired_symbols``, ``legality_failed`` or
             ``write_failed``; failures never modify the schematic.
         """
-        return _apply_plan(plan_id, refs, units, overrides)
+        return _apply_plan(
+            plan_id,
+            refs,
+            units,
+            overrides,
+            sheet_paths,
+            sheet_blocks,
+        )

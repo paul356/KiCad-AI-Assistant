@@ -289,8 +289,8 @@ kcaa
 | `set_symbol_text` | 设置已放置符号属性的文本字段几何信息（位置、旋转、对齐、可见性） |
 | `delete_symbol_property` | 删除已放置符号的属性 |
 | `check_reference_conflicts` | 检查重复的位号 |
-| `schematic_plan_wiring` | 只读、确定性的网级连线方案（连接对、正交走线、junction、标签、跳过项、冲突） |
-| `schematic_apply_wiring_plan` | 应用连线方案（子集、策略/标签覆盖、冲突与网表等价校验，原子写入并生成 `.bak`） |
+| `schematic_plan_wiring` | 只读、确定性的网级连线方案（兼容平面原理图并支持层次多页：逐页连接/正交走线/junction/标签、local/global/hierarchical 语义、跳过项、冲突与跨页 unresolved） |
+| `schematic_apply_wiring_plan` | 应用连线方案（子集、页过滤、策略/标签覆盖、冲突/unresolved/合法性校验，逐页原子写入 `.bak`，多文件失败回滚） |
 | `delete_wire_from_schematic` | 按端点删除导线段 |
 | `delete_junctions_from_schematic` | 按坐标删除连接点（junction） |
 | `prune_orphan_junctions` | 删除没有引脚或标签连接、且最多只有一条导线或总线经过的孤立连接点 |
@@ -309,8 +309,8 @@ kcaa
 | `assign_symbols_to_group` | 将符号分配到命名摆放分组（保存在 `placement_group` 属性中） |
 | `list_symbol_groups` | 列出所有符号摆放分组及其成员数与边界框 |
 | `get_symbol_group` | 获取分组的成员、位置、锚点和边界框 |
-| `schematic_plan_placement` | 只读、确定性的流向感知摆放方案（分组、行列、朝向、指标、违规项） |
-| `schematic_apply_placement_plan` | 应用方案（全量、子集或逐符号覆盖），校验指纹、导线与硬约束，原子写入并生成 `.bak` |
+| `schematic_plan_placement` | 只读、确定性的流向感知摆放方案（兼容平面原理图并支持层次多页：逐页分组/行列/朝向、不透明 sheet block 平移、指标、违规项） |
+| `schematic_apply_placement_plan` | 应用方案（全量、子集、页/sheet block 选择或覆盖），校验层次指纹、导线与硬约束，逐页原子写入 `.bak`，多文件失败回滚 |
 
 ### 原理图分析
 

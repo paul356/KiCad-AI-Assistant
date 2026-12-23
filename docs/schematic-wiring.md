@@ -10,8 +10,17 @@ The LLM owns electrical intent (nets, strategies and exceptions); the
 deterministic planner owns orthogonal routing, obstacle avoidance, label
 placement and junctions.  No random choices are used.
 
+Both placement and wiring plan/apply accept a single-page schematic or any
+page of a hierarchical (multi-sheet) design.  A single-page payload keeps the
+original schema and `plan_id` rules unchanged.  Multi-page payloads extend the
+same keys with `sheet_path` attribution and per-page objects; geometry is
+always written only inside its own `.kicad_sch`.
+
 ## Files
 
+- `kcaa/tools/schematic_hierarchy_plan.py` — shared internal hierarchy model
+  (no MCP tools): page ordering, `sheet_path`, sheet-symbol/pin geometry,
+  cycle/reuse detection, project fingerprint and hierarchy fingerprint.
 - `kcaa/tools/schematic_wiring_plan_tools.py` — `schematic_plan_wiring` and
   `schematic_apply_wiring_plan`.
 - `kcaa/tools/schematic_placement_plan_tools.py` — reused parsing,
@@ -20,7 +29,34 @@ placement and junctions.  No random choices are used.
   (`delete_wire_from_schematic`, `delete_junctions_from_schematic`,
   `prune_orphan_junctions`); pair-wire helpers were removed in #497.
 - `kicad_plugin/skills/schematic_wiring.md` — agent workflow guidance.
-- `tests/unit/tools/test_schematic_wiring_plan_tools.py` — behavioral tests.
+- `tests/unit/tools/test_schematic_wiring_plan_tools.py` and
+  `tests/unit/tools/test_schematic_multisheet_plan_tools.py` — behavioral
+  tests and the reusable hierarchy fixture builder
+  (`tests/unit/hierarchy_fixture.py`).
+
+## Hierarchy model (shared with placement)
+
+- Input may be the root `.kicad_sch` or a child page.  The root page is
+  resolved from the project `.kicad_pro` `schematic.top_level_sheets[]` UUID
+  (falling back to the root file's `(uuid ...)` for a standalone single-page
+  schematic or an empty project file).  Contradictory project metadata,
+  unreadable/missing children, cycles (`hierarchy_cycle`), and reuse of the
+  same child file by two sheet symbols (`sheet_reuse`) return
+  `{"error", "reason": "unsupported", "hierarchy_error": ...}` without a
+  plan.  Maximum depth is 10.
+- Root `sheet_path` is `"/<root-uuid>"`; a child is
+  `"<parent-sheet_path>/<sheet-node-uuid>"`.  Pages are collected depth-first
+  in each file's sheet-symbol order.  Each page records `sheet_file` relative
+  to the root directory, `sheet_path`, `sheet_name`, `is_root`, per-file
+  `fingerprint` and absolute path (internal only).
+- The hierarchy `fingerprint` is sha256 over all reachable page contents plus
+  the project `.kicad_pro` bytes when present.  Any page or project change
+  makes an existing plan `stale_plan` on apply and changes the next `plan_id`.
+- Sheet symbols are opaque parent-page rectangles (`size`, sheet pins).  Sheet
+  pins are parsed relative to the sheet origin for fixtures using
+  sheet-relative coordinates, and absolute canvas coordinates for native
+  KiCad files (auto-detected) so both feed the same absolute pin geometry.
+  Child-page symbols and geometry never participate in parent routing.
 
 ## `schematic_plan_wiring`
 
@@ -38,95 +74,135 @@ Strictly read-only: the `.kicad_sch` bytes and mtime are unchanged and no
 `.bak` is created.  `nets` filters by existing net name or deterministic
 generated anonymous name; unknown names return `invalid_argument` with
 `unknown_nets` (for planning, an empty list means no filter; apply rejects an
-explicit empty list as `invalid_argument` — see below).  v1 supports a
-single-sheet schematic; hierarchical sheets, hierarchical labels and bus
-objects return `unsupported`.
+explicit empty list as `invalid_argument` — see below).  Bus objects
+(`bus`, `bus_entry`, `bus_alias`) still return `unsupported`.
+Hierarchical labels and sheets are supported.
 
-- **Nets and names** — pure-Python KiCad connectivity forms pin groups from
-  existing wires, junctions, same-name local/global labels and power symbols.
-  Same-name labels join electrically connected pins (KiCad semantics), so
-  those pins are already connected and are skipped rather than duplicated.
-  Power nets are recognized only by a power-symbol pin in the net (`#PWR` /
-  `#FLG` reference or `power:` library symbol), never by name substrings:
-  ordinary nets named `PWR_EN`, `10V_SENSE`, `GND_DETECT`, `VDDIO_EN`, etc.
-  are planned normally.  Named nets keep their names
-  (`name_source: "existing"`); anonymous nets use
-  `NET_<lowest_ref>_<lowest_pin>` with non-alphanumeric characters replaced
-  by `_` (`name_source: "generated"`).
+### Connectivity and cross-page rules
+
+- **Within a page** — pure-Python connectivity uses existing wires,
+  junctions, same-name local labels, same-name hierarchical labels and power
+  symbols/power pins.  Same-name local labels connect only inside their own
+  `.kicad_sch`; identical local-label names on two child pages are two
+  distinct design nets and are never merged by name.
+- **Hierarchical bridge** — a child hierarchical label named `H` joins the
+  parent sheet symbol pin named `H` that references that child page (the pin
+  position is the parent-side anchor).  A disconnected parent pin, an orphan
+  child hierarchical label without a matching parent sheet pin, or a parent
+  pin with no child hierarchical label is listed in `unresolved` and is never
+  auto-created.  No sheet symbol, sheet pin or hierarchical label is added or
+  deleted by the wiring planner.
+- **Design-wide** — same-name global labels and same-name power symbols join
+  across all pages.  Different child pages sharing a local name stay distinct.
+- **Missing endpoints** — if a pending parent sheet pin matches a child-page
+  local/global/power label but the child has no hierarchical label:
+  `use_global_labels=False` reports `cross_page_requires_global_label` (no
+  cross-page wire or fake local label is generated); with
+  `use_global_labels=True` and no other blocking unresolved endpoint, a global
+  label is generated for each side and the net becomes truly connected after
+  apply.  Missing parent/child endpoints report `missing_sheet_pin`,
+  `parent_pin_unconnected` or `missing_hierarchical_label` as applicable.
 - **Existing connections and skips** — pins already connected through
-  existing wire geometry or same-name labels, pins carrying no-connect flags
-  and nets containing power-symbol pins (when `use_power_symbols=True`, the
-  default) are not duplicated.  `skipped` records `already_connected`,
-  `existing_label`, `power_symbol` or `no_connect` with the affected pins and
-  detail.  `use_power_symbols=False` treats a power-symbol net as an ordinary
-  net for explicit routing/labels.
+  existing wire geometry, same-name labels, global/power unions or a valid
+  hierarchical bridge are skipped rather than duplicated.  Skips record
+  `already_connected`, `existing_label`, `power_symbol` or `no_connect`.
+  Power nets are recognized only by a power-symbol pin (`#PWR`/`#FLG` or a
+  `power:` symbol), never by name substrings.  `use_power_symbols=False`
+  treats a power-symbol net as an ordinary net for explicit routing/labels.
 - **Topology** — each net is decomposed by a deterministic Manhattan minimum
-  spanning tree over geometric clusters, favouring pins in the same non-empty
-  `placement_group` and same row/column, with a fixed `(ref, pin)` tie-break.
-  Existing objects are never deleted, split or re-routed.
+  spanning tree over geometric clusters within each page, favouring pins in
+  the same non-empty `placement_group` and same row/column, with a fixed
+  `(ref, pin)` tie-break.  Existing objects are never deleted, split or
+  re-routed.
 - **Within vs cross group** — same non-empty group pins are connected with
-  orthogonal wires on the 1.27 mm grid.  Different groups or any ungrouped
-  pin use `cross_group="label"` (default: one local label per group-connected
-  cluster, or global with `use_global_labels=True`, placed at a free pin
-  anchor or a short stub) or `cross_group="wire"` (route wires throughout).
+  orthogonal wires on the 1.27 mm grid.  Different groups or ungrouped pins
+  use `cross_group="label"` (default: one label per group-connected cluster,
+  or global with `use_global_labels=True`, placed at a free pin anchor or a
+  short stub) or `cross_group="wire"` (route wires throughout the page).
   Label text defaults to the net name and must not overlap symbol bodies,
-  pins, text, existing wires, any planned wire (including other nets' planned
-  wires) or other labels (existing or already planned).  Stub geometry obeys
-  the same obstacle set.
-- **Routing** — wires avoid symbol body boxes (including zero-width/zero-height
-  degenerate boxes such as power-symbol stems), pins, existing wires,
-  junctions, labels, no-connect flags, page margins and the title block.  If
-  no clean path or label anchor exists, the edge is reported in `conflicts`
-  with coordinates, reason (`blocked_path`, `existing_wire`,
-  `existing_label`, `label_no_space`) and involved pins; it is never forced
-  through a component or onto another net.  New wires on one net may share a
-  planned trunk; branch points (three or more wire arms) produce junctions.
-  Existing wire interiors are never split in v1 (connecting to a new pin on
-  an existing wire interior is reported as `existing_wire`).
-- **Determinism** — identical file and parameters return the same `plan_id`
-  and byte-identical payload (including `created_at`/`expires_at` while the
-  cached plan is live, TTL 3600 s).  `parameters.nets` is returned sorted;
-  net filter order does not alter the plan id or payload.
+  pins, text, existing wires, any planned wire or other labels.  A generated
+  label is scoped `"global"` (global label) only for an allowed cross-page
+  net; otherwise local labels stay page-local.
+- **Routing obstacles** — wires avoid symbol body boxes (including
+  degenerate power-symbol stems), pins, existing wires/junctions/labels,
+  no-connect flags, page margins, title block, and the parent page's sheet
+  symbol bboxes and sheet pins.  Child-page geometry never appears in the
+  parent page.  If no clean path or label anchor exists, the edge is reported
+  in `conflicts` (`blocked_path`, `existing_wire`, `existing_label`,
+  `label_no_space`) with coordinates and involved pins; it is never forced
+  through a component or onto another net.
+- **Determinism** — identical hierarchy/project content and parameters
+  return the same `plan_id` and byte-identical payload (including
+  `created_at`/`expires_at` while cached, TTL 3600 s).  `parameters.nets` is
+  returned sorted; filter order does not alter the plan id or payload.
 
-### Response schema
+### Names, scopes and page attribution
+
+- Local/hierarchical design net names are qualified as
+  `"<sheet_path>/<name>"` (with a deterministic suffix if duplicate);
+  global and power names remain plain.  Each net carries `name`, `scope`
+  (`"local"`, `"hierarchical"`, `"global"`, `"power"` or `"unnamed"`),
+  `name_source` (`"existing"` or `"generated"`), `sheet_paths[]`, and a
+  `pages[]` list of per-page blocks (old per-net shape: `sheet_path`,
+  `sheet_file`, `pins`, `spans`, `edges`, `segments`, `junctions`, `labels`,
+  `skipped`, `conflicts`, `unresolved`).  Top-level per-net flattened items
+  carry `sheet_path`/`sheet_file`, and ids (`PREFIX/S0`, `/J0`, `/L0`, `/E0`,
+  `/C0`) are globally unique.
+- **Single-page payload** is unchanged from #497: no `unresolved`, no
+  `pages`, no `parameters.sheet_paths`.
+- **Multi-page payload** keeps all old top-level keys and adds:
+  - `parameters.sheet_paths` (ordered page paths),
+  - per-net `name`, `scope`, `sheet_paths`, `pages[]`, `unresolved`,
+  - top-level `unresolved` (flat list of unresolved entries with `net`,
+    `name`, `sheet_path`, `sheet_file`, `pins`, `reason`, `detail`,
+    `sheet_pin`),
+  - top-level `pages[]` with complete per-page objects (`sheet_path`,
+    `sheet_file`, `nets` in old per-net shape, `conflicts`, `unresolved`),
+  - `metrics` adds `unresolved_count`.
+  `plan_id` derives from the hierarchy fingerprint, selected nets and
+  parameters (`schematic-wiring-hierarchy-v1`).
+
+### Response schema (multi-page additions)
 
 ```json
 {
   "success": true,
   "plan_id": "wiringplan-...",
-  "schematic_path": "/canonical/path.kicad_sch",
-  "fingerprint": "sha256-hex",
-  "created_at": 0.0,
-  "expires_at": 3600.0,
+  "schematic_path": "/canonical/root.kicad_sch",
+  "fingerprint": "hierarchy-sha256-hex",
   "parameters": {
     "nets": null,
     "cross_group": "label",
-    "use_power_symbols": true,
+    "use_power_symbols": false,
     "use_global_labels": false,
-    "grid_mm": 1.27
+    "grid_mm": 1.27,
+    "sheet_paths": ["/<root-uuid>", "/<root-uuid>/<sheet-uuid>"]
   },
   "nets": [
     {
-      "net": "N1",
+      "net": "/<root-uuid>/<sheet-uuid>/CROSS",
+      "name": "CROSS",
+      "scope": "local",
       "name_source": "existing",
-      "strategy": {"within_group": "wire", "cross_group": "label"},
-      "pins": [{"ref": "R1", "pin": "1", "x_mm": 50.8, "y_mm": 48.26, "group": "g1", "role": "signal"}],
-      "spans": [{"from": {"ref": "R1", "pin": "1", "x_mm": 50.8, "y_mm": 48.26}, "to": {"ref": "R2", "pin": "1", "x_mm": 63.5, "y_mm": 48.26}, "kind": "within_group"}],
-      "edges": [{"id": "N1/E0", "from": {"ref": "R1", "pin": "1", "x_mm": 50.8, "y_mm": 48.26}, "to": {"ref": "R2", "pin": "1", "x_mm": 63.5, "y_mm": 48.26}, "kind": "within_group", "route": [[50.8, 48.26], [50.8, 45.72], [63.5, 45.72], [63.5, 48.26]], "status": "routed", "reason": null}],
-      "segments": [{"id": "N1/S0", "x1": 50.8, "y1": 48.26, "x2": 50.8, "y2": 45.72, "role": "wire"}],
-      "junctions": [{"id": "N1/J0", "x": 50.8, "y": 45.72}],
-      "labels": [{"id": "N1/L0", "text": "N1", "x": 50.8, "y": 45.72, "angle": 90, "label_type": "local", "shape": null, "pin": {"ref": "R1", "pin": "1"}}],
-      "skipped": [{"reason": "power_symbol", "pins": [{"ref": "R1", "pin": "1"}], "detail": "..."}],
-      "conflicts": [{"id": "N1/C0", "x_mm": 50.8, "y_mm": 48.26, "reason": "blocked_path", "pins": [{"ref": "R1", "pin": "1"}], "detail": "..."}]
+      "sheet_paths": ["/<root-uuid>", "/<root-uuid>/<sheet-uuid>"],
+      "pins": [{"ref": "R17", "unit": 1, "pin": "1", "sheet_path": "/<root-uuid>/<sheet-uuid>", "sheet_file": "child.kicad_sch"}],
+      "segments": [],
+      "junctions": [],
+      "labels": [],
+      "skipped": [],
+      "conflicts": [],
+      "unresolved": [{"reason": "cross_page_requires_global_label", "sheet_path": "/<root-uuid>", "pins": [], "sheet_pin": "CROSS", "detail": "..."}],
+      "pages": [
+        {"sheet_path": "/<root-uuid>", "sheet_file": "root.kicad_sch", "pins": [], "spans": [], "edges": [], "segments": [], "junctions": [], "labels": [], "skipped": [], "conflicts": [], "unresolved": []}
+      ]
     }
   ],
-  "metrics": {"net_count": 1, "span_count": 1, "segment_count": 1, "junction_count": 1, "label_count": 1, "skipped_count": 1, "conflict_count": 0},
-  "conflicts": []
+  "metrics": {"net_count": 1, "span_count": 0, "segment_count": 0, "junction_count": 0, "label_count": 0, "skipped_count": 0, "conflict_count": 0, "unresolved_count": 2},
+  "conflicts": [],
+  "unresolved": [],
+  "pages": [{"sheet_path": "/<root-uuid>", "sheet_file": "root.kicad_sch", "nets": [], "conflicts": [], "unresolved": []}]
 }
 ```
-
-Top-level `conflicts` is the flattened union of each net's conflicts with an
-added `"net"` field; it is `[]` when clean.
 
 ## `schematic_apply_wiring_plan`
 
@@ -139,85 +215,86 @@ schematic_apply_wiring_plan(
     items: list[str] | None = None,
     net_strategies: dict[str, str] | None = None,
     label_names: dict[str, str] | None = None,
+    sheet_paths: list[str] | None = None,
 ) -> dict
 ```
 
-`nets` selects plan net names; `items` selects plan object ids (`N1/S0`,
-`N1/J0`, `N1/L0`).  When both are given the result is their intersection;
-only when an argument is omitted (`None`) does it mean unfiltered.  Explicit
-empty lists (`nets=[]` or `items=[]`) return `invalid_argument` (`empty
-selection; omit the argument to apply the whole plan`), and a `nets`/`items`
-intersection matching no items also returns `invalid_argument` (`selection
-matches no items`).  `net_strategies` overrides `cross_group` per net
-(`label`/`wire`).  `label_names` overrides label text only for anonymous
-nets (`name_source == "generated"`): a different name for an existing named
-net returns `invalid_argument` (`cannot rename existing net ...`); the same
-existing name is an allowed no-op.  Overrides are re-planned in memory and
-re-checked for conflicts on the nets actually selected by the `nets`/`items`
-filters (all nets only when neither filter is supplied).
+- `nets` selects plan net names; `items` selects globally unique plan object
+  ids (`N1/S0`, `N1/J0`, `N1/L0`).  When both are given the result is their
+  intersection; only an omitted argument (`None`) is unfiltered.  Explicit
+  empty lists and a disjoint selection return `invalid_argument`.  On a
+  multi-page plan `sheet_paths` optionally restricts selected objects to
+  those pages (explicit empty/unknown/duplicate list →
+  `invalid_argument`).
+- `net_strategies` overrides `cross_group` per design net (`label`/`wire`),
+  and `label_names` overrides label text only for anonymous nets
+  (`name_source == "generated"`).  Renaming an existing named net returns
+  `invalid_argument`; the same name is a no-op.  Overrides are re-planned in
+  memory for the selected pages/nets and re-checked for conflicts/unresolved
+  on selected nets.
+- `schematic_path` must canonicalize to the plan's root or originally
+  supplied child input path (`invalid_argument` otherwise).  On multi-page
+  plans locks for the root and every page are acquired in sorted canonical
+  order (timeout → `busy`) before plan lookup/expiry.
 
-Validation order inside the per-file lock (`busy` on timeout):
+Validation order inside the locks:
 
 1. Plan exists (`plan_not_found`) and is not expired (`plan_expired`, TTL
    3600 s, clock injectable through `_plan_now`).
-2. `schematic_path` is required and canonicalizes to the plan's path
-   (`invalid_argument` otherwise).
-3. File fingerprint matches the plan's fingerprint (`stale_plan` on external
-   edits; nothing written and no backup created).
-4. Selection/override arguments are valid (`invalid_argument` for empty
-   selections, unknown/disjoint/duplicate net/item ids, unknown override keys,
-   attempts to rename an existing named net, invalid strategies or
-   duplicate/blank label names).
-5. Pin existence, coordinates and orientations still match the plan
-   (`stale_plan` with the first changed pin in `detail`).
-6. Recomputed selected nets have no conflicts (`conflicts` with the list;
-   nothing written).  The conflict scope is the nets actually selected by
-   `nets`/`items`; conflicts on unselected nets do not block a clean subset.
-7. Pure-Python connectivity pre-check on the in-memory result verifies that
-   the pin equivalence partition is unchanged and that every existing named
-   net keeps its name and pins (only a newly labelled anonymous net may gain
-   a new name; merging, splitting or renaming returns `legality_failed`).
-8. Only the selected new wire/junction/label nodes are appended to a freshly
-   loaded schematic and written with the shared atomic `save_schematic`
-   (`.kicad_sch.bak` backup).  Existing symbols, properties, wires, labels,
-   junctions and text are untouched.  `OSError`/write failures return
-   `write_failed`; concurrent applies serialize on the file lock and the
-   later one sees `stale_plan`.
+2. Every planned page file and the project `.kicad_pro` association/bytes
+   still match the recorded fingerprints (`stale_plan`; nothing written).
+3. Hierarchy resolves to the same model; per-page pin snapshots still match
+   existence, coordinates and orientations (`stale_plan` on change).
+4. Selection/override arguments and `sheet_paths` are valid
+   (`invalid_argument` for empty/unknown/disjoint/duplicate ids, unknown
+   override keys, attempts to rename an existing named net, invalid
+   strategies or duplicate/blank label names).
+5. Recomputed selected nets have no `unresolved` entries and no `conflicts`
+   (`unresolved` / `conflicts` with lists; nothing written).  Unselected nets
+   do not block a clean subset.
+6. Legal check: page-local pin partitions and existing named nets are
+   preserved, and the design-level pin grouping under the shared hierarchy
+   connectivity model (page-local wires/labels plus hierarchical
+   bridges/global/power unions) before and after adding the selected objects
+   must be equivalent: no split, no unintended cross-page merge of distinct
+   local nets, existing named nets unchanged, and only allowed generated
+   global labels may merge the intended pending net.  Failures return
+   `legality_failed` with details; nothing written.
+7. Only the selected new wire/junction/label nodes are appended to their own
+   page; each affected page is saved with the shared atomic `save_schematic`
+   plus a byte-exact `.kicad_sch.bak`.  Existing symbols, sheet symbols,
+   wires, labels, junctions, properties and child files are untouched.
+8. Any page write failure rolls every already-written page back to its
+   original bytes and restores/removes `.bak` files to their pre-transaction
+   state, returning `{"error", "reason": "write_failed", "rolled_back": [...],
+   "pages_written": [...]}`; never a half-applied hierarchy.
 
-Success response:
-
-```json
-{
-  "success": true,
-  "plan_id": "wiringplan-...",
-  "schematic_path": "/canonical/path.kicad_sch",
-  "applied": {
-    "nets": ["N1"],
-    "items": ["N1/J0", "N1/S0"],
-    "segments": 1,
-    "junctions": 1,
-    "labels": 0,
-    "per_net": [
-      {"net": "N1", "segments": 1, "junctions": 1, "labels": 0, "label_names": [], "cross_group": "label"}
-    ]
-  },
-  "backup_path": "/canonical/path.kicad_sch.bak",
-  "fingerprint_before": "sha256-hex",
-  "fingerprint_after": "sha256-hex"
-}
-```
+Single-page success responses are unchanged from #497: `applied` (`nets`,
+`items`, counts, `per_net`), `backup_path`, and before/after fingerprints.
+Multi-page success returns `applied` with aggregate counts plus
+`pages: [{sheet_path, sheet_file, items, segments, junctions, labels,
+per_net, backup_path, fingerprint_before, fingerprint_after}]`,
+`backup_paths` (`{sheet_path: path}`), per-page `fingerprints`, and
+`backup_path` for the root page when written.
 
 Plans remain in the process store after a successful apply; re-applying the
-same `plan_id` returns `stale_plan` because the file fingerprint changed.
-Failed applies leave the plan untouched.
+same `plan_id` returns `stale_plan` because page fingerprints changed.
+Failed applies leave the plan and all files untouched.
 
 ## Scope, limits and verification
 
-- Single-sheet schematics only; no hierarchical labels/sheets, buses or
-  differential-pair layout in v1.
+- Multi-sheet/hierarchical schematics are supported across a single resolved
+  hierarchy; a child file reused by two sheet symbols is explicitly rejected
+  (`sheet_reuse`) because editing a shared file would affect every instance.
 - Existing wiring is never deleted or re-routed; use the retained clean-up
   primitives and re-plan instead.
+- Bus objects (`bus`, `bus_entry`, `bus_alias`) and differential-pair layout
+  remain unsupported.  Automatic creation of sheet symbols, sheet pins or
+  hierarchical labels is intentionally out of scope — unresolved endpoints
+  are reported for the agent to repair with the sheet tools and re-plan.
 - Wiring is verified with `extract_schematic_netlist` (same logical netlist
-  before/after apply) and `run_erc` (no new ERC errors/unconnected items).
-  The pure-Python partition check does not require `kicad-cli`, so the core
-  planner/apply tests run without it.
+  before/after apply), `run_erc` (no new ERC errors/unconnected items) and,
+  when available locally, `kicad-cli sch export netlist --format kicadsexpr`
+  on the hierarchical design.  The pure-Python hierarchy/partition checks do
+  not require `kicad-cli`, so core tests run without it; CLI checks skip when
+  it is absent.

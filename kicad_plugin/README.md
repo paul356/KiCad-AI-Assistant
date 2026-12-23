@@ -135,7 +135,7 @@ The plugin registers 157 tools in total. The 26 tools below are the milestone-1 
 - **Netlist inspection:** `extract_schematic_netlist`, `find_component_connections`
 - **Symbol search:** `search_library_symbols`, `get_library_symbol`, `list_symbol_libraries`, `get_library_symbol_pins` + 4 more
 - **Component editing:** `add_symbol_to_schematic`, `remove_symbol_from_schematic`, `set_symbol_property`, `get_symbol_text`, `set_symbol_text` + 6 more
-- **Wire planning/editing:** `schematic_plan_wiring`, `schematic_apply_wiring_plan`, `delete_wire_from_schematic`, `delete_junctions_from_schematic`, `prune_orphan_junctions`
+- **Wire planning/editing:** `schematic_plan_wiring`, `schematic_apply_wiring_plan` (single-page and hierarchical multi-sheet, per-page atomic writes with rollback), `delete_wire_from_schematic`, `delete_junctions_from_schematic`, `prune_orphan_junctions`
 
 See `docs/plugin/tool_contract.md` for full documentation.
 

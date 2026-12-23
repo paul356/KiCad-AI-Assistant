@@ -588,20 +588,11 @@ class TestPlan:
         assert result["groups"] == []
         assert "plan_id" not in result
 
-    def test_invalid_clearance_and_multi_sheet_rejected(self, tmp_path):
+    def test_invalid_clearance_rejected(self, tmp_path):
         path = _make_fixture(tmp_path)
         for bad in (1.0, -1.0, float("nan"), float("inf"), True, "2.54"):
             out = _plan(schematic_path=path, min_clearance_mm=bad)
             assert "error" in out, bad
-
-        text = Path(path).read_text(encoding="utf-8").rstrip()
-        assert text.endswith(")")
-        sheet = '\n(sheet (at 10 10) (size 20 10) (uuid "11111111-1111-1111-1111-111111111111"))\n)'
-        multi = tmp_path / "multi.kicad_sch"
-        multi.write_text(text[:-1] + sheet, encoding="utf-8")
-        out = _plan(schematic_path=str(multi))
-        assert "error" in out
-        assert out.get("reason") == "unsupported_schematic"
 
     def test_unknown_group_order_entry_warns_but_plans(self, tmp_path):
         path = _make_fixture(tmp_path, connectivity_wires=True)
