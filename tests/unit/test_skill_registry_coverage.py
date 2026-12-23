@@ -133,25 +133,9 @@ _EXEMPT_TOOLS: dict[str, tuple[str, str]] = {
         "deferred",
         "Pending a dedicated exposure (project/version management: snapshot restore); #438 covers placement and impedance only.",
     ),
-    "add_no_connect": (
-        "deferred",
-        "Pending a dedicated exposure (schematic wiring: no-connect flags); #438 covers placement and impedance only.",
-    ),
     "remove_no_connect": (
         "deferred",
         "Pending a dedicated exposure (schematic wiring: no-connect flags); #438 covers placement and impedance only.",
-    ),
-    "list_no_connects": (
-        "deferred",
-        "Pending a dedicated exposure (schematic wiring: no-connect flags); #438 covers placement and impedance only.",
-    ),
-    "delete_junctions_from_schematic": (
-        "deferred",
-        "Pending a dedicated exposure (schematic wiring: junction cleanup); #438 covers placement and impedance only.",
-    ),
-    "prune_orphan_junctions": (
-        "deferred",
-        "Pending a dedicated exposure (schematic wiring: orphan junction cleanup); #438 covers placement and impedance only.",
     ),
     "find_component_connections": (
         "deferred",

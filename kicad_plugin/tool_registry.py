@@ -179,18 +179,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         mark_dirty=True,
     ),
     # Wire edit tools
-    "connect_points_with_wire": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
-    "connect_pins_with_wire": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
     "delete_wire_from_schematic": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",
@@ -418,6 +406,13 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "get_symbol_group": ToolPolicy(kind="query"),
     "schematic_plan_placement": ToolPolicy(kind="query"),
     "schematic_apply_placement_plan": ToolPolicy(kind="file_mutation"),
+    "schematic_plan_wiring": ToolPolicy(kind="query"),
+    "schematic_apply_wiring_plan": ToolPolicy(
+        kind="file_mutation",
+        path_arg="schematic_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
     # PCB zone tools
     "list_zones": ToolPolicy(kind="query"),
     "add_zone": ToolPolicy(

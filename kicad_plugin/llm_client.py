@@ -417,6 +417,7 @@ QUERY_CATEGORY: dict[str, str] = {
     "list_symbol_groups": "symbol_groups",
     "get_symbol_group": "symbol_groups",
     "schematic_plan_placement": "placement",
+    "schematic_plan_wiring": "netlist",
     "list_zones": "pcb_zones",
     "list_pcb_checkpoints": "pcb_checkpoints",
 }
@@ -446,10 +447,9 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "rename_symbol": {"symbol_inventory"},
     "delete_symbol_property": {"symbol_properties"},
     "schematic_apply_placement_plan": {"symbol_inventory", "placement"},
+    "schematic_apply_wiring_plan": {"netlist", "labels"},
     "add_label_to_schematic": {"labels"},
     "delete_label_from_schematic": {"labels"},
-    "connect_points_with_wire": {"netlist"},
-    "connect_pins_with_wire": {"netlist"},
     "delete_wire_from_schematic": {"netlist"},
     "delete_junctions_from_schematic": {"netlist"},
     "prune_orphan_junctions": {"netlist"},
@@ -1665,7 +1665,9 @@ _PROMPT_SCHEMATIC = """\
 - Report errors clearly. Do not silently retry failed tool calls.
 - For flow-aware layout, group symbols with assign_symbols_to_group, review
   schematic_plan_placement (override if needed), then call
-  schematic_apply_placement_plan. If nothing fits, ask the engineer.\
+  schematic_apply_placement_plan. If nothing fits, ask the engineer.
+- After layout is applied, plan wiring with schematic_plan_wiring, review
+  conflicts/strategies, then call schematic_apply_wiring_plan.
 """
 
 _PROMPT_PCB = """\

@@ -295,8 +295,8 @@ kcaa
 | `set_symbol_text` | Set a placed symbol property's text-field geometry (position, rotation, justify, visibility) |
 | `delete_symbol_property` | Delete a property from a placed symbol |
 | `check_reference_conflicts` | Check for duplicate reference designators |
-| `connect_points_with_wire` | Route a smart orthogonal wire between two points |
-| `connect_pins_with_wire` | Connect two symbol pins with a wire |
+| `schematic_plan_wiring` | Read-only deterministic net-based wiring plan (spans, orthogonal routes, junctions, labels, skipped items, conflicts) |
+| `schematic_apply_wiring_plan` | Apply a wiring plan (subsets, strategy/label overrides, conflict/legality checks, atomic write + `.bak`) |
 | `delete_wire_from_schematic` | Remove wire segments by endpoints |
 | `delete_junctions_from_schematic` | Remove junction dots by coordinate |
 | `prune_orphan_junctions` | Delete unreferenced junction dots (no pin or label, at most one wire or bus) |

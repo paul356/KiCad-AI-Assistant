@@ -48,6 +48,10 @@ The LLM owns groups and exceptions; the planner owns geometry.
    `pin_no_connect_collision`; any violation writes nothing). Writes use the
    atomic save with a byte-exact `.kicad_sch.bak` and do not change
    electrical content.
+5. **Wire next** — after placement is applied, call `schematic_plan_wiring`
+   (read-only) to review nets/strategies/conflicts, then
+   `schematic_apply_wiring_plan` to append the selected wires, junctions and
+   labels; see the `schematic-wiring` skill and `run_erc` afterwards.
 
 # Adding and fixing symbols
 - `add_symbol_to_schematic` places a library symbol on the 1.27 mm grid and

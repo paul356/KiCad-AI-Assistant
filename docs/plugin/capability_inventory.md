@@ -67,12 +67,12 @@ All write operations create a `.bak` backup before writing.
 
 Empty-only deletion refuses to remove a library that still holds definitions. Only the library file/directory, its lib-table entry and its index rows are touched — never the schematic or board.
 
-#### Wire Editing (`wire_edit_tools.py`)
+#### Wiring Plan / Wire Editing (`schematic_wiring_plan_tools.py`, `wire_edit_tools.py`)
 
 | Tool | Purpose |
 |------|---------|
-| `connect_pins_with_wire` | Auto-route a wire between two named component pins |
-| `connect_points_with_wire` | Route an orthogonal wire between two raw coordinates, adding junctions where needed |
+| `schematic_plan_wiring` | Read-only net-based wiring plan (orthogonal routes, junctions, labels, conflicts) |
+| `schematic_apply_wiring_plan` | Apply reviewed plan subsets/overrides with conflict and netlist-equivalence checks |
 | `delete_wire_from_schematic` | Remove a wire segment by start/end coordinates |
 | `delete_junctions_from_schematic` | Remove junction dots at the given coordinates |
 | `prune_orphan_junctions` | Delete unreferenced junction dots — no pin or label and at most one wire or bus (dry run by default) |
@@ -134,4 +134,4 @@ These tools are excluded from the plugin profile: they depend on `kicad-cli` sub
 | Tools | 36 | 1 | 7 |
 | **Total** | **36** | **1** | **7** |
 
-Section 1.1 holds 36 tools: 21 come from the original milestone-1 list — 18 keep their names and 3 were renamed in `820c1b9` (`set_symbol_property`, `list_symbol_properties`, `delete_symbol_property`). `create_symbol` and `connect_points_with_wire` came later (making 23 from that surface), as did the seven symbol- and footprint-library tools, the two pin-editing tools `update_library_symbol_pin` and `update_schematic_symbol_pin`, the definition-refresh tool `update_schematic_symbol_from_library`, the junction-cleanup tools `delete_junctions_from_schematic` and `prune_orphan_junctions`, and `get_project_structure` and `run_drc_check` were reclassified from §1.2/§1.3 once the plugin profile started exposing them.
+Section 1.1 holds 36 tools: 21 come from the original milestone-1 list — 18 keep their names and 3 were renamed in `820c1b9` (`set_symbol_property`, `list_symbol_properties`, `delete_symbol_property`). `create_symbol` and the schematic wiring plan/apply pair `schematic_plan_wiring` / `schematic_apply_wiring_plan` (superseding the removed pair-wire helpers) came later (making 24 from that surface), as did the seven symbol- and footprint-library tools, the two pin-editing tools `update_library_symbol_pin` and `update_schematic_symbol_pin`, the definition-refresh tool `update_schematic_symbol_from_library`, the junction-cleanup tools `delete_junctions_from_schematic` and `prune_orphan_junctions`, and `get_project_structure` and `run_drc_check` were reclassified from §1.2/§1.3 once the plugin profile started exposing them.
