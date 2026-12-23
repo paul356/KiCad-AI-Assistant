@@ -9,6 +9,7 @@ connectivity-aware planning and the wired-symbol guard.
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
 from pathlib import Path
 import shutil
@@ -20,8 +21,12 @@ import sexpdata
 from kcaa.tools.schematic_group_tools import _GROUP_PROPERTY, _set_sym_property
 from kcaa.tools.schematic_placement_plan_tools import (
     GRID_MM,
+    _alignment_violations,
+    _choose_rotation,
     _collect_units,
     _current_bbox,
+    _expected_rotation_for_role,
+    _pin_positions_at,
     _usable_area_for,
     register_schematic_placement_plan_tools,
 )
@@ -100,6 +105,31 @@ _VCC_LIB = """
     (pin power_in line (at 0 0 90) (length 0)
       (name "VCC" (effects (font (size 1.27 1.27))))
       (number "1" (effects (font (size 1.27 1.27))))))
+)
+"""
+
+_IC5_LIB = """
+(symbol "IC5"
+  (property "Reference" "U" (at 0 7.62 0) (effects (font (size 1.27 1.27))))
+  (property "Value" "IC5" (at 0 -7.62 0) (effects (font (size 1.27 1.27))))
+  (symbol "IC5_0_1" (rectangle (start -5.08 5.08) (end 5.08 -5.08)))
+  (symbol "IC5_1_1"
+    (pin input line (at -7.62 5.08 0) (length 2.54)
+      (name "P1" (effects (font (size 1.27 1.27))))
+      (number "1" (effects (font (size 1.27 1.27)))))
+    (pin input line (at -7.62 2.54 0) (length 2.54)
+      (name "P2" (effects (font (size 1.27 1.27))))
+      (number "2" (effects (font (size 1.27 1.27)))))
+    (pin bidirectional line (at -7.62 0 0) (length 2.54)
+      (name "P3" (effects (font (size 1.27 1.27))))
+      (number "3" (effects (font (size 1.27 1.27)))))
+    (pin bidirectional line (at -7.62 -2.54 0) (length 2.54)
+      (name "P4" (effects (font (size 1.27 1.27))))
+      (number "4" (effects (font (size 1.27 1.27)))))
+    (pin bidirectional line (at -7.62 -5.08 0) (length 2.54)
+      (name "P5" (effects (font (size 1.27 1.27))))
+      (number "5" (effects (font (size 1.27 1.27)))))
+  )
 )
 """
 
@@ -195,6 +225,24 @@ def _label_node(text: str, x: float, y: float) -> list:
     ]
 
 
+def _junction_node(x: float, y: float) -> list:
+    return [
+        sexpdata.Symbol("junction"),
+        [sexpdata.Symbol("at"), x, y],
+        [sexpdata.Symbol("diameter"), 0],
+        [sexpdata.Symbol("color"), 0, 0, 0, 0],
+        [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+    ]
+
+
+def _no_connect_node(x: float, y: float) -> list:
+    return [
+        sexpdata.Symbol("no_connect"),
+        [sexpdata.Symbol("at"), x, y],
+        [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+    ]
+
+
 def _make_fixture(
     tmp_path: Path,
     *,
@@ -271,6 +319,79 @@ def _make_fixture(
         text = text.replace('(paper "A4")', paper)
         path.write_text(text, encoding="utf-8")
     return str(path)
+
+
+def _place_custom_fixture(
+    tmp_path: Path,
+    *,
+    name: str,
+    libs: list[tuple[str, str]],
+    placements: list[tuple[str, str, str, float, float, int, int, str | None]],
+    wires: list[tuple[float, float, float, float]] | None = None,
+    labels: list[tuple[str, float, float]] | None = None,
+    extra_nodes: list[list] | None = None,
+) -> str:
+    path = tmp_path / name
+    shutil.copy(TOOLS_FIXTURE, path)
+    sch = safe_schematic(str(path))
+    raw_by_lib = {
+        "Device:C": _cached_lib_symbol_raw(sch, "Device:C"),
+        "Device:R_Small": _cached_lib_symbol_raw(sch, "Device:R_Small"),
+    }
+    for lib_text, table in libs:
+        raw = sexpdata.loads(lib_text)
+        _add_lib_symbol(sch.lib_symbols, raw, table)
+        raw_by_lib[f"{table}:{raw[1]}"] = raw
+    group_map: dict[tuple[str, int], str] = {}
+    for lib_id, ref, value, x, y, rot, unit, group in placements:
+        sch.new_from_list(
+            _build_placed_symbol(
+                lib_id,
+                x,
+                y,
+                rot,
+                unit,
+                ref,
+                value,
+                _SCH_UUID,
+                "fixture",
+                raw_by_lib[lib_id],
+            )
+        )
+        if group:
+            group_map[(ref, unit)] = group
+    for x1, y1, x2, y2 in wires or []:
+        sch.new_from_list(_wire_node(x1, y1, x2, y2))
+    for text, x, y in labels or []:
+        sch.new_from_list(_label_node(text, x, y))
+    for node in extra_nodes or []:
+        sch.new_from_list(node)
+    save_schematic(str(path), sch)
+    sch = safe_schematic(str(path))
+    for sym in sch.symbol:
+        ref = sym.property.Reference.value
+        try:
+            unit_no = int(sym.unit.value)
+        except (AttributeError, TypeError, ValueError):
+            unit_no = 1
+        group = group_map.get((ref, unit_no))
+        if group:
+            _set_sym_property(sym, _GROUP_PROPERTY, group)
+    save_schematic(str(path), sch)
+    bak = Path(str(path) + ".bak")
+    if bak.exists():
+        bak.unlink()
+    return str(path)
+
+
+def _append_drawing_nodes(path: str, nodes: list[list]) -> None:
+    sch = safe_schematic(path)
+    for node in nodes:
+        sch.new_from_list(node)
+    save_schematic(path, sch)
+    bak = Path(path + ".bak")
+    if bak.exists():
+        bak.unlink()
 
 
 def _positions(path: str) -> dict[tuple[str, int], tuple[float, float, float]]:
@@ -727,3 +848,294 @@ class TestApply:
         out = _apply(plan_id=plan["plan_id"])
         assert out.get("reason") == "plan_expired", out
         assert not os.path.exists(path + ".bak")
+
+
+# ---------------------------------------------------------------------------
+# Parallel branches, group ordering, destination collisions and real metrics
+# ---------------------------------------------------------------------------
+
+
+def _make_parallel_probe_fixture(tmp_path: Path) -> str:
+    return _place_custom_fixture(
+        tmp_path,
+        name="parallel_probe.kicad_sch",
+        libs=[(_IC4_LIB, "Test"), (_OPAMP_LIB, "Test")],
+        placements=[
+            ("Test:IC4", "U1", "IC4", 30.48, 100.33, 0, 1, "probe"),
+            ("Test:OPAMP", "U2", "OPAMP", 60.96, 100.33, 0, 1, "probe"),
+            ("Device:R_Small", "R101", "10k", 50.80, 120.65, 0, 1, "probe"),
+            ("Device:R_Small", "R102", "10k", 66.04, 120.65, 0, 1, "probe"),
+        ],
+        wires=[
+            # NET_A: U1.pin3 + R101.pin1 + R102.pin1
+            (38.10, 97.79, 50.80, 118.11),
+            (38.10, 97.79, 66.04, 118.11),
+            # NET_B: U2.pin1 + R101.pin2 + R102.pin2
+            (54.61, 97.79, 50.80, 123.19),
+            (54.61, 97.79, 66.04, 123.19),
+        ],
+    )
+
+
+def _make_pure_parallel_fixture(tmp_path: Path) -> str:
+    return _place_custom_fixture(
+        tmp_path,
+        name="pure_parallel.kicad_sch",
+        libs=[],
+        placements=[
+            ("Device:R_Small", "R101", "10k", 50.80, 100.33, 0, 1, "pair"),
+            ("Device:R_Small", "R102", "10k", 60.96, 100.33, 0, 1, "pair"),
+        ],
+        wires=[
+            (50.80, 97.79, 60.96, 97.79),  # both pin 1s
+            (50.80, 102.87, 60.96, 102.87),  # both pin 2s
+        ],
+    )
+
+
+def _make_group_order_fixture(tmp_path: Path) -> str:
+    return _place_custom_fixture(
+        tmp_path,
+        name="group_order.kicad_sch",
+        libs=[(_IC5_LIB, "Test"), (_VCC_LIB, "power"), (_GND_LIB, "power")],
+        placements=[
+            ("Test:IC5", "U801", "IC5", 30.48, 80.01, 0, 1, "A"),
+            ("Test:IC5", "U802", "IC5", 50.80, 80.01, 0, 1, "B"),
+            ("Test:IC5", "U803", "IC5", 71.12, 80.01, 0, 1, "C"),
+            ("Test:IC5", "U804", "IC5", 91.44, 80.01, 0, 1, "D"),
+            ("power:VCC", "#PWR90", "VCC", 10.16, 71.12, 0, 1, None),
+            ("power:GND", "#PWR91", "GND", 10.16, 77.47, 0, 1, None),
+        ],
+        wires=[
+            # GND shared by A, B, C, D (all pin 2s).
+            (10.16, 77.47, 22.86, 77.47),
+            (22.86, 77.47, 43.18, 77.47),
+            (43.18, 77.47, 63.50, 77.47),
+            (63.50, 77.47, 83.82, 77.47),
+            # VCC shared by A, C, D only (B pin 1 must stay off this rail).
+            (10.16, 71.12, 22.86, 71.12),
+            (22.86, 71.12, 22.86, 74.93),
+            (22.86, 71.12, 63.50, 71.12),
+            (63.50, 71.12, 63.50, 74.93),
+            (63.50, 71.12, 83.82, 71.12),
+            (83.82, 71.12, 83.82, 74.93),
+            # Signal hub: B connects to A, C, D.
+            (43.18, 80.01, 22.86, 80.01),
+            (43.18, 82.55, 63.50, 80.01),
+            (43.18, 85.09, 43.18, 88.90),
+            (43.18, 88.90, 83.82, 80.01),
+        ],
+    )
+
+
+class TestParallelBranches:
+    def _assert_vertical(self, move: dict, units_by_key: dict) -> None:
+        unit = units_by_key[(move["ref"], move["unit"])]
+        pins = _pin_positions_at(
+            unit,
+            move["to"]["x_mm"],
+            move["to"]["y_mm"],
+            move["to"]["rotation_deg"],
+        )
+        assert len(pins) == 2
+        assert pins[0][2] == pytest.approx(pins[1][2], abs=1e-6)
+        assert abs(pins[0][3] - pins[1][3]) > 1.0
+        assert pins[0][3] < pins[1][3]  # pin 1 top convention
+
+    def test_parallel_devices_share_two_nets_with_trunk_ics(self, tmp_path):
+        path = _make_parallel_probe_fixture(tmp_path)
+        plan = _plan(schematic_path=path, group_order=["probe"])
+        assert plan.get("success") is True, plan
+        moves = _move_map(plan)
+        assert moves[("U1", 1)]["role"] == "ic"
+        assert moves[("U2", 1)]["role"] == "ic"
+        assert moves[("R101", 1)]["role"] == "parallel"
+        assert moves[("R102", 1)]["role"] == "parallel"
+        assert plan["metrics"]["alignment_violations"] == 0
+        assert plan["metrics"]["orientation_inconsistency_count"] == 0
+
+        trunk_row = moves[("U1", 1)]["row"]
+        assert moves[("U2", 1)]["row"] == trunk_row
+        assert moves[("U1", 1)]["col"] < moves[("U2", 1)]["col"]
+        branch_rows = {moves[("R101", 1)]["row"], moves[("R102", 1)]["row"]}
+        assert len(branch_rows) == 2
+        assert trunk_row not in branch_rows
+
+        trunk_y = moves[("U1", 1)]["to"]["y_mm"]
+        branch_ys = {moves[("R101", 1)]["to"]["y_mm"], moves[("R102", 1)]["to"]["y_mm"]}
+        assert min(branch_ys) < trunk_y < max(branch_ys)
+
+        units_by_key = {u.key: u for u in _collect_units(safe_schematic(path))}
+        self._assert_vertical(moves[("R101", 1)], units_by_key)
+        self._assert_vertical(moves[("R102", 1)], units_by_key)
+        assert plan == _plan(schematic_path=path, group_order=["probe"])
+
+    def test_pure_two_resistor_parallel_group(self, tmp_path):
+        path = _make_pure_parallel_fixture(tmp_path)
+        plan = _plan(schematic_path=path, group_order=["pair"])
+        assert plan.get("success") is True, plan
+        moves = _move_map(plan)
+        assert moves[("R101", 1)]["role"] == "parallel"
+        assert moves[("R102", 1)]["role"] == "parallel"
+        assert moves[("R101", 1)]["role"] != "series"
+        assert moves[("R101", 1)]["row"] != moves[("R102", 1)]["row"]
+        assert moves[("R101", 1)]["to"]["y_mm"] != moves[("R102", 1)]["to"]["y_mm"]
+        units_by_key = {u.key: u for u in _collect_units(safe_schematic(path))}
+        self._assert_vertical(moves[("R101", 1)], units_by_key)
+        self._assert_vertical(moves[("R102", 1)], units_by_key)
+        assert plan["metrics"]["alignment_violations"] == 0
+        assert plan["metrics"]["orientation_inconsistency_count"] == 0
+
+
+class TestGroupOrderConnectivity:
+    def test_power_rails_do_not_dominate_signal_group_order(self, tmp_path):
+        path = _make_group_order_fixture(tmp_path)
+        plan = _plan(schematic_path=path)
+        assert plan.get("success") is True, plan
+        # Signal hub B must start the order; with VCC/GND weighted, every
+        # pair would tie and alphabetical A would incorrectly win.
+        assert [g["group"] for g in plan["groups"]] == ["B", "A", "C", "D"]
+
+
+class TestDestinationCollisions:
+    def test_apply_refuses_pins_on_destination_wire_junction_label_no_connect(self, tmp_path):
+        path = _make_fixture(tmp_path)
+        order = ["power", "input", "processing", "output"]
+        first = _plan(schematic_path=path, group_order=order)
+        assert first.get("success") is True, first
+        target = _move_map(first)[("U1", 1)]["to"]
+        units = _collect_units(safe_schematic(path))
+        u1 = next(u for u in units if u.ref == "U1" and u.unit == 1)
+        pins = {
+            number: (px, py)
+            for number, _name, px, py in _pin_positions_at(
+                u1, target["x_mm"], target["y_mm"], target["rotation_deg"]
+            )
+        }
+        x1, y1 = pins["1"]
+        x2, y2 = pins["2"]
+        x3, y3 = pins["3"]
+        x4, y4 = pins["4"]
+        _append_drawing_nodes(
+            path,
+            [
+                _wire_node(x3, y3, x3 + 5.08, y3),
+                _label_node("OTHER_NET", x3 + 5.08, y3),
+                _label_node("LABEL_NET", x4, y4),
+                _junction_node(x2, y2),
+                _no_connect_node(x1, y1),
+            ],
+        )
+        before = Path(path).read_bytes()
+        second = _plan(schematic_path=path, group_order=order)
+        assert second.get("success") is True, second
+        assert _move_map(second)[("U1", 1)]["to"] == target
+
+        result = _apply(plan_id=second["plan_id"], refs=["U1"])
+        assert result.get("reason") == "legality_failed", result
+        collisions = [v for v in result["violations"] if str(v.get("type", "")).startswith("pin_")]
+        by_page = {(v["connection"], v["pin"]): v for v in collisions}
+        assert ("wire", "3") in by_page
+        assert by_page[("wire", "3")]["type"] == "pin_wire_collision"
+        assert by_page[("wire", "3")]["ref"] == "U1"
+        assert by_page[("wire", "3")]["net"] == "OTHER_NET"
+        assert ("label", "4") in by_page
+        assert by_page[("label", "4")]["type"] == "pin_label_collision"
+        assert by_page[("label", "4")]["net"] == "LABEL_NET"
+        assert ("junction", "2") in by_page
+        assert by_page[("junction", "2")]["type"] == "pin_wire_collision"
+        assert ("no_connect", "1") in by_page
+        assert by_page[("no_connect", "1")]["type"] == "pin_no_connect_collision"
+        assert Path(path).read_bytes() == before
+        assert not os.path.exists(path + ".bak")
+
+
+class TestPlanMetrics:
+    def test_alignment_metric_uses_canonical_anchors_and_geometry(self, tmp_path):
+        path = _make_fixture(tmp_path, connectivity_wires=True)
+        order = ["power", "input", "processing", "output"]
+        plan = _plan(schematic_path=path, group_order=order)
+        assert plan.get("success") is True, plan
+        units_by_key = {u.key: u for u in _collect_units(safe_schematic(path))}
+        row_anchors = {
+            (g["group"], row["row"]): row["y_mm"] for g in plan["groups"] for row in g["rows"]
+        }
+        col_anchors = {
+            (g["group"], col["col"]): col["x_mm"] for g in plan["groups"] for col in g["cols"]
+        }
+        assert (
+            _alignment_violations(
+                plan["moves"],
+                units_by_key=units_by_key,
+                row_anchors=row_anchors,
+                col_anchors=col_anchors,
+            )
+            == 0
+        )
+
+        bad = copy.deepcopy(plan["moves"])
+        r101 = next(m for m in bad if m["ref"] == "R101" and m["unit"] == 1)
+        r101["to"]["y_mm"] += 1.27
+        assert (
+            _alignment_violations(
+                bad,
+                units_by_key=units_by_key,
+                row_anchors=row_anchors,
+                col_anchors=col_anchors,
+            )
+            > 0
+        )
+
+        # A single-member row must still be checked against its canonical
+        # row anchor (the old regroup-and-compare implementation returned 0).
+        single = [copy.deepcopy(next(m for m in plan["moves"] if m["ref"] == "C101"))]
+        single[0]["to"]["y_mm"] += 1.27
+        assert _alignment_violations(single, row_anchors=row_anchors) > 0
+
+    def test_orientation_metric_detects_rule_deviation(self, tmp_path, monkeypatch):
+        path = _make_fixture(tmp_path, connectivity_wires=True)
+        order = ["power", "input", "processing", "output"]
+        import kcaa.tools.schematic_placement_plan_tools as mod
+
+        original = mod._choose_rotation
+
+        def wrong_u1(unit, role):
+            rotation, rationale = original(unit, role)
+            if unit.ref == "U1":
+                return (180 if rotation != 180 else 90), rationale
+            return rotation, rationale
+
+        monkeypatch.setattr(mod, "_choose_rotation", wrong_u1)
+        plan = _plan(schematic_path=path, group_order=order)
+        assert plan.get("success") is True, plan
+        assert plan["metrics"]["orientation_inconsistency_count"] >= 1
+
+
+class TestMirrorOrientation:
+    def test_multi_pin_pin1_rule_accounts_for_existing_mirror(self, tmp_path):
+        path = _make_fixture(tmp_path)
+        unit = next(
+            u for u in _collect_units(safe_schematic(path)) if u.ref == "U1" and u.unit == 1
+        )
+        assert unit.mirror is None
+        assert _expected_rotation_for_role(unit, "ic") == 0
+
+        unit.mirror = "x"
+        assert _expected_rotation_for_role(unit, "ic") == 180
+        rotation, rationale = _choose_rotation(unit, "ic")
+        assert rotation == 180
+        assert "mirror" in rationale
+        pins = {
+            number: (px, py)
+            for number, _name, px, py in _pin_positions_at(unit, 0.0, 0.0, rotation)
+        }
+        assert pins["1"][0] < pins["3"][0]
+
+        unit.mirror = "y"
+        assert _expected_rotation_for_role(unit, "ic") == 0
+        rotation_y, _rationale_y = _choose_rotation(unit, "ic")
+        pins_y = {
+            number: (px, py)
+            for number, _name, px, py in _pin_positions_at(unit, 0.0, 0.0, rotation_y)
+        }
+        assert pins_y["1"][0] < pins_y["3"][0]

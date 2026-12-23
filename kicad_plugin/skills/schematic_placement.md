@@ -19,27 +19,35 @@ The LLM owns groups and exceptions; the planner owns geometry.
    (`from`/`to` `{x_mm, y_mm, rotation_deg}`, group, row, col, alignment and
    orientation rationale), `metrics`, `violations` and `ungrouped`. It never
    writes the file or creates a `.bak`. Use `group_order` for flow hints
-   (e.g. power → input → processing → output → connector). If `violations`
-   is non-empty (group/page overflow), do not apply; regroup, raise the
-   clearance, or change the page/request instead. Groups never leave the
-   usable page or overlap; grid is 1.27 mm; default clearance 2.54 mm
-   (minimum 1.27).
+   (e.g. power → input → processing → output → connector); groups without a
+   hint follow shared signal-net connectivity, never power/GND rails. If
+   `violations` is non-empty (group/page overflow), do not apply; regroup,
+   raise the clearance, or change the page/request instead. Groups never
+   leave the usable page or overlap; grid is 1.27 mm; default clearance
+   2.54 mm (minimum 1.27).
 3. **Review / adjust** — read `moves`, `metrics` and `violations`. The
    planner orders series chains left-to-right in one row, puts parallel
-   branches above/below, aligns power/GND symbols on a rail column, places
-   decoupling near its power pin, unifies pin-1 direction and keeps power up
-   / GND down (rotations 0/90/180/270 only, never auto-mirror). The LLM may
-   adjust exceptional symbols with `refs` / `units` subsets and `overrides`
+   2-pin branches (shared two signal nets, including multi-connection nets)
+   above/below the trunk, aligns power/GND symbols on a rail column, places
+   decoupling near its power pin, unifies pin-1 direction (accounting for an
+   existing mirror) and keeps power up / GND down (rotations 0/90/180/270
+   only, never auto-mirror). Alignment and orientation metrics are checked
+   against independent layout anchors/geometry and the role rule table. The
+   LLM may adjust exceptional symbols with `refs` / `units` subsets and `overrides`
    (`{"REF": {"x_mm": ...}}` or `{"REF.UNIT": {"rotation_deg": ...}}`;
    partial fields allowed, values snap to 1.27 mm).
 4. **Apply** — `schematic_apply_placement_plan(plan_id, refs?, units?,
    overrides?)`. Only selected symbols/units move; all others keep their
-   exact position. The tool re-validates the file fingerprint (external edit
-   → `stale_plan`), refuses pins already touching a wire/junction/label
-   (`wired_symbols`; clean up wiring and re-plan, never auto-delete), and
-   checks the final merged layout for page/title-block bounds and bbox
-   overlap (any violation writes nothing). Writes use the atomic save with a
-   byte-exact `.kicad_sch.bak` and do not change electrical content.
+    exact position. The tool re-validates the file fingerprint (external edit
+    → `stale_plan`), refuses pins already touching a wire/junction/label
+    (`wired_symbols`; clean up wiring and re-plan, never auto-delete), and
+   checks the final merged layout for page/title-block bounds, bbox overlap
+   and destination pins landing within 0.01 mm on existing wires, junctions,
+   labels or no-connect flags belonging to another net or with an unresolved
+   net (`pin_wire_collision` / `pin_label_collision` /
+   `pin_no_connect_collision`; any violation writes nothing). Writes use the
+   atomic save with a byte-exact `.kicad_sch.bak` and do not change
+   electrical content.
 
 # Adding and fixing symbols
 - `add_symbol_to_schematic` places a library symbol on the 1.27 mm grid and

@@ -34,21 +34,29 @@ geometry. There are no random or annealing-based placement heuristics.
    - Usable page: page margins and the conservative default title block are
      excluded (same semantics as `get_schematic_sheet_info`).
    - Group level: `group_order` hint first, otherwise deterministic
-     connectivity-derived order; groups never overlap, avoid ungrouped
-     symbols and never leave the usable page. If they do not fit, the plan
-     returns `violations` and no moves.
+     connectivity-derived order using shared signal nets only (shared
+     power/GND rails are excluded from inter-group weights); groups never
+     overlap, avoid ungrouped symbols and never leave the usable page. If they
+     do not fit, the plan returns `violations` and no moves.
    - Intra-group: connectivity identifies series chains (one row, left to
-     right), parallel branches (rows above/below), shared power/GND rails
-     (rail column beside the group) and decoupling devices (next to their
-     power row). Local adjacent swaps reduce estimated crossings then
-     estimated wirelength with a fixed tie-break.
+     right), parallel 2-pin branches sharing two signal nets (rows
+     above/below the trunk; detection still applies when a net touches more
+     than two chain/connected nodes), shared power/GND rails (rail column
+     beside the group) and decoupling devices (next to their power row).
+     Local adjacent swaps reduce estimated crossings then estimated
+     wirelength with a fixed tie-break.
    - Orientation: rotations 0/90/180/270 only; no automatic mirror. ICs /
-     multi-pin devices unify pin-1 direction, series 2-pin devices lie along
-     the row, parallel/decoupling devices are perpendicular to the trunk,
-     power symbols point up and GND symbols point down. Multi-unit parts are
-     planned per unit.
+     multi-pin devices unify pin-1 exit direction to the left, accounting for
+     any existing mirror without changing it; series 2-pin devices lie along
+     the row, parallel/decoupling devices are perpendicular to the trunk
+     (vertical with pin 1 top for a horizontal trunk), power symbols point up
+     and GND symbols point down. Multi-unit parts are planned per unit.
    - Alignment: same-row members share anchor Y, same-column members share
-     anchor X. Reference/Value reflow uses the shared autoplace rule.
+     anchor X. `metrics.alignment_violations` and
+     `metrics.orientation_inconsistency_count` are computed against
+     independent layout anchors/geometry baselines and the published role
+     rule table rather than copied move values. Reference/Value reflow uses
+     the shared autoplace rule.
    - Scope: single sheet only; hierarchical/multi-page schematics return an
      unsupported error.
 3. **Review / adjust** — the LLM reads the report and may apply only a
@@ -65,7 +73,11 @@ geometry. There are no random or annealing-based placement heuristics.
      (`wired_symbols` refusal, 0.01 mm tolerance; wiring is never deleted);
    - final merged layout stays inside the usable page, outside the title
      block, and has no symbol or multi-unit bbox overlap (`violations`
-     refusal, no write).
+     refusal, no write);
+   - destination pins of selected movers do not land within 0.01 mm of
+     existing wires, junctions, labels or no-connect flags belonging to
+     another net or with an unresolved net (`pin_wire_collision` /
+     `pin_label_collision` / `pin_no_connect_collision` violations, no write).
 
    Only selected symbols/units move; all others keep their exact parsed
    position/rotation. The write uses the shared atomic schematic save with a

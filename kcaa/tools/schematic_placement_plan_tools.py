@@ -59,6 +59,7 @@ DEFAULT_MIN_CLEARANCE_MM = 2.54
 MIN_CLEARANCE_FLOOR_MM = 1.27
 PAGE_MARGIN_MM = 10.0
 WIRE_TOLERANCE_MM = 0.01
+ALIGNMENT_TOLERANCE_MM = 0.01
 
 _VALID_ROTATIONS = (0, 90, 180, 270)
 
@@ -86,6 +87,8 @@ class _SchematicPlacementPlan:
     usable_area: dict[str, float]
     title_block: dict[str, float]
     min_clearance_mm: float
+    row_anchors: dict[tuple[str, int], float] = field(default_factory=dict)
+    col_anchors: dict[tuple[str, int], float] = field(default_factory=dict)
 
 
 _SCHEMATIC_PLANS: dict[str, _SchematicPlacementPlan] = {}
@@ -220,10 +223,11 @@ def _drawing_unsupported_reason(tree: Any) -> str | None:
 
 
 def _extract_drawing_items(tree: Any) -> dict[str, Any]:
-    """Extract wires, junctions and label anchors from a raw schematic tree."""
+    """Extract wires, junctions, labels and no-connect flags from a raw tree."""
     wires: list[tuple[float, float, float, float]] = []
     junctions: list[tuple[float, float]] = []
     labels: list[tuple[float, float, str, str]] = []
+    no_connects: list[tuple[float, float]] = []
 
     for item in tree[1:] if isinstance(tree, list) else []:
         tag = _tag(item)
@@ -245,8 +249,17 @@ def _extract_drawing_items(tree: Any) -> dict[str, Any]:
             if at is not None and len(at) >= 3:
                 text = _atom_text(item[1]) if len(item) > 1 else ""
                 labels.append((_num(at[1]), _num(at[2]), text, tag))
+        elif tag == "no_connect":
+            at = _child(item, "at")
+            if at is not None and len(at) >= 3:
+                no_connects.append((_num(at[1]), _num(at[2])))
 
-    return {"wires": wires, "junctions": junctions, "labels": labels}
+    return {
+        "wires": wires,
+        "junctions": junctions,
+        "labels": labels,
+        "no_connects": no_connects,
+    }
 
 
 def _usable_area_for(schematic_path: str) -> tuple[dict[str, float], dict[str, float]]:
@@ -664,16 +677,16 @@ def _point_segment_distance(
     return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
 
-def _build_connectivity(
+def _build_geometry_union_find(
     units: list[_SymUnit], drawing: dict[str, Any]
 ) -> tuple[
-    dict[tuple[str, int, str], str], dict[str, list[tuple[str, int, str]]], set[str], set[str]
+    _UnionFind,
+    list[tuple[tuple[str, int, str], tuple[float, float]]],
+    list[tuple[tuple[float, float], tuple[float, float]]],
+    list[tuple[float, float]],
+    list[tuple[float, float]],
 ]:
-    """Build pin→net and net→pins from geometry (wires, labels, power symbols).
-
-    Returns ``(pin_to_net, net_pins, power_nets, ground_nets)``.  This is
-    deterministic and does not require ``kicad-cli``.
-    """
+    """Build the geometric connectivity union-find shared by connectivity checks."""
     uf = _UnionFind()
     pin_points: list[tuple[tuple[str, int, str], tuple[float, float]]] = []
     for unit in units:
@@ -709,6 +722,22 @@ def _build_connectivity(
         ]
         for other in hits[1:]:
             uf.union(hits[0], other)
+    return uf, pin_points, wire_segments, label_points, junction_points
+
+
+def _build_connectivity(
+    units: list[_SymUnit], drawing: dict[str, Any]
+) -> tuple[
+    dict[tuple[str, int, str], str], dict[str, list[tuple[str, int, str]]], set[str], set[str]
+]:
+    """Build pin→net and net→pins from geometry (wires, labels, power symbols).
+
+    Returns ``(pin_to_net, net_pins, power_nets, ground_nets)``.  This is
+    deterministic and does not require ``kicad-cli``.
+    """
+    uf, pin_points, _wire_segments, _label_points, _junction_points = _build_geometry_union_find(
+        units, drawing
+    )
 
     # Declared names from labels and power symbols.
     declared: dict[tuple[float, float], list[str]] = {}
@@ -798,44 +827,72 @@ def _upright_rotation(unit: _SymUnit) -> tuple[int, str]:
     return 0, "power/GND symbol kept upright (rotation 0)"
 
 
+def _multi_pin_rule_rotation(unit: _SymUnit) -> int:
+    """Rule-derived rotation placing pin 1's exit to the left (180 deg)."""
+    ordered_pins = sorted(unit.lib_pins, key=lambda p: _natural_pin_key(p["number"]))
+    pin1 = ordered_pins[0]
+    angle = _num(pin1.get("angle"))
+    if unit.mirror == "x":
+        raw = (180.0 + angle) % 360.0
+    elif unit.mirror == "y":
+        raw = angle % 360.0
+    else:
+        raw = (-angle) % 360.0
+    rotation = int(round(raw / 90.0) * 90) % 360
+    if rotation not in _VALID_ROTATIONS:
+        rotation = min(
+            _VALID_ROTATIONS,
+            key=lambda r: min(abs(r - raw), 360.0 - abs(r - raw)),
+        )
+    return rotation
+
+
+def _two_pin_rule_rotation(unit: _SymUnit, role: str) -> int:
+    """Rule-derived rotation for a 2-pin symbol (series horizontal, else vertical)."""
+    ordered_pins = sorted(unit.lib_pins, key=lambda p: _natural_pin_key(p["number"]))
+    p1, p2 = ordered_pins[0], ordered_pins[1]
+    want_horizontal = role == "series"
+    best: tuple[tuple[float, int, int], int] | None = None
+    for rotation in _VALID_ROTATIONS:
+        ax, ay = lib_point_to_world(p1["x"], p1["y"], 0.0, 0.0, rotation, unit.mirror)
+        bx, by = lib_point_to_world(p2["x"], p2["y"], 0.0, 0.0, rotation, unit.mirror)
+        dx, dy = bx - ax, by - ay
+        if want_horizontal:
+            score = (-abs(dx), 0 if dx >= 0 else 1, rotation)
+        else:
+            score = (-abs(dy), 0 if dy >= 0 else 1, rotation)
+        if best is None or score < best[0]:
+            best = (score, rotation)
+    return best[1] if best is not None else 0
+
+
+def _expected_rotation_for_role(unit: _SymUnit, role: str) -> int:
+    """Published orientation rule table, independent of a computed move."""
+    if unit.is_power or role in ("power", "ground"):
+        return _upright_rotation(unit)[0]
+    pin_count = len(unit.lib_pins)
+    if pin_count >= 3:
+        return _multi_pin_rule_rotation(unit)
+    if pin_count == 2:
+        return _two_pin_rule_rotation(unit, role)
+    return 0
+
+
 def _choose_rotation(unit: _SymUnit, role: str) -> tuple[int, str]:
     if unit.is_power:
         return _upright_rotation(unit)
+    rotation = _expected_rotation_for_role(unit, role)
     pin_count = len(unit.lib_pins)
     if pin_count >= 3:
-        ordered_pins = sorted(unit.lib_pins, key=lambda p: _natural_pin_key(p["number"]))
-        pin1 = ordered_pins[0]
-        angle = _num(pin1.get("angle"))
-        raw = (-angle) % 360.0
-        rotation = int(round(raw / 90.0) * 90) % 360
-        if rotation not in _VALID_ROTATIONS:
-            rotation = min(
-                _VALID_ROTATIONS,
-                key=lambda r: min(abs(r - raw), 360.0 - abs(r - raw)),
-            )
-        return rotation, "pin-1 direction unified to left (180 deg exit)"
+        suffix = "; mirror accounted" if unit.mirror else ""
+        return rotation, f"pin-1 direction unified to left (180 deg exit{suffix})"
     if pin_count == 2:
-        ordered_pins = sorted(unit.lib_pins, key=lambda p: _natural_pin_key(p["number"]))
-        p1, p2 = ordered_pins[0], ordered_pins[1]
-        want_horizontal = role == "series"
-        best: tuple[tuple[float, int, int], int] | None = None
-        for rotation in _VALID_ROTATIONS:
-            ax, ay = lib_point_to_world(p1["x"], p1["y"], 0.0, 0.0, rotation, unit.mirror)
-            bx, by = lib_point_to_world(p2["x"], p2["y"], 0.0, 0.0, rotation, unit.mirror)
-            dx, dy = bx - ax, by - ay
-            if want_horizontal:
-                score = (-abs(dx), 0 if dx >= 0 else 1, rotation)
-            else:
-                score = (-abs(dy), 0 if dy >= 0 else 1, rotation)
-            if best is None or score < best[0]:
-                best = (score, rotation)
-        rotation = best[1] if best is not None else 0
-        if want_horizontal:
+        if role == "series":
             return rotation, "2-pin series device placed along row (pin 1 left)"
         if role == "decoupling":
             return rotation, "decoupling device placed perpendicular to trunk (pin 1 top)"
         return rotation, "2-pin parallel branch placed perpendicular to trunk (pin 1 top)"
-    return 0, "single/zero-pin symbol kept at rotation 0"
+    return rotation, "single/zero-pin symbol kept at rotation 0"
 
 
 def _classify_roles(
@@ -844,6 +901,8 @@ def _classify_roles(
     power_nets: set[str],
     ground_nets: set[str],
 ) -> None:
+    by_key = {unit.key: unit for unit in members}
+    signal_pairs: dict[tuple[str, str], list[tuple[str, int]]] = {}
     for unit in members:
         if unit.is_power:
             unit.role = "ground" if (unit.is_ground or _is_ground_name(unit.value)) else "power"
@@ -867,10 +926,18 @@ def _classify_roles(
                 unit.role = "parallel_power"
             else:
                 unit.role = "series"
+                n1, n2 = nets
+                if n1 and n2 and n1 != n2:
+                    signal_pairs.setdefault(tuple(sorted((n1, n2))), []).append(unit.key)
         elif pin_count >= 3:
             unit.role = "ic"
         else:
             unit.role = "other"
+
+    for keys in signal_pairs.values():
+        if len(keys) >= 2:
+            for key in keys:
+                by_key[key].role = "parallel"
 
 
 def _order_chain(
@@ -932,11 +999,13 @@ def _assign_rows(
         keys = sorted(
             {(ref, unit_no) for ref, unit_no, _pin in pins if (ref, unit_no) in chain_nodes}
         )
-        if len(keys) == 2:
-            a, b = keys
-            if a != b:
-                adj[a].add(b)
-                adj[b].add(a)
+        # Nets may touch more than two chain nodes (junctions/branches); keep
+        # all pairwise adjacency instead of silently dropping the net.
+        for idx, a in enumerate(keys):
+            for b in keys[idx + 1 :]:
+                if a != b:
+                    adj[a].add(b)
+                    adj[b].add(a)
 
     components: list[list[tuple[str, int]]] = []
     seen: set[tuple[str, int]] = set()
@@ -1000,6 +1069,18 @@ def _assign_rows(
             row_id = next_above
             next_above -= 1
         _place_row(row_id, ordered)
+
+    # Signal-parallel 2-pin devices are branches off the trunk: place each
+    # on an alternating row below/above the trunk, never inside the chain row.
+    parallel_signal = sorted([u for u in non_power if u.role == "parallel"], key=lambda u: u.key)
+    for idx, unit in enumerate(parallel_signal):
+        if idx % 2 == 0:
+            row_id = next_below
+            next_below += 1
+        else:
+            row_id = next_above
+            next_above -= 1
+        _place_row(row_id, [unit.key])
 
     parallel_power = sorted(
         [u for u in non_power if u.role == "parallel_power"], key=lambda u: u.key
@@ -1097,8 +1178,8 @@ def _build_grid_layout(
     rows: dict[int, list[_SymUnit]],
     rail_members: dict[int, _SymUnit],
     gap: float,
-) -> dict[tuple[str, int], dict[str, Any]]:
-    """Compute local anchor positions for every member on the 1.27 mm grid."""
+) -> tuple[dict[tuple[str, int], dict[str, Any]], dict[int, float], dict[int, float]]:
+    """Compute local placements plus the row/column anchors on the 1.27 mm grid."""
     all_row_ids = sorted(set(rows.keys()) | set(rail_members.keys()))
     non_empty_rows: list[int] = []
     for rid in all_row_ids:
@@ -1108,7 +1189,7 @@ def _build_grid_layout(
     rail_col = max_cols
     col_count = max_cols + (1 if rail_members else 0)
     if col_count == 0:
-        return {}
+        return {}, {}, {}
 
     col_of: dict[tuple[str, int], int] = {}
     row_of: dict[tuple[str, int], int] = {}
@@ -1174,7 +1255,7 @@ def _build_grid_layout(
                 rel_boxes[key].max_y + row_anchor[rid],
             ),
         }
-    return placements
+    return placements, row_anchor, col_anchor
 
 
 def _orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
@@ -1254,6 +1335,8 @@ def _optimize_row_order(
     dict[tuple[str, int], tuple[float, float]],
     int,
     float,
+    dict[int, float],
+    dict[int, float],
 ]:
     """Local adjacent swaps to reduce crossings then wirelength (deterministic)."""
     rows = {rid: list(members) for rid, members in rows.items()}
@@ -1271,14 +1354,18 @@ def _optimize_row_order(
         dict[tuple[str, int], tuple[float, float]],
         int,
         float,
+        dict[int, float],
+        dict[int, float],
     ]:
-        layout = _build_grid_layout(candidate_rows, rail_members, gap)
+        layout, row_anchors, col_anchors = _build_grid_layout(candidate_rows, rail_members, gap)
         positions = {key: (val["x"], val["y"]) for key, val in layout.items()}
         rotations = {key: unit.plan_rotation for key, unit in all_units.items()}
         score = _score_placements(all_units, positions, rotations, pin_to_net)
-        return layout, positions, score[0], score[1]
+        return layout, positions, score[0], score[1], row_anchors, col_anchors
 
-    best_layout, best_positions, best_cross, best_wire = _evaluate(rows)
+    best_layout, best_positions, best_cross, best_wire, best_row_anchors, best_col_anchors = (
+        _evaluate(rows)
+    )
     best_score = (best_cross, best_wire)
     row_ids = sorted(rid for rid, members in rows.items() if len(members) > 1)
     total_units = sum(len(v) for v in rows.values())
@@ -1290,11 +1377,12 @@ def _optimize_row_order(
             members = rows[rid]
             for idx in range(len(members) - 1):
                 members[idx], members[idx + 1] = members[idx + 1], members[idx]
-                layout, positions, cross, wire = _evaluate(rows)
+                layout, positions, cross, wire, row_anchors, col_anchors = _evaluate(rows)
                 score = (cross, wire)
                 if score < best_score:
                     best_layout, best_positions = layout, positions
                     best_cross, best_wire = cross, wire
+                    best_row_anchors, best_col_anchors = row_anchors, col_anchors
                     best_score = score
                     improved = True
                     break
@@ -1304,7 +1392,15 @@ def _optimize_row_order(
         if not improved:
             break
 
-    return rows, best_layout, best_positions, best_cross, best_wire
+    return (
+        rows,
+        best_layout,
+        best_positions,
+        best_cross,
+        best_wire,
+        best_row_anchors,
+        best_col_anchors,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1316,12 +1412,34 @@ def _recommended_group_order(
     groups: list[str],
     group_nets: dict[str, set[str]],
 ) -> list[str]:
-    """Order groups along their inter-group connectivity chain (deterministic)."""
+    """Order groups along shared signal-net connectivity (deterministic).
+
+    ``group_nets`` normally maps group name -> set of net names.  A
+    net -> set of group owners map is also accepted for callers that work
+    directly from the connectivity table.
+    """
     if not groups:
         return []
     names = sorted(groups)
+    name_set = set(names)
+    net_owners: dict[str, set[str]] = {}
+    group_keyed = (
+        bool(group_nets)
+        and set(group_nets).issubset(name_set)
+        and not all(all(owner in name_set for owner in owners) for owners in group_nets.values())
+    )
+    if group_keyed:
+        for group, nets in group_nets.items():
+            for net in set(nets):
+                net_owners.setdefault(str(net), set()).add(group)
+    else:
+        for net, owners in group_nets.items():
+            filtered = {owner for owner in owners if owner in name_set}
+            if filtered:
+                net_owners[str(net)] = filtered
+
     weights: dict[tuple[str, str], int] = {}
-    for net, owners in group_nets.items():
+    for net, owners in sorted(net_owners.items()):
         ordered = sorted(owners)
         for i in range(len(ordered)):
             for j in range(i + 1, len(ordered)):
@@ -1363,9 +1481,15 @@ def _plan_for_group(
     rows, rail_members, _row_of = _assign_rows(
         members, pin_to_net, net_pins, power_nets, ground_nets
     )
-    rows, layout, positions, crossings, wirelength = _optimize_row_order(
-        rows, rail_members, clearance, pin_to_net
-    )
+    (
+        rows,
+        layout,
+        positions,
+        crossings,
+        wirelength,
+        row_anchors,
+        col_anchors,
+    ) = _optimize_row_order(rows, rail_members, clearance, pin_to_net)
 
     # Compute local group bbox from placed member bboxes.
     boxes: list[BBox] = []
@@ -1391,6 +1515,14 @@ def _plan_for_group(
     row_rank = {rid: idx for idx, rid in enumerate(ordered_rows)}
     col_rank = sorted({p["col"] for p in layout.values()})
     col_rank_map = {col: idx for idx, col in enumerate(col_rank)}
+    normalized_row_anchors = {
+        row_rank[rid]: float(y_value) for rid, y_value in row_anchors.items() if rid in row_rank
+    }
+    normalized_col_anchors = {
+        col_rank_map[col]: float(x_value)
+        for col, x_value in col_anchors.items()
+        if col in col_rank_map
+    }
 
     placements_normalized: dict[tuple[str, int], dict[str, Any]] = {}
     for key, placement in layout.items():
@@ -1414,6 +1546,8 @@ def _plan_for_group(
         "placements": placements_normalized,
         "row_members": row_members,
         "row_rank": row_rank,
+        "row_anchors": normalized_row_anchors,
+        "col_anchors": normalized_col_anchors,
         "orientations": orientations,
         "crossings": crossings,
         "wirelength": wirelength,
@@ -1510,13 +1644,23 @@ def _build_plan_payload(
                 continue
             effective_order.append(name)
 
-    group_nets: dict[str, set[str]] = {name: set() for name in group_names}
+    # Inter-group flow weighting uses only signal nets; shared power/GND rails
+    # connect every group and would otherwise drown out signal connectivity.
+    units_by_key_for_groups = {(u.ref, u.unit): u for u in units}
+    signal_group_nets: dict[str, set[str]] = {name: set() for name in group_names}
     for net, pins in net_pins.items():
+        if (
+            net in power_nets
+            or net in ground_nets
+            or _is_ground_name(net)
+            or _is_power_rail_name(net)
+        ):
+            continue
         for ref, unit_no, _pin in pins:
-            unit = next((u for u in units if u.ref == ref and u.unit == unit_no), None)
+            unit = units_by_key_for_groups.get((ref, unit_no))
             if unit is not None and unit.group:
-                group_nets[unit.group].add(net)
-    recommended = _recommended_group_order(group_names, group_nets)
+                signal_group_nets[unit.group].add(net)
+    recommended = _recommended_group_order(group_names, signal_group_nets)
     for name in recommended:
         if name not in effective_order:
             effective_order.append(name)
@@ -1652,6 +1796,8 @@ def _build_plan_payload(
     targets: dict[tuple[str, int], dict[str, Any]] = {}
     all_layout_placements: dict[tuple[str, int], tuple[float, float]] = {}
     all_layout_rotations: dict[tuple[str, int], int] = {}
+    canonical_row_anchors: dict[tuple[str, int], float] = {}
+    canonical_col_anchors: dict[tuple[str, int], float] = {}
     units_by_key = {u.key: u for u in units}
     total_symbol_area = 0.0
 
@@ -1662,8 +1808,6 @@ def _build_plan_payload(
         bbox: BBox = page_placements[name]["bbox"]
 
         member_payload: list[dict[str, Any]] = []
-        row_anchors: dict[int, float] = {}
-        col_anchors: dict[int, float] = {}
         for unit in plan["members"]:
             key = unit.key
             placement = plan["placements"][key]
@@ -1674,7 +1818,7 @@ def _build_plan_payload(
             all_layout_placements[key] = (ax, ay)
             rot, orientation_rationale = plan["orientations"][key]
             all_layout_rotations[key] = rot
-            expected_rot = rot
+            expected_rot = _expected_rotation_for_role(unit, unit.role)
             alignment_rationale = (
                 f"row {row} shares anchor Y={ay:.4f}; column {col} shares anchor X={ax:.4f}"
             )
@@ -1717,8 +1861,6 @@ def _build_plan_payload(
                     "rotation_deg": rot,
                 }
             )
-            row_anchors[row] = ay
-            col_anchors[col] = ax
             abs_bbox = _world_bbox_at(unit, ax, ay, rot)
             total_symbol_area += abs_bbox.width * abs_bbox.height
             targets[key] = {
@@ -1740,16 +1882,20 @@ def _build_plan_payload(
             if not members_in_row:
                 continue
             rank = plan["row_rank"][rid]
+            anchor_y = plan["row_anchors"][rank] + shift_y
+            canonical_row_anchors[(name, rank)] = _round4(anchor_y)
             rows_payload.append(
                 {
                     "row": rank,
-                    "y_mm": _round4(row_anchors.get(rank, shift_y)),
+                    "y_mm": _round4(anchor_y),
                     "members": [{"ref": u.ref, "unit": u.unit} for u in members_in_row],
                 }
             )
-        cols_payload = [
-            {"col": col, "x_mm": _round4(x_value)} for col, x_value in sorted(col_anchors.items())
-        ]
+        cols_payload = []
+        for col, x_value in sorted(plan["col_anchors"].items()):
+            anchor_x = x_value + shift_x
+            canonical_col_anchors[(name, col)] = _round4(anchor_x)
+            cols_payload.append({"col": col, "x_mm": _round4(anchor_x)})
         groups_payload.append(
             {
                 "group": name,
@@ -1780,7 +1926,12 @@ def _build_plan_payload(
         units_by_key, placements_for_metrics, rotations_for_metrics, pin_to_net
     )
 
-    alignment_violations = _alignment_violations(moves)
+    alignment_violations = _alignment_violations(
+        moves,
+        units_by_key=units_by_key,
+        row_anchors=canonical_row_anchors,
+        col_anchors=canonical_col_anchors,
+    )
     orientation_inconsistency = sum(
         1
         for move in moves
@@ -1844,6 +1995,8 @@ def _build_plan_payload(
         usable_area=usable_area,
         title_block=title_block,
         min_clearance_mm=clearance,
+        row_anchors=canonical_row_anchors,
+        col_anchors=canonical_col_anchors,
     )
     with _SCHEMATIC_PLANS_LOCK:
         _SCHEMATIC_PLANS[plan_id] = record
@@ -1870,21 +2023,90 @@ def _finite_rotation(rotation: float) -> int | float:
     return _round4(rotation)
 
 
-def _alignment_violations(moves: list[dict[str, Any]]) -> int:
-    """Count members whose anchor deviates from their row Y or column X."""
-    by_group_row: dict[tuple[str, int], list[float]] = {}
-    by_group_col: dict[tuple[str, int], list[float]] = {}
-    for move in moves:
-        group = move["group"]
-        by_group_row.setdefault((group, move["row"]), []).append(move["to"]["y_mm"])
-        by_group_col.setdefault((group, move["col"]), []).append(move["to"]["x_mm"])
+def _planned_pin_baseline(unit: _SymUnit, x: float, y: float, rotation: int) -> tuple[float, float]:
+    """Geometry-derived baseline (mean pin position, or body center without pins)."""
+    pins = _pin_positions_at(unit, x, y, rotation)
+    if pins:
+        return (
+            sum(px for _number, _name, px, _py in pins) / len(pins),
+            sum(py for _number, _name, _px, py in pins) / len(pins),
+        )
+    box = _world_bbox_at(unit, x, y, rotation)
+    return ((box.min_x + box.max_x) / 2.0, (box.min_y + box.max_y) / 2.0)
+
+
+def _alignment_violations(
+    moves: list[dict[str, Any]],
+    *,
+    units_by_key: dict[tuple[str, int], _SymUnit] | None = None,
+    row_anchors: dict[tuple[str, int], float] | None = None,
+    col_anchors: dict[tuple[str, int], float] | None = None,
+) -> int:
+    """Count moves whose anchor or geometry baseline breaks row/column alignment.
+
+    Row/column anchors come from the independent layout anchors (when supplied)
+    rather than from regrouping the same move values.  Geometry baselines are
+    computed from the symbol's actual pins at the planned placement, so an
+    asymmetric/perturbed layout cannot hide behind matching ``to`` metadata.
+    """
     violations = 0
-    for values in by_group_row.values():
-        reference = values[0]
-        violations += sum(1 for value in values if abs(value - reference) > 1e-6)
-    for values in by_group_col.values():
-        reference = values[0]
-        violations += sum(1 for value in values if abs(value - reference) > 1e-6)
+    if row_anchors:
+        for move in moves:
+            anchor = row_anchors.get((move["group"], move["row"]))
+            if anchor is not None and abs(move["to"]["y_mm"] - anchor) > ALIGNMENT_TOLERANCE_MM:
+                violations += 1
+    else:
+        by_group_row: dict[tuple[str, int], list[float]] = {}
+        for move in moves:
+            by_group_row.setdefault((move["group"], move["row"]), []).append(move["to"]["y_mm"])
+        for values in by_group_row.values():
+            reference = values[0]
+            violations += sum(
+                1 for value in values if abs(value - reference) > ALIGNMENT_TOLERANCE_MM
+            )
+
+    if col_anchors:
+        for move in moves:
+            anchor = col_anchors.get((move["group"], move["col"]))
+            if anchor is not None and abs(move["to"]["x_mm"] - anchor) > ALIGNMENT_TOLERANCE_MM:
+                violations += 1
+    else:
+        by_group_col: dict[tuple[str, int], list[float]] = {}
+        for move in moves:
+            by_group_col.setdefault((move["group"], move["col"]), []).append(move["to"]["x_mm"])
+        for values in by_group_col.values():
+            reference = values[0]
+            violations += sum(
+                1 for value in values if abs(value - reference) > ALIGNMENT_TOLERANCE_MM
+            )
+
+    if units_by_key:
+        row_baselines: dict[tuple[str, int], list[float]] = {}
+        col_baselines: dict[tuple[str, int], list[float]] = {}
+        for move in moves:
+            unit = units_by_key.get((move["ref"], move["unit"]))
+            if unit is None:
+                continue
+            to = move["to"]
+            baseline_x, baseline_y = _planned_pin_baseline(
+                unit, float(to["x_mm"]), float(to["y_mm"]), int(to["rotation_deg"])
+            )
+            row_baselines.setdefault((move["group"], move["row"]), []).append(baseline_y)
+            col_baselines.setdefault((move["group"], move["col"]), []).append(baseline_x)
+        for values in row_baselines.values():
+            if len(values) < 2:
+                continue
+            reference = sorted(values)[len(values) // 2]
+            violations += sum(
+                1 for value in values if abs(value - reference) > ALIGNMENT_TOLERANCE_MM
+            )
+        for values in col_baselines.values():
+            if len(values) < 2:
+                continue
+            reference = sorted(values)[len(values) // 2]
+            violations += sum(
+                1 for value in values if abs(value - reference) > ALIGNMENT_TOLERANCE_MM
+            )
     return violations
 
 
@@ -2034,13 +2256,158 @@ def _detect_wired_symbols(
     return wired
 
 
+def _drawing_item_nets(
+    units: list[_SymUnit],
+    drawing: dict[str, Any],
+    pin_to_net: dict[tuple[str, int, str], str],
+) -> tuple[_UnionFind, dict[tuple[float, float], set[str]]]:
+    """Union-find and current net names for existing drawing geometry."""
+    uf, _pin_points, _wire_segments, _label_points, _junction_points = _build_geometry_union_find(
+        units, drawing
+    )
+    root_nets: dict[tuple[float, float], set[str]] = {}
+    for unit in units:
+        for pin in unit.current_pins:
+            net = pin_to_net.get((unit.ref, unit.unit, pin["number"]), "")
+            if net:
+                root_nets.setdefault(uf.find(_pt(pin["x"], pin["y"])), set()).add(net)
+    for x, y, text, _kind in drawing.get("labels", []):
+        if text:
+            root_nets.setdefault(uf.find(_pt(x, y)), set()).add(text)
+    return uf, root_nets
+
+
+def _destination_pin_collisions(
+    units_by_key: dict[tuple[str, int], _SymUnit],
+    final_positions: dict[tuple[str, int], tuple[float, float, int]],
+    selected_keys: set[tuple[str, int]],
+    drawing: dict[str, Any] | None,
+    pin_to_net: dict[tuple[str, int, str], str] | None,
+) -> list[dict[str, Any]]:
+    """Return structured violations for selected pins landing on static wiring.
+
+    The check uses the final placement of each selected pin and the existing
+    (unmoved) wires, junctions, labels and no-connect flags.  Tolerance is the
+    shared 0.01 mm wire tolerance.  Any hit is refused, with the detected net
+    name reported when it can be resolved from the existing geometry.
+    """
+    if not drawing or not selected_keys:
+        return []
+    wires = drawing.get("wires", [])
+    junctions = drawing.get("junctions", [])
+    labels = drawing.get("labels", [])
+    no_connects = drawing.get("no_connects", [])
+    if not (wires or junctions or labels or no_connects):
+        return []
+
+    nets_map = pin_to_net or {}
+    uf, root_nets = _drawing_item_nets(list(units_by_key.values()), drawing, nets_map)
+    tol = WIRE_TOLERANCE_MM
+    violations: list[dict[str, Any]] = []
+    for key in sorted(selected_keys):
+        unit = units_by_key.get(key)
+        if unit is None:
+            continue
+        final = final_positions.get(key, (unit.x, unit.y, unit.rot_int))
+        for number, _name, px, py in _pin_positions_at(
+            unit, float(final[0]), float(final[1]), int(final[2])
+        ):
+            pin_net = nets_map.get((unit.ref, unit.unit, number), "")
+            hit: dict[str, Any] | None = None
+            for x1, y1, x2, y2 in wires:
+                if _point_segment_distance(px, py, x1, y1, x2, y2) <= tol:
+                    nets = sorted(root_nets.get(uf.find(_pt(x1, y1)), set()))
+                    hit = {
+                        "type": "pin_wire_collision",
+                        "connection": "wire",
+                        "net": nets[0] if nets else None,
+                        "nets": nets,
+                        "wire": {
+                            "start": {"x_mm": _round4(x1), "y_mm": _round4(y1)},
+                            "end": {"x_mm": _round4(x2), "y_mm": _round4(y2)},
+                        },
+                    }
+                    break
+            if hit is None:
+                for jx, jy in junctions:
+                    if math.hypot(px - jx, py - jy) <= tol:
+                        nets = sorted(root_nets.get(uf.find(_pt(jx, jy)), set()))
+                        hit = {
+                            "type": "pin_wire_collision",
+                            "connection": "junction",
+                            "net": nets[0] if nets else None,
+                            "nets": nets,
+                            "junction": {"x_mm": _round4(jx), "y_mm": _round4(jy)},
+                        }
+                        break
+            if hit is None:
+                for lx, ly, text, kind in labels:
+                    if math.hypot(px - lx, py - ly) <= tol:
+                        nets = sorted(root_nets.get(uf.find(_pt(lx, ly)), set()))
+                        if text and text not in nets:
+                            nets = sorted(set(nets) | {text})
+                        hit = {
+                            "type": "pin_label_collision",
+                            "connection": "label",
+                            "net": text or (nets[0] if nets else None),
+                            "nets": nets,
+                            "label": {"text": text, "label_type": kind},
+                        }
+                        break
+            if hit is None:
+                for nx, ny in no_connects:
+                    if math.hypot(px - nx, py - ny) <= tol:
+                        hit = {
+                            "type": "pin_no_connect_collision",
+                            "connection": "no_connect",
+                            "net": None,
+                            "nets": [],
+                            "no_connect": {"x_mm": _round4(nx), "y_mm": _round4(ny)},
+                        }
+                        break
+            if hit is None:
+                continue
+            found_nets = hit.get("nets") or []
+            if (
+                pin_net
+                and found_nets
+                and pin_net in found_nets
+                and all(net == pin_net for net in found_nets)
+            ):
+                # A destination pin landing on a wire/label already carrying
+                # its own current net does not connect it to another net.
+                continue
+            hit.update(
+                {
+                    "ref": unit.ref,
+                    "unit": unit.unit,
+                    "pin": number,
+                    "x_mm": _round4(px),
+                    "y_mm": _round4(py),
+                    "pin_net": pin_net or None,
+                    "tolerance_mm": tol,
+                    "message": (
+                        f"destination pin {unit.ref}.{unit.unit}.{number} at "
+                        f"({_round4(px)}, {_round4(py)}) collides with existing "
+                        f"{hit['connection']}"
+                    ),
+                }
+            )
+            violations.append(hit)
+    return violations
+
+
 def _layout_violations(
     units: list[_SymUnit],
     final_positions: dict[tuple[str, int], tuple[float, float, int]],
     usable_area: dict[str, float],
     title_block: dict[str, float],
+    *,
+    selected_keys: set[tuple[str, int]] | None = None,
+    drawing: dict[str, Any] | None = None,
+    pin_to_net: dict[tuple[str, int, str], str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Validate page bounds, title block and pairwise overlaps on final layout."""
+    """Validate page bounds, title block, pairwise overlaps and wiring collisions."""
     violations: list[dict[str, Any]] = []
     title_bb = BBox(
         title_block["min_x"],
@@ -2107,6 +2474,17 @@ def _layout_violations(
                         "message": (f"symbol bboxes overlap: {ka[0]}.{ka[1]} and {kb[0]}.{kb[1]}"),
                     }
                 )
+    if selected_keys:
+        units_by_key = {unit.key: unit for unit in units}
+        violations.extend(
+            _destination_pin_collisions(
+                units_by_key,
+                final_positions,
+                selected_keys,
+                drawing,
+                pin_to_net,
+            )
+        )
     return violations
 
 
@@ -2126,22 +2504,22 @@ def _apply_final_metrics(
 
     # Alignment violations only apply to the applied movers; unselected plan
     # movers keep their current positions and are not part of this plan's rows.
-    alignment_violations = 0
-    row_groups: dict[tuple[str, int], list[float]] = {}
-    col_groups: dict[tuple[str, int], list[float]] = {}
-    for move in applied_moves:
-        row_groups.setdefault((move["group"], move["row"]), []).append(move["to"]["y_mm"])
-        col_groups.setdefault((move["group"], move["col"]), []).append(move["to"]["x_mm"])
-    for values in row_groups.values():
-        alignment_violations += sum(1 for v in values if abs(v - values[0]) > 1e-6)
-    for values in col_groups.values():
-        alignment_violations += sum(1 for v in values if abs(v - values[0]) > 1e-6)
+    alignment_violations = _alignment_violations(
+        applied_moves,
+        units_by_key=units_by_key,
+        row_anchors=plan.row_anchors,
+        col_anchors=plan.col_anchors,
+    )
 
     orientation_inconsistency = 0
-    for key in selected_keys:
+    for key in sorted(selected_keys):
         target = plan.targets[key]
         actual_rot = final_state[key][2]
-        if actual_rot != target.get("expected_rotation_deg", target["rotation_deg"]):
+        unit = units_by_key.get(key)
+        if unit is None:
+            continue
+        expected_rot = _expected_rotation_for_role(unit, target["role"])
+        if actual_rot % 360 != expected_rot:
             orientation_inconsistency += 1
 
     total_area = 0.0
@@ -2348,8 +2726,19 @@ def _apply_plan(
             "wired_symbols": wired,
         }
 
+    # Snapshot pin connectivity for final metrics and destination collision checks.
+    pin_to_net, _net_pins, _power_nets, _ground_nets = _build_connectivity(units, drawing)
+
     # Hard constraints on the final merged layout.
-    violations = _layout_violations(units, final_state, usable_area, title_block)
+    violations = _layout_violations(
+        units,
+        final_state,
+        usable_area,
+        title_block,
+        selected_keys=selected,
+        drawing=drawing,
+        pin_to_net=pin_to_net,
+    )
     if violations:
         return {
             "error": (
@@ -2358,9 +2747,6 @@ def _apply_plan(
             "reason": "legality_failed",
             "violations": violations,
         }
-
-    # Snapshot pin connectivity for final metrics before mutating the parsed tree.
-    pin_to_net, _net_pins, _power_nets, _ground_nets = _build_connectivity(units, drawing)
     applied_payload: list[dict[str, Any]] = []
     for key in sorted(selected):
         unit = units_by_key[key]
@@ -2487,21 +2873,31 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
             ``violations`` and no moves, never an out-of-bounds plan.
           * Groups are placed in ``group_order`` first (left-to-right, then
             top-to-bottom); groups absent from the hint follow a deterministic
-            order derived from inter-group net connectivity.
+            order derived from shared signal-net connectivity (power/GND rails
+            are excluded from the inter-group weight).
           * Inside a group, connectivity identifies series chains (one row,
-            left-to-right), parallel branches (rows above/below), shared
-            power/GND rails (one rail column beside the group) and decoupling
-            devices (moved next to their power row).  Adjacent swaps reduce
-            estimated crossings then estimated wirelength with a fixed
-            tie-break.
-          * Orientations use only rotations 0/90/180/270 and never mirror:
-            ICs/multi-pin devices unify pin 1's exit direction to the left
-            (180 deg), series 2-pin devices lie along the row with pin 1
-            left, parallel/decoupling 2-pin devices are vertical with pin 1
-            top, power symbols point up and GND symbols point down.
+            left-to-right), parallel 2-pin branches (devices sharing two
+            signal nets, detected even on nets with more than two connected
+            nodes; rows above/below the trunk), shared power/GND rails (one
+            rail column beside the group) and decoupling devices (moved next
+            to their power row).  Adjacent swaps reduce estimated crossings
+            then estimated wirelength with a fixed tie-break.
+          * Orientations use only rotations 0/90/180/270 and never change a
+            symbol's mirror: multi-pin devices unify pin 1's exit direction
+            to the left (180 deg, accounting for any existing mirror), series
+            2-pin devices lie along the row with pin 1 left, parallel /
+            decoupling 2-pin devices are perpendicular to the trunk (vertical
+            for a horizontal trunk, pin 1 top), power symbols point up and
+            GND symbols point down.
           * Same-row members share anchor Y and same-column members share
             anchor X.  Reference/Value fields follow the shared autoplace
             rule when a move is applied (above the body, centred).
+          * ``metrics.alignment_violations`` and
+            ``metrics.orientation_inconsistency_count`` are computed against
+            independent layout row/column anchors and geometry baselines and
+            against the published role-orientation rule table (not copied
+            from the move values), so deliberate layout/rotation deviations
+            are reported.
           * Same inputs always produce the same plan (including ``plan_id``);
             the plan is bound to the file fingerprint and request options.
 
@@ -2570,6 +2966,13 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
         Validation: the final bbox of every symbol is recomputed and checked
         against the usable page area and title block; symbol bboxes must not
         overlap, and units of the same multi-unit symbol must not overlap.
+        Destination wiring is also checked: if any pin of a selected mover at
+        its final position lands within 0.01 mm of an existing wire segment
+        (endpoint or interior), junction dot, label anchor, or no-connect
+        flag belonging to another net (or whose net cannot be resolved), the
+        call refuses with structured ``pin_wire_collision``,
+        ``pin_label_collision`` or ``pin_no_connect_collision`` violations
+        (with ref, pin, connection, tolerance and detected net where known).
         Any violation returns ``reason: "legality_failed"`` with structured
         ``violations`` and writes nothing.  Wired protection: if any pin of a
         symbol to be moved lies within 0.01 mm of a wire segment (endpoint or

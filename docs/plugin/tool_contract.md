@@ -612,15 +612,20 @@ Only a coordinate write (`x`/`y`/`relative_x`/`relative_y`/`rotation_deg`) marks
 
 **Purpose:** Computes a deterministic, strictly read-only flow-aware placement
 plan from the `placement_group` symbol properties and geometric connectivity.
-Groups follow `group_order` first and a connectivity-derived order otherwise;
-inside each group, series chains share a row, parallel branches use rows
-above/below, power/GND symbols align on a rail column and decoupling devices
-sit next to their power row. All coordinates are on the 1.27 mm grid inside
-the usable page area (margins and title block excluded). Returns `plan_id`
-(bound to the file fingerprint and options), `groups`, per-unit `moves`,
-`metrics`, `violations` and `ungrouped`. Multi-sheet/hierarchical schematics
-are refused; the planner never returns an out-of-bounds plan. The file bytes,
-mtime and backups are untouched.
+Groups follow `group_order` first and a signal-net connectivity-derived order
+otherwise (shared power/GND rails are excluded from inter-group weights);
+inside each group, series chains share a row, parallel 2-pin branches sharing
+two signal nets use rows above/below the trunk (even when a net touches more
+than two connected nodes), power/GND symbols align on a rail column and
+decoupling devices sit next to their power row. Rotations are 0/90/180/270
+only; multi-pin pin-1 direction accounts for an existing mirror without
+changing it. Alignment/orientation metrics are verified against independent
+layout anchors/geometry and the role rule table. All coordinates are on the
+1.27 mm grid inside the usable page area (margins and title block excluded).
+Returns `plan_id` (bound to the file fingerprint and options), `groups`,
+per-unit `moves`, `metrics`, `violations` and `ungrouped`.
+Multi-sheet/hierarchical schematics are refused; the planner never returns an
+out-of-bounds plan. The file bytes, mtime and backups are untouched.
 
 #### `schematic_apply_placement_plan(plan_id, refs=None, units=None, overrides=None)`
 
@@ -631,10 +636,13 @@ and with per-symbol `overrides` keyed by `"REF"` or `"REF.UNIT"` (partial
 overrides without writing. Re-checks the file fingerprint (`stale_plan`),
 refuses movers whose current pins touch a wire/junction/label
 (`wired_symbols`), and re-validates the final merged layout for usable-page
-bounds, title-block intrusion and symbol/multi-unit bbox overlap
-(`legality_failed` with `violations`). Only selected symbols move; the write
-uses the shared atomic save plus a byte-exact `.bak` backup and never changes
-electrical content.
+bounds, title-block intrusion, symbol/multi-unit bbox overlap, and selected
+destination pins landing within 0.01 mm of existing wires, junctions, labels
+or no-connect flags belonging to another net or with an unresolved net
+(`pin_wire_collision` / `pin_label_collision` /
+`pin_no_connect_collision`; any violation returns `legality_failed` and
+writes nothing). Only selected symbols move; the write uses the shared atomic
+save plus a byte-exact `.bak` backup and never changes electrical content.
 
 ---
 
