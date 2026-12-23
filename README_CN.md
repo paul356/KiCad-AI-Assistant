@@ -289,8 +289,8 @@ kcaa
 | `set_symbol_text` | 设置已放置符号属性的文本字段几何信息（位置、旋转、对齐、可见性） |
 | `delete_symbol_property` | 删除已放置符号的属性 |
 | `check_reference_conflicts` | 检查重复的位号 |
-| `connect_points_with_wire` | 在两点之间智能正交布线 |
-| `connect_pins_with_wire` | 用导线连接两个引脚 |
+| `schematic_plan_wiring` | 只读、确定性的网级连线方案（连接对、正交走线、junction、标签、跳过项、冲突） |
+| `schematic_apply_wiring_plan` | 应用连线方案（子集、策略/标签覆盖、冲突与网表等价校验，原子写入并生成 `.bak`） |
 | `delete_wire_from_schematic` | 按端点删除导线段 |
 | `delete_junctions_from_schematic` | 按坐标删除连接点（junction） |
 | `prune_orphan_junctions` | 删除没有引脚或标签连接、且最多只有一条导线或总线经过的孤立连接点 |

@@ -354,8 +354,8 @@ had it (separate, still-open improvement).
 
 #### Symptom
 
-The schematic wire-routing tools (`kcaa/tools/wire_edit_tools.py`:
-`connect_points_with_wire`, `add_wire_to_schematic`, `connect_pins_with_wire`)
+The removed schematic pair-wire tools (`kcaa/tools/wire_edit_tools.py`;
+superseded by #497's `schematic_plan_wiring` / `schematic_apply_wiring_plan`)
 build their obstacle set from only three kinds of geometry:
 
 - `_collect_existing_wires` — existing wire segments,
@@ -363,7 +363,7 @@ build their obstacle set from only three kinds of geometry:
 - `_collect_pin_symbol_stubs` — pin stub lines.
 
 **Labels never appear in the obstacle set.** `label` occurs in the file
-only in `connect_points_with_wire`'s docstring, as an optional *endpoint*
+only in the removed wire tool's docstring, as an optional *endpoint*
 input ("e.g. a net label position") — never as a path obstacle. The same
 holds for power-symbol tips (they are covered only because they are also
 pins) and for existing junction dots: none are anchor points the router
@@ -388,7 +388,7 @@ avoids.
 A candidate route that passes **through** a label anchor (not at an
 endpoint) merges that label's net with the new wire's net in KiCad —
 an unintended short or a silently renamed net. The same applies to
-power-symbol tips and existing junction dots. `connect_points_with_wire`
+power-symbol tips and existing junction dots. The removed pair-wire router
 using a label position as a *deliberate* endpoint should stay allowed,
 but the tools have no way to distinguish (no anchor check at all).
 
