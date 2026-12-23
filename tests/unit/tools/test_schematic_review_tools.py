@@ -292,7 +292,14 @@ def _make_hierarchy_fixture(
     # Connect the two parent sheet pins with a wire when not overlapping.
     if not overlap_sheets and connect_sheet_pins:
         sch = safe_schematic(root)
-        sch.new_from_list(_wire_node(100.33, 62.23, 199.39, 62.23))
+        sch.new_from_list(
+            _wire_node(
+                s1_x,
+                round(s1_y + 12.7, 4),
+                s2_x,
+                round(s2_y + 12.7, 4),
+            )
+        )
         save_schematic(root, sch)
         _remove_backup(root)
     return {
