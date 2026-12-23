@@ -231,21 +231,23 @@ instead of relying on any automatic repair:
 ## Reference routing loop and failure handling
 
 The deterministic reference flow in `tests/integration/test_sch_to_pcb_workflow.py`
-uses `pcb_route_plan` with `track_width_mm=0.25` and `clearance_mm=0.2`,
-executes a reviewed single-net selection with `pcb_route_execute`, then
-explicitly routes the remaining netlist/MST pad links with
-`pcb_route_pad_to_pad` (PNS first, A* fallback) and finishes with
-`run_drc_check` 0 errors/0 warnings plus `pcb_review_routing` clean and zero
-unconnected pads.
+uses `pcb_route_plan` with `track_width_mm=0.25` and `clearance_mm=0.2`.
+The full 23-subnet multi-net plan executes cleanly in one batch with
+`pcb_route_execute` (different nets are negotiated out of shared same-layer
+region cells, with vias/B.Cu where needed), and the fixture also exercises a
+reviewed single-net selection plus explicit `pcb_route_pad_to_pad` routing
+of the remaining netlist/MST pad links (PNS first, A* fallback), finishing
+with `run_drc_check` 0 errors/0 warnings plus `pcb_review_routing` clean and
+zero unconnected pads.
 
-- Multi-net plan execution can report per-subnet failures (structured
-  `route-failure` / `waypoint-violation` / `unrouted` reasons; gap #509).
-  Read and preserve that evidence; do not call the batch clean.  Repair
-  explicit net/pad links with `pcb_route_pad_to_pad`, or rip up with
-  `pcb_delete_tracks` / `pcb_route_points` and replan when the geometry
-  demands it.  Use `allow_same_net_contact=True` only for an intentional
-  same-net branch/merge (as needed when connecting a pin to existing
-  same-net copper); never bypass DRC thresholds or route topology rules.
+- Failed subnets still return structured per-subnet evidence (`route-failure`
+  / `waypoint-violation` / `unrouted` reasons).  Read and preserve that
+  evidence; do not call a failed batch clean.  Repair explicit net/pad links
+  with `pcb_route_pad_to_pad`, or rip up with `pcb_delete_tracks` /
+  `pcb_route_points` and replan when the geometry demands it.  Use
+  `allow_same_net_contact=True` only for an intentional same-net
+  branch/merge (as needed when connecting a pin to existing same-net copper);
+  never bypass DRC thresholds or route topology rules.
 - The agent owns link/net choices and repair decisions; routing tools never
   change the netlist automatically.  Save a checkpoint with
   `save_pcb_checkpoint` after each reviewed routing round (list with

@@ -160,19 +160,19 @@ review.  The PNG is only written on disk when `output_dir` is supplied.
 `tests/integration/test_sch_to_pcb_workflow.py` runs the real batch plan /
 execute pair with `track_width_mm=0.25` and `clearance_mm=0.2` on a
 deterministic 14-footprint reference board.  A reviewed single-net selection
-(`EN`) plans assigned=1/unassigned=0 and executes written=1/failed=0.  On
-this board a full multi-net `pcb_route_execute` batch still reports
-structured per-subnet failures (`route-failure`, `waypoint-violation`,
-`unrouted`) — gap #509 — so the fixture preserves that evidence and completes
+(`EN`) plans assigned=1/unassigned=0 and executes written=1/failed=0.  The
+full multi-net batch (`assigned=23`, `unrouted=0`) executes all 23 planned
+subnets with real PNS/via-aware guided routing (`failed=0`, remaining=[]),
+then `run_drc_check` reports 0 errors / 0 warnings and `pcb_review_routing`
+is clean with zero unconnected pads.  The fixture also preserves the
+explicit fallback path: after the reviewed single-net `EN` route it completes
 the remaining 22 explicit netlist/MST links with real
-`pcb_route_pad_to_pad` calls (PNS first, A* fallback; 21 PNS + 1 A*) before
-asserting `run_drc_check` 0 errors / 0 warnings and `pcb_review_routing`
-clean with zero unconnected pads.  `allow_same_net_contact=True` is used only
-for intentional same-net connections; no thresholds are relaxed.  The agent
-owns the link order and repair decisions, saves a checkpoint after each
-reviewed round, and must not call a failed batch clean.  See
-`docs/pcb-workflow.md` for the full sequence, evidence table, negative
-control and gap links.
+`pcb_route_pad_to_pad` calls (PNS first, A* fallback; 21 PNS + 1 A*).
+`allow_same_net_contact=True` is used only for intentional same-net
+connections; no thresholds are relaxed.  The agent owns the link order and
+repair decisions, saves a checkpoint after each reviewed round, and must not
+call a failed batch clean.  See `docs/pcb-workflow.md` for the full sequence,
+evidence table, negative control and gap links.
 
 ## Coarse route plan and agent-guided detail routing
 
@@ -237,6 +237,15 @@ self-contained LLM-readable report:
 The report is deterministic: the input order of `nets` does not affect the
 result.  The raw Stage-A `congestion_map` is omitted by default and only
 included under `"congestion_map"` when `include_congestion_map=True`.
+
+Stage B also negotiates **region occupancy**: different nets are pushed out of
+shared region cells on the same layer while same-net subnets may still share
+a cell, because same-net copper is electrically common.  This keeps the
+dense guide anchor chain physically executable when Stage C commits subnets
+one at a time (a crossing or shared cell between different nets would make
+the second dense waypoint chain unroutable on that layer).  The edge-overflow
+report fields are unchanged; the plan can still use vias/B.Cu when avoiding a
+region conflict is cheaper.
 
 Multi-pin nets are decomposed into two-pin subnets by a capacity-aware
 rectilinear Steiner tree before assignment: an exact Hanan-grid search for

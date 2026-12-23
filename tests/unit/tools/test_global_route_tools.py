@@ -1207,6 +1207,38 @@ def test_internal_batch_route_helper_reports_failure(monkeypatch, board_copy):
     assert status["phase"] == "assign"
 
 
+def test_real_plan_execute_routes_all_planned_subnets_cleanly(tools, board_copy):
+    plan = _plan(board_copy, nets=None, options=_options(max_iterations=10))
+    assert plan["success"] is True
+    assert plan["summary"]["assigned"] == 2
+    assert plan["summary"]["unassigned"] == 0
+    assert plan["summary"]["all_routed"] is True
+    assert len(plan["subnets"]) == 2
+
+    result = _execute(tools, plan["plan_id"], board_copy)
+    assert result["success"] is True, result
+    assert result["written"] is True
+    assert result["failed_subnets"] == []
+    assert result["remaining_subnet_ids"] == []
+    assert len(result["written_subnets"]) == 2
+    assert {record["subnet_id"] for record in result["results"]} == {
+        subnet["subnet_id"] for subnet in plan["subnets"]
+    }
+    after = load_pcb(board_copy)
+    for record in result["results"]:
+        assert record["status"] == "written"
+        assert record["segments"]
+        assert _segments_for_net(after, record["net"])
+        assert routing_tools.points_connected(
+            board_copy,
+            record["net"],
+            tuple(record["start"]),
+            tuple(record["end"]),
+            start_layer=record["layers_used"][0],
+            end_layer=record["layers_used"][-1],
+        )
+
+
 def test_real_plan_execute_routes_selected_subnet_and_preserves_other_copper(tools, board_copy):
     plan = _plan(board_copy, nets=None, options=_options(max_iterations=1))
     subnets = {entry["net"]: entry for entry in plan["subnets"]}

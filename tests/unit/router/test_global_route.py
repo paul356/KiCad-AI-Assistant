@@ -648,6 +648,48 @@ class TestSuppliedCongestionMap:
         assert payload["congestion_map"] is congestion_map
 
 
+class TestRegionConflictAvoidance:
+    def test_crossing_nets_are_routed_to_distinct_region_cells(self, tmp_path: Path):
+        text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+        body = [
+            _footprint("X20", [_pad(1, 30, 24, "XA"), _pad(2, 50, 24, "XA")]),
+            _footprint("X21", [_pad(1, 40, 22, "XB"), _pad(2, 40, 26, "XB")]),
+        ]
+        board = tmp_path / "crossing.kicad_pcb"
+        board.write_text(text[:-1] + "\n" + "\n".join(body) + "\n)\n", encoding="utf-8")
+        shutil.copy(
+            _INTEGRATION_FIXTURE.with_suffix(".kicad_pro"),
+            board.with_suffix(".kicad_pro"),
+        )
+        payload = assign_subnets(
+            str(board),
+            nets=["XA", "XB"],
+            pitch_mm=_PITCH,
+            track_width_mm=_TRACK_WIDTH,
+            clearance_mm=_CLEARANCE,
+            max_iterations=10,
+            avoid_region_conflicts=True,
+        )
+        assert payload["all_routed"] is True
+        assert payload["unrouted"] == []
+        assert len(payload["subnets"]) == 2
+        cells_by_net: dict[str, set[tuple[str, int, int]]] = {}
+        for subnet in payload["subnets"]:
+            cells_by_net[subnet["net"]] = {
+                (node["layer"], node["col"], node["row"]) for node in subnet["path"]
+            }
+        assert cells_by_net["XA"].isdisjoint(cells_by_net["XB"])
+
+    def test_avoid_region_conflicts_rejects_non_bool(self):
+        with pytest.raises(ValueError, match="avoid_region_conflicts"):
+            assign_subnets(
+                str(_INTEGRATION_FIXTURE),
+                track_width_mm=0.25,
+                clearance_mm=0.2,
+                avoid_region_conflicts="yes",
+            )
+
+
 class TestGuideTranslation:
     def test_mm_anchors_are_hand_derived_from_origin_and_pitch(self):
         congestion_map = {"origin": [20.0, 20.0], "pitch_mm": 1.0}

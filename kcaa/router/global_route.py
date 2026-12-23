@@ -202,6 +202,13 @@ class _SearchGraph:
         self.capacity: dict[tuple[int, tuple[int, int], tuple[int, int]], float] = {}
         self.usage: dict[tuple[int, tuple[int, int], tuple[int, int]], int] = {}
         self.history: dict[tuple[int, tuple[int, int], tuple[int, int]], float] = {}
+        # Optional region-occupancy negotiation: different nets must not
+        # share a cell on the same layer so the dense guide anchor chain
+        # stays physically executable in sequential Stage C.  Same-net
+        # subnets may share cells (copper is same-net).
+        self.avoid_region_conflicts = False
+        self.region_net_usage: dict[tuple[int, int, int], dict[str, int]] = {}
+        self.region_history: dict[tuple[int, int, int], float] = {}
 
         for layer_index, layer in enumerate(self.layer_names):
             layer_payload = map_payload["layers"][layer]
@@ -271,6 +278,63 @@ class _SearchGraph:
         overflow_self = max(0.0, self.usage[edge_id] + 1 - capacity)
         present = (1.0 + self.pres_fac * overflow_self) * (1.0 + self._edge_penalty(edge_id))
         return (self.pitch_mm + self.history[edge_id]) * present
+
+    def add_region_usage(self, nodes: tuple[tuple[int, int, int], ...], net: str) -> None:
+        if not self.avoid_region_conflicts:
+            return
+        for node in nodes:
+            owners = self.region_net_usage.setdefault(node, {})
+            owners[net] = owners.get(net, 0) + 1
+
+    def remove_region_usage(self, nodes: tuple[tuple[int, int, int], ...], net: str) -> None:
+        if not self.avoid_region_conflicts:
+            return
+        for node in nodes:
+            owners = self.region_net_usage.get(node)
+            if owners is None:
+                continue
+            count = owners.get(net, 0) - 1
+            if count <= 0:
+                owners.pop(net, None)
+            else:
+                owners[net] = count
+            if not owners:
+                self.region_net_usage.pop(node, None)
+
+    def region_conflict_terms(
+        self, node: tuple[int, int, int], net: str | None
+    ) -> tuple[float, float]:
+        """Multiplier and additive step cost for entering ``node`` on ``net``.
+
+        A cell occupied by a different net is strongly penalised while its
+        present factor is active; the accumulated region history keeps it
+        expensive after the schedule caps out.  Same-net occupancy is free.
+        """
+        if not self.avoid_region_conflicts or net is None:
+            return 1.0, 0.0
+        owners = self.region_net_usage.get(node)
+        if not owners:
+            return 1.0, 0.0
+        others = len(owners) - (1 if net in owners else 0)
+        if others <= 0:
+            return 1.0, 0.0
+        factor = 1.0 + 10.0 * self.pres_fac * others
+        extra = self.region_history.get(node, 0.0) * self.pitch_mm * others
+        return factor, extra
+
+    def region_conflict_count(self) -> int:
+        return sum(1 for owners in self.region_net_usage.values() if len(owners) > 1)
+
+    def bump_region_history(self) -> None:
+        if not self.avoid_region_conflicts:
+            return
+        for node, owners in self.region_net_usage.items():
+            overflow = len(owners) - 1
+            if overflow > 0:
+                self.region_history[node] = (
+                    self.region_history.get(node, 0.0)
+                    + self.history_growth * self.pitch_mm * overflow
+                )
 
     def node_present(self, node: tuple[int, int, int]) -> float:
         """Present-sharing factor at a node, from its incident capacity edges.
@@ -1084,6 +1148,7 @@ def _find_path(
     cancel: CancelToken | None,
     *,
     via_penalty_mm: float,
+    net: str | None = None,
 ) -> _Path | None:
     """Dijkstra with a total ``(cost, layer, col, row)`` tie-break."""
     if not starts or not targets:
@@ -1130,7 +1195,11 @@ def _find_path(
             capacity = graph.capacity.get(edge_id)
             if capacity is None or capacity <= 0.0:
                 continue
-            new_cost = cost + graph.move_cost(edge_id)
+            factor, extra = (1.0, 0.0)
+            terms = getattr(graph, "region_conflict_terms", None)
+            if terms is not None and net is not None:
+                factor, extra = terms(neighbour, net)
+            new_cost = cost + graph.move_cost(edge_id) * factor + extra
             if new_cost < distance.get(neighbour, math.inf):
                 distance[neighbour] = new_cost
                 previous[neighbour] = (node, edge_id)
@@ -1140,7 +1209,11 @@ def _find_path(
             neighbour = (target_layer, col, row)
             if neighbour not in graph.nodes:
                 continue
-            new_cost = cost + via_penalty_mm * graph.node_present(node)
+            factor, extra = (1.0, 0.0)
+            terms = getattr(graph, "region_conflict_terms", None)
+            if terms is not None and net is not None:
+                factor, extra = terms(neighbour, net)
+            new_cost = cost + via_penalty_mm * graph.node_present(node) * factor + extra
             if new_cost < distance.get(neighbour, math.inf):
                 distance[neighbour] = new_cost
                 previous[neighbour] = (node, None)
@@ -1300,6 +1373,7 @@ def assign_subnets(
     history: list[dict[str, Any]] | None = None,
     region_penalty: dict[tuple[str, int, int], float] | None = None,
     subnet_filter: list[dict[str, Any]] | None = None,
+    avoid_region_conflicts: bool = False,
 ) -> dict[str, Any]:
     """Assign a coarse guide to every two-pin subnet of the selected nets.
 
@@ -1357,6 +1431,10 @@ def assign_subnets(
         subnet_filter: Optional list of ``{net, from, to}`` records.  When
             supplied only the matching canonical subnets are assigned;
             Stage C uses this to re-assign one subnet.
+        avoid_region_conflicts: When ``True`` negotiate different nets out
+            of shared region cells on the same layer (same-net sharing stays
+            allowed) so the dense guide anchor chain remains executable in
+            sequential Stage C.  Edge overflow reporting is unchanged.
 
     Returns:
         The Stage-B assignment payload.  ``pres_fac_final`` is the present
@@ -1380,6 +1458,8 @@ def assign_subnets(
     if pres_fac_mult < 1.0:
         raise ValueError(f"pres_fac_mult must be >= 1.0, got {pres_fac_mult!r}")
     pres_fac_cap = _non_negative_float(pres_fac_cap, "pres_fac_cap")
+    if not isinstance(avoid_region_conflicts, bool):
+        raise ValueError("avoid_region_conflicts must be a bool")
 
     if congestion_map is not None:
         _validate_supplied_congestion_map(
@@ -1447,6 +1527,7 @@ def assign_subnets(
         history_growth=history_growth,
         region_penalty=region_penalty,
     )
+    graph.avoid_region_conflicts = avoid_region_conflicts
     if history:
         for entry in history:
             try:
@@ -1492,6 +1573,7 @@ def assign_subnets(
                 if previous_path is not None:
                     for edge_id in previous_path.edges:
                         graph.usage[edge_id] -= 1
+                    graph.remove_region_usage(previous_path.nodes, subnet.net)
                 if static_reason is not None:
                     unrouted_reasons[index] = static_reason
                     continue
@@ -1501,6 +1583,7 @@ def assign_subnets(
                     targets,
                     cancel,
                     via_penalty_mm=via_penalty_mm,
+                    net=subnet.net if avoid_region_conflicts else None,
                 )
                 if path is None:
                     unrouted_reasons[index] = (
@@ -1512,8 +1595,11 @@ def assign_subnets(
                 paths[index] = path
                 for edge_id in path.edges:
                     graph.usage[edge_id] += 1
+                graph.add_region_usage(path.nodes, subnet.net)
             iterations += 1
             graph.bump_history()
+            if avoid_region_conflicts:
+                graph.bump_region_history()
             iteration_overflow = graph.total_overflow()
             if progress is not None:
                 progress(
@@ -1524,7 +1610,9 @@ def assign_subnets(
                         "subnets_total": len(subnets),
                     }
                 )
-            if iteration_overflow == 0.0:
+            if iteration_overflow == 0.0 and (
+                not avoid_region_conflicts or graph.region_conflict_count() == 0
+            ):
                 converged = True
                 break
 

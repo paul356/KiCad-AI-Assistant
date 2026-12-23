@@ -1189,10 +1189,9 @@ def _run_pcb_workflow(
         report_pcb["route_execute_written"] = len(route_exec.get("written_subnets", []))
         report_pcb["route_execute_failed"] = len(route_exec.get("failed_subnets", []))
 
-        # Multi-net pcb_route_execute still returns per-subnet failures on this
-        # reference board (gap #509; pinned by the batch-failure test below); keep
-        # the real plan/execute evidence for EN and repair remaining MST links
-        # with explicit pad-to-pad calls.
+        # Keep the reviewed single-net EN plan/execute evidence and route the
+        # remaining MST links with explicit pad-to-pad calls, preserving the
+        # deterministic fallback path alongside the full multi-net batch test.
         links = _mst_links(pcb_path)
         links_ok = 0
         links_failed: list[str] = []
@@ -1393,7 +1392,7 @@ def test_negative_control_unapplied_sync_fails_clean_invariant(
         _assert_reference_clean(negative_report)
 
 
-def test_known_gap_509_multi_net_route_execute_failure(
+def test_multi_net_route_plan_execute_writes_clean_board(
     prepared_reference: dict[str, Any],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1403,43 +1402,54 @@ def test_known_gap_509_multi_net_route_execute_failure(
     placement_report, pcb_path, _root = _prepare_pcb_for_routing(tools, project_dir)
     assert placement_report["placement_review_clean"] is True
 
-    # Two selected nets reproduce the batch failure quickly; the full ten-net
-    # batch has the same structured per-subnet failure (gap #509).
-    selected_nets = ["/3V3", "/Status/LED2"]
     route_plan = _schematic_ok(
         _run(
             tools["pcb_route_plan"](
                 pcb_path=str(pcb_path),
-                nets=selected_nets,
                 options={
                     "track_width_mm": _TRACK_WIDTH,
                     "clearance_mm": _CLEARANCE,
                 },
             )
         ),
-        "pcb_route_plan selected nets",
+        "pcb_route_plan full batch",
     )
     assert route_plan["success"] is True
-    assert route_plan["summary"]["assigned"] == 8
+    assert route_plan["summary"]["assigned"] == 23
     assert route_plan["summary"]["unassigned"] == 0
-    assert len(route_plan["subnets"]) == 8
+    assert route_plan["summary"]["all_routed"] is True
+    assert len(route_plan["subnets"]) == 23
     route_exec = _run(
         tools["pcb_route_execute"](
             plan_id=route_plan["plan_id"],
             pcb_path=str(pcb_path),
         )
     )
-    assert route_exec.get("success") is False
-    assert len(route_exec.get("written_subnets", [])) == 7
-    failed_subnets = route_exec.get("failed_subnets", [])
-    assert failed_subnets == ["/Status/LED2:D2.1->R6.2"]
-    failed_results = [
-        result
-        for result in route_exec.get("results", [])
-        if result.get("subnet_id") == failed_subnets[0]
-    ]
-    assert len(failed_results) == 1
-    assert failed_results[0].get("status") == "route-failure"
-    assert "No obstacle-avoiding path" in str(failed_results[0].get("reason"))
-    # This test intentionally passes on the known failure evidence: if gap
-    # #509 is fixed, the failure assertions above must be updated with it.
+    assert route_exec["success"] is True, route_exec
+    written = route_exec["written_subnets"]
+    assert len(written) == len(route_plan["subnets"]) == 23
+    assert route_exec["failed_subnets"] == []
+    assert route_exec["remaining_subnet_ids"] == []
+    assert all(result["status"] == "written" for result in route_exec["results"])
+    assert {result["subnet_id"] for result in route_exec["results"]} == {
+        subnet["subnet_id"] for subnet in route_plan["subnets"]
+    }
+
+    drc = _schematic_ok(
+        _run(
+            tools["run_drc_check"](
+                project_path=str(project_dir / "refdesign.kicad_pro"),
+            )
+        ),
+        "run_drc_check",
+    )
+    assert drc["success"] is True
+    assert drc["error_count"] == 0
+    assert drc["warning_count"] == 0
+    routing_review = _schematic_ok(
+        _run(tools["pcb_review_routing"](pcb_path=str(pcb_path))),
+        "pcb_review_routing",
+    )
+    assert routing_review["clean"] is True
+    assert routing_review["summary"]["unconnected_count"] == 0
+    assert routing_review["summary"]["drc_error_count"] == 0
