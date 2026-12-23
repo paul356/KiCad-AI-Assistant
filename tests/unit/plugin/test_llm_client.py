@@ -6255,7 +6255,10 @@ class TestPruneRollbackHistory:
                 ),
                 ("tool", "tcA", '{"uuid": "A"}'),
                 # Turn B – also touches file
-                ("assistant+tc", [_tool_call("tcB", "move_component", {"file_path": "f.sch"})]),
+                (
+                    "assistant+tc",
+                    [_tool_call("tcB", "set_symbol_property", {"file_path": "f.sch"})],
+                ),
                 ("tool", "tcB", '{"ok": true}'),
                 # Turn C – restore
                 (

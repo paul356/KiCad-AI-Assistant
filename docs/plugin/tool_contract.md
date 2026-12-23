@@ -1,6 +1,6 @@
 # KiCad MCP Plugin — Tool Contract (Schematic/Symbol Surface)
 
-> **Scope:** This document defines the tool contract for the plugin's schematic/symbol editing surface. It is not an exhaustive list of the plugin profile: some registered schematic/symbol tools have no contract here (e.g. `place_symbol_relative`, `rename_symbol`, `check_reference_conflicts`), and `get_project_structure` and `run_drc_check` are exposed by the profile but sit outside §1. Later milestones added PCB library, PCB editing, query, routing, zones, placement and groups; hierarchical sheets; no-connect flags; DRC/ERC; versioning; skills; layer export; KiCad IPC — those are documented in the README and are outside §3. The symbol/footprint library-management tools were also added after milestone 1 and *are* covered here (§1, §3.3).
+> **Scope:** This document defines the tool contract for the plugin's schematic/symbol editing surface. It is not an exhaustive list of the plugin profile: some registered schematic/symbol tools have no contract here (e.g. `rename_symbol`, `check_reference_conflicts`), and `get_project_structure` and `run_drc_check` are exposed by the profile but sit outside §1. Later milestones added PCB library, PCB editing, query, routing, zones, placement and groups; hierarchical sheets; no-connect flags; DRC/ERC; versioning; skills; layer export; KiCad IPC — those are documented in the README and are outside §3. The symbol/footprint library-management tools were also added after milestone 1 and *are* covered here (§1, §3.3).
 
 ---
 
@@ -45,7 +45,6 @@
 | `get_symbol_text` | `symbol_edit_tools` | Read text-field geometry (position, rotation, justify, visibility) for properties of placed schematic symbols |
 | `set_symbol_text` | `symbol_edit_tools` | Set text-field geometry (position, rotation, justify, visibility) for existing properties of placed schematic symbols (batch, partial-apply) |
 | `delete_symbol_property` | `symbol_edit_tools` | Delete a named property from a component |
-| `move_component` | `symbol_edit_tools` | Move a component to new coordinates, optionally changing rotation |
 | `add_label_to_schematic` | `symbol_edit_tools` | Place a net label at specific coordinates |
 | `list_labels_in_schematic` | `symbol_edit_tools` | Return all net labels and their positions |
 | `delete_label_from_schematic` | `symbol_edit_tools` | Remove a net label by text and coordinates |
@@ -176,11 +175,10 @@ geometry pass, but they do not decide connectivity: KiCad does, and its
 `nets` are copied verbatim. `include_wire_topology` names wires from the
 geometric point table derived from those same KiCad nets.
 
-`move_component` takes **deltas** (x/y shifts in mm, rotation increment)
-and accepts a `unit` number to move/rotate one unit individually
-(omitted = move all units together by the same delta, preserving their
-relative layout). Read the current anchor from `position` and subtract to
-express an absolute move as a delta.
+Symbol moves are applied through `schematic_plan_placement` and
+`schematic_apply_placement_plan` (plan → review/adjust → apply) with
+fingerprint, wired-symbol and hard-geometry validation; read the current
+anchor from `position` when reviewing a plan.
 
 **When to use:** At the start of every session and after any structural edit to verify the result.
 
@@ -332,7 +330,7 @@ The library is created empty and indexed immediately, so `search_library_symbols
 
 #### `create_symbol(library, symbol_name, pins, reference_prefix="U", value=None, body_width=None, body_height=None, project_dir=None)`
 
-**Purpose:** Defines a brand-new symbol (rectangular body + one pin per entry) into an existing **user symbol library** (`.kicad_sym`) — **definition-only**. The schematic is never touched. To place an instance of the new symbol afterwards, call `add_symbol_to_schematic` (or `place_symbol_relative`) with `library_name` + `symbol_name`. Unlike `add_symbol_to_schematic`, no external library lookup is needed — the definition is generated from the `pins` argument. `library` must already exist — call `create_symbol_library` first.
+**Purpose:** Defines a brand-new symbol (rectangular body + one pin per entry) into an existing **user symbol library** (`.kicad_sym`) — **definition-only**. The schematic is never touched. To place an instance of the new symbol afterwards, call `add_symbol_to_schematic` with `library_name` + `symbol_name`. Unlike `add_symbol_to_schematic`, no external library lookup is needed — the definition is generated from the `pins` argument. `library` must already exist — call `create_symbol_library` first.
 
 **Key parameters:**
 - `library` (`str`) — target library nickname; **must already exist** (create it with `create_symbol_library` first). Resolved through sym-lib-table.
@@ -585,7 +583,7 @@ All four `attributes` keys are always present; each is `true` / `false`, or `nul
 
 #### `set_symbol_text(schematic_path, items)`
 
-**Purpose:** Sets the position, rotation, justification and visibility of a property's text field on a placed symbol. The property's value is not changed (use `set_symbol_property`) and the symbol body is not moved (use `move_component`). All items are processed in one parse and one save (single `.bak`). Partial-apply: a missing reference/property or a multi-unit absolute write keeps a per-item error while the remaining items are still applied and saved. Unknown keys, missing/empty `property_name`, duplicate `(reference, property_name)` pairs, invalid numbers/rotations/justify flags, and absolute+relative mixing are rejected before the file is parsed; validation failures never touch disk.
+**Purpose:** Sets the position, rotation, justification and visibility of a property's text field on a placed symbol. The property's value is not changed (use `set_symbol_property`) and the symbol body is not moved (use `schematic_apply_placement_plan`). All items are processed in one parse and one save (single `.bak`). Partial-apply: a missing reference/property or a multi-unit absolute write keeps a per-item error while the remaining items are still applied and saved. Unknown keys, missing/empty `property_name`, duplicate `(reference, property_name)` pairs, invalid numbers/rotations/justify flags, and absolute+relative mixing are rejected before the file is parsed; validation failures never touch disk.
 
 **Key parameters:**
 - `items` (`list[dict]`) — each entry is `{"reference", "property_name", "x", "y", "relative_x", "relative_y", "rotation_deg", "justify", "visible"}`. `reference` and `property_name` are required; `property_name` has **no default**, must be a non-empty string, and must match an existing property case-insensitively (the file's original spelling is kept for writes). Symbol flags (`dnp`, `in_bom`, `on_board`, `exclude_from_sim`) are rejected — use `set_symbol_property`'s `attributes`. At least one geometry key is required.
@@ -610,16 +608,41 @@ Only a coordinate write (`x`/`y`/`relative_x`/`relative_y`/`rotation_deg`) marks
 
 ---
 
-#### `move_component(schematic_path, reference, x, y, rotation=None, unit=None)`
+#### `schematic_plan_placement(schematic_path, group_order=None, min_clearance_mm=2.54)`
 
-**Purpose:** Shifts a component by a delta, optionally updating rotation. `x`/`y` are **deltas** in mm (each snapped to the 1.27 mm grid, **+Y is down**); `rotation` is a **delta** in degrees applied as `old + rotation` per unit (0/90/180/270). Omitted axes are left unchanged. All units of the reference share the same shift; `unit=N` limits the move/rotate to that unit of a multi-unit symbol (no overlap-avoidance search). A field marked `(do_not_autoplace yes)` by `set_symbol_text` is not re-derived: a pure translation moves it by the same delta, and a rotation rotates its offset around the anchor. An **unmarked** Reference/Value is re-derived from the new body bounding box when the symbol rotates. This marked-field rule deliberately **differs from KiCad 10.0**, where a field with autoplace suppressed keeps its absolute position through a rotation because only the symbol-position delta is applied; a schematic written here and then rotated in KiCad can place a marked field differently than KiCad would, and vice versa.
+**Purpose:** Computes a deterministic, strictly read-only flow-aware placement
+plan from the `placement_group` symbol properties and geometric connectivity.
+Groups follow `group_order` first and a signal-net connectivity-derived order
+otherwise (shared power/GND rails are excluded from inter-group weights);
+inside each group, series chains share a row, parallel 2-pin branches sharing
+two signal nets use rows above/below the trunk (even when a net touches more
+than two connected nodes), power/GND symbols align on a rail column and
+decoupling devices sit next to their power row. Rotations are 0/90/180/270
+only; multi-pin pin-1 direction accounts for an existing mirror without
+changing it. Alignment/orientation metrics are verified against independent
+layout anchors/geometry and the role rule table. All coordinates are on the
+1.27 mm grid inside the usable page area (margins and title block excluded).
+Returns `plan_id` (bound to the file fingerprint and options), `groups`,
+per-unit `moves`, `metrics`, `violations` and `ungrouped`.
+Multi-sheet/hierarchical schematics are refused; the planner never returns an
+out-of-bounds plan. The file bytes, mtime and backups are untouched.
 
-**Key parameters:**
-- `x`, `y` (`float | None`) — delta in mm.
-- `rotation` (`int | None`) — delta in degrees (0/90/180/270).
-- `unit` (`int | None`) — optional unit to scope the move to.
+#### `schematic_apply_placement_plan(plan_id, refs=None, units=None, overrides=None)`
 
-**Success response:** `{"success": true, "reference": "R1", "unit": null, "position": {"x": ..., "y": ...}, "rotation": ..., "units_updated": 1, "body_bbox": {...}}` — `position`/`rotation` are the new **absolute** anchor and rotation of the first moved unit; `body_bbox` is the world-space union of the moved units after the move.
+**Purpose:** Applies a reviewed plan, optionally to a `refs`/`units` subset
+and with per-symbol `overrides` keyed by `"REF"` or `"REF.UNIT"` (partial
+`x_mm`/`y_mm`/`rotation_deg`, snapped to 1.27 mm, rotations restricted to
+0/90/180/270). Refuses unknown references, non-finite numbers and malformed
+overrides without writing. Re-checks the file fingerprint (`stale_plan`),
+refuses movers whose current pins touch a wire/junction/label
+(`wired_symbols`), and re-validates the final merged layout for usable-page
+bounds, title-block intrusion, symbol/multi-unit bbox overlap, and selected
+destination pins landing within 0.01 mm of existing wires, junctions, labels
+or no-connect flags belonging to another net or with an unresolved net
+(`pin_wire_collision` / `pin_label_collision` /
+`pin_no_connect_collision`; any violation returns `legality_failed` and
+writes nothing). Only selected symbols move; the write uses the shared atomic
+save plus a byte-exact `.bak` backup and never changes electrical content.
 
 ---
 

@@ -51,4 +51,4 @@ tools: [create_project, validate_project, sync_pcb_from_schematic]
    (`added` / `updated` / `unchanged` / `unmatched` / `missing_nets`)
    without writing.  `dry_run=False` writes; `place_missing=False` /
    `update_nets=False` / `write_sheet_link=False` narrow the sync.  This is
-   the non-modal counterpart of the IPC `update_pcb_from_schematic`.
+   the sole schematic-to-board sync entry and needs no running KiCad instance.

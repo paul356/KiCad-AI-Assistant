@@ -73,12 +73,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "update_library_symbol_pin": ToolPolicy(kind="file_mutation"),
     "delete_symbol_library": ToolPolicy(kind="file_mutation"),
     "find_symbols_not_in_libraries": ToolPolicy(kind="query"),
-    "place_symbol_relative": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
     "remove_symbol_from_schematic": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",
@@ -118,12 +112,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "list_symbol_properties": ToolPolicy(kind="query"),
     "get_symbol_text": ToolPolicy(kind="query"),
     "delete_symbol_property": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
-    "move_component": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",
         auto_snapshot=True,
@@ -398,7 +386,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     # Placement helpers
     "find_free_pcb_area": ToolPolicy(kind="query"),
     "get_schematic_sheet_info": ToolPolicy(kind="query"),
-    "find_free_area": ToolPolicy(kind="query"),
     # PCB group tools
     "assign_footprints_to_group": ToolPolicy(
         kind="file_mutation",
@@ -429,25 +416,8 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     ),
     "list_symbol_groups": ToolPolicy(kind="query"),
     "get_symbol_group": ToolPolicy(kind="query"),
-    "score_symbol_group": ToolPolicy(kind="query"),
-    "place_symbol_group": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
-    "move_symbol_group": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
-    "rotate_symbol_group": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
+    "schematic_plan_placement": ToolPolicy(kind="query"),
+    "schematic_apply_placement_plan": ToolPolicy(kind="file_mutation"),
     # PCB zone tools
     "list_zones": ToolPolicy(kind="query"),
     "add_zone": ToolPolicy(
@@ -595,7 +565,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "check_kicad_ipc_connection": ToolPolicy(kind="query"),
     "save_document": ToolPolicy(kind="ipc_action", path_arg="file_path"),
     "refill_zones": ToolPolicy(kind="ipc_action"),
-    "update_pcb_from_schematic": ToolPolicy(kind="ipc_action"),
     "reload_kicad": ToolPolicy(kind="ui_refresh", clear_dirty_paths_arg="paths"),
     # PCB workflow tools (affected-net cleanup and board checkpoints)
     # Cleanup defaults to dry_run=True; only explicit dry_run=False writes,

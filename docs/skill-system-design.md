@@ -118,7 +118,7 @@ Six initial skills extracted from the existing system prompt (no new content inv
 
 | Skill name | Extracted from | Content |
 |---|---|---|
-| `schematic-placement` | `_PROMPT_SCHEMATIC` | Geometry APIs, `find_free_area` workflow, spacing rules |
+| `schematic-placement` | `_PROMPT_SCHEMATIC` | Group → plan → review/adjust → apply workflow, geometry and spacing rules |
 | `schematic-wiring` | `_PROMPT_SCHEMATIC` | Wire routing strategy, pin selection, junction handling |
 | `pcb-query` | `_PROMPT_PCB` | `get_board_info` / `list_footprints` / `get_ratsnest` workflow |
 | `pcb-placement` | `_PROMPT_PCB` | Footprint positioning, overlap checks, group align/distribute |
@@ -220,7 +220,7 @@ Each skill lives in `kicad_plugin/skills/<name>.md`:
 ---
 name: schematic-placement
 priority: 50
-description: "Symbol placement workflow, find_free_area, bbox geometry, spacing rules"
+description: "Group symbols, plan flow-aware placement, review/adjust, apply"
 ---
 # Recommended Placement Workflow
 ...full prompt content...

@@ -116,10 +116,6 @@ _EXEMPT_TOOLS: dict[str, tuple[str, str]] = {
         "mcp_only",
         "KiCad application/IPC operation (saves the open PCB in the running GUI); the system prompt says 'Unless asked, never call save_document'.",
     ),
-    "update_pcb_from_schematic": (
-        "mcp_only",
-        "MCP-side only: registered as ipc_action and triggers the GUI 'Update PCB from Schematic' dialog; sync footprints with explicit tools (add_footprints_to_pcb) instead.",
-    ),
     "save_project_version": (
         "mcp_only",
         "MCP-side only: the system prompt says 'Unless asked, never call save_project_version'; version snapshots are panel-driven.",
@@ -200,34 +196,6 @@ _EXEMPT_TOOLS: dict[str, tuple[str, str]] = {
     "set_symbol_text": (
         "deferred",
         "Pending a dedicated exposure (symbol authoring/library: text-field geometry write); #438 covers placement and impedance only.",
-    ),
-    "assign_symbols_to_group": (
-        "deferred",
-        "Pending a dedicated exposure (schematic symbol groups: assignment); #438 covers placement and impedance only.",
-    ),
-    "get_symbol_group": (
-        "deferred",
-        "Pending a dedicated exposure (schematic symbol groups: inspection); #438 covers placement and impedance only.",
-    ),
-    "list_symbol_groups": (
-        "deferred",
-        "Pending a dedicated exposure (schematic symbol groups: listing); #438 covers placement and impedance only.",
-    ),
-    "move_symbol_group": (
-        "deferred",
-        "Pending a dedicated exposure (schematic symbol groups: rigid translation); #438 covers placement and impedance only.",
-    ),
-    "place_symbol_group": (
-        "deferred",
-        "Pending a dedicated exposure (schematic symbol groups: grid layout); #438 covers placement and impedance only.",
-    ),
-    "rotate_symbol_group": (
-        "deferred",
-        "Pending a dedicated exposure (schematic symbol groups: rigid rotation); #438 covers placement and impedance only.",
-    ),
-    "score_symbol_group": (
-        "deferred",
-        "Pending a dedicated exposure (schematic symbol groups: quality score); #438 covers placement and impedance only.",
     ),
     "get_footprint_group": (
         "deferred",
