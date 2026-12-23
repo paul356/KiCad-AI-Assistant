@@ -88,10 +88,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-# Fixed, deterministic circuit and routing parameters.  _SHEET_PIN_Y keeps the
-# sheet symbol block at the page bottom until the review bbox convention is
-# aligned (gap #510).
-_SHEET_PIN_Y = 114.3
+# Fixed, deterministic circuit and routing parameters.  _SHEET_TOP_Y places the
+# sheet symbol blocks near the page top (top-left at the sheet `at` position).
+_SHEET_TOP_Y = 10.16
 _BOARD_W = 80.0
 _BOARD_H = 60.0
 _TRACK_WIDTH = 0.25
@@ -684,13 +683,14 @@ def _build_schematic_project(tools: dict[str, Any], base: Path) -> tuple[dict[st
     )
     assert len(placement_plan.get("pages", [])) == 3
     overrides: dict[str, dict[str, float]] = {
-        "J1": {"x_mm": 30.0, "y_mm": 25.0, "rotation_deg": 270},
-        "U1": {"x_mm": 70.0, "y_mm": 27.0, "rotation_deg": 0},
-        "C1": {"x_mm": 120.0, "y_mm": 24.0, "rotation_deg": 270},
-        "C2": {"x_mm": 160.0, "y_mm": 24.0, "rotation_deg": 270},
-        "R3": {"x_mm": 35.0, "y_mm": 47.0, "rotation_deg": 270},
-        "R4": {"x_mm": 80.0, "y_mm": 47.0, "rotation_deg": 270},
-        "R5": {"x_mm": 110.0, "y_mm": 47.0, "rotation_deg": 270},
+        # Root-page symbols sit below the near-top sheet blocks (y=10.16..60.96).
+        "J1": {"x_mm": 30.0, "y_mm": 75.8, "rotation_deg": 270},
+        "U1": {"x_mm": 70.0, "y_mm": 77.8, "rotation_deg": 0},
+        "C1": {"x_mm": 120.0, "y_mm": 74.8, "rotation_deg": 270},
+        "C2": {"x_mm": 160.0, "y_mm": 74.8, "rotation_deg": 270},
+        "R3": {"x_mm": 35.0, "y_mm": 97.8, "rotation_deg": 270},
+        "R4": {"x_mm": 80.0, "y_mm": 97.8, "rotation_deg": 270},
+        "R5": {"x_mm": 110.0, "y_mm": 97.8, "rotation_deg": 270},
         "U2": {"x_mm": 50.0, "y_mm": 45.0, "rotation_deg": 0},
         "C3": {"x_mm": 90.0, "y_mm": 35.0, "rotation_deg": 270},
         "R1": {"x_mm": 120.0, "y_mm": 35.0, "rotation_deg": 270},
@@ -698,8 +698,8 @@ def _build_schematic_project(tools: dict[str, Any], base: Path) -> tuple[dict[st
         "D1": {"x_mm": 130.0, "y_mm": 70.0, "rotation_deg": 270},
         "R6": {"x_mm": 50.0, "y_mm": 40.0, "rotation_deg": 270},
         "D2": {"x_mm": 85.0, "y_mm": 40.0, "rotation_deg": 270},
-        f"SHEET:{sheet1['sheet_uuid']}": {"x_mm": 50.8, "y_mm": _SHEET_PIN_Y},
-        f"SHEET:{sheet2['sheet_uuid']}": {"x_mm": 127.0, "y_mm": _SHEET_PIN_Y},
+        f"SHEET:{sheet1['sheet_uuid']}": {"x_mm": 50.8, "y_mm": _SHEET_TOP_Y},
+        f"SHEET:{sheet2['sheet_uuid']}": {"x_mm": 127.0, "y_mm": _SHEET_TOP_Y},
     }
     _schematic_ok(
         _run(

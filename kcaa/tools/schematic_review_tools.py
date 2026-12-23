@@ -677,7 +677,10 @@ def _sheet_symbol_units(sheet_symbols: list[dict[str, Any]]) -> list[_SymUnit]:
             rot_int=0,
             mirror=None,
             body_style=1,
-            lib_bbox=BBox(0.0, 0.0, width, height),
+            # Library space is Y-up; lib_bbox_to_world flips Y so the world
+            # block spans [x, x+width] x [y, y+height], with the top-left at
+            # the sheet (at) position (same convention as the planner).
+            lib_bbox=BBox(0.0, -height, width, 0.0),
             lib_pins=[],
             current_pins=pins,
             is_power=False,
