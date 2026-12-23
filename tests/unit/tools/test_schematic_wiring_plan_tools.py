@@ -53,6 +53,20 @@ _VCC_LIB = """
 """
 
 
+_VCC_PLAIN_LIB = """
+(symbol "VCC"
+  (power)
+  (property "Reference" "#PWR" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+  (property "Value" "VCC" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+  (symbol "VCC_0_1")
+  (symbol "VCC_1_1"
+    (pin power_in line (at 0 0 90) (length 0)
+      (name "VCC" (effects (font (size 1.27 1.27))))
+      (number "1" (effects (font (size 1.27 1.27))))))
+)
+"""
+
+
 class _MockMCP:
     def __init__(self):
         self.tools: dict = {}
@@ -90,7 +104,7 @@ def _wire_node(x1: float, y1: float, x2: float, y2: float) -> list:
         [
             sexpdata.Symbol("stroke"),
             [sexpdata.Symbol("width"), 0],
-            [sexpdata.Symbol("type"), "default"],
+            [sexpdata.Symbol("type"), sexpdata.Symbol("default")],
         ],
         [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
     ]
@@ -106,6 +120,16 @@ def _label_node(text: str, x: float, y: float) -> list:
             [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]],
             [sexpdata.Symbol("justify"), sexpdata.Symbol("left"), sexpdata.Symbol("bottom")],
         ],
+        [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+    ]
+
+
+def _junction_node(x: float, y: float) -> list:
+    return [
+        sexpdata.Symbol("junction"),
+        [sexpdata.Symbol("at"), x, y],
+        [sexpdata.Symbol("diameter"), 0],
+        [sexpdata.Symbol("color"), 0, 0, 0, 0],
         [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
     ]
 
@@ -139,20 +163,26 @@ def _make_fixture(
     *,
     name: str = "wiring.kicad_sch",
     resistors: list[tuple[str, float, float]] | None = None,
-    power: list[tuple[str, float, float]] | None = None,
+    power: list[tuple[str, float, float] | tuple[str, float, float, str]] | None = None,
     groups: dict[str, str] | None = None,
     wires: list[tuple[float, float, float, float]] | None = None,
     labels: list[tuple[str, float, float]] | None = None,
     extra_nodes: list[list] | None = None,
+    power_stem: bool = False,
 ) -> str:
     path = tmp_path / name
     shutil.copy(TOOLS_FIXTURE, path)
     sch = safe_schematic(str(path))
-    vcc_raw = sexpdata.loads(_VCC_LIB)
+    vcc_raw = sexpdata.loads(_VCC_LIB if power_stem else _VCC_PLAIN_LIB)
     _add_lib_symbol(sch.lib_symbols, vcc_raw, "power")
     for ref, x, y in resistors or []:
         _add_resistor(sch, ref, x, y)
-    for ref, x, y in power or []:
+    for power_entry in power or []:
+        if len(power_entry) == 4:
+            ref, x, y, value = power_entry
+        else:
+            ref, x, y = power_entry
+            value = "VCC"
         sch.new_from_list(
             _build_placed_symbol(
                 "power:VCC",
@@ -161,7 +191,7 @@ def _make_fixture(
                 0,
                 1,
                 ref,
-                "VCC",
+                value,
                 _ROOT_UUID,
                 "fixture",
                 vcc_raw,
@@ -208,21 +238,70 @@ def _all_net_segment_points(net: dict) -> list[tuple[float, float]]:
 
 def _assert_segments_avoid_bodies(path: str, net: dict) -> None:
     sch = safe_schematic(path)
-    boxes = [_current_bbox(u) for u in _collect_units(sch)]
+    units = _collect_units(sch)
+    boxes = [(u.ref, u.unit, _current_bbox(u)) for u in units]
+    pins = [
+        (u.ref, str(p["number"]), float(p["x"]), float(p["y"]))
+        for u in units
+        for p in u.current_pins
+    ]
+    _fp, _text, tree = _read_raw_schematic(path)
+    drawing = _extract_drawing_items(tree)
+    existing_wires = [tuple(float(v) for v in w) for w in drawing.get("wires", [])]
+    existing_labels = [
+        (
+            str(lbl["text"]),
+            wiring._label_bbox(
+                float(lbl["x"]),
+                float(lbl["y"]),
+                float(lbl["angle"]),
+                wiring._label_text_width(str(lbl["text"])),
+            ),
+        )
+        for lbl in wiring._extract_labels_full(tree)
+    ]
     for seg in net["segments"]:
-        for box in boxes:
-            ax, ay, bx, by = seg["x1"], seg["y1"], seg["x2"], seg["y2"]
-            # Axis-aligned segment vs shrunk bbox interior.
-            xmin, xmax = box.min_x + 0.01, box.max_x - 0.01
-            ymin, ymax = box.min_y + 0.01, box.max_y - 0.01
-            if abs(ay - by) < 1e-9:
-                if ymin < ay < ymax and min(ax, bx) < xmax and max(ax, bx) > xmin:
-                    # Allow the short pin lead touching its own body edge.
-                    if min(abs(ax - xmin), abs(ax - xmax), abs(bx - xmin), abs(bx - xmax)) > 0.05:
-                        continue
-            elif abs(ax - bx) < 1e-9:
-                if xmin < ax < xmax and min(ay, by) < ymax and max(ay, by) > ymin:
-                    continue
+        ax, ay, bx, by = (
+            float(seg["x1"]),
+            float(seg["y1"]),
+            float(seg["x2"]),
+            float(seg["y2"]),
+        )
+        for ref, unit, box in boxes:
+            if wiring._segment_enters_bbox_open(ax, ay, bx, by, box):
+                raise AssertionError(
+                    f"segment {seg} enters symbol {ref}.{unit} bbox "
+                    f"({box.min_x},{box.min_y})-({box.max_x},{box.max_y})"
+                )
+        for ref, pin, px, py in pins:
+            if wiring._point_on_open_segment(px, py, ax, ay, bx, by, 0.01):
+                raise AssertionError(f"segment {seg} crosses pin {ref}.{pin} at ({px},{py})")
+        for other in existing_wires:
+            cx, cy, dx, dy = other
+            h1 = abs(ay - by) <= 1e-9
+            v1 = abs(ax - bx) <= 1e-9
+            h2 = abs(cy - dy) <= 1e-9
+            v2 = abs(cx - dx) <= 1e-9
+            hit = False
+            if h1 and h2 and abs(ay - cy) <= 0.01:
+                hit = max(min(ax, bx), min(cx, dx)) <= min(max(ax, bx), max(cx, dx)) + 0.01
+            elif v1 and v2 and abs(ax - cx) <= 0.01:
+                hit = max(min(ay, by), min(cy, dy)) <= min(max(ay, by), max(cy, dy)) + 0.01
+            elif h1 and v2:
+                hit = (
+                    min(ax, bx) - 0.01 <= cx <= max(ax, bx) + 0.01
+                    and min(cy, dy) - 0.01 <= ay <= max(cy, dy) + 0.01
+                )
+            elif v1 and h2:
+                hit = (
+                    min(ay, by) - 0.01 <= cy <= max(ay, by) + 0.01
+                    and min(cx, dx) - 0.01 <= ax <= max(cx, dx) + 0.01
+                )
+            if hit:
+                raise AssertionError(f"segment {seg} conflicts with existing wire {other}")
+        for text, box in existing_labels:
+            if wiring._segment_enters_bbox_open(ax, ay, bx, by, box):
+                raise AssertionError(f"segment {seg} enters existing label {text!r} bbox {box}")
 
 
 def _partition(path: str) -> list[frozenset]:
@@ -248,23 +327,21 @@ def test_plan_read_only_deterministic_and_t_branch(tmp_path):
         tmp_path,
         resistors=[
             ("RA", 50.8, 50.8),
-            ("RB", 63.5, 50.8),
-            ("RC", 76.2, 50.8),
-            ("RD", 88.9, 50.8),
+            ("RB", 76.2, 50.8),
+            ("RC", 63.5, 63.5),
         ],
-        groups={"RA": "g1", "RB": "g1", "RC": "g1", "RD": "g1"},
-        labels=[
-            ("N1", 50.8, 48.26),
-            ("N1", 63.5, 48.26),
-            ("N1", 76.2, 48.26),
-            ("N1", 88.9, 48.26),
+        power=[
+            ("#PWR01", 50.8, 48.26),
+            ("#PWR02", 76.2, 48.26),
+            ("#PWR03", 63.5, 60.96),
         ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g1"},
     )
     before_bytes = Path(path).read_bytes()
     before_mtime = Path(path).stat().st_mtime_ns
 
-    first = _plan(schematic_path=path, nets=["N1"])
-    second = _plan(schematic_path=path, nets=["N1"])
+    first = _plan(schematic_path=path, nets=["VCC"], use_power_symbols=False)
+    second = _plan(schematic_path=path, nets=["VCC"], use_power_symbols=False)
     assert first["success"] is True, first
     assert first == second
     assert first["plan_id"] == second["plan_id"]
@@ -274,9 +351,9 @@ def test_plan_read_only_deterministic_and_t_branch(tmp_path):
 
     assert first["parameters"]["grid_mm"] == 1.27
     net = first["nets"][0]
-    assert net["net"] == "N1"
+    assert net["net"] == "VCC"
     assert net["name_source"] == "existing"
-    assert len(net["spans"]) == 3
+    assert len(net["spans"]) == 2
     assert len(net["segments"]) >= 3
     assert len(net["junctions"]) >= 1
     for x, y in _all_net_segment_points(net):
@@ -311,20 +388,18 @@ def test_apply_full_t_branch_junction_and_partition(tmp_path):
         tmp_path,
         resistors=[
             ("RA", 50.8, 50.8),
-            ("RB", 63.5, 50.8),
-            ("RC", 76.2, 50.8),
-            ("RD", 88.9, 50.8),
+            ("RB", 76.2, 50.8),
+            ("RC", 63.5, 63.5),
         ],
-        groups={"RA": "g1", "RB": "g1", "RC": "g1", "RD": "g1"},
-        labels=[
-            ("N1", 50.8, 48.26),
-            ("N1", 63.5, 48.26),
-            ("N1", 76.2, 48.26),
-            ("N1", 88.9, 48.26),
+        power=[
+            ("#PWR01", 50.8, 48.26),
+            ("#PWR02", 76.2, 48.26),
+            ("#PWR03", 63.5, 60.96),
         ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g1"},
     )
     before_partition = _partition(path)
-    plan = _plan(schematic_path=path, nets=["N1"])
+    plan = _plan(schematic_path=path, nets=["VCC"], use_power_symbols=False)
     assert plan["success"] is True, plan
     net = plan["nets"][0]
     assert net["junctions"], "T-branch net must plan a junction"
@@ -393,7 +468,7 @@ def test_cross_group_generates_labels_and_apply(tmp_path):
     assert sum(1 for lbl in labels if str(lbl.value) == "VCC") >= 2
 
 
-def test_apply_override_strategy_and_label_name(tmp_path):
+def test_apply_override_strategy_and_existing_label_name_rules(tmp_path):
     path = _make_fixture(
         tmp_path,
         resistors=[("RA", 50.8, 50.8), ("RB", 76.2, 50.8)],
@@ -420,7 +495,8 @@ def test_apply_override_strategy_and_label_name(tmp_path):
     assert wire_result["applied"]["per_net"][0]["cross_group"] == "wire"
     assert _partition(path) == before_partition
 
-    # Label-name override on a fresh copy.
+    # Existing named net: a different label name is rejected, same name is a
+    # no-op rename that still produces the normal labels.
     path2 = _make_fixture(
         tmp_path,
         name="wiring_label_name.kicad_sch",
@@ -436,17 +512,89 @@ def test_apply_override_strategy_and_label_name(tmp_path):
     )
     assert plan2["success"] is True, plan2
     part_before = _partition(path2)
-    res2 = _apply(
+    before = Path(path2).read_bytes()
+    bad = _apply(
         plan_id=plan2["plan_id"],
         schematic_path=path2,
         label_names={"VCC": "MY_VCC"},
     )
-    assert res2["success"] is True, res2
-    assert res2["applied"]["labels"] == 2
-    assert res2["applied"]["per_net"][0]["label_names"] == ["MY_VCC"]
+    assert bad["reason"] == "invalid_argument", bad
+    assert "cannot rename existing net" in bad["error"]
+    assert Path(path2).read_bytes() == before
+    assert not Path(path2 + ".bak").exists()
+    res_same = _apply(
+        plan_id=plan2["plan_id"],
+        schematic_path=path2,
+        label_names={"VCC": "VCC"},
+    )
+    assert res_same["success"] is True, res_same
+    assert res_same["applied"]["labels"] == 2
+    assert res_same["applied"]["per_net"][0]["label_names"] == ["VCC"]
     assert _partition(path2) == part_before
     sch2 = safe_schematic(path2)
-    assert sum(1 for lbl in sch2.label if str(lbl.value) == "MY_VCC") >= 2
+    assert sum(1 for lbl in sch2.label if str(lbl.value) == "VCC") >= 2
+
+
+def test_existing_label_noop_and_anonymous_label_override(tmp_path):
+    # Existing same-name label clusters are already connected: no wire/label.
+    path = _make_fixture(
+        tmp_path,
+        resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8)],
+        groups={"RA": "g1", "RB": "g1"},
+        labels=[("N1", 50.8, 48.26), ("N1", 63.5, 48.26)],
+    )
+    plan = _plan(schematic_path=path, nets=["N1"])
+    assert plan["success"] is True, plan
+    net = plan["nets"][0]
+    assert net["segments"] == []
+    assert net["labels"] == []
+    assert any(s["reason"] == "existing_label" for s in net["skipped"])
+    before = Path(path).read_bytes()
+    bad = _apply(
+        plan_id=plan["plan_id"],
+        schematic_path=path,
+        label_names={"N1": "FOO"},
+    )
+    assert bad["reason"] == "invalid_argument", bad
+    assert "cannot rename existing net" in bad["error"]
+    same = _apply(
+        plan_id=plan["plan_id"],
+        schematic_path=path,
+        label_names={"N1": "N1"},
+    )
+    assert same["success"] is True, same
+    assert same["applied"]["labels"] == 0
+    assert same["applied"]["segments"] == 0
+    assert Path(path).read_bytes() == before
+    assert not Path(path + ".bak").exists()
+
+    # Anonymous net override gives it an explicit label name.
+    path2 = _make_fixture(
+        tmp_path,
+        name="wiring_anonymous.kicad_sch",
+        resistors=[("RA", 50.8, 50.8)],
+        groups={"RA": "g1"},
+    )
+    all_plan = _plan(schematic_path=path2)
+    anon = next(
+        n
+        for n in all_plan["nets"]
+        if n["name_source"] == "generated"
+        and any(p["ref"] == "RA" and p["pin"] == "1" for p in n["pins"])
+    )
+    anon_name = anon["net"]
+    plan2 = _plan(schematic_path=path2, nets=[anon_name])
+    assert plan2["success"] is True, plan2
+    applied = _apply(
+        plan_id=plan2["plan_id"],
+        schematic_path=path2,
+        label_names={anon_name: "MY_ANON"},
+    )
+    assert applied["success"] is True, applied
+    assert applied["applied"]["labels"] >= 1
+    assert applied["applied"]["per_net"][0]["label_names"] == ["MY_ANON"]
+    sch = safe_schematic(path2)
+    assert any(str(lbl.value) == "MY_ANON" for lbl in sch.label)
 
 
 # ---------------------------------------------------------------------------
@@ -464,14 +612,14 @@ def test_apply_subset_nets_and_items(tmp_path):
             ("RD", 63.5, 76.2),
         ],
         groups={"RA": "g1", "RB": "g1", "RC": "g1", "RD": "g1"},
-        labels=[
-            ("N1", 50.8, 48.26),
-            ("N1", 63.5, 48.26),
-            ("N2", 50.8, 73.66),
-            ("N2", 63.5, 73.66),
+        power=[
+            ("#PWR01", 50.8, 48.26, "N1"),
+            ("#PWR02", 63.5, 48.26, "N1"),
+            ("#PWR03", 50.8, 73.66, "N2"),
+            ("#PWR04", 63.5, 73.66, "N2"),
         ],
     )
-    plan = _plan(schematic_path=path, nets=["N1", "N2"])
+    plan = _plan(schematic_path=path, nets=["N1", "N2"], use_power_symbols=False)
     assert plan["success"] is True, plan
     by_name = {n["net"]: n for n in plan["nets"]}
     assert by_name["N1"]["segments"] and by_name["N2"]["segments"]
@@ -494,14 +642,14 @@ def test_apply_subset_nets_and_items(tmp_path):
             ("RD", 63.5, 76.2),
         ],
         groups={"RA": "g1", "RB": "g1", "RC": "g1", "RD": "g1"},
-        labels=[
-            ("N1", 50.8, 48.26),
-            ("N1", 63.5, 48.26),
-            ("N2", 50.8, 73.66),
-            ("N2", 63.5, 73.66),
+        power=[
+            ("#PWR01", 50.8, 48.26, "N1"),
+            ("#PWR02", 63.5, 48.26, "N1"),
+            ("#PWR03", 50.8, 73.66, "N2"),
+            ("#PWR04", 63.5, 73.66, "N2"),
         ],
     )
-    plan2 = _plan(schematic_path=path2, nets=["N1", "N2"])
+    plan2 = _plan(schematic_path=path2, nets=["N1", "N2"], use_power_symbols=False)
     item_id = plan2["nets"][0]["segments"][0]["id"]
     r2 = _apply(plan_id=plan2["plan_id"], schematic_path=path2, items=[item_id])
     assert r2["success"] is True, r2
@@ -598,15 +746,15 @@ def test_conflict_is_reported_and_blocks_only_selected_net(tmp_path):
             ("RD", 63.5, 76.2),
         ],
         groups={"RA": "g1", "RB": "g1", "RC": "g1", "RD": "g1"},
-        labels=[
-            ("N1", 50.8, 53.34),
-            ("N1", 63.5, 53.34),
-            ("N2", 50.8, 73.66),
-            ("N2", 63.5, 73.66),
+        power=[
+            ("#PWR01", 50.8, 53.34, "N1"),
+            ("#PWR02", 63.5, 53.34, "N1"),
+            ("#PWR03", 50.8, 73.66, "N2"),
+            ("#PWR04", 63.5, 73.66, "N2"),
         ],
         wires=box_wires,
     )
-    plan = _plan(schematic_path=path, nets=["N1", "N2"])
+    plan = _plan(schematic_path=path, nets=["N1", "N2"], use_power_symbols=False)
     assert plan["success"] is True, plan
     by_name = {n["net"]: n for n in plan["nets"]}
     assert by_name["N2"]["conflicts"], plan
@@ -706,8 +854,9 @@ def test_existing_wire_and_labels_are_skipped(tmp_path):
     plan2 = _plan(schematic_path=path2, nets=["N9"])
     assert plan2["success"] is True, plan2
     net9 = plan2["nets"][0]
-    assert any(s["reason"] == "already_connected" for s in net9["skipped"])
-    assert net9["segments"], "unconnected pin of partially wired net must be routed"
+    assert net9["segments"] == []
+    assert net9["labels"] == []
+    assert any(s["reason"] in ("already_connected", "existing_label") for s in net9["skipped"])
 
 
 # ---------------------------------------------------------------------------
@@ -735,11 +884,11 @@ def test_router_avoids_symbol_body_and_existing_wires(tmp_path):
     path = _make_fixture(
         tmp_path,
         resistors=[("RA", 50.8, 50.8), ("RB", 76.2, 50.8)],
+        power=[("#PWR01", 50.8, 48.26), ("#PWR02", 76.2, 48.26)],
         groups={"RA": "g1", "RB": "g1"},
-        labels=[("N1", 50.8, 48.26), ("N1", 76.2, 48.26)],
         wires=[(55.88, 48.26, 68.58, 48.26)],  # blocking wall on the direct row
     )
-    plan = _plan(schematic_path=path, nets=["N1"])
+    plan = _plan(schematic_path=path, nets=["VCC"], use_power_symbols=False)
     assert plan["success"] is True, plan
     net = plan["nets"][0]
     if not net["conflicts"]:
@@ -770,6 +919,38 @@ def test_check_legality_rejects_net_merge(tmp_path):
     assert err is not None and err["reason"] == "legality_failed"
 
 
+def test_check_legality_rejects_existing_named_net_rename(tmp_path):
+    path = _make_fixture(
+        tmp_path,
+        resistors=[("RA", 50.8, 50.8)],
+        groups={"RA": "g1"},
+        labels=[("N1", 50.8, 48.26)],
+    )
+    _fp, _text, tree = _read_raw_schematic(path)
+    drawing = _extract_drawing_items(tree)
+    sch = safe_schematic(path)
+    units = _collect_units(sch)
+    rename = {
+        "net": "N1",
+        "segments": [],
+        "junctions": [],
+        "labels": [
+            {
+                "id": "N1/L0",
+                "text": "AAA_RENAMED",
+                "x": 50.8,
+                "y": 48.26,
+                "angle": 0,
+                "label_type": "local",
+                "shape": None,
+            }
+        ],
+    }
+    err = wiring._check_legality(units, drawing, [rename])
+    assert err is not None and err["reason"] == "legality_failed", err
+    assert err["detail"].get("changed_named_pins")
+
+
 @pytest.mark.skipif(shutil.which("kicad-cli") is None, reason="kicad-cli not installed")
 def test_real_erc_no_new_errors_after_apply(tmp_path, monkeypatch):
     from kcaa.tools.erc_tools import register_erc_tools
@@ -788,11 +969,12 @@ def test_real_erc_no_new_errors_after_apply(tmp_path, monkeypatch):
             ("RC", 76.2, 50.8),
         ],
         groups={"RA": "g1", "RB": "g1", "RC": "g1"},
-        labels=[
-            ("N1", 50.8, 48.26),
-            ("N1", 63.5, 48.26),
-            ("N1", 76.2, 48.26),
+        power=[
+            ("#PWR01", 50.8, 48.26),
+            ("#PWR02", 63.5, 48.26),
+            ("#PWR03", 76.2, 48.26),
         ],
+        wires=[(50.8, 48.26, 55.88, 48.26)],
     )
     (project / "board.kicad_pro").write_text("{}\n", encoding="utf-8")
     state_file = tmp_path / "project_state.json"
@@ -822,7 +1004,7 @@ def test_real_erc_no_new_errors_after_apply(tmp_path, monkeypatch):
 
     before = _erc()
     assert before.get("success") is True, before
-    plan = _plan(schematic_path=path, nets=["N1"])
+    plan = _plan(schematic_path=path, nets=["VCC"], use_power_symbols=False)
     assert plan["success"] is True, plan
     applied = _apply(plan_id=plan["plan_id"], schematic_path=path)
     assert applied["success"] is True, applied
@@ -864,3 +1046,366 @@ def test_unsupported_hierarchy_and_unknown_nets(tmp_path):
     _remove_backup(path)
     unsupported = _plan(schematic_path=path)
     assert unsupported["reason"] == "unsupported"
+
+
+def test_apply_empty_and_disjoint_selections_rejected(tmp_path):
+    path = _make_fixture(
+        tmp_path,
+        resistors=[
+            ("RA", 50.8, 50.8),
+            ("RB", 63.5, 50.8),
+            ("RC", 50.8, 76.2),
+            ("RD", 63.5, 76.2),
+        ],
+        power=[
+            ("#PWR01", 50.8, 48.26, "N1"),
+            ("#PWR02", 63.5, 48.26, "N1"),
+            ("#PWR03", 50.8, 73.66, "N2"),
+            ("#PWR04", 63.5, 73.66, "N2"),
+        ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g1", "RD": "g1"},
+    )
+    plan = _plan(schematic_path=path, nets=["N1", "N2"], use_power_symbols=False)
+    assert plan["success"] is True, plan
+    by_name = {n["net"]: n for n in plan["nets"]}
+    n2_item = by_name["N2"]["segments"][0]["id"]
+    before = Path(path).read_bytes()
+    cases = [
+        ({"nets": []}, "empty selection"),
+        ({"items": []}, "empty selection"),
+        ({"nets": ["N1"], "items": [n2_item]}, "selection matches no items"),
+    ]
+    for extra, needle in cases:
+        res = _apply(plan_id=plan["plan_id"], schematic_path=path, **extra)
+        assert res["reason"] == "invalid_argument", res
+        assert needle in res["error"]
+        assert Path(path).read_bytes() == before
+        assert not Path(path + ".bak").exists()
+
+
+def test_conflict_scope_with_items_selection(tmp_path):
+    box_wires = [
+        (49.53, 72.39, 49.53, 74.93),
+        (52.07, 72.39, 52.07, 74.93),
+        (49.53, 72.39, 52.07, 72.39),
+        (49.53, 74.93, 52.07, 74.93),
+    ]
+    path = _make_fixture(
+        tmp_path,
+        resistors=[
+            ("RA", 50.8, 55.88),
+            ("RB", 63.5, 55.88),
+            ("RC", 50.8, 76.2),
+            ("RD", 63.5, 76.2),
+        ],
+        power=[
+            ("#PWR01", 50.8, 53.34, "N1"),
+            ("#PWR02", 63.5, 53.34, "N1"),
+            ("#PWR03", 50.8, 73.66, "N2"),
+            ("#PWR04", 63.5, 73.66, "N2"),
+        ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g1", "RD": "g1"},
+        wires=box_wires,
+    )
+    plan = _plan(schematic_path=path, nets=["N1", "N2"], use_power_symbols=False)
+    assert plan["success"] is True, plan
+    by_name = {n["net"]: n for n in plan["nets"]}
+    assert by_name["N2"]["conflicts"]
+    item = by_name["N1"]["segments"][0]["id"]
+    res = _apply(plan_id=plan["plan_id"], schematic_path=path, items=[item])
+    assert res["success"] is True, res
+    assert res["applied"]["nets"] == ["N1"]
+    assert res["applied"]["items"] == [item]
+
+
+def test_power_detection_uses_power_symbols_not_name_substrings(tmp_path):
+    for name in ("PWR_EN", "10V_SENSE", "GND_DETECT", "VDDIO_EN"):
+        path = _make_fixture(
+            tmp_path,
+            name=f"wiring_{name}.kicad_sch",
+            resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8)],
+            groups={"RA": "g1", "RB": "g2"},
+            labels=[(name, 50.8, 48.26), (name, 63.5, 48.26)],
+        )
+        plan = _plan(schematic_path=path, nets=[name])
+        assert plan["success"] is True, plan
+        net = plan["nets"][0]
+        assert not any(s["reason"] == "power_symbol" for s in net["skipped"]), net
+        assert any(s["reason"] == "existing_label" for s in net["skipped"]), net
+
+    path2 = _make_fixture(
+        tmp_path,
+        name="wiring_real_power_name.kicad_sch",
+        resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8)],
+        power=[
+            ("#PWR01", 50.8, 48.26, "GND_DETECT"),
+            ("#PWR02", 63.5, 48.26, "GND_DETECT"),
+        ],
+        groups={"RA": "g1", "RB": "g2"},
+    )
+    plan2 = _plan(schematic_path=path2, nets=["GND_DETECT"])
+    assert plan2["success"] is True, plan2
+    net2 = plan2["nets"][0]
+    assert any(s["reason"] == "power_symbol" for s in net2["skipped"])
+    assert net2["segments"] == [] and net2["labels"] == []
+
+
+def test_labels_avoid_all_planned_wires_and_labels(tmp_path):
+    path = _make_fixture(
+        tmp_path,
+        resistors=[
+            ("RA", 50.8, 48.26),
+            ("RB", 76.2, 48.26),
+            ("RC", 63.5, 50.8),
+            ("RD", 88.9, 50.8),
+        ],
+        power=[
+            ("#PWR01", 50.8, 45.72, "AAA"),
+            ("#PWR02", 76.2, 45.72, "AAA"),
+            ("#PWR03", 63.5, 48.26, "VCC"),
+            ("#PWR04", 88.9, 48.26, "VCC"),
+        ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g2", "RD": "g3"},
+    )
+    plan = _plan(
+        schematic_path=path,
+        nets=["AAA", "VCC"],
+        cross_group="label",
+        use_power_symbols=False,
+    )
+    assert plan["success"] is True, plan
+    assert sum(len(n["labels"]) for n in plan["nets"]) >= 2
+    assert any(n["segments"] for n in plan["nets"])
+    all_segments = [
+        (float(s["x1"]), float(s["y1"]), float(s["x2"]), float(s["y2"]))
+        for n in plan["nets"]
+        for s in n["segments"]
+    ]
+    label_boxes = []
+    for n in plan["nets"]:
+        for lbl in n["labels"]:
+            box = wiring._label_bbox(
+                float(lbl["x"]),
+                float(lbl["y"]),
+                float(lbl["angle"]),
+                wiring._label_text_width(str(lbl["text"])),
+            )
+            for seg in all_segments:
+                assert not wiring._segment_enters_bbox_open(*seg, box, tol=0.0), (
+                    lbl,
+                    seg,
+                    box,
+                )
+            for other in label_boxes:
+                assert not wiring._labels_overlap(box, other)
+            label_boxes.append(box)
+
+
+def test_same_name_labels_are_already_connected_and_skipped(tmp_path):
+    path = _make_fixture(
+        tmp_path,
+        resistors=[
+            ("RA", 50.8, 50.8),
+            ("RB", 63.5, 50.8),
+            ("RC", 76.2, 50.8),
+        ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g1"},
+        labels=[("N9", 50.8, 48.26), ("N9", 63.5, 48.26)],
+    )
+    plan = _plan(schematic_path=path, nets=["N9"])
+    assert plan["success"] is True, plan
+    net = plan["nets"][0]
+    assert net["segments"] == []
+    assert net["labels"] == []
+    assert any(s["reason"] == "existing_label" for s in net["skipped"])
+    sch = safe_schematic(path)
+    assert sum(1 for lbl in sch.label if str(lbl.value) == "N9") == 2
+
+    # A pin without the label is not silently renamed or merged.
+    all_plan = _plan(schematic_path=path)
+    rc_net = next(
+        n for n in all_plan["nets"] if any(p["ref"] == "RC" and p["pin"] == "1" for p in n["pins"])
+    )
+    assert rc_net["name_source"] == "generated"
+    assert rc_net["net"] != "N9"
+
+
+def test_degenerate_power_symbol_bbox_blocks_wire_crossing(tmp_path):
+    path = _make_fixture(
+        tmp_path,
+        resistors=[("RA", 50.8, 48.26), ("RB", 76.2, 48.26)],
+        power=[
+            ("#PWR01", 50.8, 45.72, "AAA"),
+            ("#PWR02", 76.2, 45.72, "AAA"),
+            ("#PWR03", 63.5, 46.99, "VCC"),
+        ],
+        groups={"RA": "g1", "RB": "g1"},
+        power_stem=True,
+    )
+    sch = safe_schematic(path)
+    units = _collect_units(sch)
+    vcc_unit = next(u for u in units if u.ref == "#PWR03")
+    bbox = _current_bbox(vcc_unit)
+    assert bbox.max_x - bbox.min_x <= 1e-6
+    assert bbox.max_y - bbox.min_y > 1.0
+    assert wiring._segment_enters_bbox_open(50.8, 45.72, 76.2, 45.72, bbox)
+    plan = _plan(schematic_path=path, nets=["AAA"], use_power_symbols=False)
+    assert plan["success"] is True, plan
+    net = plan["nets"][0]
+    for seg in net["segments"]:
+        assert not wiring._segment_enters_bbox_open(
+            float(seg["x1"]),
+            float(seg["y1"]),
+            float(seg["x2"]),
+            float(seg["y2"]),
+            bbox,
+        ), (seg, bbox)
+
+
+def test_global_labels_apply_and_use_global_flag(tmp_path):
+    path = _make_fixture(
+        tmp_path,
+        resistors=[("RA", 50.8, 50.8), ("RB", 76.2, 50.8)],
+        power=[("#PWR01", 50.8, 48.26), ("#PWR02", 76.2, 48.26)],
+        groups={"RA": "g1", "RB": "g2"},
+    )
+    plan = _plan(
+        schematic_path=path,
+        nets=["VCC"],
+        cross_group="label",
+        use_power_symbols=False,
+        use_global_labels=True,
+    )
+    assert plan["success"] is True, plan
+    net = plan["nets"][0]
+    assert len(net["labels"]) == 2
+    assert all(lbl["label_type"] == "global" and lbl["shape"] == "input" for lbl in net["labels"])
+    result = _apply(plan_id=plan["plan_id"], schematic_path=path)
+    assert result["success"] is True, result
+    _fp, _text, tree = _read_raw_schematic(path)
+    labels = wiring._extract_labels_full(tree)
+    assert (
+        sum(1 for lbl in labels if lbl["kind"] == "global_label" and lbl["shape"] == "input") >= 2
+    )
+
+
+def test_existing_junction_is_not_duplicated_and_obstacles_are_avoided(tmp_path):
+    t_fixture = {
+        "resistors": [
+            ("RA", 50.8, 50.8),
+            ("RB", 76.2, 50.8),
+            ("RC", 63.5, 63.5),
+        ],
+        "power": [
+            ("#PWR01", 50.8, 48.26),
+            ("#PWR02", 76.2, 48.26),
+            ("#PWR03", 63.5, 60.96),
+        ],
+        "groups": {"RA": "g1", "RB": "g1", "RC": "g1"},
+    }
+    path = _make_fixture(tmp_path, name="wiring_t_base.kicad_sch", **t_fixture)
+    first = _plan(schematic_path=path, nets=["VCC"], use_power_symbols=False)
+    assert first["nets"][0]["junctions"]
+    existing = first["nets"][0]["junctions"][0]
+    path_j = _make_fixture(
+        tmp_path,
+        name="wiring_t_junction.kicad_sch",
+        extra_nodes=[_junction_node(existing["x"], existing["y"])],
+        **t_fixture,
+    )
+    second = _plan(schematic_path=path_j, nets=["VCC"], use_power_symbols=False)
+    assert second["success"] is True, second
+    assert all(
+        abs(j["x"] - existing["x"]) > 1e-6 or abs(j["y"] - existing["y"]) > 1e-6
+        for j in second["nets"][0]["junctions"]
+    )
+
+    obstacles_path = _make_fixture(
+        tmp_path,
+        name="wiring_obstacles.kicad_sch",
+        resistors=[("RA", 50.8, 50.8), ("RB", 73.66, 50.8)],
+        power=[("#PWR01", 50.8, 48.26), ("#PWR02", 73.66, 48.26)],
+        groups={"RA": "g1", "RB": "g1"},
+        extra_nodes=[
+            [
+                sexpdata.Symbol("no_connect"),
+                [sexpdata.Symbol("at"), 62.23, 48.26],
+                [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+            ],
+            _label_node("BLOCK", 62.23, 45.72),
+        ],
+    )
+    plan_obs = _plan(schematic_path=obstacles_path, nets=["VCC"], use_power_symbols=False)
+    assert plan_obs["success"] is True, plan_obs
+    net_obs = plan_obs["nets"][0]
+    assert net_obs["segments"], "obstacles fixture should still route around"
+    assert not net_obs["conflicts"]
+    block_box = wiring._label_bbox(62.23, 45.72, 0.0, wiring._label_text_width("BLOCK"))
+    for seg in net_obs["segments"]:
+        ax, ay, bx, by = (
+            float(seg["x1"]),
+            float(seg["y1"]),
+            float(seg["x2"]),
+            float(seg["y2"]),
+        )
+        assert not wiring._point_on_open_segment(62.23, 48.26, ax, ay, bx, by, 0.01)
+        assert not wiring._segment_enters_bbox_open(ax, ay, bx, by, block_box)
+
+
+def test_apply_legality_gate_rejects_tampered_merge(tmp_path, monkeypatch):
+    path = _make_fixture(
+        tmp_path,
+        resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8), ("RC", 76.2, 50.8)],
+        power=[
+            ("#PWR01", 50.8, 48.26, "N1"),
+            ("#PWR02", 63.5, 48.26, "N1"),
+            ("#PWR03", 76.2, 48.26, "N2"),
+        ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g2"},
+    )
+    plan = _plan(schematic_path=path, nets=["N1"], use_power_symbols=False)
+    assert plan["success"] is True, plan
+    pin_coords = _pin_coords(path)
+    n2x, n2y = pin_coords[("RC", "1")]
+    original = wiring._compute_wiring_core
+
+    def _tampered(*args, **kwargs):
+        core = original(*args, **kwargs)
+        if core.get("success"):
+            for net in core.get("nets", []):
+                if net.get("net") == "N1":
+                    p = net["pins"][0]
+                    net["segments"].append(
+                        {
+                            "id": "N1/S99",
+                            "x1": float(p["x_mm"]),
+                            "y1": float(p["y_mm"]),
+                            "x2": float(n2x),
+                            "y2": float(n2y),
+                            "role": "wire",
+                        }
+                    )
+        return core
+
+    monkeypatch.setattr(wiring, "_compute_wiring_core", _tampered)
+    before = Path(path).read_bytes()
+    res = _apply(plan_id=plan["plan_id"], schematic_path=path)
+    assert res["reason"] == "legality_failed", res
+    assert Path(path).read_bytes() == before
+    assert not Path(path + ".bak").exists()
+
+
+def test_plan_parameters_nets_are_sorted_and_cached(tmp_path):
+    path = _make_fixture(
+        tmp_path,
+        resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8)],
+        groups={"RA": "g1", "RB": "g1"},
+        labels=[("N1", 50.8, 48.26), ("N2", 63.5, 48.26)],
+    )
+    first = _plan(schematic_path=path, nets=["N2", "N1"])
+    assert first["success"] is True, first
+    assert first["parameters"]["nets"] == ["N1", "N2"]
+    second = _plan(schematic_path=path, nets=["N1", "N2"])
+    assert second["plan_id"] == first["plan_id"]
+    assert second["parameters"]["nets"] == ["N1", "N2"]
+    assert first == second

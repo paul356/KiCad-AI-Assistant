@@ -37,21 +37,29 @@ schematic_plan_wiring(
 Strictly read-only: the `.kicad_sch` bytes and mtime are unchanged and no
 `.bak` is created.  `nets` filters by existing net name or deterministic
 generated anonymous name; unknown names return `invalid_argument` with
-`unknown_nets` (an empty list means no filter).  v1 supports a single-sheet
-schematic; hierarchical sheets, hierarchical labels and bus objects return
-`unsupported`.
+`unknown_nets` (for planning, an empty list means no filter; apply rejects an
+explicit empty list as `invalid_argument` — see below).  v1 supports a
+single-sheet schematic; hierarchical sheets, hierarchical labels and bus
+objects return `unsupported`.
 
 - **Nets and names** — pure-Python KiCad connectivity forms pin groups from
-  existing wires, junctions, same-name labels/global labels and power
-  symbols.  Named nets keep their names (`name_source: "existing"`);
-  anonymous nets use `NET_<lowest_ref>_<lowest_pin>` with non-alphanumeric
-  characters replaced by `_` (`name_source: "generated"`).
+  existing wires, junctions, same-name local/global labels and power symbols.
+  Same-name labels join electrically connected pins (KiCad semantics), so
+  those pins are already connected and are skipped rather than duplicated.
+  Power nets are recognized only by a power-symbol pin in the net (`#PWR` /
+  `#FLG` reference or `power:` library symbol), never by name substrings:
+  ordinary nets named `PWR_EN`, `10V_SENSE`, `GND_DETECT`, `VDDIO_EN`, etc.
+  are planned normally.  Named nets keep their names
+  (`name_source: "existing"`); anonymous nets use
+  `NET_<lowest_ref>_<lowest_pin>` with non-alphanumeric characters replaced
+  by `_` (`name_source: "generated"`).
 - **Existing connections and skips** — pins already connected through
-  existing wire geometry or labels, pins carrying no-connect flags and
-  power/GND rails (when `use_power_symbols=True`, the default) are not
-  duplicated.  `skipped` records `already_connected`, `existing_label`,
-  `power_symbol` or `no_connect` with the affected pins and detail.
-  `use_power_symbols=False` treats a power/GND rail as an ordinary net.
+  existing wire geometry or same-name labels, pins carrying no-connect flags
+  and nets containing power-symbol pins (when `use_power_symbols=True`, the
+  default) are not duplicated.  `skipped` records `already_connected`,
+  `existing_label`, `power_symbol` or `no_connect` with the affected pins and
+  detail.  `use_power_symbols=False` treats a power-symbol net as an ordinary
+  net for explicit routing/labels.
 - **Topology** — each net is decomposed by a deterministic Manhattan minimum
   spanning tree over geometric clusters, favouring pins in the same non-empty
   `placement_group` and same row/column, with a fixed `(ref, pin)` tie-break.
@@ -62,8 +70,11 @@ schematic; hierarchical sheets, hierarchical labels and bus objects return
   cluster, or global with `use_global_labels=True`, placed at a free pin
   anchor or a short stub) or `cross_group="wire"` (route wires throughout).
   Label text defaults to the net name and must not overlap symbol bodies,
-  pins, text, wires or other labels.
-- **Routing** — wires avoid symbol body boxes, pins, existing wires,
+  pins, text, existing wires, any planned wire (including other nets' planned
+  wires) or other labels (existing or already planned).  Stub geometry obeys
+  the same obstacle set.
+- **Routing** — wires avoid symbol body boxes (including zero-width/zero-height
+  degenerate boxes such as power-symbol stems), pins, existing wires,
   junctions, labels, no-connect flags, page margins and the title block.  If
   no clean path or label anchor exists, the edge is reported in `conflicts`
   with coordinates, reason (`blocked_path`, `existing_wire`,
@@ -74,7 +85,8 @@ schematic; hierarchical sheets, hierarchical labels and bus objects return
   an existing wire interior is reported as `existing_wire`).
 - **Determinism** — identical file and parameters return the same `plan_id`
   and byte-identical payload (including `created_at`/`expires_at` while the
-  cached plan is live, TTL 3600 s).
+  cached plan is live, TTL 3600 s).  `parameters.nets` is returned sorted;
+  net filter order does not alter the plan id or payload.
 
 ### Response schema
 
@@ -132,11 +144,17 @@ schematic_apply_wiring_plan(
 
 `nets` selects plan net names; `items` selects plan object ids (`N1/S0`,
 `N1/J0`, `N1/L0`).  When both are given the result is their intersection;
-when neither is given all successful objects in the plan are applied.
-`net_strategies` overrides `cross_group` per net (`label`/`wire`) and
-`label_names` overrides label text per net (non-empty, single-line, unique
-across nets).  Overrides are re-planned in memory and re-checked for
-conflicts on the selected nets.
+only when an argument is omitted (`None`) does it mean unfiltered.  Explicit
+empty lists (`nets=[]` or `items=[]`) return `invalid_argument` (`empty
+selection; omit the argument to apply the whole plan`), and a `nets`/`items`
+intersection matching no items also returns `invalid_argument` (`selection
+matches no items`).  `net_strategies` overrides `cross_group` per net
+(`label`/`wire`).  `label_names` overrides label text only for anonymous
+nets (`name_source == "generated"`): a different name for an existing named
+net returns `invalid_argument` (`cannot rename existing net ...`); the same
+existing name is an allowed no-op.  Overrides are re-planned in memory and
+re-checked for conflicts on the nets actually selected by the `nets`/`items`
+filters (all nets only when neither filter is supplied).
 
 Validation order inside the per-file lock (`busy` on timeout):
 
@@ -146,17 +164,19 @@ Validation order inside the per-file lock (`busy` on timeout):
    (`invalid_argument` otherwise).
 3. File fingerprint matches the plan's fingerprint (`stale_plan` on external
    edits; nothing written and no backup created).
-4. Selection/override arguments are valid (`invalid_argument` for unknown or
-   duplicate net/item ids, unknown override keys, invalid strategies or
+4. Selection/override arguments are valid (`invalid_argument` for empty
+   selections, unknown/disjoint/duplicate net/item ids, unknown override keys,
+   attempts to rename an existing named net, invalid strategies or
    duplicate/blank label names).
 5. Pin existence, coordinates and orientations still match the plan
    (`stale_plan` with the first changed pin in `detail`).
 6. Recomputed selected nets have no conflicts (`conflicts` with the list;
-   nothing written).  Conflicts on unselected nets do not block a clean
-   subset.
+   nothing written).  The conflict scope is the nets actually selected by
+   `nets`/`items`; conflicts on unselected nets do not block a clean subset.
 7. Pure-Python connectivity pre-check on the in-memory result verifies that
-   the pin equivalence partition is unchanged (new labels may rename an
-   anonymous net, but merging or splitting nets returns `legality_failed`).
+   the pin equivalence partition is unchanged and that every existing named
+   net keeps its name and pins (only a newly labelled anonymous net may gain
+   a new name; merging, splitting or renaming returns `legality_failed`).
 8. Only the selected new wire/junction/label nodes are appended to a freshly
    loaded schematic and written with the shared atomic `save_schematic`
    (`.kicad_sch.bak` backup).  Existing symbols, properties, wires, labels,

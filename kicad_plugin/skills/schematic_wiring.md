@@ -1,7 +1,7 @@
 ---
 name: schematic-wiring
 priority: 70
-description: "Net-based wiring plan/apply, label strategy, junction handling and clean-up"
+description: "Net-based wiring plan/apply, label strategy, junction handling"
 tools: [schematic_plan_wiring, schematic_apply_wiring_plan, delete_wire_from_schematic, delete_junctions_from_schematic, prune_orphan_junctions, add_no_connect, list_no_connects]
 ---
 # Wiring workflow
@@ -32,15 +32,22 @@ label placement and junctions.
      pin), placed at a free pin anchor or a short stub. Set
      `use_global_labels=True` for global labels. Use `cross_group="wire"` when
      explicit wires across groups are required.
-   - Power/GND rails are skipped by default (`skipped: power_symbol`) and
-     keep their power symbols; set `use_power_symbols=False` to treat a rail
-     as an ordinary net (wire/label it explicitly). Pins with no-connect flags
-     are skipped (`no_connect`); existing wires/labels/same-label connections
-     are skipped rather than duplicated (`already_connected` / `existing_label`).
-   - Routing avoids symbol bodies, pins, existing wires/junctions/labels and
-     no-connect flags, page margins and the title block. If a path or label
-     anchor cannot be placed cleanly, the edge stays in `conflicts` with
-     coordinates, reason (`blocked_path` / `existing_wire` / `existing_label` /
+   - Power/GND nets are skipped (`skipped: power_symbol`) only when the net
+     actually contains a power-symbol pin (`#PWR`/`#FLG` or a `power:` symbol);
+     ordinary names such as `PWR_EN`, `GND_DETECT` or `VDDIO_EN` are never
+     guessed from substrings. Set `use_power_symbols=False` to treat a
+     power-symbol net as an ordinary net (wire/label it explicitly). Pins
+     with no-connect flags are skipped (`no_connect`); same-name labels
+     connect pins electrically under KiCad semantics, so existing wires and
+     same-label connections are skipped rather than duplicated
+     (`already_connected` / `existing_label`).
+   - Routing avoids symbol bodies (including zero-width/zero-height boxes
+     such as power-symbol stems), pins, existing wires/junctions/labels and
+     no-connect flags, page margins and the title block. Label and stub
+     placement also avoids all planned wires and labels from earlier nets as
+     well as existing labels. If a path or label anchor cannot be placed
+     cleanly, the edge stays in `conflicts` with coordinates, reason
+     (`blocked_path` / `existing_wire` / `existing_label` /
      `label_no_space`) and involved pins. The planner never deletes or reroutes
      existing wires/labels; clean up with `delete_wire_from_schematic` /
      `delete_junctions_from_schematic` (or `prune_orphan_junctions`) and plan
@@ -52,8 +59,11 @@ label placement and junctions.
 3. **Review / adjust** — inspect `conflicts`, `skipped`, per-net `strategy`
    and label names. The LLM may choose a subset by `nets` or item ids
    (`N1/S0`, `N1/J0`, `N1/L0`) and override per-net strategy
-   (`net_strategies={"N1": "wire"}` or `"label"`) and label text
-   (`label_names={"N1": "MY_NET"}`; unique and single-line). Pin choice is
+   (`net_strategies={"N1": "wire"}` or `"label"`) and label text only for
+   anonymous (`name_source: "generated"`) nets
+   (`label_names={"NET_R1_1": "MY_NET"}`; unique and single-line). Explicit
+   empty `nets`/`items` lists, a disjoint nets/items intersection, or a
+   different label name for an existing named net are rejected. Pin choice is
    led by electrical intent — **isotropic** interchangeable pins (e.g. the two
    leads of a non-polarised resistor/capacitor) may be optimised by distance,
    while polarised parts, ICs, connectors and named pins (VCC, GND, EN, CLK,
@@ -63,9 +73,10 @@ label placement and junctions.
    nets?, items?, net_strategies?, label_names?)`. It checks plan existence/
    expiry, the canonical path, the file fingerprint (`stale_plan` on external
    edits), unchanged pin positions/orientations, overrides and conflicts on
-   selected nets, then verifies the pure-Python pin connectivity partition is
-   unchanged (renaming an anonymous net with a label is allowed; merging or
-   splitting nets returns `legality_failed`). Only selected new wire,
+   the nets actually selected by `nets`/`items`, then verifies the pure-Python
+   pin connectivity partition and existing named-net names are unchanged
+   (labelling an anonymous net is allowed; merging, splitting or renaming an
+   existing named net returns `legality_failed`). Only selected new wire,
    junction and label nodes are appended atomically with a `.kicad_sch.bak`
    backup; symbols, properties and existing objects are untouched. A review
    failure writes nothing. Repeat apply on the same plan returns `stale_plan`.

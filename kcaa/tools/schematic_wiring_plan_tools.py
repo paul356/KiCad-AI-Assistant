@@ -32,15 +32,12 @@ import sexpdata
 
 from kcaa.tools.schematic_placement_plan_tools import (
     GRID_MM,
-    _build_connectivity,
     _build_geometry_union_find,
     _collect_units,
     _current_bbox,
     _drawing_unsupported_reason,
     _extract_drawing_items,
     _fingerprint_file,
-    _is_ground_name,
-    _is_power_rail_name,
     _point_on_segment,
     _pt,
     _read_raw_schematic,
@@ -205,12 +202,19 @@ def _sanitize_name_part(value: str) -> str:
 
 
 def _labels_overlap(a: BBox, b: BBox) -> bool:
-    return (
-        a.min_x < b.max_x - 1e-6
-        and a.max_x > b.min_x + 1e-6
-        and a.min_y < b.max_y - 1e-6
-        and a.max_y > b.min_y + 1e-6
-    )
+    a_xdeg = a.max_x - a.min_x <= 1e-6
+    a_ydeg = a.max_y - a.min_y <= 1e-6
+    b_xdeg = b.max_x - b.min_x <= 1e-6
+    b_ydeg = b.max_y - b.min_y <= 1e-6
+    x_positive = min(a.max_x, b.max_x) - max(a.min_x, b.min_x) > 1e-6
+    y_positive = min(a.max_y, b.max_y) - max(a.min_y, b.min_y) > 1e-6
+    x_contains = min(a.max_x, b.max_x) >= max(a.min_x, b.min_x) - 1e-6
+    y_contains = min(a.max_y, b.max_y) >= max(a.min_y, b.min_y) - 1e-6
+    if a_xdeg or b_xdeg or a_ydeg or b_ydeg:
+        x_ok = x_contains if (a_xdeg or b_xdeg) else x_positive
+        y_ok = y_contains if (a_ydeg or b_ydeg) else y_positive
+        return x_ok and y_ok
+    return x_positive and y_positive
 
 
 def _label_bbox(x: float, y: float, angle: float, width: float, height: float = 1.27) -> BBox:
@@ -232,7 +236,54 @@ def _label_text_width(text: str) -> float:
 def _segment_enters_bbox_open(
     ax: float, ay: float, bx: float, by: float, bbox: BBox, tol: float = 0.01
 ) -> bool:
-    """True when axis-aligned segment passes through the open interior of *bbox*."""
+    """True when an axis-aligned segment enters/overlaps *bbox*.
+
+    Normal boxes test the open interior shrunk by *tol*.  Zero-width/zero-height
+    boxes (e.g. a power-symbol stem line) are degenerate and have no open
+    interior, so they are treated as line obstacles with the short axis closed
+    and the long axis using the same tol-interior rule.
+    """
+    xdeg = (bbox.max_x - bbox.min_x) <= 2.0 * tol + 1e-9
+    ydeg = (bbox.max_y - bbox.min_y) <= 2.0 * tol + 1e-9
+    if xdeg and ydeg:
+        px = bbox.min_x
+        py = bbox.min_y
+        if abs(ay - by) <= tol:
+            return abs(ay - py) <= tol + 1e-9 and min(ax, bx) + tol < px < max(ax, bx) - tol
+        if abs(ax - bx) <= tol:
+            return abs(ax - px) <= tol + 1e-9 and min(ay, by) + tol < py < max(ay, by) - tol
+        return False
+    if abs(ay - by) <= tol:
+        lo_x, hi_x = min(ax, bx), max(ax, bx)
+        if ydeg:
+            return abs(ay - bbox.min_y) <= tol + 1e-9 and max(lo_x, bbox.min_x + tol) < min(
+                hi_x, bbox.max_x - tol
+            )
+        if xdeg:
+            return (
+                bbox.min_y + tol < ay < bbox.max_y - tol and lo_x - tol <= bbox.min_x <= hi_x + tol
+            )
+        xmin = bbox.min_x + tol
+        xmax = bbox.max_x - tol
+        if not (max(lo_x, xmin) < min(hi_x, xmax)):
+            return False
+        return bbox.min_y + tol < ay < bbox.max_y - tol
+    if abs(ax - bx) <= tol:
+        lo_y, hi_y = min(ay, by), max(ay, by)
+        if xdeg:
+            return abs(ax - bbox.min_x) <= tol + 1e-9 and max(lo_y, bbox.min_y + tol) < min(
+                hi_y, bbox.max_y - tol
+            )
+        if ydeg:
+            return (
+                bbox.min_x + tol < ax < bbox.max_x - tol and lo_y - tol <= bbox.min_y <= hi_y + tol
+            )
+        ymin = bbox.min_y + tol
+        ymax = bbox.max_y - tol
+        if not (max(lo_y, ymin) < min(hi_y, ymax)):
+            return False
+        return bbox.min_x + tol < ax < bbox.max_x - tol
+    # Non-axis-aligned fallback: clip against the ordinary shrunk box.
     xmin = bbox.min_x + tol
     xmax = bbox.max_x - tol
     ymin = bbox.min_y + tol
@@ -994,6 +1045,91 @@ def _is_same_group(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return bool(a.get("group")) and a.get("group") == b.get("group")
 
 
+def _build_wiring_connectivity(
+    units: list[Any], drawing: dict[str, Any]
+) -> tuple[
+    Any,
+    dict[tuple[str, int, str], str],
+    dict[str, list[tuple[str, int, str]]],
+    set[str],
+    set[str],
+]:
+    """Build wiring connectivity with same-name labels joined (KiCad semantics).
+
+    Returns ``(uf, pin_to_net, net_pins, power_nets, named_nets)``.
+    ``uf`` is the geometric union-find after same-name label roots are unioned,
+    so label-connected pins form one logical cluster.  Power symbols are not
+    unioned globally: they declare a net name, and ``power_nets`` records nets
+    that actually contain a power-symbol pin so callers can skip only real
+    power nets (never name-substring matches).
+    """
+    uf, pin_points, _wires, _label_points, _junction_points = _build_geometry_union_find(
+        units, drawing
+    )
+
+    label_roots: dict[str, tuple[float, float]] = {}
+    for x, y, text, _kind in drawing.get("labels", []):
+        text = str(text)
+        if not text:
+            continue
+        point = _pt(x, y)
+        root = uf.find(point)
+        if text in label_roots:
+            uf.union(label_roots[text], root)
+        else:
+            label_roots[text] = root
+
+    declared: dict[tuple[float, float], list[str]] = {}
+
+    def _declare(point: tuple[float, float], name: str) -> None:
+        if not name:
+            return
+        declared.setdefault(uf.find(point), []).append(name)
+
+    for x, y, text, _kind in drawing.get("labels", []):
+        _declare(_pt(x, y), str(text))
+    for unit in units:
+        if unit.is_power and unit.value:
+            for pin in unit.current_pins:
+                _declare(_pt(pin["x"], pin["y"]), str(unit.value))
+            if not unit.current_pins:
+                _declare(_pt(unit.x, unit.y), str(unit.value))
+
+    all_roots = sorted({uf.find(point) for point in list(uf.parent)})
+    root_index = {root: idx for idx, root in enumerate(all_roots)}
+    root_names: dict[tuple[float, float], str] = {}
+    named_roots: set[tuple[float, float]] = set()
+    for root in all_roots:
+        names = sorted(set(declared.get(root, [])))
+        if names:
+            root_names[root] = names[0]
+            named_roots.add(root)
+        else:
+            root_names[root] = f"N${root_index[root] + 1}"
+
+    pin_to_net: dict[tuple[str, int, str], str] = {}
+    net_pins: dict[str, list[tuple[str, int, str]]] = {}
+    for key, point in pin_points:
+        net = root_names[uf.find(point)]
+        pin_to_net[key] = net
+        net_pins.setdefault(net, []).append(key)
+    for net in net_pins:
+        net_pins[net] = sorted(set(net_pins[net]))
+
+    power_nets: set[str] = set()
+    for unit in units:
+        if not unit.is_power:
+            continue
+        for pin in unit.current_pins:
+            net = pin_to_net.get((unit.ref, unit.unit, pin["number"]))
+            if net:
+                power_nets.add(net)
+        if not unit.current_pins and unit.value in net_pins:
+            power_nets.add(str(unit.value))
+    named_nets = {root_names[root] for root in named_roots}
+    return uf, pin_to_net, net_pins, power_nets, named_nets
+
+
 def _pin_snapshot(units: list[Any]) -> dict[tuple[str, int, str], dict[str, Any]]:
     snap: dict[tuple[str, int, str], dict[str, Any]] = {}
     for unit in sorted(units, key=lambda u: (u.ref, u.unit)):
@@ -1102,7 +1238,8 @@ def _select_pin_pair(
             )
             if best is None or key < best[0]:
                 best = (key, pa, pb, dist)
-    assert best is not None
+    if best is None:
+        raise ValueError("cannot select a pin pair from empty clusters")
     return best[1], best[2], best[0], best[3]
 
 
@@ -1203,7 +1340,13 @@ def _compute_wiring_core(
             "reason": "unsupported",
         }
 
-    pin_to_net, net_pins_raw, power_nets, ground_nets = _build_connectivity(units, drawing)
+    (
+        uf,
+        pin_to_net,
+        net_pins_raw,
+        power_nets,
+        _named_nets,
+    ) = _build_wiring_connectivity(units, drawing)
     records = _build_pin_records(units, drawing)
     pin_lookup = {rec["key"]: rec for rec in records}
 
@@ -1217,6 +1360,7 @@ def _compute_wiring_core(
 
     public_names, sources = _allocate_generated_names(net_pins_raw, declared_names, pin_lookup)
     raw_by_public = {public_names[raw]: raw for raw in public_names}
+    public_sources = {public_names[raw]: sources[raw] for raw in public_names}
     all_public = sorted(raw_by_public)
 
     if nets_filter:
@@ -1232,6 +1376,21 @@ def _compute_wiring_core(
         selected_set = set(all_public)
     selected_nets = [name for name in all_public if name in selected_set]
 
+    # Validate label-name overrides before any geometry work.
+    for net_name, text in (label_name_overrides or {}).items():
+        if (
+            net_name in public_sources
+            and public_sources[net_name] != "generated"
+            and text != net_name
+        ):
+            return {
+                "error": (
+                    f"cannot rename existing net {net_name!r}; label_names only applies "
+                    "to unnamed nets"
+                ),
+                "reason": "invalid_argument",
+            }
+
     # Deterministic id prefixes per net.
     prefix_map: dict[str, str] = {}
     used_prefix: dict[str, int] = {}
@@ -1240,9 +1399,6 @@ def _compute_wiring_core(
         count = used_prefix.get(base, 0) + 1
         used_prefix[base] = count
         prefix_map[name] = base if count == 1 else f"{base}_{count}"
-
-    # Shared geometric cluster connectivity.
-    uf, pin_points, _wseg, _lpts, _jpts = _build_geometry_union_find(units, drawing)
 
     # Existing labels grouped by geometric root.
     labels_by_root: dict[tuple[float, float], list[dict[str, Any]]] = {}
@@ -1296,12 +1452,7 @@ def _compute_wiring_core(
         junc_idx = 0
         label_idx = 0
 
-        is_power_net = (
-            raw_net in power_nets
-            or raw_net in ground_nets
-            or _is_ground_name(public_net)
-            or _is_power_rail_name(public_net)
-        )
+        is_power_net = raw_net in power_nets
         if use_power_symbols and is_power_net:
             if net_pins:
                 skipped.append(
@@ -1309,7 +1460,7 @@ def _compute_wiring_core(
                         "reason": "power_symbol",
                         "pins": [{"ref": p["ref"], "pin": p["pin"]} for p in net_pins],
                         "detail": (
-                            f"net {public_net!r} is a power/ground rail; handled by power "
+                            f"net {public_net!r} has power-symbol pin(s); handled by power "
                             "symbols (use_power_symbols=False to wire/label explicitly)"
                         ),
                     }
@@ -1510,7 +1661,6 @@ def _compute_wiring_core(
         if planned_wire_segs:
             merged_wires = _normalize_wire_segments(planned_wire_segs)
             segments = [s for s in segments if s.get("role") != "wire"]
-            planned_wire_segs = list(merged_wires)
             seg_idx = 0
             for seg_tuple in merged_wires:
                 segments.append(
@@ -1565,7 +1715,7 @@ def _compute_wiring_core(
                     label_text_default,
                     label_type,
                     obstacles_base,
-                    planned_wire_segs,
+                    all_planned_wire_segs,
                 )
                 if conflict_obj is not None:
                     component_label_state[root] = {
@@ -1574,7 +1724,13 @@ def _compute_wiring_core(
                         "conflict": conflict_obj,
                     }
                     continue
-                assert label_obj is not None
+                if label_obj is None:
+                    component_label_state[root] = {
+                        "existing": False,
+                        "label": None,
+                        "conflict": conflict_obj,
+                    }
+                    continue
                 label_id = f"{prefix}/L{label_idx}"
                 label_idx += 1
                 label_obj["id"] = label_id
@@ -1600,7 +1756,6 @@ def _compute_wiring_core(
                 obstacles_base.label_boxes.append(lbox)
                 if stub_seg is not None:
                     sx1, sy1, sx2, sy2 = (round(v, 4) for v in stub_seg)
-                    planned_wire_segs.append((sx1, sy1, sx2, sy2))
                     all_planned_wire_segs.append((sx1, sy1, sx2, sy2))
                     segments.append(
                         {
@@ -1688,6 +1843,75 @@ def _compute_wiring_core(
             else:
                 edge["status"] = "labelled"
                 edge["reason"] = None
+
+        # An explicit label_names override on an anonymous net names that net
+        # even when the net has no cross-group edge to carry a label.
+        if (
+            name_source == "generated"
+            and public_net in (label_name_overrides or {})
+            and label_text_default != public_net
+            and not labels
+            and clusters
+        ):
+            pins_for_label = sorted(
+                clusters[0]["pins"], key=lambda p: (p["ref"], p["unit"], p["pin"])
+            )
+            label_obj, stub_seg, conflict_obj = _place_label_for_component(
+                pins_for_label,
+                label_text_default,
+                label_type,
+                obstacles_base,
+                all_planned_wire_segs,
+            )
+            if conflict_obj is not None:
+                conflict_id = f"{prefix}/C{conflict_idx}"
+                conflict_idx += 1
+                conflicts.append(
+                    {
+                        "id": conflict_id,
+                        "x_mm": conflict_obj["x_mm"],
+                        "y_mm": conflict_obj["y_mm"],
+                        "reason": "label_no_space",
+                        "pins": conflict_obj["pins"],
+                        "detail": conflict_obj["detail"],
+                    }
+                )
+            elif label_obj is not None:
+                label_obj["id"] = f"{prefix}/L{label_idx}"
+                label_idx += 1
+                labels.append(
+                    {
+                        "id": label_obj["id"],
+                        "text": label_obj["text"],
+                        "x": label_obj["x"],
+                        "y": label_obj["y"],
+                        "angle": label_obj["angle"],
+                        "label_type": label_obj["label_type"],
+                        "shape": label_obj["shape"],
+                        "pin": label_obj["pin"],
+                    }
+                )
+                lbox = _label_bbox(
+                    label_obj["x"],
+                    label_obj["y"],
+                    float(label_obj["angle"]),
+                    _label_text_width(label_obj["text"]),
+                )
+                obstacles_base.label_boxes.append(lbox)
+                if stub_seg is not None:
+                    sx1, sy1, sx2, sy2 = (round(v, 4) for v in stub_seg)
+                    all_planned_wire_segs.append((sx1, sy1, sx2, sy2))
+                    segments.append(
+                        {
+                            "id": f"{prefix}/S{seg_idx}",
+                            "x1": sx1,
+                            "y1": sy1,
+                            "x2": sx2,
+                            "y2": sy2,
+                            "role": "stub",
+                        }
+                    )
+                    seg_idx += 1
 
         # Build public spans and edges in deterministic order.
         for edge_idx, edge in enumerate(edge_records):
@@ -1794,7 +2018,7 @@ def _compute_wiring_core(
         "schematic_path": os.path.realpath(os.path.abspath(schematic_path)),
         "fingerprint": fingerprint,
         "parameters": {
-            "nets": list(nets_filter) if nets_filter is not None else None,
+            "nets": sorted(nets_filter) if nets_filter is not None else None,
             "cross_group": cross_group,
             "use_power_symbols": use_power_symbols,
             "use_global_labels": use_global_labels,
@@ -2022,7 +2246,7 @@ def _collect_plan_item_ids(payload: dict[str, Any]) -> dict[str, list[str]]:
 def _pin_partition(
     units: list[Any], drawing: dict[str, Any]
 ) -> list[frozenset[tuple[str, int, str]]]:
-    pin_to_net, _net_pins, _power, _ground = _build_connectivity(units, drawing)
+    _uf, pin_to_net, _net_pins, _power, _named = _build_wiring_connectivity(units, drawing)
     groups: dict[str, set[tuple[str, int, str]]] = {}
     for key, net in pin_to_net.items():
         if str(key[0]).startswith("#"):
@@ -2031,12 +2255,22 @@ def _pin_partition(
     return sorted((frozenset(g) for g in groups.values()), key=lambda g: sorted(g))
 
 
+def _named_pin_map(units: list[Any], drawing: dict[str, Any]) -> dict[tuple[str, int, str], str]:
+    _uf, pin_to_net, _net_pins, _power, named_nets = _build_wiring_connectivity(units, drawing)
+    return {
+        key: net
+        for key, net in pin_to_net.items()
+        if net in named_nets and not str(key[0]).startswith("#")
+    }
+
+
 def _check_legality(
     units: list[Any],
     before_drawing: dict[str, Any],
     selected_nets_objs: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     before = _pin_partition(units, before_drawing)
+    before_named = _named_pin_map(units, before_drawing)
     after_drawing = {
         "wires": list(before_drawing.get("wires", [])),
         "junctions": list(before_drawing.get("junctions", [])),
@@ -2067,6 +2301,27 @@ def _check_legality(
                 "before_net_count": len(before),
                 "after_net_count": len(after),
             },
+        }
+    after_named = _named_pin_map(units, after_drawing)
+    changed_named = [
+        {
+            "ref": key[0],
+            "unit": key[1],
+            "pin": key[2],
+            "before": before_named[key],
+            "after": after_named.get(key),
+        }
+        for key in sorted(before_named)
+        if after_named.get(key) != before_named[key]
+    ]
+    if changed_named:
+        return {
+            "error": (
+                "Applying the selected wiring plan would rename or merge an existing "
+                "named net; nothing written."
+            ),
+            "reason": "legality_failed",
+            "detail": {"changed_named_pins": changed_named[:20]},
         }
     return None
 
@@ -2146,9 +2401,15 @@ def _validate_apply_args(
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Validate selection/override arguments.
 
+    Explicit empty ``nets``/``items`` lists and an empty intersection are
+    ``invalid_argument``; ``label_names`` may only rename
+    ``name_source == "generated"`` nets (the same existing name is a no-op).
     Returns ``(error, parsed)`` where parsed has normalized selections.
     """
     plan_net_names = [str(n["net"]) for n in payload.get("nets", [])]
+    plan_net_sources = {
+        str(n["net"]): str(n.get("name_source", "existing")) for n in payload.get("nets", [])
+    }
     item_ids_by_net = _collect_plan_item_ids(payload)
     all_item_ids = {item for ids in item_ids_by_net.values() for item in ids}
 
@@ -2165,6 +2426,14 @@ def _validate_apply_args(
         if len(set(nets)) != len(nets):
             return (
                 {"error": "nets must not contain duplicate entries", "reason": "invalid_argument"},
+                {},
+            )
+        if not nets:
+            return (
+                {
+                    "error": "empty selection; omit the argument to apply the whole plan",
+                    "reason": "invalid_argument",
+                },
                 {},
             )
         unknown = sorted(set(nets) - set(plan_net_names))
@@ -2193,6 +2462,14 @@ def _validate_apply_args(
             return (
                 {
                     "error": "items must not contain duplicate entries",
+                    "reason": "invalid_argument",
+                },
+                {},
+            )
+        if not items:
+            return (
+                {
+                    "error": "empty selection; omit the argument to apply the whole plan",
                     "reason": "invalid_argument",
                 },
                 {},
@@ -2271,6 +2548,17 @@ def _validate_apply_args(
                         "error": (
                             f"label_names[{net_name!r}] must be a non-empty single-line "
                             "string without leading/trailing whitespace"
+                        ),
+                        "reason": "invalid_argument",
+                    },
+                    {},
+                )
+            if plan_net_sources.get(net_name) != "generated" and text != net_name:
+                return (
+                    {
+                        "error": (
+                            f"cannot rename existing net {net_name!r}; label_names only "
+                            "applies to unnamed nets"
                         ),
                         "reason": "invalid_argument",
                     },
@@ -2508,10 +2796,59 @@ def _apply_wiring_plan(
         selected_filter = parsed["selected_nets_filter"]
         item_filter = parsed["item_filter"]
 
-        # Conflict re-check for the selected nets.
-        selected_names_for_conflict = (
-            set(selected_filter) if selected_filter is not None else set(parsed["plan_net_names"])
+        selected_objs = _select_recomputed_objects(
+            recomputed,
+            selected_filter,
+            item_filter,
+            parsed["strategies"],
+            parsed["label_names"],
         )
+
+        # Validate requested item ids still exist in the recomputed plan for
+        # selected nets (overrides can change item composition).
+        if item_filter is not None:
+            recomputed_all_ids = {
+                str(item["id"])
+                for net in recomputed.get("nets", [])
+                for key in ("segments", "junctions", "labels")
+                for item in net.get(key, [])
+            }
+            missing_after_override = sorted(i for i in item_filter if i not in recomputed_all_ids)
+            if missing_after_override:
+                return {
+                    "error": (
+                        "Item id(s) not available after overrides: "
+                        + ", ".join(missing_after_override)
+                    ),
+                    "reason": "invalid_argument",
+                }
+            if not selected_objs:
+                return {
+                    "error": "selection matches no items; nothing written",
+                    "reason": "invalid_argument",
+                }
+
+        # Conflict re-check is scoped to the nets actually selected by the
+        # nets/items filters (all nets only when neither filter is given).
+        if selected_filter is None and item_filter is None:
+            selected_names_for_conflict = {
+                str(net.get("net")) for net in recomputed.get("nets", [])
+            }
+        else:
+            selected_names_for_conflict = set()
+            for net in recomputed.get("nets", []):
+                net_name = str(net.get("net"))
+                if selected_filter is not None and net_name not in selected_filter:
+                    continue
+                if item_filter is not None:
+                    net_ids = {
+                        str(item["id"])
+                        for key in ("segments", "junctions", "labels")
+                        for item in net.get(key, [])
+                    }
+                    if not (net_ids & item_filter):
+                        continue
+                selected_names_for_conflict.add(net_name)
         relevant_conflicts = [
             c
             for c in recomputed.get("conflicts", [])
@@ -2527,51 +2864,19 @@ def _apply_wiring_plan(
                 "conflicts": relevant_conflicts,
             }
 
-        selected_objs = _select_recomputed_objects(
-            recomputed,
-            selected_filter,
-            item_filter,
-            parsed["strategies"],
-            parsed["label_names"],
-        )
-
-        # Validate requested item ids still exist in the recomputed plan for
-        # selected nets (overrides can change item composition).
-        if item_filter is not None:
-            available = {
-                str(item["id"])
-                for net_obj in selected_objs
-                for key in ("segments", "junctions", "labels")
-                for item in net_obj[key]
-            }
-            recomputed_all_ids = {
-                str(item["id"])
-                for net in recomputed.get("nets", [])
-                for key in ("segments", "junctions", "labels")
-                for item in net.get(key, [])
-            }
-            missing_after_override = sorted(
-                i for i in item_filter if i not in available and i not in recomputed_all_ids
-            )
-            if missing_after_override:
-                return {
-                    "error": (
-                        "Item id(s) not available after overrides: "
-                        + ", ".join(missing_after_override)
-                    ),
-                    "reason": "invalid_argument",
-                }
-
         before_drawing = _extract_drawing_items(raw_tree)
         existing_label_texts = {
             str(label[2]) for label in before_drawing.get("labels", []) if len(label) >= 3
         }
+        _uf, _pin_to_net, _net_pins, _power, existing_named_nets = _build_wiring_connectivity(
+            units, before_drawing
+        )
         for net_name, text in parsed["label_names"].items():
-            if text != net_name and text in existing_label_texts:
+            if text != net_name and (text in existing_label_texts or text in existing_named_nets):
                 return {
                     "error": (
                         f"label name {text!r} for net {net_name!r} is already used by an "
-                        "existing schematic label"
+                        "existing schematic net"
                     ),
                     "reason": "invalid_argument",
                 }
@@ -2688,28 +2993,32 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         explicit ``unsupported`` error.
 
         Nets are enumerated with pure-Python KiCad connectivity (existing
-        wires, junctions, same-name labels/global labels and power symbols).
-        Existing connections are not duplicated (``skipped`` with
-        ``already_connected`` / ``existing_label`` / ``power_symbol`` /
-        ``no_connect``).  Multi-pin nets are decomposed into a deterministic
+        wires, junctions, same-name local/global labels and power symbols);
+        same-name labels connect pins electrically and are not duplicated.
+        Existing connections are skipped (``already_connected`` /
+        ``existing_label`` / ``power_symbol`` / ``no_connect``).  Power nets
+        are skipped only when the net contains a power-symbol pin, never by
+        name substrings.  Multi-pin nets are decomposed into a deterministic
         Manhattan minimum spanning tree, favouring pins in the same non-empty
         ``placement_group`` and same row/column, with a fixed (ref, pin)
         tie-break.  Within a group, pins are connected by orthogonal wires on
         the 1.27 mm grid; across groups or for ungrouped pins, the default
         ``cross_group="label"`` places one local (or global with
         ``use_global_labels=True``) label per group-connected cluster, while
-        ``cross_group="wire"`` routes wires.  Power/GND rails are skipped when
-        ``use_power_symbols=True`` (default); with ``False`` they are treated
-        as ordinary nets.  Unnamed anonymous nets receive a deterministic
-        generated name ``NET_<lowest_ref>_<lowest_pin>``.
+        ``cross_group="wire"`` routes wires.  Nets with power-symbol pins are
+        skipped when ``use_power_symbols=True`` (default); with ``False`` they
+        are treated as ordinary nets.  Unnamed anonymous nets receive a
+        deterministic generated name ``NET_<lowest_ref>_<lowest_pin>``.
 
         The returned plan contains ``plan_id``, ``fingerprint``,
-        ``parameters`` (including ``grid_mm: 1.27``), per-net
+        ``parameters`` (including sorted ``parameters.nets`` and
+        ``grid_mm: 1.27``), per-net
         ``pins``/``spans``/``edges``/``segments``/``junctions``/``labels``/
         ``skipped``/``conflicts``, aggregate ``metrics`` and flattened
-        top-level ``conflicts``.  Routes avoid symbol bodies, pins, existing
-        wires/junctions/labels/no-connects, page margins and the title block.
-        When a route or label has no collision-free placement the edge is
+        top-level ``conflicts``.          Routes and label/stub placement avoid symbol bodies (including
+        degenerate boxes), pins, existing wires/junctions/labels/no-connects,
+        all planned wires/labels from earlier nets, page margins and the title
+        block.  When a route or label has no collision-free placement the edge is
         marked ``conflict`` (``blocked_path`` / ``existing_wire`` /
         ``existing_label`` / ``label_no_space``); existing objects are never
         modified or deleted.  Repeated calls with the same file and
@@ -2744,16 +3053,20 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         ``nets`` (plan net names) and/or ``items`` (plan segment/junction/
         label ids such as ``N1/S0``, ``N1/J0``, ``N1/L0``); when both are
         given the result is their intersection, and when neither is given
-        the whole plan's successful objects are applied.
+        the whole plan's successful objects are applied.  Explicit empty
+        ``nets``/``items`` lists and an empty nets/items intersection return
+        ``invalid_argument``.
 
         ``net_strategies`` overrides ``cross_group`` per net (``"label"`` or
-        ``"wire"``) and ``label_names`` overrides the label text per net
-        (non-empty single-line, unique across different nets).  Overrides are
-        re-planned in memory and re-checked for conflicts; any conflict on
-        the selected nets returns ``conflicts`` without writing.  A pure
-        Python pin-connectivity partition check must pass before writing
-        (renaming an anonymous net by a new label is allowed; merging or
-        splitting nets is not).  Only the selected segments/junctions/labels
+        ``"wire"``).  ``label_names`` overrides label text only for anonymous
+        nets (``name_source == "generated"``); a different name for an
+        existing named net is rejected, while the same name is a no-op.
+        Overrides are re-planned in memory and re-checked for conflicts on
+        the nets actually selected by ``nets``/``items``; any selected
+        conflict returns ``conflicts`` without writing.  A pure-Python
+        pin-connectivity partition and existing-named-net preservation check
+        must pass before writing (new labels may name an anonymous net;
+        merging, splitting or renaming nets is ``legality_failed``).  Only the selected segments/junctions/labels
         are appended; existing symbols, wires, labels, junctions and
         properties are untouched.  The write uses the shared atomic
         schematic save with a ``.kicad_sch.bak`` backup.

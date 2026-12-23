@@ -694,13 +694,13 @@ All tools in this group write `.kicad_sch.bak` before saving.
 
 #### `schematic_plan_wiring(schematic_path, nets=None, cross_group="label", use_power_symbols=True, use_global_labels=False)`
 
-**Purpose:** Strictly read-only net-based wiring plan on the 1.27 mm grid. Returns a deterministic `plan_id` bound to the file fingerprint and parameters, per-net pins/spans/edges/segments/junctions/labels/skipped/conflicts, aggregate metrics and flattened conflicts. Same-group pins use orthogonal wires; cross-group/ungrouped pins use one label per group-connected cluster by default (`cross_group="wire"` routes wires instead). Power/GND rails are skipped when `use_power_symbols=True`. Unsupported hierarchical/multi-sheet/bus schematics return `unsupported`.
+**Purpose:** Strictly read-only net-based wiring plan on the 1.27 mm grid. Returns a deterministic `plan_id` bound to the file fingerprint and sorted parameters, per-net pins/spans/edges/segments/junctions/labels/skipped/conflicts, aggregate metrics and flattened conflicts. Same-name labels connect pins logically; same-group pins use orthogonal wires while cross-group/ungrouped pins use one label per group-connected cluster by default (`cross_group="wire"` routes wires instead), avoiding all planned wires/labels and degenerate symbol boxes. Nets containing power-symbol pins are skipped only when `use_power_symbols=True` (never by name substrings). Unsupported hierarchical/multi-sheet/bus schematics return `unsupported`.
 
 ---
 
 #### `schematic_apply_wiring_plan(plan_id, schematic_path, *, nets=None, items=None, net_strategies=None, label_names=None)`
 
-**Purpose:** Applies a reviewed wiring plan inside the per-file lock after checking existence/expiry, canonical path, fingerprint, unchanged pin geometry, conflict-free selected nets, overrides and pure-Python netlist partition equivalence. Only selected new wire/junction/label nodes are appended atomically with a `.kicad_sch.bak` backup; existing objects are untouched. See `docs/schematic-wiring.md`.
+**Purpose:** Applies a reviewed wiring plan inside the per-file lock after checking existence/expiry, canonical path, fingerprint, unchanged pin geometry, selected-net conflicts, valid non-empty selections, anonymous-only `label_names` overrides, and pure-Python pin-partition plus existing-named-net preservation. Only selected new wire/junction/label nodes are appended atomically with a `.kicad_sch.bak` backup; existing objects are untouched. See `docs/schematic-wiring.md`.
 
 ---
 

@@ -1663,11 +1663,9 @@ _PROMPT_SCHEMATIC = """\
 - Mutations auto-write a .kicad_sch.bak backup; the framework handles the
   version snapshot and final reload automatically.
 - Report errors clearly. Do not silently retry failed tool calls.
-- For flow-aware layout, group symbols with assign_symbols_to_group, review
-  schematic_plan_placement (override if needed), then call
-  schematic_apply_placement_plan. If nothing fits, ask the engineer.
-- After layout is applied, plan wiring with schematic_plan_wiring, review
-  conflicts/strategies, then call schematic_apply_wiring_plan.
+- Layout: group via assign_symbols_to_group, review schematic_plan_placement,
+  apply via schematic_apply_placement_plan (ask if nothing fits); then
+  schematic_plan_wiring → review → schematic_apply_wiring_plan.
 """
 
 _PROMPT_PCB = """\
