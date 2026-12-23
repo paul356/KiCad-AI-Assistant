@@ -436,7 +436,11 @@ kcaa
 See [the placement objective guide](docs/pcb-placement.md) for the objective
 terms, the smooth surrogate, legalization guarantees and lock semantics, and
 [the PCB agent workflow guide](docs/pcb-workflow.md) for the explicit
-plan → review → cleanup/checkpoint outer loop and stop criteria.
+plan → review → cleanup/checkpoint outer loop and stop criteria.  The
+[deterministic schematic → PCB reference baseline](docs/pcb-workflow.md#reference-schematic--pcb-baseline-deterministic-issue-499)
+is exercised by `tests/integration/test_sch_to_pcb_workflow.py` (ERC/review →
+sync → placement → routing → DRC clean, with a real negative control and
+tracked pilot gaps).
 
 ### PCB Groups
 

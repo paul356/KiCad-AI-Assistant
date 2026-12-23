@@ -155,6 +155,25 @@ exception returns the report dict with `render.rendered=False`,
 `render.output_path=None` and `render.reason` set, without failing the
 review.  The PNG is only written on disk when `output_dir` is supplied.
 
+## Reference route-plan-to-DRC baseline (issue #499)
+
+`tests/integration/test_sch_to_pcb_workflow.py` runs the real batch plan /
+execute pair with `track_width_mm=0.25` and `clearance_mm=0.2` on a
+deterministic 14-footprint reference board.  A reviewed single-net selection
+(`EN`) plans assigned=1/unassigned=0 and executes written=1/failed=0.  On
+this board a full multi-net `pcb_route_execute` batch still reports
+structured per-subnet failures (`route-failure`, `waypoint-violation`,
+`unrouted`) — gap #509 — so the fixture preserves that evidence and completes
+the remaining 22 explicit netlist/MST links with real
+`pcb_route_pad_to_pad` calls (PNS first, A* fallback; 21 PNS + 1 A*) before
+asserting `run_drc_check` 0 errors / 0 warnings and `pcb_review_routing`
+clean with zero unconnected pads.  `allow_same_net_contact=True` is used only
+for intentional same-net connections; no thresholds are relaxed.  The agent
+owns the link order and repair decisions, saves a checkpoint after each
+reviewed round, and must not call a failed batch clean.  See
+`docs/pcb-workflow.md` for the full sequence, evidence table, negative
+control and gap links.
+
 ## Coarse route plan and agent-guided detail routing
 
 Batch routing follows an explicit agent-owned loop:

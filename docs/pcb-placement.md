@@ -794,6 +794,25 @@ them: it fingerprints the board on read and re-checks the fingerprint before
 its single write, so a change by one of those sites ends the job in
 ``conflict`` instead of being overwritten.
 
+## Reference schematic-to-PCB placement baseline (issue #499)
+
+The deterministic end-to-end fixture (`tests/integration/test_sch_to_pcb_workflow.py`)
+syncs the schematic first, calls `set_board_outline_rect`, places all 14
+footprints inside the outline with `set_footprint_position` (especially
+tier-1/2 anchors, which the planner keeps fixed), then reviews
+`pcb_plan_placement` legality and applies it with
+`pcb_apply_placement_plan`.  `pcb_review_placement` must be clean
+(`violation_count == 0`, `gate_passed == true`) before routing; the reference
+run moves 11 movable footprints with zero violations and then achieves clean
+routing review + DRC.  If a later footprint move invalidates copper, use
+`pcb_clear_affected_nets(dry_run=True)` to inspect the moved pads' nets,
+counts, layer/bounds and connectivity, then explicitly execute
+`dry_run=False` only when cleanup is intended and re-place/re-route.  Do not
+claim `run_placement_gate` pass without a real fixed threshold record and
+complete gate evidence.  Save checkpoints after reviewed rounds and keep
+report paths relative; see `docs/pcb-workflow.md` for the complete loop,
+negative control and gaps (#507–#510).
+
 ## Editable placement proposal (plan → adjust → apply)
 
 The primary LLM-driven workflow is a two-step proposal: compute a read-only

@@ -112,6 +112,38 @@ The LLM owns groups and exceptions; the planner owns geometry.
    junctions and labels per page; see the `schematic-wiring` skill and
    `run_erc` afterwards.
 
+## End-to-end reference loop and evidence
+The deterministic reference flow in `tests/integration/test_sch_to_pcb_workflow.py`
+runs the real tool chain from an empty project: `create_project` →
+`add_sheet_symbol` (two child sheets + sheet pins + hierarchical/global/local
+labels) → local symbol/footprint libs and placed symbols → groups →
+`schematic_plan_placement` → review/adjust via `overrides` →
+`schematic_apply_placement_plan` → `schematic_review_placement` →
+`schematic_plan_wiring` / `schematic_apply_wiring_plan` →
+`run_erc` / `schematic_review_wiring` → `save_schematic_checkpoint` /
+`list_schematic_checkpoints` → `sync_pcb_from_schematic`.
+
+- The LLM owns grouping, placement exceptions, net topology and labels; the
+  tools compute and execute requests (never choose topology or change the
+  netlist automatically).  Labels/power connections must be real KiCad
+  connectivity (hierarchical label ↔ parent sheet pin, global label across
+  pages, same-name local labels scoped to one page).
+- Review each round before applying: reject plans with non-empty
+  `violations`, check `ungrouped`, then require `schematic_review_placement`
+  clean for every sheet and `schematic_review_wiring` clean for every sheet.
+  Stop schematic work only when ERC reports zero errors and warnings, both
+  reviews are clean, the hierarchical netlist matches the intended
+  connectivity (different-page local names stay distinct), and a checkpoint
+  records the reviewed bytes.
+- Save a checkpoint after every applied/reviewed round and restore only on an
+  explicit request; keep reports free of absolute host paths.  If a later
+  placement change invalidates wiring, review the evidence and replan/apply
+  the affected wiring rather than hiding conflicts.
+- Known pilot gaps with workarounds isolated in the reference fixture:
+  `create_project` omits `schematic.top_level_sheets` (#507);
+  `schematic_apply_placement_plan` misses a lone child sheet (#508);
+  review sheet-block Y convention flags near-top sheet moves (#510).
+
 # LLM aesthetic / readability checklist
 The LLM owns final visual judgement using the report metrics and rendered
 overlay; rules alone cannot capture intent. Check:

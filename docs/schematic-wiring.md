@@ -16,6 +16,20 @@ original schema and `plan_id` rules unchanged.  Multi-page payloads extend the
 same keys with `sheet_path` attribution and per-page objects; geometry is
 always written only inside its own `.kicad_sch`.
 
+## Reference end-to-end baseline
+
+`tests/integration/test_sch_to_pcb_workflow.py` runs this wiring workflow in
+a real three-sheet hierarchy (root + `MCU` + `Status`): labels are added with
+`add_label_to_schematic`, the wiring plan/apply produces the checked wires,
+`run_erc` reports 0 errors / 0 warnings, `schematic_review_wiring` is clean
+on every sheet, and `save_schematic_checkpoint` snapshots the 3 schematics
+before `sync_pcb_from_schematic`.  The same fixture verifies `/SIG` vs
+`/MCU/SIG` local-net separation, hierarchical-label ↔ sheet-pin continuity,
+the global `EN` net and power-net connectivity in the hierarchical netlist.
+The full agent loop, evidence table, negative control and gap links are
+documented in `docs/pcb-workflow.md`; no legacy pair-wiring entry points are
+used.
+
 ## Files
 
 - `kcaa/tools/schematic_hierarchy_plan.py` — shared internal hierarchy model

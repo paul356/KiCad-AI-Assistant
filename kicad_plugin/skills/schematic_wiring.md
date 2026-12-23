@@ -155,6 +155,30 @@ label placement and junctions.
   edits. Use the sheet tools to add missing sheet pins/hierarchical labels
   before re-planning unresolved cross-page nets.
 
+## Reference end-to-end verification and stop evidence
+The deterministic reference flow (`tests/integration/test_sch_to_pcb_workflow.py`)
+applies the wiring plan and then checks `run_erc`,
+`schematic_review_wiring`, `extract_hierarchy_netlist` semantics and a saved
+checkpoint before syncing to PCB.
+
+- After `schematic_apply_wiring_plan`, inspect `extract_hierarchy_netlist`
+  before and after: verify hierarchical labels join their matching parent
+  sheet pin, global labels join their net, and same-name local labels on
+  different child pages remain distinct nets.  A multi-page plan is not done
+  until `run_erc` has zero errors/warnings and `schematic_review_wiring`
+  reports `clean: true` on every sheet with no `cross_sheet_unconnected` or
+  `cross_sheet_extra_connections`.
+- Treat an unavailable ERC/netlist baseline or an unmatched filter as not
+  clean; never convert a conflict, unresolved link or skipped plan apply into
+  a pass.  If wiring is skipped or a netlist is left unsynced, the reference
+  invariant must fail (the integration test's negative control uses an
+  intentionally unapplied sync and asserts the shared clean invariant raises).
+- Save a `save_schematic_checkpoint` after each reviewed wiring round and
+  list it with `list_schematic_checkpoints`; restore is explicit only.  The
+  wiring/placement/ERC/review evidence belongs in the report without local
+  absolute paths.  For the PCB continuation see `pcb-workflow` and
+  `docs/pcb-workflow.md`.
+
 # Scope and limits
 - Hierarchical multi-sheet designs are supported by planner/apply, reviews
   and checkpoints, including global labels (must be explicitly allowed with

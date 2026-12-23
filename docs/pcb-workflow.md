@@ -8,6 +8,13 @@ with its own evidence.
 
 ## Loop overview
 
+0. **Schematic sync**
+   - Start after schematic ERC, placement review and wiring review are clean.
+   - `sync_pcb_from_schematic(dry_run=True)` first; inspect `added`,
+     `updated`, `unchanged`, `unmatched`, `missing_nets` and `errors`, then
+     apply with `dry_run=False` and verify board pad nets match the
+     hierarchical schematic netlist.  New footprints land in deterministic
+     default positions, so continue with outline + anchor placement below.
 1. **Placement plan → review → apply**
    - `pcb_plan_placement` computes a read-only proposal with per-footprint
      `moves`, objective comparison and legality payload.
@@ -49,10 +56,96 @@ with its own evidence.
      archive and content hash and keeps the pre-restore board in `.bak`.
      Nothing selects a "best" round or restores automatically.
 5. **Stop criteria**
-   - `run_drc_check` is clean;
-   - `run_placement_gate` returns `overall_verdict == "pass"`;
-   - `pcb_review_routing` has no blocking items;
+   - `run_drc_check` reports zero blocking errors/warnings (and zero
+     unconnected pads);
+   - `pcb_review_placement` and `pcb_review_routing` are clean;
+   - `run_placement_gate` returns `overall_verdict == "pass"` only with a
+     real fixed threshold record and complete evidence; otherwise report
+     legality + review clean and never fabricate a gate pass;
    - risk items are satisfied with the required B2/B3 records.
+
+## Reference schematic → PCB baseline (deterministic, issue #499)
+
+`tests/integration/test_sch_to_pcb_workflow.py` is the reproducible reference
+baseline.  It starts from an empty project with local (offline) symbol and
+footprint libraries, builds a three-sheet hierarchy (root + `MCU` + `Status`)
+with 14 footprints / 32 pads, and drives the real tool implementations with
+fixed inputs/options.  The module skips with an explicit reason only when a
+working headless `kicad-cli` 10 is unavailable; with it available the whole
+flow runs.  Run from the repository root:
+
+```bash
+UV_FROZEN=1 KICAD_VERSION=10 uv run pytest tests/integration/test_sch_to_pcb_workflow.py -q
+```
+
+The LLM owns the design decisions (grouping, placement exceptions, net/pad
+topology, routing link order and repair choice); tools compute reports or
+execute explicit requests and never choose topology or modify the netlist.
+The fixed fixture only proves the tool chain works end to end and does not
+hard-code LLM output or random choices.
+
+### Tool sequence and measured reference evidence
+
+| Stage | Real tools exercised | Reference result recorded in report |
+| --- | --- | --- |
+| Schematic hierarchy | `create_project`, `add_sheet_symbol` with sheet pins, `add_label_to_schematic` (hierarchical/global/local), local libraries and place builders | 3 reachable sheets; 14 symbols / 32 pins; `/SIG` and `/MCU/SIG` remain distinct; `EN` global; power nets connected |
+| Placement | groups via `assign_symbols_to_group`, `schematic_plan_placement`, `schematic_apply_placement_plan`, `schematic_review_placement` | placement review clean on every sheet; explicit overrides applied (no ungrouped/illegal items) |
+| Wiring + ERC | `schematic_plan_wiring`, `schematic_apply_wiring_plan`, `run_erc`, `schematic_review_wiring` | 20 wire segments, 5 junctions, 0 conflicts/unresolved; ERC 0 errors / 0 warnings; wiring review clean for all 3 sheets |
+| Checkpoint | `save_schematic_checkpoint`, `list_schematic_checkpoints` | checkpoint snapshot contains the 3 hierarchical `.kicad_sch` files and lists it |
+| PCB sync | `sync_pcb_from_schematic` dry-run then apply | dry-run `added=14`; apply `added=14`, `updated=0`, `unmatched=0`, `errors=[]`; 32 board pads match schematic pin nets with 0 mismatches |
+| PCB placement | `set_board_outline_rect`, `set_footprint_position`, `pcb_plan_placement`, `pcb_apply_placement_plan`, `pcb_review_placement` | 14 anchors placed inside 80×60 mm outline; plan legality clean (11 moves); apply succeeds; placement review clean (0 violations) |
+| Routing + DRC | `pcb_route_plan`, `pcb_route_execute`, `pcb_route_pad_to_pad`, `run_drc_check`, `pcb_review_routing` | EN plan assigned=1/unassigned=0; execute written=1/failed=0; 22 remaining MST links routed (21 PNS + 1 A*), 0 failed; DRC 0 errors / 0 warnings; routing review clean with 0 unconnected pads |
+
+**Stop criteria for this loop:** schematic ERC 0 errors/0 warnings,
+`schematic_review_placement` and `schematic_review_wiring` clean on every
+sheet, hierarchical semantic checks pass, PCB sync errors/unmatched/mismatches
+are zero, `pcb_review_placement` and `pcb_review_routing` are clean, and
+`run_drc_check` reports 0 errors / 0 warnings with zero unconnected pads.
+If no fixed threshold record and complete evidence items exist, report
+legality + review clean rather than fabricating `run_placement_gate` pass;
+the reference test does not claim a gate pass without its threshold set.
+Save a checkpoint after each reviewed round (`save_schematic_checkpoint` /
+`save_pcb_checkpoint`) and restore only on explicit request.  When a later
+footprint move makes copper stale, use `pcb_clear_affected_nets(dry_run=True)`
+to inspect the affected nets/copper/connectivity, then `dry_run=False` only
+if cleanup is intended, followed by re-placement and re-routing.
+
+### Negative control (real failure, not hidden)
+
+The integration file includes
+`test_negative_control_unapplied_sync_fails_clean_invariant`: it runs the
+same deterministic flow but applies only the dry-run sync.  The real tool
+returns `sync_dry_run_added=14` while the board is never written, so the
+recorded report has `sync_success=false`, `board_footprint_count=0`,
+`board_pad_count=0` and `netlist_mismatch_count=32` (all schematic pins
+missing).  The shared invariant assertion raises `AssertionError: PCB sync
+was not applied`; the test verifies that red path with `pytest.raises` and
+writes the report without local absolute paths.  Run it with:
+
+```bash
+UV_FROZEN=1 KICAD_VERSION=10 uv run pytest tests/integration/test_sch_to_pcb_workflow.py -k negative_control -q
+```
+
+### Pilot gaps and scoped workarounds
+
+The reference fixture can run today with narrow, documented workarounds; the
+real reports/assertions remain unrelaxed.  Each gap is tracked separately:
+
+- #507 — `create_project` omits `schematic.top_level_sheets`; the fixture
+  adds the root filename/UUID metadata to `.kicad_pro` after creation.
+- #508 — `schematic_apply_placement_plan` cannot locate a lone child sheet
+  symbol; the fixture uses two child sheets (also required by the hierarchy
+  reference design).
+- #510 — placement review flags near-top sheet moves with `out_of_page`
+  because of a sheet-block bbox Y convention mismatch; the fixture places
+  sheet blocks at the tested bottom-page `y_mm=114.3` and still asserts the
+  real review `clean` result.
+- #509 — multi-net `pcb_route_plan` / `pcb_route_execute` returns failed
+  subnets on this deterministic board (`route-failure`,
+  `waypoint-violation`, `unrouted`); the fixture keeps real plan/execute
+  evidence for a reviewed EN selection and repairs the remaining explicit
+  netlist/MST links with real `pcb_route_pad_to_pad` calls (PNS then A*),
+  verifying the final board with real DRC and routing review.
 
 ## Affected-net copper cleanup (`pcb_clear_affected_nets`)
 

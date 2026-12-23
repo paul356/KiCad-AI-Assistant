@@ -89,6 +89,23 @@ review or edit a subset of footprints, then apply it once.
    ``pcb_plan_placement``.  Plan and apply both take the per-board lock;
    a busy board returns ``board_busy``.
 
+## Reference schematic-to-PCB placement sequence
+
+For the end-to-end reference workflow, sync the schematic first
+(`sync_pcb_from_schematic`), draw the outline with `set_board_outline_rect`,
+and place tier-1/2 anchors inside it with `set_footprint_position` before
+`pcb_plan_placement` (fixed anchors outside the outline make the hard
+legality gate fail).  Review `pcb_plan_placement` metrics and legality, then
+apply with `pcb_apply_placement_plan`; require `pcb_review_placement` clean
+(`violation_count == 0`) before routing.  If a later footprint move makes
+existing copper stale, inspect its nets with `pcb_clear_affected_nets`
+(`dry_run=True`) and execute cleanup explicitly with `dry_run=False` before
+replanning.  Call `run_placement_gate` only with real fixed thresholds and
+complete evidence; otherwise report legality + review clean rather than
+faking a gate pass.  Save a checkpoint after each reviewed round.  The
+deterministic reference fixture is
+`tests/integration/test_sch_to_pcb_workflow.py`.
+
 ## Automatic placement (analytic job, legacy single-call path)
 
 The background job remains available for callers that want a single

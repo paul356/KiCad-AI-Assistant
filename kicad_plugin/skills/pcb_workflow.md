@@ -13,8 +13,27 @@ decision-maker, and the agent must not skip review/evidence and reroute
 directly.  No tool automatically picks a "best" round, restores a checkpoint,
 or starts an automatic placement-routing loop.
 
+## 0. Schematic sync first
+
+Start only after schematic ERC, placement review and wiring review are clean
+(see `schematic-placement` / `schematic-wiring`).  Call
+**sync_pcb_from_schematic(dry_run=True)** and review `added`, `updated`,
+`unchanged`, `unmatched`, `missing_nets` and `errors`; then call again with
+`dry_run=False` only when the report is understood and acceptable.  Confirm
+that serialized board pad nets match the hierarchical schematic netlist
+before placement.  Unmatched nets or sync errors are evidence to fix, never
+a reason to weaken assertions.  Use only the current registered sync, plan,
+apply and review tools (no removed legacy batch entry points).
+
+Newly added footprints land in deterministic default positions; they are not
+yet legally placed.  Continue with the placement/outline steps below.
+
 ## 1. Placement plan → review → apply
 
+0. First call **set_board_outline_rect** for the target board and use
+   **set_footprint_position** to move tier-1/2 anchors (connectors,
+   regulators, MCUs) inside the outline; tier-1/2 anchors are fixed by the
+   planner and an out-of-outline anchor makes legality/review fail.
 1. Call **pcb_plan_placement** to get a read-only placement proposal
    (`plan_id`, canonical `pcb_path`, per-footprint `from`/`to` moves,
    objective before/after, legality payload).  It writes nothing.
@@ -32,7 +51,11 @@ or starts an automatic placement-routing loop.
 
 1. Call **pcb_route_plan** (read-only) with the routing options and inspect
    `summary` (congestion hotspots/overflow), `subnets` (marks, anchors,
-   layer sequence, via points, costs) and `unrouted` reasons.
+   layer sequence, via points, costs) and `unrouted` reasons.  Required
+   options include `track_width_mm` and `clearance_mm` (reference fixture:
+   `0.25` / `0.2`).  Keep the selected `pcb_route_plan` /
+   `pcb_route_execute` evidence separate from later repairs; never report a
+   failed execute as a pass.
 2. The agent reads the report, selects a subnet/net subset and adjusts only
    what the evidence calls for (anchors/waypoints, layer hint, via pairs, or
    skipping subnets).  Replanning is an explicit agent choice, never a silent
@@ -40,7 +63,13 @@ or starts an automatic placement-routing loop.
 3. Execute the reviewed selection with **pcb_route_execute**.  Failed
    subnets return structured evidence (`status`, `reason`, violated
    waypoints, corridor exits, via violations) and write no copper.  Read the
-   evidence before deciding the next call.
+   evidence before deciding the next call.  If subnets fail (the deterministic
+   reference board exposes multi-net batch failures, **gap #509**), keep the
+   real result and repair explicit pad pairs with **pcb_route_pad_to_pad**
+   (PNS first, A* fallback when a path fails); pass
+   `allow_same_net_contact=True` only for intentional same-net
+   branches/merges.  Re-run DRC/review after repairs; do not hide failed
+   subnets.
 
 ## 3. Routing review and the rollback/repair decision
 
@@ -78,18 +107,26 @@ hash.  Use **restore_pcb_checkpoint** only when the agent explicitly decides
 to roll back; it validates the id/archive/hash and keeps the pre-restore
 board in `.bak`.  There is no automatic best-round selection or auto-restore.
 
-## 5. Stop criteria
+## 5. Stop criteria and evidence
 
 Stop only when all of the following hold and cite the measured evidence:
 
-1. **run_drc_check** reports no blocking DRC errors (DRC clean);
-2. **run_placement_gate** returns `overall_verdict == "pass"` (placement gate
-   pass, with its evidence items complete);
-3. **pcb_review_routing** reports no blocking items (and ratsnest/DRC
-   evidence is clean);
-4. risk items (B2/B3 records) are satisfied with the required gate/evidence
-   records.
+1. **run_drc_check** reports zero blocking errors and zero warnings (and
+   **pcb_review_routing** is clean with zero unconnected pads);
+2. schematic ERC/placement/wiring reviews are clean and synced board pad
+   nets equal the hierarchical schematic netlist;
+3. **pcb_review_placement** is clean (legality violation count 0, gate
+   passed) and **pcb_review_routing** is clean;
+4. a fixed threshold record and complete evidence items exist before
+   claiming **run_placement_gate** returns `overall_verdict == "pass"`; if
+   no fixed gate thresholds/records were supplied, use legality + review
+   clean as the acceptance evidence and never fabricate gate pass;
+5. **save_pcb_checkpoint** records the final reviewed board with the plan
+   id/review summary/decision reason, and the report/evidence omits local
+   absolute paths.
 
 If any criterion is not met, choose the appropriate explicit action above,
-save the next checkpoint and continue.  Never treat a skipped review or
-missing evidence as a pass.
+save the next checkpoint and continue.  Never treat a skipped review,
+unapplied sync or missing evidence as a pass.  For the deterministic
+reference command and real negative-control summary see
+`tests/integration/test_sch_to_pcb_workflow.py` and `docs/pcb-workflow.md`.
