@@ -680,6 +680,34 @@ class TestRegionConflictAvoidance:
             }
         assert cells_by_net["XA"].isdisjoint(cells_by_net["XB"])
 
+    def test_shared_endpoint_region_cell_does_not_block_convergence(self, tmp_path: Path):
+        text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+        body = [
+            _footprint("X30", [_pad(1, 40.0, 24.0, "XC"), _pad(2, 50.0, 24.0, "XC")]),
+            _footprint("X31", [_pad(1, 40.4, 24.4, "XD"), _pad(2, 50.0, 26.0, "XD")]),
+        ]
+        board = tmp_path / "shared_endpoint.kicad_pcb"
+        board.write_text(text[:-1] + "\n" + "\n".join(body) + "\n)\n", encoding="utf-8")
+        shutil.copy(
+            _INTEGRATION_FIXTURE.with_suffix(".kicad_pro"),
+            board.with_suffix(".kicad_pro"),
+        )
+        payload = assign_subnets(
+            str(board),
+            nets=["XC", "XD"],
+            pitch_mm=_PITCH,
+            track_width_mm=_TRACK_WIDTH,
+            clearance_mm=_CLEARANCE,
+            max_iterations=10,
+            avoid_region_conflicts=True,
+        )
+        assert payload["all_routed"] is True
+        assert payload["unrouted"] == []
+        assert len(payload["subnets"]) == 2
+        assert payload["total_overflow"] == 0.0
+        assert payload["converged"] is True
+        assert payload["iterations"] == 1
+
     def test_avoid_region_conflicts_rejects_non_bool(self):
         with pytest.raises(ValueError, match="avoid_region_conflicts"):
             assign_subnets(

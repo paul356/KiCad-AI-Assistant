@@ -895,6 +895,7 @@ def _run_global_route_job(job: _GlobalRouteJob) -> None:
             cancel=cancel,
             congestion_map=map_payload,
             progress=_progress,
+            avoid_region_conflicts=True,
             **job.options,
         )
 
@@ -955,8 +956,9 @@ async def run_pcb_route_batch(
     ``iteration``, ``total_overflow``, ``subnets_done`` /
     ``subnets_total``, ``per_subnet``, ``result`` / ``error``) so the
     placement-truth record pipeline keeps its routing fields unchanged.
-    ``timeout_s`` cancels the worker and returns ``state="timeout"`` with
-    the progress snapshot.
+    Stage B uses the same region-conflict negotiation as
+    ``pcb_route_plan``.  ``timeout_s`` cancels the worker and returns
+    ``state="timeout"`` with the progress snapshot.
     """
     try:
         validated = _validate_route_options(options)

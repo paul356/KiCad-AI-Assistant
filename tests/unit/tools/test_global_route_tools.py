@@ -16,6 +16,7 @@ from kcaa.router.global_route import guide_to_waypoints
 from kcaa.router.path_postprocess import OutputSegment, OutputVia
 from kcaa.router.router import (
     RouteFailure,
+    RouteRequest,
     RouteResult,
     _find_pad_center,
     _resolve_layers,
@@ -1207,6 +1208,27 @@ def test_internal_batch_route_helper_reports_failure(monkeypatch, board_copy):
     assert status["phase"] == "assign"
 
 
+def test_internal_batch_route_helper_enables_region_conflict_negotiation(monkeypatch, board_copy):
+    seen: dict = {}
+    real_assign = routing_tools.assign_subnets
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real_assign(*args, **kwargs)
+
+    monkeypatch.setattr(routing_tools, "assign_subnets", spy)
+    status = asyncio.run(
+        routing_tools.run_pcb_route_batch(
+            board_copy,
+            nets=["VCC"],
+            dry_run=True,
+            options=_options(max_iterations=1),
+        )
+    )
+    assert status["state"] == "done"
+    assert seen.get("avoid_region_conflicts") is True
+
+
 def test_real_plan_execute_routes_all_planned_subnets_cleanly(tools, board_copy):
     plan = _plan(board_copy, nets=None, options=_options(max_iterations=10))
     assert plan["success"] is True
@@ -1225,18 +1247,129 @@ def test_real_plan_execute_routes_all_planned_subnets_cleanly(tools, board_copy)
         subnet["subnet_id"] for subnet in plan["subnets"]
     }
     after = load_pcb(board_copy)
+    subnets_by_id = {subnet["subnet_id"]: subnet for subnet in plan["subnets"]}
     for record in result["results"]:
         assert record["status"] == "written"
         assert record["segments"]
         assert _segments_for_net(after, record["net"])
+        entry = subnets_by_id[record["subnet_id"]]
+        request = RouteRequest(
+            pcb_path=board_copy,
+            ref_a=str(entry["from"]["ref"]),
+            pad_a=str(entry["from"]["pad"]),
+            ref_b=str(entry["to"]["ref"]),
+            pad_b=str(entry["to"]["pad"]),
+            net=record["net"],
+        )
+        start_layer, end_layer = _resolve_layers(after, request)
         assert routing_tools.points_connected(
             board_copy,
             record["net"],
             tuple(record["start"]),
             tuple(record["end"]),
-            start_layer=record["layers_used"][0],
-            end_layer=record["layers_used"][-1],
+            start_layer=start_layer,
+            end_layer=end_layer,
         )
+
+
+def test_execute_returning_to_start_layer_validates_actual_endpoint_layer(
+    monkeypatch, tools, board_copy
+):
+    plan = _plan(board_copy, nets=["VCC"], options=_options(max_iterations=1))
+    assert plan["success"] is True
+    subnet_id = plan["subnets"][0]["subnet_id"]
+    calls: list = []
+
+    def fake_route(req, data=None, *, cancel=None):
+        calls.append(req)
+        start_pt, start_layer = _pad_point(req, data)
+        end_pt, end_layer = _end_point(req, data)
+        assert start_layer == "F.Cu"
+        assert end_layer == "F.Cu"
+        first_via = (50.0, 29.5)
+        second_via = (40.0, 29.5)
+        width = req.width or 0.25
+        segments = [
+            OutputSegment(
+                x1=start_pt[0],
+                y1=start_pt[1],
+                x2=first_via[0],
+                y2=first_via[1],
+                width=width,
+                layer="F.Cu",
+                net=req.net,
+            ),
+            OutputSegment(
+                x1=first_via[0],
+                y1=first_via[1],
+                x2=second_via[0],
+                y2=second_via[1],
+                width=width,
+                layer="B.Cu",
+                net=req.net,
+            ),
+            OutputSegment(
+                x1=second_via[0],
+                y1=second_via[1],
+                x2=end_pt[0],
+                y2=end_pt[1],
+                width=width,
+                layer="F.Cu",
+                net=req.net,
+            ),
+        ]
+        vias = [
+            OutputVia(
+                x=first_via[0],
+                y=first_via[1],
+                diameter=0.6,
+                drill=0.3,
+                layers=("F.Cu", "B.Cu"),
+                net=req.net,
+            ),
+            OutputVia(
+                x=second_via[0],
+                y=second_via[1],
+                diameter=0.6,
+                drill=0.3,
+                layers=("F.Cu", "B.Cu"),
+                net=req.net,
+            ),
+        ]
+        return RouteResult(
+            segments=segments,
+            vias=vias,
+            start=start_pt,
+            end=end_pt,
+            layers_used=["F.Cu", "B.Cu"],
+            algorithm="pns",
+            via_sites=[
+                {"pos": [first_via[0], first_via[1]], "to_layer": "B.Cu"},
+                {"pos": [second_via[0], second_via[1]], "to_layer": "F.Cu"},
+            ],
+        )
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+    _allow_vias(monkeypatch)
+    result = _execute(
+        tools,
+        plan["plan_id"],
+        board_copy,
+        selector={"subnet_ids": [subnet_id]},
+        overrides={
+            subnet_id: {
+                "waypoints": [],
+                "layer_hint": "F.Cu",
+                "via_pairs": [["F.Cu", "B.Cu"]],
+            }
+        },
+    )
+    assert result["success"] is True, result
+    assert result["failed_subnets"] == []
+    record = result["results"][0]
+    assert record["status"] == "written"
+    assert record["layers_used"] == ["F.Cu", "B.Cu"]
+    assert len(calls) == 1
 
 
 def test_real_plan_execute_routes_selected_subnet_and_preserves_other_copper(tools, board_copy):

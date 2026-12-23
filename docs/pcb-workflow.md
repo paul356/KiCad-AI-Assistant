@@ -139,11 +139,13 @@ unrelaxed.  Each gap is tracked separately:
   symbol; the fixture uses two child sheets (also required by the hierarchy
   reference design).
 - #509 (fixed) — multi-net `pcb_route_plan` / `pcb_route_execute` now
-  negotiates different nets out of shared same-layer region cells, so the
-  full 23-subnet reference batch executes cleanly (PNS guided routing with
-  vias where needed); the fixture also keeps the reviewed EN selection plus
-  explicit `pcb_route_pad_to_pad` repair path (PNS then A*) verified with
-  real DRC and routing review.
+  negotiates different nets out of shared interior same-layer region cells
+  (endpoint-only coexistence does not block convergence, while endpoints still
+  block other nets' interior traversals), so the full 23-subnet reference
+  batch executes cleanly (PNS guided routing with vias where needed); the
+  fixture also keeps the reviewed EN selection plus explicit
+  `pcb_route_pad_to_pad` repair path (PNS then A*) verified with real DRC and
+  routing review.
 
 ## Affected-net copper cleanup (`pcb_clear_affected_nets`)
 

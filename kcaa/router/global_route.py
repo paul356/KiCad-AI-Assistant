@@ -208,6 +208,7 @@ class _SearchGraph:
         # subnets may share cells (copper is same-net).
         self.avoid_region_conflicts = False
         self.region_net_usage: dict[tuple[int, int, int], dict[str, int]] = {}
+        self.region_interior_usage: dict[tuple[int, int, int], dict[str, int]] = {}
         self.region_history: dict[tuple[int, int, int], float] = {}
 
         for layer_index, layer in enumerate(self.layer_names):
@@ -280,10 +281,19 @@ class _SearchGraph:
         return (self.pitch_mm + self.history[edge_id]) * present
 
     def add_region_usage(self, nodes: tuple[tuple[int, int, int], ...], net: str) -> None:
+        """Record a guide path's cells; endpoints do not create conflicts by themselves.
+
+        Terminal nodes still block *other* nets from traversing the same cell,
+        but they are not counted as convergence conflicts when both nets only
+        have an endpoint there (different-net pads may share a region cell).
+        """
         if not self.avoid_region_conflicts:
             return
         for node in nodes:
             owners = self.region_net_usage.setdefault(node, {})
+            owners[net] = owners.get(net, 0) + 1
+        for node in nodes[1:-1]:
+            owners = self.region_interior_usage.setdefault(node, {})
             owners[net] = owners.get(net, 0) + 1
 
     def remove_region_usage(self, nodes: tuple[tuple[int, int, int], ...], net: str) -> None:
@@ -300,6 +310,17 @@ class _SearchGraph:
                 owners[net] = count
             if not owners:
                 self.region_net_usage.pop(node, None)
+        for node in nodes[1:-1]:
+            owners = self.region_interior_usage.get(node)
+            if owners is None:
+                continue
+            count = owners.get(net, 0) - 1
+            if count <= 0:
+                owners.pop(net, None)
+            else:
+                owners[net] = count
+            if not owners:
+                self.region_interior_usage.pop(node, None)
 
     def region_conflict_terms(
         self, node: tuple[int, int, int], net: str | None
@@ -323,18 +344,22 @@ class _SearchGraph:
         return factor, extra
 
     def region_conflict_count(self) -> int:
-        return sum(1 for owners in self.region_net_usage.values() if len(owners) > 1)
+        return sum(
+            1
+            for node, owners in self.region_net_usage.items()
+            if len(owners) > 1 and self.region_interior_usage.get(node)
+        )
 
     def bump_region_history(self) -> None:
         if not self.avoid_region_conflicts:
             return
         for node, owners in self.region_net_usage.items():
+            if len(owners) <= 1 or not self.region_interior_usage.get(node):
+                continue
             overflow = len(owners) - 1
-            if overflow > 0:
-                self.region_history[node] = (
-                    self.region_history.get(node, 0.0)
-                    + self.history_growth * self.pitch_mm * overflow
-                )
+            self.region_history[node] = (
+                self.region_history.get(node, 0.0) + self.history_growth * self.pitch_mm * overflow
+            )
 
     def node_present(self, node: tuple[int, int, int]) -> float:
         """Present-sharing factor at a node, from its incident capacity edges.
@@ -1159,6 +1184,8 @@ def _find_path(
         tuple[int, int, int],
         tuple[tuple[int, int, int], tuple[int, tuple[int, int], tuple[int, int]] | None],
     ] = {}
+    endpoints = set(starts)
+    endpoints.update(targets)
     for start in starts:
         distance[start] = 0.0
         heapq.heappush(heap, (0.0, start[0], start[1], start[2]))
@@ -1197,7 +1224,7 @@ def _find_path(
                 continue
             factor, extra = (1.0, 0.0)
             terms = getattr(graph, "region_conflict_terms", None)
-            if terms is not None and net is not None:
+            if terms is not None and net is not None and neighbour not in endpoints:
                 factor, extra = terms(neighbour, net)
             new_cost = cost + graph.move_cost(edge_id) * factor + extra
             if new_cost < distance.get(neighbour, math.inf):
@@ -1211,7 +1238,7 @@ def _find_path(
                 continue
             factor, extra = (1.0, 0.0)
             terms = getattr(graph, "region_conflict_terms", None)
-            if terms is not None and net is not None:
+            if terms is not None and net is not None and neighbour not in endpoints:
                 factor, extra = terms(neighbour, net)
             new_cost = cost + via_penalty_mm * graph.node_present(node) * factor + extra
             if new_cost < distance.get(neighbour, math.inf):
@@ -1432,9 +1459,14 @@ def assign_subnets(
             supplied only the matching canonical subnets are assigned;
             Stage C uses this to re-assign one subnet.
         avoid_region_conflicts: When ``True`` negotiate different nets out
-            of shared region cells on the same layer (same-net sharing stays
-            allowed) so the dense guide anchor chain remains executable in
-            sequential Stage C.  Edge overflow reporting is unchanged.
+            of shared interior region cells on the same layer (same-net
+            sharing stays allowed) so the dense guide anchor chain remains
+            executable in sequential Stage C.  Endpoint-only coexistence
+            between different nets does not count as a conflict because
+            different-net pads may legitimately share a region cell, while
+            other nets are still discouraged from traversing such an
+            endpoint cell as interior copper.  Edge overflow reporting is
+            unchanged.
 
     Returns:
         The Stage-B assignment payload.  ``pres_fac_final`` is the present

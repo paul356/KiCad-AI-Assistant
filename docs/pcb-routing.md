@@ -239,13 +239,22 @@ result.  The raw Stage-A `congestion_map` is omitted by default and only
 included under `"congestion_map"` when `include_congestion_map=True`.
 
 Stage B also negotiates **region occupancy**: different nets are pushed out of
-shared region cells on the same layer while same-net subnets may still share
-a cell, because same-net copper is electrically common.  This keeps the
+shared interior region cells on the same layer while same-net subnets may
+still share a cell, because same-net copper is electrically common.  Endpoint
+cells (the first and last region nodes of a subnet guide) do not create a
+conflict when different nets only meet there, because pads of different nets
+can legitimately share a region cell; endpoint cells still count as occupied
+when another net tries to traverse them as an interior cell.  This keeps the
 dense guide anchor chain physically executable when Stage C commits subnets
-one at a time (a crossing or shared cell between different nets would make
-the second dense waypoint chain unroutable on that layer).  The edge-overflow
-report fields are unchanged; the plan can still use vias/B.Cu when avoiding a
-region conflict is cheaper.
+one at a time (a crossing or shared interior cell between different nets
+would make the second dense waypoint chain unroutable on that layer).
+`summary.converged` is true when the last iteration had
+`total_overflow == 0` and, when region-conflict negotiation is enabled, no
+different-net shared cell has an interior traversal (endpoint-only
+coexistence is allowed).  The edge-overflow report fields are unchanged; the
+plan can still use vias/B.Cu when avoiding a region conflict is cheaper.  The
+internal `run_pcb_route_batch` helper used by evaluation glue enables the same
+region-conflict negotiation as `pcb_route_plan`.
 
 Multi-pin nets are decomposed into two-pin subnets by a capacity-aware
 rectilinear Steiner tree before assignment: an exact Hanan-grid search for
