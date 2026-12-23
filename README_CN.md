@@ -384,7 +384,7 @@ kcaa
 | `set_footprint_text` | 设置封装文本字段的字号、笔画宽、位置、角度、对齐或可见性 |
 | `add_footprints_to_pcb` | 从封装库批量导入封装并按焊盘逐一指定网络后放到板上 |
 | `remove_footprints_from_pcb` | 按位号从板上删除封装（支持批量） |
-| `sync_pcb_from_schematic` | 无界面纯文件方式将原理图元件+网络同步到板上（默认 dry-run） |
+| `sync_pcb_from_schematic` | 无界面纯文件方式将原理图元件+网络同步到板上，支持层次多页原理图（覆盖全部子页、逐器件 sheet 关联、完整层次网络；默认 dry-run） |
 
 ### PCB 布线
 

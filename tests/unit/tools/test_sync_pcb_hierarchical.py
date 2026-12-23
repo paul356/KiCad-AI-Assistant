@@ -1,0 +1,597 @@
+"""Tests for hierarchical multi-sheet ``sync_pcb_from_schematic`` support."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+import sexpdata
+
+from kcaa.utils import netlist_parser
+from kcaa.utils.kicad_cli import find_kicad_cli
+from kcaa.utils.netlist_parser import clear_netlist_cache
+from kcaa.utils.pcb_footprint_utils import (
+    get_fp_property,
+    get_fp_reference,
+    iter_footprint_nodes,
+)
+from kcaa.utils.pcb_sexp_utils import load_pcb
+from kcaa.utils.sexp_utils import sym_str as _sym
+from tests.unit.sync_hierarchy_fixture import (
+    build_sync_hierarchy_fixture,
+    fake_export_payload,
+)
+
+pytestmark = pytest.mark.real_netlist_export
+
+CLI = find_kicad_cli()
+FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "integration", "fixtures")
+BOARD_FIXTURE = os.path.join(FIXTURE_DIR, "test_routing_board.kicad_pcb")
+
+EXPECTED_ADDED = [
+    "R10",
+    "R11",
+    "R12",
+    "R13",
+    "R14",
+    "R16",
+    "R2",
+    "R20",
+    "R21",
+    "R25",
+    "R30",
+    "R31",
+    "U10",
+]
+EXPECTED_SYNCED = sorted(["C1", "R1", *EXPECTED_ADDED])
+
+
+class _MockMCP:
+    def __init__(self):
+        self.tools: dict = {}
+
+    def tool(self):
+        def decorator(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+
+def _tools() -> dict:
+    from kcaa.tools.sync_tools import register_sync_tools
+
+    mock = _MockMCP()
+    register_sync_tools(mock)
+    return mock.tools
+
+
+TOOLS = _tools()
+
+
+def _sync(schematic: str, board: str, **kwargs) -> dict:
+    return asyncio.run(
+        TOOLS["sync_pcb_from_schematic"](schematic_path=schematic, pcb_path=board, **kwargs)
+    )
+
+
+def _board_bytes(path: str) -> bytes:
+    return Path(path).read_bytes()
+
+
+def _refs(board: str) -> dict[str, list]:
+    data = load_pcb(board)
+    return {get_fp_reference(node): node for node in iter_footprint_nodes(data)}
+
+
+def _pad_nets(node: list) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for child in node:
+        if isinstance(child, list) and len(child) > 1 and _sym(child[0]) == "pad":
+            net = ""
+            for sub in child:
+                if isinstance(sub, list) and len(sub) >= 1 and _sym(sub[0]) == "net":
+                    for value in reversed(sub[1:]):
+                        if isinstance(value, str):
+                            net = value
+                            break
+            result[_sym(child[1])] = net
+    return result
+
+
+def _fp_at(node: list) -> tuple[float, float, float]:
+    for sub in node:
+        if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "at":
+            rot = float(sub[3]) if len(sub) > 3 else 0.0
+            return float(sub[1]), float(sub[2]), rot
+    raise KeyError("footprint has no (at ...)")
+
+
+def _fp_name(node: list) -> str:
+    return _sym(node[1])
+
+
+def _fake_export(monkeypatch, fx: dict) -> dict:
+    payload = fake_export_payload(fx)
+    monkeypatch.setattr(
+        netlist_parser,
+        "export_kicad_netlist",
+        lambda _path: payload,
+    )
+    clear_netlist_cache()
+    return payload
+
+
+def _payload_pin_nets(payload: dict) -> dict[tuple[str, str], str]:
+    return {
+        (node["ref"], node["pin"]): net["name"] for net in payload["nets"] for node in net["nodes"]
+    }
+
+
+def _expected_pad_map(pin_nets: dict[tuple[str, str], str], ref: str) -> dict[str, str]:
+    return {pin: name for (node_ref, pin), name in pin_nets.items() if node_ref == ref}
+
+
+def _assert_no_host_paths(payload: object, forbidden: list[str]) -> None:
+    serialized = json.dumps(payload, default=str)
+    for value in forbidden:
+        if value:
+            assert value not in serialized, f"leaked path {value!r} in result"
+
+
+class TestFakeSyncDryRun:
+    def test_dry_run_plans_all_pages_without_writing(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        _fake_export(monkeypatch, fx)
+        board = fx["board_path"]
+        before = _board_bytes(board)
+        before_mtime = os.stat(board).st_mtime_ns
+
+        result = _sync(fx["root_path"], board)
+
+        assert result["success"] is True
+        assert result["dry_run"] is True
+        assert result["errors"] == []
+        assert _board_bytes(board) == before
+        assert os.stat(board).st_mtime_ns == before_mtime
+        assert not Path(board + ".bak").exists()
+
+        assert [item["ref"] for item in result["added"]] == EXPECTED_ADDED
+        assert [tuple(item["position"]) for item in result["added"]] == [
+            (0.0, 10.0 * index) for index in range(len(EXPECTED_ADDED))
+        ]
+        assert [item["ref"] for item in result["updated"]] == ["R1"]
+        assert result["updated"][0]["pads"] == {
+            "1": "/SIG",
+            "2": "unconnected-(R1-~-Pad2)",
+        }
+        assert result["unchanged"] == ["C1"]
+        assert [item["ref"] for item in result["unmatched"]] == ["R17", "R3"]
+        unmatched = {item["ref"]: item for item in result["unmatched"]}
+        assert "NoLib" in unmatched["R17"]["reason"]
+        assert (
+            unmatched["R3"]["reason"]
+            == "Footprint property is missing or empty on the schematic symbol"
+        )
+        for ref in ("R17", "R3"):
+            assert unmatched[ref]["sheet_file"] == fx["expected_sheet_links"][ref]["Sheetfile"]
+            assert unmatched[ref]["sheet_name"] == fx["expected_sheet_links"][ref]["Sheetname"]
+            assert unmatched[ref]["sheet_path"] == fx["expected_sheet_links"][ref]["path"]
+        assert result["missing_nets"] == []
+
+        assert list(result["sheet_links"]) == EXPECTED_SYNCED
+        for ref in EXPECTED_SYNCED:
+            assert result["sheet_links"][ref] == fx["expected_sheet_links"][ref]
+        assert "R17" not in result["sheet_links"]
+        assert "R3" not in result["sheet_links"]
+        for item in result["added"]:
+            expected = fx["expected_sheet_links"][item["ref"]]
+            assert item["sheet_file"] == expected["Sheetfile"]
+            assert item["sheet_name"] == expected["Sheetname"]
+            assert item["sheet_path"] == expected["path"]
+        updated = result["updated"][0]
+        assert updated["sheet_file"] == "root.kicad_sch"
+        assert updated["sheet_name"] == "Root"
+        assert updated["sheet_path"] == "/"
+
+        reported = {
+            item["ref"]
+            for bucket in ("added", "updated", "unmatched", "missing_nets")
+            for item in result[bucket]
+        } | set(result["unchanged"])
+        for ref in ("#PWR1C", "#PWR10", "#PWR11", "#PWR12", "Power", "Amp", "Nested"):
+            assert ref not in reported
+            assert not any(ref.startswith("#") for ref in reported)
+        _assert_no_host_paths(
+            result,
+            [str(tmp_path), os.path.expanduser("~")],
+        )
+
+    def test_fake_payload_shape_matches_fixture(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        payload = _fake_export(monkeypatch, fx)
+        pin_nets = _payload_pin_nets(payload)
+        assert pin_nets[("R14", "1")] == "/Power/LOCAL"
+        assert pin_nets[("R20", "1")] == "/Amp/LOCAL"
+        assert pin_nets[("R1", "1")] == "/SIG"
+        assert pin_nets[("R16", "1")] == "/SIG"
+
+
+class TestFakeSyncApply:
+    def test_apply_adds_updates_links_and_is_idempotent(self, tmp_path, monkeypatch):
+        import kcaa.tools.sync_tools as sync_tools
+
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        payload = _fake_export(monkeypatch, fx)
+        board = fx["board_path"]
+        before_refs = _refs(board)
+        before_geometry = {ref: (_fp_at(node), _fp_name(node)) for ref, node in before_refs.items()}
+
+        real_save = sync_tools.save_pcb
+        pre_write: list[bytes] = []
+
+        def recording_save(path, data):
+            pre_write.append(_board_bytes(path))
+            return real_save(path, data)
+
+        monkeypatch.setattr(sync_tools, "save_pcb", recording_save)
+
+        result = _sync(fx["root_path"], board, dry_run=False)
+
+        assert result["success"] is True, result
+        assert result["errors"] == []
+        assert pre_write, "apply should have written the board"
+        assert Path(board + ".bak").exists()
+        assert _board_bytes(board + ".bak") == pre_write[-1]
+
+        refs = _refs(board)
+        for ref in EXPECTED_ADDED:
+            assert ref in refs
+        after_refs_list = [get_fp_reference(node) for node in iter_footprint_nodes(load_pcb(board))]
+        for ref in EXPECTED_ADDED:
+            assert after_refs_list.count(ref) == 1
+        for ref, (at, name) in before_geometry.items():
+            assert _fp_at(refs[ref]) == at
+            assert _fp_name(refs[ref]) == name
+        for ref in EXPECTED_ADDED:
+            assert _fp_name(refs[ref]) == fx["footprints"][ref]
+
+        pin_nets = _payload_pin_nets(payload)
+        for ref in EXPECTED_SYNCED:
+            assert _pad_nets(refs[ref]) == _expected_pad_map(pin_nets, ref)
+        assert _pad_nets(refs["R14"])["1"] == "/Power/LOCAL"
+        assert _pad_nets(refs["R20"])["1"] == "/Amp/LOCAL"
+        assert _pad_nets(refs["R14"])["1"] != _pad_nets(refs["R20"])["1"]
+        assert _pad_nets(refs["R1"])["1"] == "/SIG"
+        assert _pad_nets(refs["R16"])["1"] == "/SIG"
+        assert _pad_nets(refs["R2"])["1"] == "GX"
+        assert _pad_nets(refs["R13"])["1"] == "GX"
+        assert _pad_nets(refs["U10"])["1"] == "GX"
+        assert _pad_nets(refs["C1"])["1"] == "VCC"
+        assert _pad_nets(refs["R12"])["1"] == "VCC"
+        assert set(_pad_nets(refs["U10"])) == {"1", "2", "3", "4"}
+
+        for ref in EXPECTED_SYNCED:
+            link = fx["expected_sheet_links"][ref]
+            node = refs[ref]
+            assert get_fp_property(node, "Sheetfile") == link["Sheetfile"]
+            assert get_fp_property(node, "Sheetname") == link["Sheetname"]
+            assert get_fp_property(node, "path") == link["path"]
+        for ref in ("D1", "U1"):
+            assert ref in refs
+            assert get_fp_property(refs[ref], "Sheetfile") is None
+        board_text = Path(board).read_text(encoding="utf-8")
+        assert str(tmp_path) not in board_text
+        assert os.path.expanduser("~") not in board_text
+        _assert_no_host_paths(result, [str(tmp_path), os.path.expanduser("~")])
+
+        # Second sync: byte-identical no-op, no save call.
+        after_first = _board_bytes(board)
+        saves: list[str] = []
+
+        def recording_save_second(path, data):
+            saves.append(path)
+            return real_save(path, data)
+
+        monkeypatch.setattr(sync_tools, "save_pcb", recording_save_second)
+        second = _sync(fx["root_path"], board, dry_run=False)
+
+        assert second["success"] is True
+        assert second["added"] == []
+        assert second["updated"] == []
+        assert second["unchanged"] == EXPECTED_SYNCED
+        assert [item["ref"] for item in second["unmatched"]] == ["R17", "R3"]
+        assert second["sheet_links"] == result["sheet_links"]
+        assert saves == []
+        assert _board_bytes(board) == after_first
+
+    def test_place_missing_false_leaves_missing_refs_unplaced(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        _fake_export(monkeypatch, fx)
+        board = fx["board_path"]
+        before_refs = set(_refs(board))
+
+        result = _sync(fx["root_path"], board, dry_run=False, place_missing=False)
+
+        assert result["success"] is True
+        assert result["added"] == []
+        assert [item["ref"] for item in result["updated"]] == ["R1"]
+        assert result["unchanged"] == ["C1"]
+        assert list(result["sheet_links"]) == ["C1", "R1"]
+        expected_unmatched = sorted([*EXPECTED_ADDED, "R17", "R3"])
+        assert sorted(item["ref"] for item in result["unmatched"]) == expected_unmatched
+        for item in result["unmatched"]:
+            assert item["reason"].startswith("place_missing=False: reference missing from board")
+            assert item["sheet_file"] == fx["expected_sheet_links"][item["ref"]]["Sheetfile"]
+        after_refs = set(_refs(board))
+        assert after_refs <= before_refs
+        assert "R10" not in after_refs
+
+    def test_update_nets_false_keeps_existing_pad_nets(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        payload = _fake_export(monkeypatch, fx)
+        board = fx["board_path"]
+
+        result = _sync(fx["root_path"], board, dry_run=False, update_nets=False)
+
+        assert result["success"] is True
+        assert result["updated"] == []
+        assert result["unchanged"] == ["C1", "R1"]
+        assert [item["ref"] for item in result["added"]] == EXPECTED_ADDED
+        refs = _refs(board)
+        assert _pad_nets(refs["R1"]) == {"1": "VCC", "2": "GND"}
+        assert _pad_nets(refs["R10"]) == _expected_pad_map(_payload_pin_nets(payload), "R10")
+        assert get_fp_property(refs["R1"], "Sheetfile") == "root.kicad_sch"
+
+    def test_write_sheet_link_false_writes_no_properties(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        _fake_export(monkeypatch, fx)
+        board = fx["board_path"]
+
+        result = _sync(fx["root_path"], board, dry_run=False, write_sheet_link=False)
+
+        assert result["success"] is True
+        assert [item["ref"] for item in result["added"]] == EXPECTED_ADDED
+        refs = _refs(board)
+        for node in refs.values():
+            assert get_fp_property(node, "Sheetfile") is None
+            assert get_fp_property(node, "Sheetname") is None
+            assert get_fp_property(node, "path") is None
+        assert result["sheet_links"]["R10"] == fx["expected_sheet_links"]["R10"]
+
+
+class TestFakeSyncErrorsAndPaths:
+    def test_hierarchy_errors_abort_without_writing(self, tmp_path, monkeypatch):
+        cases = ("missing", "cycle", "duplicate")
+        for case in cases:
+            fx = build_sync_hierarchy_fixture(tmp_path / case)
+            _fake_export(monkeypatch, fx)
+            if case == "missing":
+                Path(fx["child1_path"]).unlink()
+            elif case == "cycle":
+                root_path = Path(fx["root_path"])
+                text = root_path.read_text(encoding="utf-8")
+                root_path.write_text(
+                    text.replace('"power.kicad_sch"', '"root.kicad_sch"', 1),
+                    encoding="utf-8",
+                )
+            else:
+                amp = Path(fx["child2_path"])
+                text = amp.read_text(encoding="utf-8")
+                amp.write_text(text.replace('"R20"', '"R10"'), encoding="utf-8")
+            board = fx["board_path"]
+            before = _board_bytes(board)
+
+            result = _sync(fx["root_path"], board, dry_run=False)
+
+            assert result["success"] is False
+            assert result["errors"]
+            assert result["added"] == []
+            assert result["updated"] == []
+            assert _board_bytes(board) == before
+            assert not Path(board + ".bak").exists()
+            _assert_no_host_paths(result["errors"], [str(tmp_path)])
+
+    def test_invalid_absolute_sheetfile_marks_only_that_ref_unmatched(self, tmp_path, monkeypatch):
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        payload = fake_export_payload(fx)
+        outside = os.path.abspath(str(tmp_path / ".." / "outside.kicad_sch"))
+        inside_abs = str(Path(fx["root_path"]).parent / "power.kicad_sch")
+        payload["component_info"]["R10"]["sheet_file"] = outside
+        payload["component_info"]["R11"]["sheet_file"] = inside_abs
+        monkeypatch.setattr(
+            netlist_parser,
+            "export_kicad_netlist",
+            lambda _path: payload,
+        )
+        clear_netlist_cache()
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        result = _sync(fx["root_path"], board)
+
+        assert result["success"] is True
+        assert result["errors"] == []
+        assert _board_bytes(board) == before
+        unmatched = {item["ref"]: item for item in result["unmatched"]}
+        assert "R10" in unmatched
+        assert unmatched["R10"]["sheet_file"] == ""
+        assert "Sheetfile is not a relative path" in unmatched["R10"]["reason"]
+        assert "R10" not in result["sheet_links"]
+        assert [item["ref"] for item in result["added"]] == [
+            ref for ref in EXPECTED_ADDED if ref != "R10"
+        ]
+        assert result["sheet_links"]["R11"]["Sheetfile"] == "power.kicad_sch"
+        assert [item["ref"] for item in result["added"] if item["ref"] == "R11"][0]
+        _assert_no_host_paths(result, [outside, str(tmp_path)])
+
+
+class TestSinglePageRegression:
+    def test_single_page_output_has_no_hierarchy_keys(self, tmp_path, monkeypatch):
+        import kcaa.tools.sync_tools as sync_tools
+
+        board = tmp_path / "board.kicad_pcb"
+        shutil.copy(BOARD_FIXTURE, board)
+        schematic = tmp_path / "demo.kicad_sch"
+        schematic.write_text("(kicad_sch (version 20231120))", encoding="utf-8")
+
+        def single_netlist(_path):
+            return {
+                "components": {
+                    "R1": {
+                        "footprint": "TestLib:R_0402_1005Metric",
+                        "value": "10k",
+                        "lib_id": "Device:R",
+                    }
+                },
+                "nets": {"NET_R1": [{"component": "R1", "pin": "1"}]},
+            }
+
+        monkeypatch.setattr(sync_tools, "extract_netlist", single_netlist)
+        monkeypatch.setattr(
+            sync_tools,
+            "extract_hierarchy_netlist",
+            lambda _path: (_ for _ in ()).throw(AssertionError("hierarchy path used")),
+        )
+
+        result = _sync(str(schematic), str(board))
+
+        assert result["success"] is True
+        assert set(result) == {
+            "success",
+            "dry_run",
+            "added",
+            "updated",
+            "unchanged",
+            "unmatched",
+            "missing_nets",
+            "errors",
+        }
+        assert [item["ref"] for item in result["updated"]] == ["R1"]
+        assert set(result["updated"][0]) == {"ref", "pads", "previous"}
+        assert "sheet_links" not in result
+
+
+def _raw_cli_pin_nets(schematic: str, output_dir: Path) -> dict[tuple[str, str], str]:
+    output = output_dir / "raw-sync.net"
+    proc = subprocess.run(  # nosec B603 -- fixed argv built in the test
+        [
+            CLI,
+            "sch",
+            "export",
+            "netlist",
+            "--format",
+            "kicadsexpr",
+            "-o",
+            str(output),
+            schematic,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    tree = sexpdata.loads(output.read_text(encoding="utf-8"))
+    nets_node = next(
+        item for item in tree if isinstance(item, list) and item and str(item[0]) == "nets"
+    )
+    result: dict[tuple[str, str], str] = {}
+    for net in nets_node[1:]:
+        if not (isinstance(net, list) and len(net) > 1 and str(net[0]) == "net"):
+            continue
+        name = ""
+        nodes = []
+        for child in net[1:]:
+            if not (isinstance(child, list) and len(child) > 1):
+                continue
+            head = str(child[0])
+            if head == "name":
+                name = str(child[1])
+            elif head == "node":
+                node_ref = ""
+                node_pin = ""
+                for sub in child[1:]:
+                    if isinstance(sub, list) and len(sub) > 1 and str(sub[0]) == "ref":
+                        node_ref = str(sub[1])
+                    elif isinstance(sub, list) and len(sub) > 1 and str(sub[0]) == "pin":
+                        node_pin = str(sub[1])
+                if node_ref and node_pin:
+                    nodes.append((node_ref, node_pin))
+        for node_ref, node_pin in nodes:
+            result[(node_ref, node_pin)] = name
+    return result
+
+
+@pytest.mark.requires_kicad
+@pytest.mark.skipif(CLI is None, reason="kicad-cli not installed")
+class TestRealCliHierarchicalSync:
+    def test_dry_run_apply_idempotent_and_matches_raw_export(self, tmp_path):
+        fx = build_sync_hierarchy_fixture(tmp_path)
+        clear_netlist_cache()
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        dry = _sync(fx["root_path"], board)
+
+        assert dry["success"] is True, dry
+        assert dry["dry_run"] is True
+        assert dry["errors"] == []
+        assert _board_bytes(board) == before
+        assert not Path(board + ".bak").exists()
+        assert [item["ref"] for item in dry["added"]] == EXPECTED_ADDED
+        assert dry["sheet_links"] == {
+            ref: fx["expected_sheet_links"][ref] for ref in EXPECTED_SYNCED
+        }
+        assert [item["ref"] for item in dry["unmatched"]] == ["R17", "R3"]
+        assert dry["missing_nets"] == []
+
+        before_refs = _refs(board)
+        before_geometry = {ref: (_fp_at(node), _fp_name(node)) for ref, node in before_refs.items()}
+        clear_netlist_cache()
+        applied = _sync(fx["root_path"], board, dry_run=False)
+
+        assert applied["success"] is True, applied
+        assert applied["errors"] == []
+        assert Path(board + ".bak").exists()
+        raw_map = _raw_cli_pin_nets(fx["root_path"], tmp_path)
+        refs = _refs(board)
+        for ref in EXPECTED_ADDED:
+            assert ref in refs
+            assert _fp_name(refs[ref]) == fx["footprints"][ref]
+        after_list = [get_fp_reference(node) for node in iter_footprint_nodes(load_pcb(board))]
+        for ref in EXPECTED_ADDED:
+            assert after_list.count(ref) == 1
+        for ref, (at, name) in before_geometry.items():
+            assert _fp_at(refs[ref]) == at
+            assert _fp_name(refs[ref]) == name
+        for ref in EXPECTED_SYNCED:
+            assert _pad_nets(refs[ref]) == _expected_pad_map(raw_map, ref)
+            link = fx["expected_sheet_links"][ref]
+            assert get_fp_property(refs[ref], "Sheetfile") == link["Sheetfile"]
+            assert get_fp_property(refs[ref], "Sheetname") == link["Sheetname"]
+            assert get_fp_property(refs[ref], "path") == link["path"]
+        assert _pad_nets(refs["R14"])["1"] == "/Power/LOCAL"
+        assert _pad_nets(refs["R20"])["1"] == "/Amp/LOCAL"
+        assert _pad_nets(refs["R20"])["1"] == _pad_nets(refs["R21"])["1"]
+        assert _pad_nets(refs["R1"])["1"] == "/SIG"
+        assert _pad_nets(refs["R16"])["1"] == "/SIG"
+        assert _pad_nets(refs["R2"])["1"] == "GX"
+        assert _pad_nets(refs["R13"])["1"] == "GX"
+        assert _pad_nets(refs["U10"])["1"] == "GX"
+        assert _pad_nets(refs["C1"])["1"] == "VCC"
+        assert _pad_nets(refs["R10"])["1"] == "VCC"
+        assert set(_pad_nets(refs["U10"])) == {"1", "2", "3", "4"}
+
+        after_first = _board_bytes(board)
+        clear_netlist_cache()
+        second = _sync(fx["root_path"], board, dry_run=False)
+        assert second["success"] is True
+        assert second["added"] == []
+        assert second["updated"] == []
+        assert second["unchanged"] == EXPECTED_SYNCED
+        assert _board_bytes(board) == after_first

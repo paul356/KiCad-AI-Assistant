@@ -99,16 +99,93 @@ def _sexp_atom(node: Any) -> str:
     return sym_str(node)
 
 
+def _parse_comp_properties(comp: Any) -> dict[str, str]:
+    """Return the ``(property (name …) (value …))`` map of an export comp."""
+    properties: dict[str, str] = {}
+    for prop in _sexp_children(comp, "property"):
+        name = _sexp_atom(_sexp_child(prop, "name"))
+        if name:
+            properties[name] = _sexp_atom(_sexp_child(prop, "value"))
+    return properties
+
+
+def _parse_comp_info(comp: Any) -> dict[str, str]:
+    """Return normalized metadata for one exported ``(comp …)`` node.
+
+    KiCad 10 emits the sheet association on each component as
+    ``(property (name "Sheetname") (value …))`` /
+    ``(property (name "Sheetfile") (value …))`` and the hierarchy path as
+    ``(sheetpath (names "/Power/") (tstamps "/<sheet-uuid>/"))``.  The
+    ``tstamps`` value is the sheet-link ``path`` value used by
+    ``sync_pcb_from_schematic``; ``names`` is the human-readable sheet path.
+    Any field absent from a minimal payload normalizes to ``""``.
+    """
+    properties = _parse_comp_properties(comp)
+    sheetpath = _sexp_child(comp, "sheetpath")
+    footprint = _sexp_atom(_sexp_child(comp, "footprint")).strip()
+    if not footprint:
+        footprint = properties.get("Footprint", "").strip()
+    sheet_file = properties.get("Sheetfile") or properties.get("Sheet file") or ""
+    sheet_name = properties.get("Sheetname") or properties.get("Sheet name") or ""
+    return {
+        "value": _sexp_atom(_sexp_child(comp, "value")),
+        "footprint": footprint,
+        "sheet_name": sheet_name,
+        "sheet_file": sheet_file,
+        "sheet_path": _sexp_atom(_sexp_child(sheetpath, "tstamps")),
+        "sheet_name_path": _sexp_atom(_sexp_child(sheetpath, "names")),
+    }
+
+
+def _parse_design_sheets(tree: Any) -> list[dict[str, str]]:
+    """Return the ``(design (sheet …))`` list with raw exported fields.
+
+    Each entry is ``{"number", "sheet_path", "sheet_name_path",
+    "sheet_file"}`` where ``sheet_path`` is the ``(tstamps …)`` value
+    (e.g. ``"/"`` or ``"/<sheet-uuid>/"``), ``sheet_name_path`` is the
+    ``(name …)`` value (e.g. ``"/Power/"``), and ``sheet_file`` is the
+    title block ``(source …)`` value.  ``source`` is informational only;
+    the authoritative per-component ``Sheetfile`` lives in ``component_info``.
+    """
+    design = _sexp_child(tree, "design")
+    sheets: list[dict[str, str]] = []
+    for sheet in _sexp_children(design, "sheet"):
+        title_block = _sexp_child(sheet, "title_block")
+        sheets.append(
+            {
+                "number": _sexp_atom(_sexp_child(sheet, "number")),
+                "sheet_path": _sexp_atom(_sexp_child(sheet, "tstamps")),
+                "sheet_name_path": _sexp_atom(_sexp_child(sheet, "name")),
+                "sheet_file": _sexp_atom(_sexp_child(title_block, "source")),
+            }
+        )
+    return sheets
+
+
 def parse_kicadsexpr_netlist(text: str) -> dict[str, Any]:
     """Parse a ``kicad-cli sch export netlist --format kicadsexpr`` document.
 
-    Only the two sections the netlist consumer needs are read: the list of
-    component references and the ``(nets …)`` block.  Pin coordinates and
-    wires do not exist in this format.
+    The legacy keys keep their exact semantics: ``components`` is the
+    ordered list of component references and ``nets`` is the list of
+    ``(net (name …) (node (ref …) (pin …)))`` entries.  Two additive keys
+    expose KiCad 10 hierarchy metadata:
 
-    Returns:
-        ``{"components": [ref, …], "nets": [{"name": str,
-        "nodes": [{"ref": str, "pin": str}, …]}, …]}``.
+    - ``component_info`` maps each component reference to
+      ``{"value", "footprint", "sheet_name", "sheet_file", "sheet_path",
+      "sheet_name_path"}``.  ``sheet_path`` is the measured KiCad 10
+      ``(sheetpath (tstamps …))`` value: root ``"/"``, a direct child
+      ``"/<sheet-symbol-uuid>/"``, a grandchild
+      ``"/<parent-sheet-symbol-uuid>/<child-sheet-symbol-uuid>/"`` (no root
+      UUID prefix; trailing slash preserved).  ``sheet_name_path`` is the
+      matching ``(names …)`` text path (``"/Power/Nested/"``).
+      ``sheet_file`` is the exported ``Sheetfile`` value; missing fields are
+      ``""``.  ``footprint`` reads the export's ``(footprint …)`` atom (or a
+      ``Footprint`` property fallback).
+    - ``sheets`` lists ``(design (sheet …))`` entries with ``number``,
+      ``sheet_path`` (``tstamps``), ``sheet_name_path`` (``name``) and
+      ``sheet_file`` (title-block ``source``, informational).  A minimal
+      payload without ``(design …)`` yields an empty list; missing fields
+      normalize to ``""``.
 
     Raises:
         ValueError: the text is not a KiCad netlist export.
@@ -122,11 +199,13 @@ def parse_kicadsexpr_netlist(text: str) -> dict[str, Any]:
 
     components_block = _sexp_child(tree, "components")
     component_refs: list[str] = []
+    component_info: dict[str, dict[str, str]] = {}
     if components_block is not None:
         for comp in _sexp_children(components_block, "comp"):
             ref = _sexp_atom(_sexp_child(comp, "ref"))
             if ref:
                 component_refs.append(ref)
+                component_info[ref] = _parse_comp_info(comp)
 
     nets_block = _sexp_child(tree, "nets")
     if nets_block is None:
@@ -143,7 +222,12 @@ def parse_kicadsexpr_netlist(text: str) -> dict[str, Any]:
                 nodes.append({"ref": ref, "pin": pin})
         nets.append({"name": name, "nodes": nodes})
 
-    return {"components": component_refs, "nets": nets}
+    return {
+        "components": component_refs,
+        "nets": nets,
+        "component_info": component_info,
+        "sheets": _parse_design_sheets(tree),
+    }
 
 
 # ``(property "Sheetfile" "child.kicad_sch")`` is what this plugin writes;
@@ -334,6 +418,340 @@ def _nets_for_components(
         if members:
             nets[net.get("name", "")] = members
     return nets
+
+
+def _relative_sheet_file(path: str, root_dir: str) -> str | None:
+    """Return *path* as a POSIX path relative to *root_dir*, or ``None``.
+
+    ``None`` covers absolute paths outside the root's tree, drive changes
+    and ``..`` traversal, so a host path can never leak into a sheet link.
+    """
+    try:
+        real_root = os.path.realpath(root_dir)
+        real_path = os.path.realpath(path)
+        rel = os.path.relpath(real_path, real_root)
+    except (OSError, ValueError):
+        return None
+    if rel in (os.curdir, os.pardir) or rel.startswith(os.pardir + os.sep):
+        return None
+    if os.path.isabs(rel):
+        return None
+    return rel.replace(os.sep, "/")
+
+
+def _normalize_sheet_file(raw: str, root_dir: str) -> str:
+    """Normalize an exported ``Sheetfile`` to a POSIX path relative to root.
+
+    Relative values are kept as exported (backslashes become ``/`` and
+    redundant segments are removed) unless they try to escape the root
+    directory.  An absolute value is converted relative to *root_dir* when
+    it lies inside the root's tree; otherwise the result is ``""`` so the
+    sync reports the item as unmatched without leaking the host path.
+    """
+    value = (raw or "").strip().replace("\\", "/")
+    if not value:
+        return ""
+    is_absolute = (
+        value.startswith("/") or os.path.isabs(raw) or bool(re.match(r"^[A-Za-z]:/", value))
+    )
+    if is_absolute:
+        candidate = raw if os.path.isabs(raw) else value
+        rel = _relative_sheet_file(candidate, root_dir)
+        return rel or ""
+    normalized = os.path.normpath(value).replace(os.sep, "/")
+    if normalized in (".", "..") or normalized.startswith("../") or normalized.startswith("/"):
+        return ""
+    return normalized
+
+
+def _sheet_children(schematic_path: str) -> list[dict[str, str]]:
+    """Return direct sheet-symbol references of *schematic_path*.
+
+    Each entry has ``uuid`` (the sheet symbol's UUID), ``name`` (its
+    ``Sheetname`` property) and ``file`` (its ``Sheetfile`` property,
+    accepting the ``Sheet file`` / ``Sheet_File`` legacy spellings).
+    Raises on a file that cannot be loaded or parsed.
+    """
+    sch = safe_schematic(schematic_path)
+    raw_sheets = getattr(sch, "sheet", None)
+    children: list[dict[str, str]] = []
+    for sheet_wrapper in _normalize_iterable(raw_sheets):
+        prop_map: dict[str, str] = {}
+        raw_props = getattr(sheet_wrapper, "property", None)
+        for prop in _normalize_iterable(raw_props):
+            raw_tree = getattr(getattr(prop, "_pv", None), "_tree", None)
+            if not isinstance(raw_tree, list) or len(raw_tree) < 3:
+                continue
+            prop_name = raw_tree[1]
+            if not isinstance(prop_name, str):
+                continue
+            prop_map[prop_name.replace(" ", "").replace("_", "").lower()] = str(raw_tree[2])
+        try:
+            sheet_uuid = str(sheet_wrapper.uuid.value)
+        except (AttributeError, TypeError):
+            sheet_uuid = ""
+        children.append(
+            {
+                "uuid": sheet_uuid,
+                "name": str(prop_map.get("sheetname") or ""),
+                "file": str(prop_map.get("sheetfile") or ""),
+            }
+        )
+    return children
+
+
+def schematic_has_child_sheets(schematic_path: str) -> bool:
+    """Return True when *schematic_path* declares any hierarchical sheet symbol.
+
+    ``sync_pcb_from_schematic`` uses this to route multi-sheet roots to
+    :func:`extract_hierarchy_netlist` while keeping the single-page path on
+    :func:`extract_netlist`.  A file that cannot be parsed returns False so
+    the legacy extraction path reports the parse/CLI error as before.
+    """
+    try:
+        return bool(_sheet_children(schematic_path))
+    except Exception:
+        return False
+
+
+def _collect_hierarchy_pages(
+    root_path: str,
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Walk *root_path* and collect every reachable schematic page.
+
+    Returns ``(pages, errors)``.  A page is
+    ``{"file", "sheet_path", "sheet_name", "sheet_file"}`` where ``file`` is
+    the absolute page path, ``sheet_path`` is the KiCad 10 ``tstamps`` link
+    path (``"/"``, ``"/<sheet-uuid>/"``, ``"/<parent>/<child>/"``),
+    ``sheet_name`` is the owning sheet's ``Sheetname`` (root ``"Root"``),
+    and ``sheet_file`` is the POSIX path relative to the root schematic's
+    directory.  Missing files, unreadable pages, cycles, references leaving
+    the root directory and malformed sheet symbols are reported in *errors*.
+    """
+    root_abs = os.path.abspath(root_path)
+    root_dir = os.path.dirname(root_abs)
+    try:
+        root_real = os.path.realpath(root_abs)
+    except OSError:
+        root_real = root_abs
+    pages: list[dict[str, str]] = [
+        {
+            "file": root_abs,
+            "sheet_path": "/",
+            "sheet_name": "Root",
+            "sheet_file": os.path.basename(root_abs),
+        }
+    ]
+    errors: list[str] = []
+    visited: set[str] = {root_real}
+    max_depth = 32
+
+    def walk(parent: dict[str, str], depth: int) -> None:
+        if depth > max_depth:
+            errors.append(f"sheet hierarchy exceeds maximum depth at {parent['sheet_file']}")
+            return
+        try:
+            children = _sheet_children(parent["file"])
+        except Exception as exc:
+            errors.append(f"failed to parse sheet {parent['sheet_file']}: {type(exc).__name__}")
+            return
+        for child in children:
+            raw_file = child["file"].strip()
+            if not raw_file:
+                errors.append(f"sheet symbol in {parent['sheet_file']} has no Sheetfile property")
+                continue
+            file_norm = raw_file.replace("\\", os.sep)
+            parent_dir = os.path.dirname(parent["file"])
+            candidate = (
+                file_norm if os.path.isabs(file_norm) else os.path.join(parent_dir, file_norm)
+            )
+            candidate = os.path.abspath(candidate)
+            rel = _relative_sheet_file(candidate, root_dir)
+            if rel is None:
+                errors.append(
+                    "sheet file escapes the root schematic directory: "
+                    f"{os.path.basename(file_norm)}"
+                )
+                continue
+            if not os.path.isfile(candidate):
+                errors.append(f"sheet file not found: {rel}")
+                continue
+            try:
+                real = os.path.realpath(candidate)
+            except OSError:
+                real = candidate
+            if real in visited:
+                errors.append(f"cyclic or repeated sheet reference: {rel}")
+                continue
+            sheet_uuid = child["uuid"].strip()
+            if not sheet_uuid:
+                errors.append(f"sheet symbol for {rel} in {parent['sheet_file']} has no uuid")
+                continue
+            sheet_name = child["name"].strip()
+            if not sheet_name:
+                errors.append(
+                    f"sheet symbol for {rel} in {parent['sheet_file']} has no Sheetname property"
+                )
+                continue
+            visited.add(real)
+            page = {
+                "file": candidate,
+                "sheet_path": f"{parent['sheet_path']}{sheet_uuid}/",
+                "sheet_name": sheet_name,
+                "sheet_file": rel,
+            }
+            pages.append(page)
+            walk(page, depth + 1)
+
+    walk(pages[0], 0)
+    return pages, errors
+
+
+def _attach_page_metadata(
+    comp: dict[str, Any],
+    page: Mapping[str, str],
+    export_meta: Mapping[str, Any] | None,
+    *,
+    root_dir: str,
+) -> dict[str, Any]:
+    """Merge export sheet metadata and hierarchy fallback onto *comp*."""
+    meta = export_meta or {}
+
+    def pick(export_value: Any, fallback: str) -> str:
+        text = str(export_value or "").strip()
+        return text if text else fallback
+
+    sheet_path = pick(meta.get("sheet_path"), page["sheet_path"])
+    sheet_name = pick(meta.get("sheet_name"), page["sheet_name"])
+    raw_file = pick(meta.get("sheet_file"), page["sheet_file"])
+    sheet_file = _normalize_sheet_file(raw_file, root_dir)
+    sheet_name_path = str(meta.get("sheet_name_path") or "")
+    exported_footprint = str(meta.get("footprint") or "").strip()
+    parser_footprint = str(comp.get("footprint") or "").strip()
+    comp["footprint"] = parser_footprint or exported_footprint
+    if not comp.get("value") and meta.get("value"):
+        comp["value"] = str(meta.get("value"))
+    comp["sheet_path"] = sheet_path
+    comp["sheet_file"] = sheet_file
+    comp["sheet_name"] = sheet_name
+    comp["sheet_name_path"] = sheet_name_path
+    units = comp.get("units")
+    if isinstance(units, dict):
+        for unit_data in units.values():
+            if isinstance(unit_data, dict):
+                unit_data["sheet_path"] = sheet_path
+                unit_data["sheet_file"] = sheet_file
+                unit_data["sheet_name"] = sheet_name
+    return comp
+
+
+def extract_hierarchy_netlist(schematic_path: str) -> dict[str, Any]:
+    """Extract every page's geometry and the full hierarchical netlist.
+
+    Unlike :func:`extract_netlist` (which stays a root-page local view), this
+    entry walks the complete sheet hierarchy from *schematic_path*:
+
+    - the root plus every recursively referenced ``Sheetfile`` page is parsed
+      with :class:`SchematicParser`; all components/units are merged under
+      their reference and annotated with ``sheet_path`` (the KiCad 10
+      ``tstamps`` path: ``"/"``, ``"/<sheet-uuid>/"``,
+      ``"/<parent-uuid>/<child-uuid>/"``), ``sheet_file`` (POSIX path
+      relative to the root schematic's directory) and ``sheet_name`` (the
+      owning sheet's name; root components report ``"Root"``).  Each unit
+      entry also carries these three fields.  Per-component values from the
+      KiCad export (``(sheetpath …)`` / ``Sheetname`` / ``Sheetfile``) are
+      authoritative; missing export metadata falls back to the page values
+      derived from the sheet symbols.  An exported ``Sheetfile`` that is
+      absolute is converted relative to the root directory when inside its
+      tree; if it cannot be made relative, ``sheet_file`` is left empty so
+      the sync reports that reference unmatched without leaking host paths.
+    - ``footprint`` prefers the schematic symbol's ``Footprint`` property
+      and falls back to the export's ``(footprint …)`` atom.
+    - ``nets`` is the full hierarchical export filtered to all collected
+      component references; net names stay exactly as exported (sheet-local
+      nets such as ``/Power/LOCAL`` and ``/Amp/LOCAL`` stay separate, while
+      globals/power nets merge as exported).
+    - ``sheets`` lists every visited page as
+      ``{"sheet_path", "sheet_file", "sheet_name"}``.
+    - ``component_count`` and ``net_count`` match the merged payload.
+
+    Missing/broken child files, cycles, duplicate real component references
+    and parse/export failures return an error dictionary (same shell as
+    :func:`extract_netlist`) and never a root-only fallback.
+    """
+    error_payload: dict[str, Any] = {
+        "error": "",
+        "components": {},
+        "nets": {},
+        "component_count": 0,
+        "net_count": 0,
+        "sheets": [],
+    }
+
+    def fail(message: str) -> dict[str, Any]:
+        payload = dict(error_payload)
+        payload["error"] = message
+        return payload
+
+    pages, page_errors = _collect_hierarchy_pages(schematic_path)
+    if page_errors:
+        return fail("; ".join(page_errors))
+    try:
+        exported = export_kicad_netlist(schematic_path)
+    except Exception as exc:
+        return fail(str(exc))
+
+    root_dir = os.path.dirname(os.path.abspath(schematic_path))
+    export_info = exported.get("component_info") or {}
+    merged: dict[str, dict[str, Any]] = {}
+    sheet_records: list[dict[str, str]] = []
+    for page in pages:
+        sheet_records.append(
+            {
+                "sheet_path": page["sheet_path"],
+                "sheet_file": page["sheet_file"],
+                "sheet_name": page["sheet_name"],
+            }
+        )
+        try:
+            parser = SchematicParser(page["file"])
+            parser._extract_geometry()
+        except Exception as exc:
+            return fail(f"failed to parse sheet {page['sheet_file']}: {type(exc).__name__}")
+        for ref, comp in parser.component_info.items():
+            annotated = _attach_page_metadata(
+                comp,
+                page,
+                export_info.get(ref),
+                root_dir=root_dir,
+            )
+            key = ref
+            if key in merged:
+                if annotated.get("type") == "sheet":
+                    suffix = 2
+                    while f"{ref}#{suffix}" in merged:
+                        suffix += 1
+                    key = f"{ref}#{suffix}"
+                    annotated["reference"] = key
+                else:
+                    return fail(f"duplicate component reference: {ref}")
+            merged[key] = annotated
+
+    real_refs = {
+        ref
+        for ref, comp in merged.items()
+        if not ref.startswith("#") and comp.get("type") != "sheet"
+    }
+    nets = _nets_for_components(exported, real_refs)
+    nets = dict(sorted(nets.items()))
+    sorted_components = dict(sorted(merged.items()))
+    return {
+        "components": sorted_components,
+        "nets": nets,
+        "sheets": sheet_records,
+        "component_count": len(sorted_components),
+        "net_count": len(nets),
+    }
 
 
 def _angle_to_direction_screen(angle_deg: float) -> str:

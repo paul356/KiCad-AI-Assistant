@@ -3,10 +3,13 @@
 ``sync_pcb_from_schematic`` is the sole schematic-to-board sync entry.  It
 rewrites the ``.kicad_pcb`` file directly from the schematic netlist with no
 running KiCad instance, so the result is a deterministic, assertable board
-state.
+state.  Single-page roots keep the legacy root-page path; hierarchical
+multi-sheet roots sync every reachable page with per-component sheet links
+and full hierarchical net names.
 """
 
 import os
+import re
 from typing import Any
 import uuid
 
@@ -17,7 +20,11 @@ from kcaa.tools.pcb_library_tools import (
     _find_footprint_mod_path,
     _place_many_footprints,
 )
-from kcaa.utils.netlist_parser import extract_netlist
+from kcaa.utils.netlist_parser import (
+    extract_hierarchy_netlist,
+    extract_netlist,
+    schematic_has_child_sheets,
+)
 from kcaa.utils.pcb_footprint_utils import (
     create_fp_property,
     find_footprint,
@@ -32,7 +39,7 @@ from kcaa.utils.project_resolution import project_name
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 # Placement grid for freshly added footprints: a deterministic vertical
-# column (10 mm spacing, +Y down).  Layout optimisation is out of scope.
+# column (10 mm spacing, +Y down).  Layout optimisation is not performed.
 _PLACE_SPACING_MM = 10.0
 
 # The sheet-association properties written for every synced footprint.
@@ -142,10 +149,13 @@ def _footprint_pad_numbers(mod_path: str) -> list[str]:
 
 
 def _sheet_link_values(schematic_path: str) -> dict[str, str]:
-    """Return the root-sheet association values for *schematic_path*.
+    """Return the legacy single-page/root sheet association values.
 
-    Values follow ``kicad-cli sch export netlist`` (10.0.6) for a root-sheet
-    symbol, with one deliberate departure for ``Sheetfile``:
+    This helper is the single-page (no hierarchical sub-sheets) convention
+    used by ``sync_pcb_from_schematic``; multi-page roots use each
+    component's own exported sheet metadata instead.  Values follow
+    ``kicad-cli sch export netlist`` (10.0.6) for the root sheet symbol, with
+    one deliberate departure for ``Sheetfile``:
 
     - ``Sheetname`` — the owning project's stem, resolved through the shared
       ``project_name`` helper: the ``.kicad_pro`` in the schematic's
@@ -160,12 +170,6 @@ def _sheet_link_values(schematic_path: str) -> dict[str, str]:
       basename.
     - ``path`` — ``"/"``: the root sheet path, matching the export's
       ``(sheetpath (names "/") (tstamps "/"))`` in both modes.
-
-    For a component on a hierarchical sub-sheet (not surfaced by
-    ``extract_netlist``'s parsed component set, so out of scope here), the
-    values would instead be that sub-sheet's ``list_sheet_symbols`` fields:
-    ``Sheetfile`` = the sheet symbol's ``sheet_file``, ``Sheetname`` =
-    ``sheet_name``, and ``path`` = ``"/<root uuid>/<sheet symbol uuid>"``.
     """
     project = project_name(schematic_path)
     return {
@@ -173,6 +177,66 @@ def _sheet_link_values(schematic_path: str) -> dict[str, str]:
         "Sheetname": project or "Root",
         "path": "/",
     }
+
+
+def _is_relative_sheet_file(value: str) -> bool:
+    """True when *value* is a safe POSIX-style path relative to the root."""
+    if not value or value.startswith("/") or "\\" in value:
+        return False
+    if os.path.isabs(value):
+        return False
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    first = parts[0]
+    return not (len(first) >= 2 and first[0].isalpha() and first[1] == ":")
+
+
+def _component_sheet_fields(comp: dict[str, Any]) -> dict[str, str]:
+    """Return sanitized per-component ``sheet_path``/``sheet_file``/``sheet_name``.
+
+    ``sheet_file`` is blanked unless it is a safe path relative to the root
+    schematic, so an unresolved absolute host path can never be echoed in
+    the tool result.
+    """
+    sheet_file = str(comp.get("sheet_file") or "")
+    if not _is_relative_sheet_file(sheet_file):
+        sheet_file = ""
+    return {
+        "sheet_path": str(comp.get("sheet_path") or ""),
+        "sheet_file": sheet_file,
+        "sheet_name": str(comp.get("sheet_name") or ""),
+    }
+
+
+def _component_sheet_link(comp: dict[str, Any]) -> dict[str, str] | None:
+    """Return the per-component sheet-link values, or ``None`` when invalid."""
+    sheet_file = str(comp.get("sheet_file") or "")
+    sheet_name = str(comp.get("sheet_name") or "")
+    sheet_path = str(comp.get("sheet_path") or "")
+    if not sheet_file or not sheet_name or not sheet_path:
+        return None
+    if not _is_relative_sheet_file(sheet_file):
+        return None
+    return {"Sheetfile": sheet_file, "Sheetname": sheet_name, "path": sheet_path}
+
+
+_ABS_PATH_TOKEN = re.compile(r"(?<![\w.])/(?:[^\s;,)='\"]+/?)")
+_DRIVE_PATH_TOKEN = re.compile(r"[A-Za-z]:[\\/][^\s;,)='\"]+")
+
+
+def _redact_local_paths(message: str, schematic_path: str, pcb_path: str) -> str:
+    """Replace host-specific directories in a multi-page diagnostic."""
+    text = message
+    for candidate in (
+        os.path.dirname(os.path.abspath(schematic_path)),
+        os.path.dirname(os.path.abspath(pcb_path)),
+        os.path.expanduser("~"),
+    ):
+        if candidate and candidate != os.sep:
+            text = text.replace(candidate, ".")
+    text = _ABS_PATH_TOKEN.sub("<path>", text)
+    return _DRIVE_PATH_TOKEN.sub("<path>", text)
 
 
 def _synthesize_fp_property(fp_node: list[Any], name: str, value: str) -> None:
@@ -264,32 +328,53 @@ def register_sync_tools(mcp: FastMCP) -> None:
           ``add_footprints_to_pcb`` (name-only pad ``(net "<name>")``
           references, no top-level net table); new footprints are laid out
           in a single deterministic column at ``x = 0``, ``y = 0, 10, 20,
-          ...`` mm (+Y down) in ascending reference order — layout
-          optimisation is out of scope;
+          ...`` mm (+Y down) in ascending global reference order — layout
+          optimisation is not performed;
         - **updates** only the pad nets of references already on the board
           (never moves, deletes, or re-footprints them);
         - **writes** the ``Sheetfile`` / ``Sheetname`` / ``path`` sheet
           association properties so the footprint links back to its
-          schematic sheet (root-sheet scope: ``Sheetfile`` = the schematic
-          file name, ``Sheetname`` = the owning project's stem from the
-          shared ``project_name`` resolver — the same-directory
-          ``.kicad_pro`` (preferring a stem match), else the nearest
-          enclosing ancestor project, else standalone ``"Root"``;
-          ``path`` = ``"/"``);
+          schematic sheet;
         - **skips** power/flag symbols (``#``-prefixed references such as
           ``#PWR01``) and hierarchical sheet symbols (``type == "sheet"``
           pseudo-components), which have no board footprint to place or
           update.
 
+        **Single-page schematics** (roots with no sheet symbols) keep the
+        original root-page path through ``extract_netlist`` and the legacy
+        sheet convention: ``Sheetfile`` = the schematic file name,
+        ``Sheetname`` = the owning project's stem from the shared
+        ``project_name`` resolver — the same-directory ``.kicad_pro``
+        (preferring a stem match), else the nearest enclosing ancestor
+        project, else standalone ``"Root"`` — and ``path`` = ``"/"``.
+
+        **Hierarchical multi-page schematics** are detected from the root's
+        sheet symbols and read through the full-hierarchy extractor (root
+        plus every recursively referenced page; no root-only fallback).
+        Every real component on every page participates:
+        ``Sheetfile`` is the exported POSIX sheet file path relative to the
+        root directory (never an absolute host path; an absolute export
+        value is converted relative to the root when inside its tree and
+        otherwise reported in ``unmatched``), ``Sheetname`` is the owning
+        sheet's name (root components report ``"Root"`` as KiCad exports),
+        and ``path`` is the exported ``sheetpath.tstamps`` value
+        (``"/"``, ``"/<sheet-uuid>/"``, ``"/<parent-uuid>/<child-uuid>/"``).
+        Pad nets come from the full hierarchical export, so same-named local
+        labels on different sub-pages stay separate while globals, power
+        nets and hierarchical sheet-pin links connect as KiCad exports them.
+        New footprints are still laid out in one column numbered from 0 in
+        ascending global reference order across all pages.
+
         ``dry_run`` defaults to **True** and returns the plan without
-        touching the board; only an explicit ``dry_run=False`` writes
-        (atomic write plus a ``.bak`` backup).  Per-item failures never
-        abort the batch; ``success`` reflects whether any hard error
-        (missing schematic/board, unavailable kicad-cli, or a failed write)
-        occurred.
+        touching the board (bytes/mtime unchanged, no ``.bak``); only an
+        explicit ``dry_run=False`` writes (atomic write plus a ``.bak``
+        backup).  Per-item failures never abort the batch; ``success``
+        reflects whether any hard error (missing schematic/board, hierarchy
+        or netlist failure, unavailable kicad-cli, or a failed write)
+        occurred.  A second sync with the same inputs is idempotent.
 
         Args:
-            schematic_path: Path to the ``.kicad_sch`` to sync from.
+            schematic_path: Path to the root ``.kicad_sch`` to sync from.
             pcb_path: Path to the ``.kicad_pcb`` board to sync into.
             dry_run: Return the plan only; do not write the board.
             place_missing: Place references missing from the board; when
@@ -306,10 +391,18 @@ def register_sync_tools(mcp: FastMCP) -> None:
             (``[{"ref", "pads", "previous"}]``), ``unchanged`` (list of
             refs), ``unmatched`` (``[{"ref", "footprint", "reason"}]`` —
             references that cannot be placed, including missing/empty
-            ``Footprint``, unresolved footprint, and references skipped
-            because ``place_missing=False``), ``missing_nets``
-            (``[{"ref", "footprint", "pad"}]``) and ``errors`` — each list
-            ordered by ref.
+            ``Footprint``, unresolved footprint, invalid sheet file paths,
+            and references skipped because ``place_missing=False``),
+            ``missing_nets`` (``[{"ref", "footprint", "pad"}]``) and
+            ``errors`` — each list ordered by ref (missing nets by ref then
+            pad).  For hierarchical multi-page schematics only, the payload
+            also carries ``sheet_links`` mapping every synced reference
+            (``added`` ∪ ``updated`` ∪ ``unchanged``) to its
+            ``{"Sheetfile", "Sheetname", "path"}`` values, and multi-page
+            ``added`` / ``updated`` / ``unmatched`` / ``missing_nets`` items
+            carry ``sheet_path`` (the ``path`` value), ``sheet_file`` and
+            ``sheet_name`` for that component.  Single-page output keeps
+            exactly its original keys and item shapes.
         """
         if not os.path.exists(schematic_path):
             return _result(
@@ -329,9 +422,16 @@ def register_sync_tools(mcp: FastMCP) -> None:
                 False, dry_run, errors=[f"{pcb_path} does not look like a .kicad_pcb file"]
             )
 
-        netlist = extract_netlist(schematic_path)
+        hierarchical = schematic_has_child_sheets(schematic_path)
+        if hierarchical:
+            netlist = extract_hierarchy_netlist(schematic_path)
+        else:
+            netlist = extract_netlist(schematic_path)
         if netlist.get("error"):
-            return _result(False, dry_run, errors=[str(netlist["error"])])
+            message = str(netlist["error"])
+            if hierarchical:
+                message = _redact_local_paths(message, schematic_path, pcb_path)
+            return _result(False, dry_run, errors=[message])
 
         components: dict[str, Any] = netlist.get("components") or {}
         nets: dict[str, Any] = netlist.get("nets") or {}
@@ -347,6 +447,7 @@ def register_sync_tools(mcp: FastMCP) -> None:
         unchanged: list[str] = []
         unmatched: list[dict[str, Any]] = []
         missing_nets: list[dict[str, Any]] = []
+        sheet_links: dict[str, dict[str, str]] = {}
 
         for ref in sorted(components):
             comp = components[ref]
@@ -356,68 +457,107 @@ def register_sync_tools(mcp: FastMCP) -> None:
             # or reported as unmatched.
             if ref.startswith("#") or comp.get("type") == "sheet":
                 continue
+            sheet_fields = _component_sheet_fields(comp) if hierarchical else None
+            link_values = _component_sheet_link(comp) if hierarchical else None
+            if hierarchical and link_values is None:
+                item: dict[str, Any] = {
+                    "ref": ref,
+                    "footprint": str(comp.get("footprint") or "").strip(),
+                    "reason": (
+                        "Sheet association is missing or Sheetfile is not a "
+                        "relative path under the root schematic"
+                    ),
+                }
+                item.update(sheet_fields or {})
+                unmatched.append(item)
+                continue
             pad_net = _pad_net_map_for(nets, ref)
             footprint = str(comp.get("footprint") or "").strip()
 
             if ref in existing:
                 if not update_nets:
                     unchanged.append(ref)
+                    if hierarchical and link_values is not None:
+                        sheet_links[ref] = link_values
                     continue
                 current = _read_pad_nets(existing[ref])
                 changes = {pad: net for pad, net in pad_net.items() if current.get(pad, "") != net}
                 if changes:
-                    updated.append(
-                        {
-                            "ref": ref,
-                            "pads": changes,
-                            "previous": {pad: current.get(pad, "") for pad in sorted(changes)},
-                        }
-                    )
+                    item = {
+                        "ref": ref,
+                        "pads": changes,
+                        "previous": {
+                            pad: current.get(pad, "") for pad in sorted(changes, key=_pad_sort_key)
+                        },
+                    }
+                    if hierarchical:
+                        item.update(sheet_fields or {})
+                    updated.append(item)
+                    if hierarchical and link_values is not None:
+                        sheet_links[ref] = link_values
                 else:
                     unchanged.append(ref)
+                    if hierarchical and link_values is not None:
+                        sheet_links[ref] = link_values
                 continue
 
             # Reference missing from the board.
             if not place_missing:
-                unmatched.append(
-                    {
-                        "ref": ref,
-                        "footprint": footprint,
-                        "reason": (
-                            "place_missing=False: reference missing from board "
-                            "and placement disabled"
-                        ),
-                    }
-                )
+                item = {
+                    "ref": ref,
+                    "footprint": footprint,
+                    "reason": (
+                        "place_missing=False: reference missing from board and placement disabled"
+                    ),
+                }
+                if hierarchical:
+                    item.update(sheet_fields or {})
+                unmatched.append(item)
                 continue
             if not footprint:
-                unmatched.append(
-                    {
-                        "ref": ref,
-                        "footprint": footprint,
-                        "reason": "Footprint property is missing or empty on the schematic symbol",
-                    }
-                )
+                item = {
+                    "ref": ref,
+                    "footprint": footprint,
+                    "reason": "Footprint property is missing or empty on the schematic symbol",
+                }
+                if hierarchical:
+                    item.update(sheet_fields or {})
+                unmatched.append(item)
                 continue
             try:
                 header, mod_path, _scanned = _find_footprint_mod_path(footprint, None, pcb_path)
             except ValueError as exc:
-                unmatched.append({"ref": ref, "footprint": footprint, "reason": str(exc)})
+                reason = str(exc)
+                if hierarchical:
+                    reason = _redact_local_paths(reason, schematic_path, pcb_path)
+                item = {"ref": ref, "footprint": footprint, "reason": reason}
+                if hierarchical:
+                    item.update(sheet_fields or {})
+                unmatched.append(item)
                 continue
-            missing = sorted(pad for pad in _footprint_pad_numbers(mod_path) if pad not in pad_net)
+            missing = sorted(
+                (pad for pad in _footprint_pad_numbers(mod_path) if pad not in pad_net),
+                key=_pad_sort_key,
+            )
             if missing:
                 for pad in missing:
-                    missing_nets.append({"ref": ref, "footprint": footprint, "pad": pad})
+                    item = {"ref": ref, "footprint": footprint, "pad": pad}
+                    if hierarchical:
+                        item.update(sheet_fields or {})
+                    missing_nets.append(item)
                 continue
             position = _placement_position(len(added))
-            added.append(
-                {
-                    "ref": ref,
-                    "footprint": header,
-                    "position": list(position),
-                    "pads": pad_net,
-                }
-            )
+            item = {
+                "ref": ref,
+                "footprint": header,
+                "position": list(position),
+                "pads": pad_net,
+            }
+            if hierarchical:
+                item.update(sheet_fields or {})
+            added.append(item)
+            if hierarchical and link_values is not None:
+                sheet_links[ref] = link_values
 
         result = _result(
             True,
@@ -428,6 +568,8 @@ def register_sync_tools(mcp: FastMCP) -> None:
             unmatched=unmatched,
             missing_nets=missing_nets,
         )
+        if hierarchical:
+            result["sheet_links"] = {ref: sheet_links[ref] for ref in sorted(sheet_links)}
 
         if dry_run:
             return result
@@ -454,7 +596,11 @@ def register_sync_tools(mcp: FastMCP) -> None:
                 data = load_pcb(pcb_path)
             except (FileNotFoundError, ValueError, OSError) as exc:
                 errors.append(f"cannot re-read board: {exc}")
-                return _result(
+                if hierarchical:
+                    errors = [
+                        _redact_local_paths(error, schematic_path, pcb_path) for error in errors
+                    ]
+                failure_result = _result(
                     False,
                     dry_run,
                     added=added,
@@ -464,6 +610,9 @@ def register_sync_tools(mcp: FastMCP) -> None:
                     missing_nets=missing_nets,
                     errors=errors,
                 )
+                if hierarchical:
+                    failure_result["sheet_links"] = result["sheet_links"]
+                return failure_result
 
             changed = False
             if update_nets:
@@ -475,18 +624,29 @@ def register_sync_tools(mcp: FastMCP) -> None:
                     changed = True
 
             if write_sheet_link:
-                link = _sheet_link_values(schematic_path)
                 link_refs = sorted(
                     {item["ref"] for item in added}
                     | {item["ref"] for item in updated}
                     | set(unchanged)
                 )
-                for ref in link_refs:
-                    node = _find_fp(data, ref)
-                    if node is None:
-                        continue
-                    if _apply_sheet_link(node, link):
-                        changed = True
+                if hierarchical:
+                    for ref in link_refs:
+                        link = result["sheet_links"].get(ref)
+                        if not link:
+                            continue
+                        node = _find_fp(data, ref)
+                        if node is None:
+                            continue
+                        if _apply_sheet_link(node, link):
+                            changed = True
+                else:
+                    link = _sheet_link_values(schematic_path)
+                    for ref in link_refs:
+                        node = _find_fp(data, ref)
+                        if node is None:
+                            continue
+                        if _apply_sheet_link(node, link):
+                            changed = True
 
             if changed:
                 try:
@@ -495,6 +655,8 @@ def register_sync_tools(mcp: FastMCP) -> None:
                     errors.append(f"failed to write board: {exc}")
 
         if errors:
+            if hierarchical:
+                errors = [_redact_local_paths(error, schematic_path, pcb_path) for error in errors]
             result["success"] = False
             result["errors"] = errors
         return result
