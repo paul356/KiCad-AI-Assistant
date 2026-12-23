@@ -347,6 +347,38 @@ def build_sync_hierarchy_fixture(tmp_path: Path, *, split_u10: bool = False) -> 
     }
 
 
+def build_subdir_sync_hierarchy_fixture(tmp_path: Path) -> dict:
+    """Create a fixture with Power/Nested pages one directory below root.
+
+    The root sheet symbol references ``sub/power.kicad_sch`` while the Power
+    page references its child with the parent-relative ``nested.kicad_sch``,
+    matching KiCad's nested sheet-file convention.
+    """
+    fx = build_sync_hierarchy_fixture(tmp_path)
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    shutil.move(fx["child1_path"], sub / "power.kicad_sch")
+    shutil.move(fx["nested_path"], sub / "nested.kicad_sch")
+    root_path = Path(fx["root_path"])
+    text = root_path.read_text(encoding="utf-8")
+    assert '"power.kicad_sch"' in text
+    root_path.write_text(
+        text.replace('"power.kicad_sch"', '"sub/power.kicad_sch"'),
+        encoding="utf-8",
+    )
+    _remove_backup(str(root_path))
+    result = dict(fx)
+    result["child1_path"] = str(sub / "power.kicad_sch")
+    result["nested_path"] = str(sub / "nested.kicad_sch")
+    expected = {ref: dict(link) for ref, link in fx["expected_sheet_links"].items()}
+    for ref in ("R10", "R11", "R12", "R13", "R14", "R16", "R17"):
+        expected[ref]["Sheetfile"] = "sub/power.kicad_sch"
+    for ref in ("R30", "R31"):
+        expected[ref]["Sheetfile"] = "nested.kicad_sch"
+    result["expected_sheet_links"] = expected
+    return result
+
+
 def fake_export_payload(fx: dict) -> dict:
     """Return a complete parsed ``kicadsexpr`` export for the fixture."""
     connected: dict[tuple[str, str], str] = {
@@ -425,6 +457,7 @@ __all__ = [
     "DUALR_MOD",
     "FOOTPRINTS",
     "REAL_REFS",
+    "build_subdir_sync_hierarchy_fixture",
     "build_sync_hierarchy_fixture",
     "fake_export_payload",
 ]

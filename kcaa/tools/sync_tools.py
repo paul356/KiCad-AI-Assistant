@@ -149,27 +149,20 @@ def _footprint_pad_numbers(mod_path: str) -> list[str]:
 
 
 def _sheet_link_values(schematic_path: str) -> dict[str, str]:
-    """Return the legacy single-page/root sheet association values.
+    """Return the legacy single-page sheet-link convention.
 
-    This helper is the single-page (no hierarchical sub-sheets) convention
-    used by ``sync_pcb_from_schematic``; multi-page roots use each
-    component's own exported sheet metadata instead.  Values follow
-    ``kicad-cli sch export netlist`` (10.0.6) for the root sheet symbol, with
-    one deliberate departure for ``Sheetfile``:
+    This helper is used by ``sync_pcb_from_schematic`` only for single-page
+    schematics (roots with no sheet symbols).  It is a historical
+    single-page convention, **not** the KiCad exported sheet association:
+    multi-page roots use each component's exported metadata instead (KiCad
+    10.0.6 reports ``Sheetname="Root"`` on the root page).
 
-    - ``Sheetname`` — the owning project's stem, resolved through the shared
-      ``project_name`` helper: the ``.kicad_pro`` in the schematic's
-      directory when present (preferring the stem-matching project), else
-      the project declared in the nearest enclosing ancestor directory, or
-      ``None`` when the schematic belongs to no project — in which case the
-      export's standalone ``"Root"`` name is used (``kicad-cli`` emits the
-      project stem, e.g. ``"demo"``, in project mode).
+    - ``Sheetname`` — the owning project's stem from the shared
+      ``project_name`` helper (the same-directory ``.kicad_pro`` preferring
+      a stem match, else the nearest enclosing ancestor project), or
+      ``"Root"`` when no project is found.
     - ``Sheetfile`` — the schematic file name (``os.path.basename``).
-      Standalone KiCad emits a cwd-relative path in project-less mode,
-      while project mode emits this basename; sync always uses the
-      basename.
-    - ``path`` — ``"/"``: the root sheet path, matching the export's
-      ``(sheetpath (names "/") (tstamps "/"))`` in both modes.
+    - ``path`` — ``"/"`` (the root sheet path).
     """
     project = project_name(schematic_path)
     return {
@@ -180,7 +173,7 @@ def _sheet_link_values(schematic_path: str) -> dict[str, str]:
 
 
 def _is_relative_sheet_file(value: str) -> bool:
-    """True when *value* is a safe POSIX-style path relative to the root."""
+    """True when *value* is a safe POSIX-style relative path (no traversal)."""
     if not value or value.startswith("/") or "\\" in value:
         return False
     if os.path.isabs(value):
@@ -195,9 +188,9 @@ def _is_relative_sheet_file(value: str) -> bool:
 def _component_sheet_fields(comp: dict[str, Any]) -> dict[str, str]:
     """Return sanitized per-component ``sheet_path``/``sheet_file``/``sheet_name``.
 
-    ``sheet_file`` is blanked unless it is a safe path relative to the root
-    schematic, so an unresolved absolute host path can never be echoed in
-    the tool result.
+    ``sheet_file`` is blanked unless it is a safe relative path (component
+    export values may be parent-page relative for nested sheets), so an
+    unresolved absolute host path can never be echoed in the tool result.
     """
     sheet_file = str(comp.get("sheet_file") or "")
     if not _is_relative_sheet_file(sheet_file):
@@ -221,21 +214,61 @@ def _component_sheet_link(comp: dict[str, Any]) -> dict[str, str] | None:
     return {"Sheetfile": sheet_file, "Sheetname": sheet_name, "path": sheet_path}
 
 
-_ABS_PATH_TOKEN = re.compile(r"(?<![\w.])/(?:[^\s;,)='\"]+/?)")
-_DRIVE_PATH_TOKEN = re.compile(r"[A-Za-z]:[\\/][^\s;,)='\"]+")
+_SYSTEM_ROOT_NAMES = (
+    "home",
+    "Users",
+    "tmp",
+    "var",
+    "private",
+    "mnt",
+    "opt",
+    "root",
+    "srv",
+    "etc",
+    "usr",
+    "dev",
+    "proc",
+    "workspace",
+    "data",
+)
+_SYSTEM_ROOT_PREFIXES = tuple(f"/{name}/" for name in _SYSTEM_ROOT_NAMES)
+_POSIX_ABS_PATH_TOKEN = re.compile(
+    r"(?<![\w.])(?:"
+    + "|".join(re.escape(prefix) for prefix in _SYSTEM_ROOT_PREFIXES)
+    + r")[^\s;,:)='\"]*"
+)
+_DRIVE_PATH_TOKEN = re.compile(r"(?<![\w])[A-Za-z]:[\\/][^\s;,:)='\"]*")
 
 
 def _redact_local_paths(message: str, schematic_path: str, pcb_path: str) -> str:
-    """Replace host-specific directories in a multi-page diagnostic."""
+    """Redact host-specific paths in a multi-page diagnostic.
+
+    Known schematic/PCB/home directories are replaced first; any remaining
+    absolute-looking host paths are then redacted only for known POSIX root
+    prefixes or Windows drive paths, so net names such as ``/Power/LOCAL``
+    and ``/SIG`` stay intact.
+    """
+    directories: set[str] = set()
+    for path in (schematic_path, pcb_path):
+        directories.add(os.path.dirname(os.path.abspath(path)))
+        try:
+            directories.add(os.path.dirname(os.path.realpath(path)))
+        except OSError:
+            pass
+    home = os.path.expanduser("~")
+    directories.add(home)
+    try:
+        directories.add(os.path.realpath(home))
+    except OSError:
+        pass
     text = message
-    for candidate in (
-        os.path.dirname(os.path.abspath(schematic_path)),
-        os.path.dirname(os.path.abspath(pcb_path)),
-        os.path.expanduser("~"),
+    for candidate in sorted(
+        (directory for directory in directories if directory and directory != os.sep),
+        key=len,
+        reverse=True,
     ):
-        if candidate and candidate != os.sep:
-            text = text.replace(candidate, ".")
-    text = _ABS_PATH_TOKEN.sub("<path>", text)
+        text = text.replace(candidate, ".")
+    text = _POSIX_ABS_PATH_TOKEN.sub("<path>", text)
     return _DRIVE_PATH_TOKEN.sub("<path>", text)
 
 
@@ -342,20 +375,25 @@ def register_sync_tools(mcp: FastMCP) -> None:
 
         **Single-page schematics** (roots with no sheet symbols) keep the
         original root-page path through ``extract_netlist`` and the legacy
-        sheet convention: ``Sheetfile`` = the schematic file name,
+        single-page sheet-link convention (not the KiCad exported
+        association): ``Sheetfile`` = the schematic file name,
         ``Sheetname`` = the owning project's stem from the shared
         ``project_name`` resolver — the same-directory ``.kicad_pro``
         (preferring a stem match), else the nearest enclosing ancestor
-        project, else standalone ``"Root"`` — and ``path`` = ``"/"``.
+        project, else ``"Root"`` — and ``path`` = ``"/"``.
 
         **Hierarchical multi-page schematics** are detected from the root's
         sheet symbols and read through the full-hierarchy extractor (root
         plus every recursively referenced page; no root-only fallback).
         Every real component on every page participates:
-        ``Sheetfile`` is the exported POSIX sheet file path relative to the
-        root directory (never an absolute host path; an absolute export
-        value is converted relative to the root when inside its tree and
-        otherwise reported in ``unmatched``), ``Sheetname`` is the owning
+        ``Sheetfile`` is KiCad's exported ``Sheetfile`` value as written by
+        sync (never an absolute host path; an absolute export value is
+        converted relative to the root when inside its tree and otherwise
+        reported in ``unmatched``).  For a nested child sheet that value is
+        relative to its parent page's directory as KiCad exports it (e.g.
+        ``nested.kicad_sch`` for ``sub/power.kicad_sch`` referencing
+        ``sub/nested.kicad_sch``), while internal unit/``sheets`` fallback
+        metadata uses root-relative paths.  ``Sheetname`` is the owning
         sheet's name (root components report ``"Root"`` as KiCad exports),
         and ``path`` is the exported ``sheetpath.tstamps`` value
         (``"/"``, ``"/<sheet-uuid>/"``, ``"/<parent-uuid>/<child-uuid>/"``).

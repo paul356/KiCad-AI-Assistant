@@ -440,13 +440,16 @@ def _relative_sheet_file(path: str, root_dir: str) -> str | None:
 
 
 def _normalize_sheet_file(raw: str, root_dir: str) -> str:
-    """Normalize an exported ``Sheetfile`` to a POSIX path relative to root.
+    """Normalize a raw sheet file value for safe output/sync use.
 
     Relative values are kept as exported (backslashes become ``/`` and
     redundant segments are removed) unless they try to escape the root
-    directory.  An absolute value is converted relative to *root_dir* when
-    it lies inside the root's tree; otherwise the result is ``""`` so the
-    sync reports the item as unmatched without leaking the host path.
+    directory.  KiCad exports a nested child's ``Sheetfile`` relative to its
+    parent page's directory, so a relative value is intentionally not joined
+    to *root_dir* here; component-level ``sheet_file`` preserves that
+    export semantics.  An absolute value is converted relative to *root_dir*
+    when it lies inside the root's tree; otherwise the result is ``""`` so
+    the sync reports the item as unmatched without leaking the host path.
     """
     value = (raw or "").strip().replace("\\", "/")
     if not value:
@@ -464,28 +467,45 @@ def _normalize_sheet_file(raw: str, root_dir: str) -> str:
     return normalized
 
 
+def _sheet_property_map(sheet_wrapper: Any) -> dict[str, Any]:
+    """Return normalized properties of one sheet-symbol wrapper.
+
+    Keys are lower-cased with spaces/underscores removed, so ``Sheetname``,
+    ``Sheetfile``, ``Sheet file`` and ``Sheet_File`` all resolve through the
+    same lookup.  Shared by :func:`_sheet_children` (hierarchy walk) and
+    :meth:`SchematicParser._extract_sheet_components` so sheet property
+    parsing lives in one place.
+    """
+    prop_map: dict[str, Any] = {}
+    try:
+        raw_props = sheet_wrapper.property
+    except AttributeError:
+        raw_props = None
+    for prop in _normalize_iterable(raw_props):
+        raw_tree = getattr(getattr(prop, "_pv", None), "_tree", None)
+        if not isinstance(raw_tree, list) or len(raw_tree) < 3:
+            continue
+        prop_name = raw_tree[1]
+        if not isinstance(prop_name, str):
+            continue
+        prop_map[prop_name.replace(" ", "").replace("_", "").lower()] = raw_tree[2]
+    return prop_map
+
+
 def _sheet_children(schematic_path: str) -> list[dict[str, str]]:
     """Return direct sheet-symbol references of *schematic_path*.
 
     Each entry has ``uuid`` (the sheet symbol's UUID), ``name`` (its
     ``Sheetname`` property) and ``file`` (its ``Sheetfile`` property,
-    accepting the ``Sheet file`` / ``Sheet_File`` legacy spellings).
-    Raises on a file that cannot be loaded or parsed.
+    accepting the ``Sheet file`` / ``Sheet_File`` legacy spellings via
+    :func:`_sheet_property_map`).  Raises on a file that cannot be loaded or
+    parsed.
     """
     sch = safe_schematic(schematic_path)
     raw_sheets = getattr(sch, "sheet", None)
     children: list[dict[str, str]] = []
     for sheet_wrapper in _normalize_iterable(raw_sheets):
-        prop_map: dict[str, str] = {}
-        raw_props = getattr(sheet_wrapper, "property", None)
-        for prop in _normalize_iterable(raw_props):
-            raw_tree = getattr(getattr(prop, "_pv", None), "_tree", None)
-            if not isinstance(raw_tree, list) or len(raw_tree) < 3:
-                continue
-            prop_name = raw_tree[1]
-            if not isinstance(prop_name, str):
-                continue
-            prop_map[prop_name.replace(" ", "").replace("_", "").lower()] = str(raw_tree[2])
+        prop_map = _sheet_property_map(sheet_wrapper)
         try:
             sheet_uuid = str(sheet_wrapper.uuid.value)
         except (AttributeError, TypeError):
@@ -617,12 +637,14 @@ def _attach_page_metadata(
     """Merge export sheet metadata and hierarchy fallback onto *comp*.
 
     Component-level sheet fields use the exported association (falling back
-    to *page* when the export has no metadata for this reference).  Unit-level
-    fields always describe *page*, the sheet where that unit is placed; this
-    matters for a multi-unit symbol whose units live on different pages while
-    KiCad exports only one component-level association.  The cross-page merge
-    in :func:`extract_hierarchy_netlist` keeps the exported component fields
-    and each unit's own page fields.
+    to *page* when the export has no metadata for this reference).  A
+    relative exported ``sheet_file`` stays relative to the parent page's
+    directory when KiCad exports a nested sheet, while unit-level fields
+    always describe *page* with a root-relative ``sheet_file``; this matters
+    for a multi-unit symbol whose units live on different pages while KiCad
+    exports only one component-level association.  The cross-page merge in
+    :func:`extract_hierarchy_netlist` keeps the exported component fields and
+    each unit's own page fields.
     """
     meta = export_meta or {}
 
@@ -723,17 +745,23 @@ def extract_hierarchy_netlist(schematic_path: str) -> dict[str, Any]:
       with :class:`SchematicParser`; all components/units are merged under
       their reference and annotated with ``sheet_path`` (the KiCad 10
       ``tstamps`` path: ``"/"``, ``"/<sheet-uuid>/"``,
-      ``"/<parent-uuid>/<child-uuid>/"``), ``sheet_file`` (POSIX path
-      relative to the root schematic's directory) and ``sheet_name`` (the
-      owning sheet's name; root components report ``"Root"``).  Each unit
-      entry carries these fields for the page where that unit is placed.
-      Per-component values from the KiCad export (``(sheetpath …)`` /
-      ``Sheetname`` / ``Sheetfile``) are authoritative; when export metadata
-      is missing the component falls back to the first page (page traversal
-      order) where the reference appears.  An exported ``Sheetfile`` that is
-      absolute is converted relative to the root directory when inside its
-      tree; if it cannot be made relative, ``sheet_file`` is left empty so
-      the sync reports that reference unmatched without leaking host paths.
+      ``"/<parent-uuid>/<child-uuid>/"``), ``sheet_file`` (the ``Sheetfile``
+      value) and ``sheet_name`` (the owning sheet's name; root components
+      report ``"Root"``).  For a component, ``sheet_file`` is the exported
+      value as sync writes it: for a nested child page KiCad exports it
+      relative to that child's **parent page directory** (e.g.
+      ``nested.kicad_sch`` for ``sub/power.kicad_sch`` referencing
+      ``sub/nested.kicad_sch``); a relative value is kept in that form.
+      An exported ``Sheetfile`` that is absolute is converted relative to
+      the root directory when inside its tree; if it cannot be made
+      relative, ``sheet_file`` is left empty so the sync reports that
+      reference unmatched without leaking host paths.  Each unit entry
+      carries root-relative page fields for the page where that unit is
+      placed, and ``sheets`` entries also use root-relative ``sheet_file``
+      (fallback metadata).  Per-component values from the KiCad export
+      (``(sheetpath …)`` / ``Sheetname`` / ``Sheetfile``) are authoritative;
+      when export metadata is missing the component falls back to the first
+      page (page traversal order) where the reference appears.
     - a reference placed on multiple pages as different units of the same
       multi-unit symbol (disjoint unit keys and compatible ``lib_id`` /
       ``footprint``; an empty side defers to the other) is merged into one
@@ -1237,20 +1265,7 @@ class SchematicParser:
 
         sheet_count = 0
         for sheet_wrapper in _normalize_iterable(raw_sheets):
-            prop_map: dict[str, Any] = {}
-            try:
-                raw_props = sheet_wrapper.property
-            except AttributeError:
-                raw_props = None
-            for prop in _normalize_iterable(raw_props):
-                raw_tree = getattr(getattr(prop, "_pv", None), "_tree", None)
-                if not isinstance(raw_tree, list) or len(raw_tree) < 3:
-                    continue
-                prop_name = raw_tree[1]
-                if not isinstance(prop_name, str):
-                    continue
-                prop_map[prop_name.replace(" ", "").replace("_", "").lower()] = raw_tree[2]
-
+            prop_map = _sheet_property_map(sheet_wrapper)
             sheet_name = prop_map.get("sheetname")
             sheet_file = prop_map.get("sheetfile")
             try:

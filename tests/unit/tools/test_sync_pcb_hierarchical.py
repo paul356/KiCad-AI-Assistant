@@ -14,7 +14,11 @@ import sexpdata
 
 from kcaa.utils import netlist_parser
 from kcaa.utils.kicad_cli import find_kicad_cli
-from kcaa.utils.netlist_parser import clear_netlist_cache, parse_kicadsexpr_netlist
+from kcaa.utils.netlist_parser import (
+    clear_netlist_cache,
+    extract_hierarchy_netlist,
+    parse_kicadsexpr_netlist,
+)
 from kcaa.utils.pcb_footprint_utils import (
     get_fp_property,
     get_fp_reference,
@@ -23,6 +27,7 @@ from kcaa.utils.pcb_footprint_utils import (
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 from tests.unit.sync_hierarchy_fixture import (
+    build_subdir_sync_hierarchy_fixture,
     build_sync_hierarchy_fixture,
     fake_export_payload,
 )
@@ -517,6 +522,35 @@ class TestFakeSyncErrorsAndPaths:
         _assert_no_host_paths(result, [outside, str(tmp_path)])
 
 
+class TestRedactLocalPaths:
+    def test_domain_names_kept_and_host_paths_redacted(self, tmp_path):
+        from kcaa.tools.sync_tools import _redact_local_paths
+
+        schematic = str(tmp_path / "root.kicad_sch")
+        board = str(tmp_path / "board.kicad_pcb")
+        for domain_name in ("/Power/LOCAL", "/Amp/LOCAL", "/CROSS/"):
+            message = f"net {domain_name} problem"
+            assert _redact_local_paths(message, schematic, board) == message
+
+        assert (
+            _redact_local_paths(
+                "net /Power/LOCAL problem at /home/alice/proj/x.kicad_sch",
+                schematic,
+                board,
+            )
+            == "net /Power/LOCAL problem at <path>"
+        )
+        assert _redact_local_paths("bad /tmp/foo", schematic, board) == "bad <path>"
+        assert _redact_local_paths(r"bad C:\Users\alice\proj\x", schematic, board) == "bad <path>"
+
+        local_message = f"cannot read {tmp_path / 'root.kicad_sch'} for /SIG"
+        redacted = _redact_local_paths(local_message, schematic, board)
+        assert redacted == "cannot read ./root.kicad_sch for /SIG"
+        assert str(tmp_path) not in redacted
+        home = os.path.expanduser("~")
+        assert home not in _redact_local_paths(f"bad {home}/proj", schematic, board)
+
+
 class TestSinglePageRegression:
     def test_single_page_output_has_no_hierarchy_keys(self, tmp_path, monkeypatch):
         import kcaa.tools.sync_tools as sync_tools
@@ -709,6 +743,73 @@ class TestRealCliHierarchicalSync:
         assert "U10" in second["unchanged"]
         assert second["sheet_links"]["U10"] == raw_link
         assert _board_bytes(board) == after_first
+
+    def test_subdir_nested_sheet_files_keep_export_value_for_sync(self, tmp_path):
+        fx = build_subdir_sync_hierarchy_fixture(tmp_path)
+        clear_netlist_cache()
+        board = fx["board_path"]
+        before = _board_bytes(board)
+        raw_path = tmp_path / "subdir-raw.net"
+        proc = subprocess.run(  # nosec B603 -- fixed argv built in the test
+            [
+                CLI,
+                "sch",
+                "export",
+                "netlist",
+                "--format",
+                "kicadsexpr",
+                "-o",
+                str(raw_path),
+                fx["root_path"],
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        raw = parse_kicadsexpr_netlist(raw_path.read_text(encoding="utf-8"))
+        raw_r30 = raw["component_info"]["R30"]
+        raw_r10 = raw["component_info"]["R10"]
+        assert raw_r30["sheet_file"] == "nested.kicad_sch"
+        assert raw_r10["sheet_file"] == "sub/power.kicad_sch"
+
+        clear_netlist_cache()
+        result = extract_hierarchy_netlist(fx["root_path"])
+        assert "error" not in result, result
+        r30 = result["components"]["R30"]
+        r10 = result["components"]["R10"]
+        assert r30["sheet_file"] == raw_r30["sheet_file"] == "nested.kicad_sch"
+        assert r10["sheet_file"] == raw_r10["sheet_file"] == "sub/power.kicad_sch"
+        assert r30["sheet_path"] == raw_r30["sheet_path"]
+        assert r10["sheet_path"] == raw_r10["sheet_path"]
+        assert all(unit["sheet_file"] == "sub/nested.kicad_sch" for unit in r30["units"].values())
+        assert all(unit["sheet_file"] == "sub/power.kicad_sch" for unit in r10["units"].values())
+        sheets_by_name = {sheet["sheet_name"]: sheet["sheet_file"] for sheet in result["sheets"]}
+        assert sheets_by_name == {
+            "Root": "root.kicad_sch",
+            "Power": "sub/power.kicad_sch",
+            "Nested": "sub/nested.kicad_sch",
+            "Amp": "amp.kicad_sch",
+        }
+
+        dry = _sync(fx["root_path"], board)
+        assert dry["success"] is True, dry
+        assert dry["errors"] == []
+        assert _board_bytes(board) == before
+        assert dry["sheet_links"]["R30"]["Sheetfile"] == raw_r30["sheet_file"]
+        assert dry["sheet_links"]["R10"]["Sheetfile"] == raw_r10["sheet_file"]
+
+        clear_netlist_cache()
+        applied = _sync(fx["root_path"], board, dry_run=False)
+        assert applied["success"] is True, applied
+        refs = _refs(board)
+        assert get_fp_property(refs["R30"], "Sheetfile") == "nested.kicad_sch"
+        assert get_fp_property(refs["R10"], "Sheetfile") == "sub/power.kicad_sch"
+        board_text = Path(board).read_text(encoding="utf-8")
+        assert str(tmp_path) not in board_text
+        assert os.path.expanduser("~") not in board_text
+        _assert_no_host_paths(result, [str(tmp_path), os.path.expanduser("~")])
+        _assert_no_host_paths(dry, [str(tmp_path), os.path.expanduser("~")])
 
     def test_dry_run_apply_idempotent_and_matches_raw_export(self, tmp_path):
         fx = build_sync_hierarchy_fixture(tmp_path)

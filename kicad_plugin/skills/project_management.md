@@ -59,9 +59,12 @@ tools: [create_project, validate_project, sync_pcb_from_schematic]
    `missing_nets`) without writing; only `dry_run=False` writes atomically
    with a `.bak`.  `place_missing=False` / `update_nets=False` /
    `write_sheet_link=False` narrow the sync.  Sheet-link properties are
-   `Sheetfile` / `Sheetname` / `path`: single-page keeps the file name,
-   project stem (or `"Root"`) and `"/"`; multi-page uses each device's
-   exported relative `Sheetfile`, sheet `Sheetname` (root devices report
+   `Sheetfile` / `Sheetname` / `path`: single-page uses the legacy historical
+   convention (file name, project stem or `"Root"`, `"/"`) rather than KiCad's
+   exported association; multi-page uses KiCad's exported `Sheetfile` (a
+   nested child page's value is relative to its parent page directory, e.g.
+   `nested.kicad_sch` for `sub/power.kicad_sch` referencing
+   `sub/nested.kicad_sch`), exported `Sheetname` (root devices report
    `"Root"`) and `path` (`"/"` for root, `"/<sheet-uuid>/"`,
    `"/<parent-uuid>/<child-uuid>/"`), never host absolute paths, and returns
    `sheet_links` plus per-item sheet fields.  Each component is reported in
