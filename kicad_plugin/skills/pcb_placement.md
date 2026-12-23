@@ -102,8 +102,9 @@ existing copper stale, inspect its nets with `pcb_clear_affected_nets`
 (`dry_run=True`) and execute cleanup explicitly with `dry_run=False` before
 replanning.  Call `run_placement_gate` only with real fixed thresholds and
 complete evidence; otherwise report legality + review clean rather than
-faking a gate pass.  Save a checkpoint after each reviewed round.  The
-deterministic reference fixture is
+faking a gate pass.  Save a checkpoint with `save_pcb_checkpoint` after each
+reviewed round (list with `list_pcb_checkpoints`, restore explicitly with
+`restore_pcb_checkpoint`).  The deterministic reference fixture is
 `tests/integration/test_sch_to_pcb_workflow.py`.
 
 ## Automatic placement (analytic job, legacy single-call path)

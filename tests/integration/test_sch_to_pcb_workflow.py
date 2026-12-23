@@ -173,11 +173,6 @@ def _run(coro: Any) -> dict[str, Any]:
     return result
 
 
-def _ok(result: dict[str, Any], action: str) -> dict[str, Any]:
-    assert result.get("success") is not True, f"{action} failed: {result}"
-    return result
-
-
 def _schematic_ok(result: dict[str, Any], action: str) -> dict[str, Any]:
     assert result.get("success") is True, f"{action} failed: {result}"
     return result
@@ -1026,6 +1021,7 @@ def _pad_to_pad(
     a: dict[str, Any],
     b: dict[str, Any],
 ) -> tuple[bool, str]:
+    """Route one MST link; both endpoints are same-net pads by construction."""
     for algorithm in ("pns", "astar"):
         result = asyncio.run(
             tools["pcb_route_pad_to_pad"](
@@ -1038,6 +1034,8 @@ def _pad_to_pad(
                 ctx=None,
                 algorithm=algorithm,
                 dry_run=False,
+                # MST links connect pads of the same net, so same-net contact
+                # is the intended repair path rather than an accidental merge.
                 allow_same_net_contact=True,
             )
         )
@@ -1047,15 +1045,14 @@ def _pad_to_pad(
     return False, "failed"
 
 
-def _run_pcb_workflow(
+def _prepare_pcb_for_routing(
     tools: dict[str, Any],
-    prepared: dict[str, Any],
     project_dir: Path,
     *,
     apply_sync: bool = True,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Path, Path]:
+    """Run sync/placement through a clean placement review, never fabricating flags."""
     pcb_path = project_dir / "refdesign.kicad_pcb"
-    pro_path = project_dir / "refdesign.kicad_pro"
     root = project_dir / "refdesign.kicad_sch"
     sync_dry = _schematic_ok(
         _run(
@@ -1069,14 +1066,11 @@ def _run_pcb_workflow(
     )
     report_pcb: dict[str, Any] = {
         "sync_dry_run_added": len(sync_dry.get("added", [])),
-        "sync_success": False,
-        "sync_added": 0,
-        "sync_errors": [],
-        "board_footprint_count": 0,
-        "board_pad_count": 0,
-        "netlist_pin_count": 0,
-        "netlist_mismatch_count": 0,
+        "sync_dry_run_success": bool(sync_dry.get("success")),
     }
+    if not apply_sync:
+        return report_pcb, pcb_path, root
+
     outline = _run(
         tools["set_board_outline_rect"](
             pcb_path=str(pcb_path),
@@ -1091,74 +1085,84 @@ def _run_pcb_workflow(
     )
     assert outline.get("error") is None, outline
 
+    sync_apply = _schematic_ok(
+        _run(
+            tools["sync_pcb_from_schematic"](
+                schematic_path=str(root),
+                pcb_path=str(pcb_path),
+                dry_run=False,
+            )
+        ),
+        "sync_pcb_from_schematic apply",
+    )
+    added = sync_apply.get("added", [])
+    updated = sync_apply.get("updated", [])
+    errors = sync_apply.get("errors", [])
+    report_pcb["sync_success"] = bool(sync_apply.get("success"))
+    report_pcb["sync_added"] = len(added)
+    report_pcb["sync_updated"] = len(updated)
+    report_pcb["sync_errors"] = errors
+    report_pcb["sync_unmatched"] = len(sync_apply.get("unmatched", []))
+
+    set_positions = _schematic_ok(
+        _run(
+            tools["set_footprint_position"](
+                pcb_path=str(pcb_path),
+                items=[
+                    {"reference": ref, "x": x, "y": y} for ref, x, y in _INITIAL_FOOTPRINT_POSITIONS
+                ],
+                ctx=None,
+            )
+        ),
+        "set_footprint_position initial",
+    )
+    report_pcb["initial_positions_applied"] = set_positions.get("applied_count", 0)
+
+    placement_plan = _schematic_ok(
+        _run(
+            tools["pcb_plan_placement"](
+                pcb_path=str(pcb_path),
+                weights=_PLACEMENT_WEIGHTS,
+                iterations=100,
+                refine=True,
+            )
+        ),
+        "pcb_plan_placement",
+    )
+    legality = placement_plan.get("legality", {})
+    report_pcb["placement_plan_success"] = bool(placement_plan.get("success"))
+    report_pcb["placement_plan_legality_clean"] = legality.get("violation_count") == 0
+    report_pcb["placement_plan_moves"] = len(placement_plan.get("moves", []))
+    placement_apply = _schematic_ok(
+        _run(
+            tools["pcb_apply_placement_plan"](
+                plan_id=placement_plan["plan_id"],
+                pcb_path=str(pcb_path),
+            )
+        ),
+        "pcb_apply_placement_plan",
+    )
+    report_pcb["placement_apply_success"] = bool(placement_apply.get("success"))
+    report_pcb["placement_applied_count"] = placement_apply.get("applied_count", 0)
+    pcb_placement_review = _schematic_ok(
+        _run(tools["pcb_review_placement"](pcb_path=str(pcb_path))),
+        "pcb_review_placement",
+    )
+    report_pcb["placement_review_clean"] = bool(pcb_placement_review.get("clean"))
+    report_pcb["placement_review_violations"] = len(pcb_placement_review.get("violations", []))
+    return report_pcb, pcb_path, root
+
+
+def _run_pcb_workflow(
+    tools: dict[str, Any],
+    prepared: dict[str, Any],
+    project_dir: Path,
+    *,
+    apply_sync: bool = True,
+) -> dict[str, Any]:
+    pro_path = project_dir / "refdesign.kicad_pro"
+    report_pcb, pcb_path, root = _prepare_pcb_for_routing(tools, project_dir, apply_sync=apply_sync)
     if apply_sync:
-        sync_apply = _schematic_ok(
-            _run(
-                tools["sync_pcb_from_schematic"](
-                    schematic_path=str(root),
-                    pcb_path=str(pcb_path),
-                    dry_run=False,
-                )
-            ),
-            "sync_pcb_from_schematic apply",
-        )
-        added = sync_apply.get("added", [])
-        updated = sync_apply.get("updated", [])
-        errors = sync_apply.get("errors", [])
-        report_pcb["sync_success"] = bool(sync_apply.get("success"))
-        report_pcb["sync_added"] = len(added)
-        report_pcb["sync_updated"] = len(updated)
-        report_pcb["sync_errors"] = errors
-        report_pcb["sync_unmatched"] = len(sync_apply.get("unmatched", []))
-
-        set_positions = _schematic_ok(
-            _run(
-                tools["set_footprint_position"](
-                    pcb_path=str(pcb_path),
-                    items=[
-                        {"reference": ref, "x": x, "y": y}
-                        for ref, x, y in _INITIAL_FOOTPRINT_POSITIONS
-                    ],
-                    ctx=None,
-                )
-            ),
-            "set_footprint_position initial",
-        )
-        report_pcb["initial_positions_applied"] = set_positions.get("applied_count", 0)
-
-        placement_plan = _schematic_ok(
-            _run(
-                tools["pcb_plan_placement"](
-                    pcb_path=str(pcb_path),
-                    weights=_PLACEMENT_WEIGHTS,
-                    iterations=100,
-                    refine=True,
-                )
-            ),
-            "pcb_plan_placement",
-        )
-        legality = placement_plan.get("legality", {})
-        report_pcb["placement_plan_success"] = bool(placement_plan.get("success"))
-        report_pcb["placement_plan_legality_clean"] = legality.get("violation_count") == 0
-        report_pcb["placement_plan_moves"] = len(placement_plan.get("moves", []))
-        placement_apply = _schematic_ok(
-            _run(
-                tools["pcb_apply_placement_plan"](
-                    plan_id=placement_plan["plan_id"],
-                    pcb_path=str(pcb_path),
-                )
-            ),
-            "pcb_apply_placement_plan",
-        )
-        report_pcb["placement_apply_success"] = bool(placement_apply.get("success"))
-        report_pcb["placement_applied_count"] = placement_apply.get("applied_count", 0)
-        pcb_placement_review = _schematic_ok(
-            _run(tools["pcb_review_placement"](pcb_path=str(pcb_path))),
-            "pcb_review_placement",
-        )
-        report_pcb["placement_review_clean"] = bool(pcb_placement_review.get("clean"))
-        report_pcb["placement_review_violations"] = len(pcb_placement_review.get("violations", []))
-
         route_plan = _schematic_ok(
             _run(
                 tools["pcb_route_plan"](
@@ -1188,8 +1192,9 @@ def _run_pcb_workflow(
         report_pcb["route_execute_failed"] = len(route_exec.get("failed_subnets", []))
 
         # Multi-net pcb_route_execute still returns per-subnet failures on this
-        # reference board (gap #509); keep the real plan/execute evidence for
-        # EN and repair remaining MST links with explicit pad-to-pad calls.
+        # reference board (gap #509; pinned by the batch-failure test below); keep
+        # the real plan/execute evidence for EN and repair remaining MST links
+        # with explicit pad-to-pad calls.
         links = _mst_links(pcb_path)
         links_ok = 0
         links_failed: list[str] = []
@@ -1239,20 +1244,6 @@ def _run_pcb_workflow(
     report_pcb["board_pad_count"] = len(pad_nets)
     report_pcb["netlist_pin_count"] = len(schematic_pin_nets)
     report_pcb["netlist_mismatch_count"] = len(mismatches)
-    if not apply_sync:
-        report_pcb["sync_success"] = False
-        report_pcb["sync_added"] = 0
-        report_pcb["sync_errors"] = ["dry-run sync only; board not written"]
-        report_pcb["placement_plan_success"] = False
-        report_pcb["placement_apply_success"] = False
-        report_pcb["placement_review_clean"] = False
-        report_pcb["route_plan_success"] = False
-        report_pcb["route_execute_success"] = False
-        report_pcb["pad_to_pad_failed_links"] = []
-        report_pcb["drc_success"] = False
-        report_pcb["drc_error_count"] = 0
-        report_pcb["drc_warning_count"] = 0
-        report_pcb["routing_review_clean"] = False
     return {
         "schematic": prepared["schematic"],
         "pcb": report_pcb,
@@ -1274,7 +1265,7 @@ def _assert_reference_clean(report: dict[str, Any]) -> None:
     assert schematic["checkpoint_file_count"] == 3
     assert schematic["checkpoint_listed"] >= 1
 
-    assert pcb["sync_success"] is True, "PCB sync was not applied"
+    assert pcb.get("sync_success") is True, "PCB sync was not applied"
     assert pcb["sync_added"] == 14
     assert pcb["sync_errors"] == []
     assert pcb["board_footprint_count"] == 14
@@ -1391,10 +1382,66 @@ def test_negative_control_unapplied_sync_fails_clean_invariant(
     )
     _write_report(tmp_path / "negative_control_report.json", negative_report)
     pcb = negative_report["pcb"]
+    # The dry-run reports changes but writes nothing; the invariant inputs come
+    # from that real result plus the actual untouched board/netlist state.
     assert pcb["sync_dry_run_added"] == 14
-    assert pcb["sync_success"] is False
-    assert pcb["sync_added"] == 0
+    assert pcb["sync_dry_run_success"] is True
+    assert "sync_success" not in pcb
     assert pcb["board_footprint_count"] == 0
-    assert pcb["netlist_mismatch_count"] == pcb["netlist_pin_count"] > 0
+    assert pcb["board_pad_count"] == 0
+    assert pcb["netlist_pin_count"] == 32
+    assert pcb["netlist_mismatch_count"] == 32
     with pytest.raises(AssertionError, match="PCB sync was not applied"):
         _assert_reference_clean(negative_report)
+
+
+def test_known_gap_509_multi_net_route_execute_failure(
+    prepared_reference: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_dir = _copy_prepared_project(prepared_reference, tmp_path, monkeypatch)
+    tools = prepared_reference["tools"]
+    placement_report, pcb_path, _root = _prepare_pcb_for_routing(tools, project_dir)
+    assert placement_report["placement_review_clean"] is True
+
+    # Two selected nets reproduce the batch failure quickly; the full ten-net
+    # batch has the same structured per-subnet failure (gap #509).
+    selected_nets = ["/3V3", "/Status/LED2"]
+    route_plan = _schematic_ok(
+        _run(
+            tools["pcb_route_plan"](
+                pcb_path=str(pcb_path),
+                nets=selected_nets,
+                options={
+                    "track_width_mm": _TRACK_WIDTH,
+                    "clearance_mm": _CLEARANCE,
+                },
+            )
+        ),
+        "pcb_route_plan selected nets",
+    )
+    assert route_plan["success"] is True
+    assert route_plan["summary"]["assigned"] == 8
+    assert route_plan["summary"]["unassigned"] == 0
+    assert len(route_plan["subnets"]) == 8
+    route_exec = _run(
+        tools["pcb_route_execute"](
+            plan_id=route_plan["plan_id"],
+            pcb_path=str(pcb_path),
+        )
+    )
+    assert route_exec.get("success") is False
+    assert len(route_exec.get("written_subnets", [])) == 7
+    failed_subnets = route_exec.get("failed_subnets", [])
+    assert failed_subnets == ["/Status/LED2:D2.1->R6.2"]
+    failed_results = [
+        result
+        for result in route_exec.get("results", [])
+        if result.get("subnet_id") == failed_subnets[0]
+    ]
+    assert len(failed_results) == 1
+    assert failed_results[0].get("status") == "route-failure"
+    assert "No obstacle-avoiding path" in str(failed_results[0].get("reason"))
+    # This test intentionally passes on the known failure evidence: if gap
+    # #509 is fixed, the failure assertions above must be updated with it.

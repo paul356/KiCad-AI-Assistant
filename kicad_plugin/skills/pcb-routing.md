@@ -247,9 +247,11 @@ unconnected pads.
   same-net branch/merge (as needed when connecting a pin to existing
   same-net copper); never bypass DRC thresholds or route topology rules.
 - The agent owns link/net choices and repair decisions; routing tools never
-  change the netlist automatically.  Save a checkpoint after each reviewed
-  routing round; stop only on clean DRC and clean routing review, with the
-  real evidence recorded without local absolute paths.
+  change the netlist automatically.  Save a checkpoint with
+  `save_pcb_checkpoint` after each reviewed routing round (list with
+  `list_pcb_checkpoints`, restore explicitly with `restore_pcb_checkpoint`);
+  stop only on clean DRC and clean routing review, with the real evidence
+  recorded without local absolute paths.
 
 ## Differential pairs and length tuning
 
