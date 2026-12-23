@@ -829,34 +829,128 @@ def test_existing_wire_and_labels_are_skipped(tmp_path):
     assert by_name["N2"]["labels"] == []
     assert any(s["reason"] == "existing_label" for s in by_name["N2"]["skipped"])
 
-    # N3 spans groups without existing labels? (it has labels) -> skipped too.
-    # Build an anonymous mixed net is impossible; instead verify N3 has no
-    # duplicate labels.
+    assert by_name["N3"]["segments"] == []
+    assert by_name["N3"]["labels"] == []
+    assert any(s["reason"] == "existing_label" for s in by_name["N3"]["skipped"])
 
-    # Partially connected net: RC/RD same label, RC wired to RA? add separate
-    # fixture with partial connectivity below.
-    path2 = _make_fixture(
+
+def test_partial_cluster_connects_only_missing_pin(tmp_path):
+    # Wire strategy: RA/RB pin1 already wired together (cluster 1); RC pin1
+    # shares the net through a separate N9 power symbol (cluster 2).
+    path = _make_fixture(
         tmp_path,
-        name="wiring_partial.kicad_sch",
+        name="wiring_partial_wire.kicad_sch",
         resistors=[
             ("RA", 50.8, 50.8),
-            ("RB", 63.5, 50.8),
-            ("RC", 76.2, 50.8),
+            ("RB", 38.1, 50.8),
+            ("RC", 88.9, 50.8),
         ],
-        groups={"RA": "g1", "RB": "g1", "RC": "g1"},
-        labels=[
-            ("N9", 50.8, 48.26),
-            ("N9", 63.5, 48.26),
-            ("N9", 76.2, 48.26),
+        power=[
+            ("#PWR01", 50.8, 48.26, "N9"),
+            ("#PWR02", 88.9, 48.26, "N9"),
         ],
-        wires=[(50.8, 48.26, 63.5, 48.26)],
+        groups={"RA": "g1", "RB": "g1", "RC": "g2"},
+        wires=[(50.8, 48.26, 38.1, 48.26)],
     )
-    plan2 = _plan(schematic_path=path2, nets=["N9"])
+    plan = _plan(
+        schematic_path=path,
+        nets=["N9"],
+        cross_group="wire",
+        use_power_symbols=False,
+    )
+    assert plan["success"] is True, plan
+    net = plan["nets"][0]
+    connected = [
+        (p["ref"], p["pin"])
+        for s in net["skipped"]
+        if s["reason"] == "already_connected"
+        for p in s["pins"]
+    ]
+    assert connected == [("RA", "1"), ("RB", "1")], net["skipped"]
+    assert not any(s["reason"] == "power_symbol" for s in net["skipped"])
+    assert len(net["edges"]) == 1
+    edge = net["edges"][0]
+    assert edge["status"] == "routed"
+    assert edge["kind"] == "cross_group_wire"
+    assert {edge["from"]["ref"], edge["to"]["ref"]} == {"RA", "RC"}
+    assert len(net["segments"]) == 1
+    assert net["segments"][0]["role"] == "wire"
+    assert net["labels"] == []
+    assert net["conflicts"] == []
+
+    applied = _apply(plan_id=plan["plan_id"], schematic_path=path, nets=["N9"])
+    assert applied["success"] is True, applied
+    assert applied["applied"]["segments"] == 1
+    assert applied["applied"]["labels"] == 0
+    _fp, _text, tree = _read_raw_schematic(path)
+    drawing = _extract_drawing_items(tree)
+    units = _collect_units(safe_schematic(path))
+    uf, pin_points, _wires, _labels, _junctions = wiring._build_geometry_union_find(units, drawing)
+    roots = {
+        uf.find(point)
+        for key, point in pin_points
+        if key[0] in ("RA", "RB", "RC") and key[2] == "1"
+    }
+    assert len(roots) == 1
+    # Existing RA-RB wire remains untouched (not duplicated/reversed).
+    wires = [tuple(float(v) for v in w) for w in drawing.get("wires", [])]
+    assert (50.8, 48.26, 38.1, 48.26) in wires
+    assert wires.count((50.8, 48.26, 38.1, 48.26)) == 1
+
+    # Label strategy: RA/RB pin1 already connected through two same-name N9
+    # labels; only the missing RC pin receives a stub + one N9 label.
+    path2 = _make_fixture(
+        tmp_path,
+        name="wiring_partial_label.kicad_sch",
+        resistors=[
+            ("RA", 50.8, 50.8),
+            ("RB", 38.1, 50.8),
+            ("RC", 88.9, 50.8),
+        ],
+        power=[("#PWR01", 88.9, 48.26, "N9")],
+        groups={"RA": "g1", "RB": "g1", "RC": "g2"},
+        labels=[("N9", 50.8, 48.26), ("N9", 38.1, 48.26)],
+    )
+    plan2 = _plan(
+        schematic_path=path2,
+        nets=["N9"],
+        cross_group="label",
+        use_power_symbols=False,
+    )
     assert plan2["success"] is True, plan2
-    net9 = plan2["nets"][0]
-    assert net9["segments"] == []
-    assert net9["labels"] == []
-    assert any(s["reason"] in ("already_connected", "existing_label") for s in net9["skipped"])
+    net2 = plan2["nets"][0]
+    existing = [
+        (p["ref"], p["pin"])
+        for s in net2["skipped"]
+        if s["reason"] == "existing_label"
+        for p in s["pins"]
+    ]
+    assert existing == [("RA", "1"), ("RB", "1")], net2["skipped"]
+    assert len(net2["edges"]) == 1
+    edge2 = net2["edges"][0]
+    assert edge2["status"] == "labelled"
+    assert edge2["kind"] == "label"
+    assert len(net2["labels"]) == 1
+    new_label = net2["labels"][0]
+    assert new_label["text"] == "N9"
+    assert new_label["pin"] == {"ref": "RC", "pin": "1"}
+    assert len(net2["segments"]) == 1
+    assert net2["segments"][0]["role"] == "stub"
+    assert net2["conflicts"] == []
+
+    applied2 = _apply(plan_id=plan2["plan_id"], schematic_path=path2, nets=["N9"])
+    assert applied2["success"] is True, applied2
+    assert applied2["applied"]["labels"] == 1
+    _fp, _text, tree2 = _read_raw_schematic(path2)
+    labels2 = wiring._extract_labels_full(tree2)
+    assert sum(1 for lbl in labels2 if lbl["text"] == "N9") == 3
+    drawing2 = _extract_drawing_items(tree2)
+    units2 = _collect_units(safe_schematic(path2))
+    _uf, pin_to_net, _net_pins, _power, named = wiring._build_wiring_connectivity(units2, drawing2)
+    assert {
+        pin_to_net[key] for key in pin_to_net if key[0] in ("RA", "RB", "RC") and key[2] == "1"
+    } == {"N9"}
+    assert "N9" in named
 
 
 # ---------------------------------------------------------------------------
@@ -1287,6 +1381,149 @@ def test_global_labels_apply_and_use_global_flag(tmp_path):
     assert (
         sum(1 for lbl in labels if lbl["kind"] == "global_label" and lbl["shape"] == "input") >= 2
     )
+
+
+def test_detect_junction_points_skips_existing_junction():
+    wires = [
+        (0.0, 0.0, 10.0, 0.0),
+        (0.0, 0.0, -10.0, 0.0),
+        (0.0, 0.0, 0.0, 10.0),
+    ]
+    assert wiring._detect_junction_points({(0.0, 0.0)}, wires, []) == [(0.0, 0.0)]
+    # An existing junction at (or within pin tolerance of) the branch point is
+    # not emitted again; other new branch points still are.
+    assert wiring._detect_junction_points({(0.0, 0.0)}, wires, [(0.0001, 0.0001)]) == []
+    two = wires + [
+        (20.0, 0.0, 30.0, 0.0),
+        (20.0, 0.0, 10.0, 0.0),
+        (20.0, 0.0, 20.0, 10.0),
+    ]
+    assert wiring._detect_junction_points({(0.0, 0.0), (20.0, 0.0)}, two, [(0.0, 0.0)]) == [
+        (20.0, 0.0)
+    ]
+
+
+def test_existing_label_box_moves_planned_label(tmp_path):
+    base = _make_fixture(
+        tmp_path,
+        name="wiring_label_base.kicad_sch",
+        resistors=[("RA", 50.8, 50.8), ("RB", 76.2, 50.8)],
+        power=[("#PWR01", 50.8, 48.26), ("#PWR02", 76.2, 48.26)],
+        groups={"RA": "g1", "RB": "g2"},
+    )
+    base_plan = _plan(
+        schematic_path=base,
+        nets=["VCC"],
+        cross_group="label",
+        use_power_symbols=False,
+    )
+    assert base_plan["success"] is True, base_plan
+    base_ra = next(l for l in base_plan["nets"][0]["labels"] if l["pin"]["ref"] == "RA")
+    assert (base_ra["x"], base_ra["y"]) == (50.8, 46.99)
+
+    blocked = _make_fixture(
+        tmp_path,
+        name="wiring_label_blocked.kicad_sch",
+        resistors=[("RA", 50.8, 50.8), ("RB", 76.2, 50.8)],
+        power=[("#PWR01", 50.8, 48.26), ("#PWR02", 76.2, 48.26)],
+        groups={"RA": "g1", "RB": "g2"},
+        extra_nodes=[_label_node("BLOCK", 51.0, 46.99)],
+    )
+    blocked_plan = _plan(
+        schematic_path=blocked,
+        nets=["VCC"],
+        cross_group="label",
+        use_power_symbols=False,
+    )
+    assert blocked_plan["success"] is True, blocked_plan
+    net = blocked_plan["nets"][0]
+    assert not net["conflicts"]
+    blocked_ra = next(l for l in net["labels"] if l["pin"]["ref"] == "RA")
+    assert (blocked_ra["x"], blocked_ra["y"]) != (base_ra["x"], base_ra["y"])
+    block_box = wiring._label_bbox(51.0, 46.99, 0.0, wiring._label_text_width("BLOCK"))
+    base_box = wiring._label_bbox(
+        float(base_ra["x"]),
+        float(base_ra["y"]),
+        float(base_ra["angle"]),
+        wiring._label_text_width(str(base_ra["text"])),
+    )
+    assert wiring._labels_overlap(base_box, block_box)
+    new_box = wiring._label_bbox(
+        float(blocked_ra["x"]),
+        float(blocked_ra["y"]),
+        float(blocked_ra["angle"]),
+        wiring._label_text_width(str(blocked_ra["text"])),
+    )
+    assert not wiring._labels_overlap(new_box, block_box)
+    assert wiring._label_placement_clear(
+        float(blocked_ra["x"]),
+        float(blocked_ra["y"]),
+        float(blocked_ra["angle"]),
+        str(blocked_ra["text"]),
+        wiring._build_obstacles(
+            _collect_units(safe_schematic(blocked)),
+            _extract_drawing_items(_read_raw_schematic(blocked)[2]),
+            wiring._extract_labels_full(_read_raw_schematic(blocked)[2]),
+            wiring._usable_area_for(blocked)[0],
+        ),
+        (50.8, 48.26),
+        [
+            (
+                float(s["x1"]),
+                float(s["y1"]),
+                float(s["x2"]),
+                float(s["y2"]),
+            )
+            for s in net["segments"]
+        ],
+    )
+
+
+def test_degenerate_bbox_blocks_label_candidate_intersection():
+    usable = {"min_x": 0.0, "min_y": 0.0, "max_x": 100.0, "max_y": 100.0}
+    stem = wiring.BBox(50.8, 40.0, 50.8, 46.0)
+
+    def _obs(label_boxes):
+        return wiring._ObstacleSet(
+            bboxes=[],
+            pins=[],
+            existing_wires=[],
+            junctions=[],
+            label_points=[],
+            label_boxes=label_boxes,
+            no_connects=[],
+            usable=usable,
+        )
+
+    # Natural 90-degree label box spans y=44.76..48.26; the vertical stem
+    # crosses it while its own pin lies outside the label box.
+    assert not wiring._label_placement_clear(
+        50.8, 48.26, 90.0, "VCC", _obs([stem]), (50.8, 48.26), []
+    )
+    assert wiring._label_placement_clear(50.8, 48.26, 90.0, "VCC", _obs([]), (50.8, 48.26), [])
+    pin = {
+        "ref": "RA",
+        "pin": "1",
+        "unit": 1,
+        "x": 50.8,
+        "y": 48.26,
+        "angle": 90.0,
+        "group": "g1",
+        "role": "signal",
+    }
+    label, _stub, conflict = wiring._place_label_for_component(
+        [pin], "VCC", "local", _obs([stem]), []
+    )
+    assert conflict is None
+    assert label is not None
+    assert label["angle"] != 90 or (label["x"], label["y"]) != (50.8, 48.26)
+    label_box = wiring._label_bbox(
+        float(label["x"]),
+        float(label["y"]),
+        float(label["angle"]),
+        wiring._label_text_width(str(label["text"])),
+    )
+    assert not wiring._labels_overlap(label_box, stem)
 
 
 def test_existing_junction_is_not_duplicated_and_obstacles_are_avoided(tmp_path):

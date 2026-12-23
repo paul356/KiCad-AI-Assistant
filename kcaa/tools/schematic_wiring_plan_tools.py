@@ -1306,6 +1306,32 @@ def _mst_edges(
     return selected
 
 
+def _detect_junction_points(
+    candidate_points: set[tuple[float, float]],
+    wire_segments: list[tuple[float, float, float, float]],
+    existing_junctions: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Return sorted branch points that need a new junction.
+
+    Candidate points that coincide with an existing junction are always
+    skipped: the schematic already marks that node, so appending another
+    junction there would duplicate it.
+    """
+    out: list[tuple[float, float]] = []
+    for pt in sorted(candidate_points):
+        if any(_point_eq(pt, ej, _PIN_TOL) for ej in existing_junctions):
+            continue
+        arms = 0
+        for ax, ay, bx, by in wire_segments:
+            if _point_eq(pt, (ax, ay)) or _point_eq(pt, (bx, by)):
+                arms += 1
+            elif _point_on_open_segment(pt[0], pt[1], ax, ay, bx, by, _PIN_TOL):
+                arms += 2
+        if arms >= 3:
+            out.append(pt)
+    return out
+
+
 def _compute_wiring_core(
     schematic_path: str,
     *,
@@ -1449,7 +1475,6 @@ def _compute_wiring_core(
         conflict_idx = 0
         edge_idx = 0
         seg_idx = 0
-        junc_idx = 0
         label_idx = 0
 
         is_power_net = raw_net in power_nets
@@ -1960,25 +1985,18 @@ def _compute_wiring_core(
         all_new_wires = [
             (float(s["x1"]), float(s["y1"]), float(s["x2"]), float(s["y2"])) for s in segments
         ]
-        for pt in sorted(candidate_points):
-            if any(_point_eq(pt, ej, _PIN_TOL) for ej in existing_junctions):
-                continue
-            arms = 0
-            for wire in net_existing_wires + all_new_wires:
-                ax, ay, bx, by = wire
-                if _point_eq(pt, (ax, ay)) or _point_eq(pt, (bx, by)):
-                    arms += 1
-                elif _point_on_open_segment(pt[0], pt[1], ax, ay, bx, by, _PIN_TOL):
-                    arms += 2
-            if arms >= 3:
-                junctions.append(
-                    {
-                        "id": f"{prefix}/J{junc_idx}",
-                        "x": round(pt[0], 4),
-                        "y": round(pt[1], 4),
-                    }
-                )
-                junc_idx += 1
+        for junc_idx, pt in enumerate(
+            _detect_junction_points(
+                candidate_points, net_existing_wires + all_new_wires, existing_junctions
+            )
+        ):
+            junctions.append(
+                {
+                    "id": f"{prefix}/J{junc_idx}",
+                    "x": round(pt[0], 4),
+                    "y": round(pt[1], 4),
+                }
+            )
 
         net_payload = {
             "net": public_net,
