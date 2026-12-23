@@ -220,50 +220,76 @@ def _component_sheet_link(comp: dict[str, Any]) -> dict[str, str] | None:
 
 # Known POSIX roots outside a project that may appear in host diagnostics.
 # Matching is case-sensitive (KiCad/macOS roots use their real casing).
+# Explicit system roots allow one path segment after the root; short names
+# that can collide with hierarchical net names require two segments.
 _SYSTEM_ROOT_NAMES = (
     "Applications",
-    "Library",
-    "System",
     "Volumes",
     "snap",
     "nix",
     "run",
     "media",
     "boot",
-    "bin",
-    "sbin",
-    "lib",
-    "lib64",
     "usr",
-    "opt",
     "var",
     "private",
     "tmp",
     "etc",
     "mnt",
-    "srv",
     "dev",
     "proc",
     "sys",
-    "root",
     "home",
     "Users",
     "workspace",
+)
+_SHORT_SYSTEM_ROOT_NAMES = (
+    "Library",
+    "System",
+    "bin",
+    "sbin",
+    "lib",
+    "lib64",
+    "opt",
+    "srv",
+    "root",
     "data",
 )
-_SYSTEM_ROOT_PREFIXES = tuple(f"/{name}/" for name in _SYSTEM_ROOT_NAMES)
-# A path token, optionally containing a capitalized word with spaces (e.g.
-# "/Library/Application Support/KiCad/x").  Lowercase trailing prose is not
-# swallowed, so messages like "net /Power/LOCAL problem" preserve the net.
-_PATH_TEXT_TAIL = r"[^\s;,:)='\"]*(?: [A-Z][^\s;,:)='\"]*)*"
-_POSIX_ABS_PATH_TOKEN = re.compile(
-    r"(?<![\w.>])(?:"
-    + "|".join(re.escape(prefix) for prefix in _SYSTEM_ROOT_PREFIXES)
-    + r")"
-    + _PATH_TEXT_TAIL
+# Path text stops at whitespace/punctuation; the only interior space allowed
+# is the fixed macOS phrase "Application Support", modeled as one segment.
+_PATH_SEGMENT_ATOM = r"(?:Application Support|[^/\s;,:()\[\]{}='\"<>]+)"
+_PATH_REST_SEGMENTS = r"(?:/" + _PATH_SEGMENT_ATOM + r")*"
+_PATH_FULL = r"/" + _PATH_SEGMENT_ATOM + _PATH_REST_SEGMENTS
+_PATH_BOUNDARY = r"(?=$|[\s;,:()\[\]{}='\"<>])"
+_POSIX_ROOT_PARTS: list[str] = []
+# Fixed multi-word macOS directory; the phrase is explicit and only consumes
+# following path segments, so trailing diagnostics prose is never eaten.
+_POSIX_ROOT_PARTS.append(
+    re.escape("/Library/Application Support")
+    + r"(?:/"
+    + _PATH_SEGMENT_ATOM
+    + _PATH_REST_SEGMENTS
+    + r")?"
+    + r"/?"
+    + _PATH_BOUNDARY
 )
-# File/library suffixes identify host paths regardless of their parent root
-# (e.g. /custom/lib/My.pretty, /Applications/KiCad/KiCad.app/x).
+for _name in _SHORT_SYSTEM_ROOT_NAMES:
+    _POSIX_ROOT_PARTS.append(
+        re.escape(f"/{_name}/")
+        + _PATH_SEGMENT_ATOM
+        + r"/"
+        + _PATH_SEGMENT_ATOM
+        + _PATH_REST_SEGMENTS
+        + r"/?"
+    )
+for _name in _SYSTEM_ROOT_NAMES:
+    _POSIX_ROOT_PARTS.append(
+        re.escape(f"/{_name}/") + _PATH_SEGMENT_ATOM + _PATH_REST_SEGMENTS + r"/?"
+    )
+_POSIX_PATH_PATTERN = re.compile(r"(?<![\w.>:/])(?:" + "|".join(_POSIX_ROOT_PARTS) + r")")
+# Software/library/project suffixes identify host paths regardless of parent
+# root.  Text suffixes (.md/.txt) are deliberately excluded so hierarchical
+# net names such as /Power/LOCAL.md are not mistaken for files.
 _FILE_PATH_SUFFIXES = (
     "pretty",
     "kicad_sch",
@@ -283,8 +309,6 @@ _FILE_PATH_SUFFIXES = (
     "toml",
     "yaml",
     "yml",
-    "txt",
-    "md",
     "sh",
     "whl",
     "zip",
@@ -295,21 +319,28 @@ _FILE_PATH_SUFFIXES = (
 _SUFFIX_ALTERNATION = "|".join(
     re.escape(suffix) for suffix in sorted(_FILE_PATH_SUFFIXES, key=len, reverse=True)
 )
-_SUFFIXED_ABS_PATH_TOKEN = re.compile(
-    r"(?<![\w.>])(?:"
-    r"/"
-    + _PATH_TEXT_TAIL
+_SUFFIXED_PATH_PATTERN = re.compile(
+    r"(?<![\w.>:/])(?:"
+    + _PATH_FULL
     + r"\.app/"
-    + _PATH_TEXT_TAIL
-    + r"|/"
-    + _PATH_TEXT_TAIL
+    + _PATH_REST_SEGMENTS
+    + r"|"
+    + _PATH_FULL
     + r"\.(?:"
     + _SUFFIX_ALTERNATION
-    + r")(?![\w])"
     + r")"
+    + r")"
+    + _PATH_BOUNDARY
 )
-_DRIVE_PATH_TOKEN = re.compile(r"(?<![\w])[A-Za-z]:[\\/][^\s;,:)='\"]*")
-_UNC_PATH_TOKEN = re.compile(r"(?<![\w])(?:\\\\|//)[^\s;,:)='\"]+")
+# Windows paths with spaces are limited to the fixed Program Files roots;
+# extra spaces in a Windows path are not consumed as generic prose.
+_WINDOWS_PROGRAM_FILES_PATTERN = re.compile(
+    r"(?<![\w/:])[A-Za-z]:[\\/]Program Files(?: \(x86\))?[\\/]" + r"[^\s;,:()\[\]{}='\"<>]*"
+)
+_DRIVE_PATH_PATTERN = re.compile(r"(?<![\w/:])[A-Za-z]:[\\/][^\s;,:()\[\]{}='\"<>]*")
+# UNC paths only at a token start (not after ':' or '/', so http://, https://
+# and file:// URLs stay intact).
+_UNC_PATH_PATTERN = re.compile(r"(?<![\w.>:/])(?:\\\\|//)[^\s;,:()\[\]{}='\"<>]+")
 
 
 def _collect_local_path_roots(schematic_path: str, pcb_path: str) -> tuple[str, ...]:
@@ -383,21 +414,34 @@ def _redact_local_paths(
     """Redact host-specific paths in a multi-page diagnostic.
 
     Two stages keep diagnostics free of local absolute paths without harming
-    hierarchical net names:
+    hierarchical net names, URLs, or ordinary text:
 
     1. Known schematic/PCB directories, their realpaths and the user's home
        directory are replaced with ``.``; project and library roots collected
        from input-adjacent config (``extra_roots``) are replaced with
        ``<path>``.  Longest candidates are replaced first so nested project
        roots cannot leak through a shorter home prefix.
-    2. Remaining tokens are redacted when they start at a known case-sensitive
-       POSIX system root (including ``/Applications``, ``/snap``, ``/nix``,
-       ``/Library``, ``/Volumes``, etc.), end with a common file/library
-       suffix (``.pretty``, ``.kicad_sch``, ``.py`` …), contain ``.app/``, or
-       are Windows drive/UNC paths.
+    2. Remaining tokens are redacted at a token boundary (not after a letter,
+       digit, ``.``, ``:`` or ``/``) when they are:
+       - a known case-sensitive POSIX root.  Explicit system roots (``/tmp``,
+         ``/home``, ``/Users``, ``/Applications``, ``/snap``, ``/nix``, …)
+         need one segment; short collision-prone roots (``/Library``,
+         ``/lib``, ``/bin``, ``/sbin``, ``/System``, ``/opt``, ``/srv``,
+         ``/data``, ``/root``) need at least two segments, so
+         ``/Library/CLK`` and ``/lib/SIG`` stay net names.  Only the fixed
+         multi-word roots ``/Library/Application Support`` and Windows
+         ``Program Files`` / ``Program Files (x86)`` allow a literal space;
+         all other path tokens stop at whitespace/punctuation, so trailing
+         prose (``Some Text``, ``The schematic is broken``, ``NOTE``) is kept;
+       - a path ending in the software/library/project suffix whitelist
+         (``.pretty``, ``.kicad_*``, ``.py``, ``.so``, ``.app``, …;
+         ``.md``/``.txt`` are excluded) at token end, or containing ``.app/``;
+       - a Windows drive path (with fixed ``Program Files`` handling) or
+         UNC path at token start (``http://``, ``https://``, ``file://`` are
+         not rewritten).
 
-    Net names such as ``/Power/LOCAL``, ``/Amp/LOCAL``, ``/SIG`` and
-    ``/CROSS/`` have no known root/suffix and remain intact.
+    Net names such as ``/Power/LOCAL``, ``/Amp/LOCAL``, ``/CROSS/``,
+    ``/SIG``, ``/Power/LOCAL.md`` and ``/U10_A`` remain intact.
     """
     base_directories: set[str] = set()
     for path in (schematic_path, pcb_path):
@@ -424,10 +468,11 @@ def _redact_local_paths(
     text = message
     for candidate in sorted(replacements, key=len, reverse=True):
         text = text.replace(candidate, replacements[candidate])
-    text = _POSIX_ABS_PATH_TOKEN.sub("<path>", text)
-    text = _SUFFIXED_ABS_PATH_TOKEN.sub("<path>", text)
-    text = _DRIVE_PATH_TOKEN.sub("<path>", text)
-    return _UNC_PATH_TOKEN.sub("<path>", text)
+    text = _WINDOWS_PROGRAM_FILES_PATTERN.sub("<path>", text)
+    text = _POSIX_PATH_PATTERN.sub("<path>", text)
+    text = _SUFFIXED_PATH_PATTERN.sub("<path>", text)
+    text = _DRIVE_PATH_PATTERN.sub("<path>", text)
+    return _UNC_PATH_PATTERN.sub("<path>", text)
 
 
 def _synthesize_fp_property(fp_node: list[Any], name: str, value: str) -> None:

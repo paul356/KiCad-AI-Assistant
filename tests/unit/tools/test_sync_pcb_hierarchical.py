@@ -578,6 +578,8 @@ class TestRedactLocalPaths:
             "/nix/store/abc/x",
             "/custom/lib/My.pretty",
             "/Library/Application Support/KiCad/x",
+            "/Users/x/Library/Application Support/KiCad/x",
+            "/Library/Application Support",
             "/Volumes/disk/x",
             "/run/user/1000/x",
             "/media/usb/x",
@@ -588,6 +590,14 @@ class TestRedactLocalPaths:
             assert _redact_local_paths(f"bad {host_path} end", schematic, board) == "bad <path> end"
         assert (
             _redact_local_paths(
+                "bad /Users/x/Library/Application Support/My.pretty end",
+                schematic,
+                board,
+            )
+            == "bad <path> end"
+        )
+        assert (
+            _redact_local_paths(
                 "bad /custom/repo/bin end",
                 schematic,
                 board,
@@ -596,13 +606,60 @@ class TestRedactLocalPaths:
             == "bad <path> end"
         )
         assert (
+            _redact_local_paths(r"bad C:\Program Files\KiCad\x end", schematic, board)
+            == "bad <path> end"
+        )
+        assert (
+            _redact_local_paths(r"bad C:\Program Files (x86)\KiCad\x end", schematic, board)
+            == "bad <path> end"
+        )
+        assert (
             _redact_local_paths("bad \\\\server\\share\\x end", schematic, board)
             == "bad <path> end"
         )
-        for net_name in ("/Power/LOCAL", "/Amp/LOCAL", "/CROSS/", "/SIG"):
+        # Slashes/space boundaries: trailing prose is preserved, not eaten.
+        assert (
+            _redact_local_paths("bad /tmp/x Some Text", schematic, board) == "bad <path> Some Text"
+        )
+        assert (
+            _redact_local_paths("cannot read /tmp/foo The schematic is broken", schematic, board)
+            == "cannot read <path> The schematic is broken"
+        )
+        assert _redact_local_paths("bad /tmp/x NOTE", schematic, board) == "bad <path> NOTE"
+        # Short roots look like hierarchical nets with one segment; two
+        # segments are still real system paths.
+        for net_name in (
+            "/Power/LOCAL",
+            "/Amp/LOCAL",
+            "/CROSS/",
+            "/SIG",
+            "/U10_A",
+            "/Library/CLK",
+            "/lib/SIG",
+            "/Power/LOCAL.md",
+            "/Power/LOCAL.txt",
+        ):
             assert _redact_local_paths(f"net {net_name} problem", schematic, board) == (
                 f"net {net_name} problem"
             )
+        for host_path in (
+            "/Library/CLK/x",
+            "/lib/SIG/x",
+            "/System/Library/CoreServices/x",
+            "/opt/custom/bin",
+            "/srv/kicad/x",
+            "/data/foo/bar",
+            "/root/foo/bar",
+        ):
+            assert _redact_local_paths(f"bad {host_path} end", schematic, board) == "bad <path> end"
+        # URLs are not rewritten; real UNC paths still are.
+        for url in (
+            "http://example.com/x",
+            "https://example.com/file.json",
+            "file:///tmp/foo",
+            "file:///home/alice/x",
+        ):
+            assert _redact_local_paths(f"bad {url} end", schematic, board) == (f"bad {url} end")
 
         local_message = f"cannot read {tmp_path / 'root.kicad_sch'} for /SIG"
         redacted = _redact_local_paths(local_message, schematic, board)
