@@ -62,6 +62,102 @@ def _flatten_violations(report: dict[str, Any]) -> list[dict[str, Any]]:
     return violations
 
 
+async def run_erc_impl(
+    schematic_path: str,
+    severity: str = "default",
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Implementation of ``run_erc`` (also reused by read-only review reports)."""
+    if not schematic_path.endswith(".kicad_sch"):
+        return {"success": False, "error": f"Not a .kicad_sch file: {schematic_path!r}"}
+    if not os.path.isfile(schematic_path):
+        return {"success": False, "error": f"Schematic file not found: {schematic_path!r}"}
+    flags = _SEVERITY_FLAGS.get(severity)
+    if flags is None:
+        return {
+            "success": False,
+            "error": f"severity must be one of {sorted(_SEVERITY_FLAGS)} (got {severity!r})",
+        }
+
+    if ctx is not None:
+        ctx.info(f"Running ERC on {os.path.basename(schematic_path)}")
+        await ctx.report_progress(10, 100)
+
+    out_path = create_temp_file(suffix=".json", prefix="kcaa_erc_")
+    # Deliberately omit --exit-code-violations so a schematic with
+    # violations still exits 0; a nonzero code then signals a real failure.
+    command = [
+        "sch",
+        "erc",
+        schematic_path,
+        "--format",
+        "json",
+        "--output",
+        out_path,
+        *flags,
+    ]
+
+    try:
+        try:
+            result = await run_kicad_command_async(
+                command,
+                input_files=[schematic_path],
+                output_files=[out_path],
+                timeout=120.0,
+            )
+        except KiCadCLIError as exc:
+            return {"success": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001 — surface CLI/subprocess failures
+            return {"success": False, "error": f"Failed to run ERC: {exc}"}
+
+        if result.returncode != 0:
+            stderr = (result.stderr or "").strip()
+            return {
+                "success": False,
+                "error": f"kicad-cli ERC failed (exit {result.returncode}): {stderr[:300]}",
+            }
+
+        try:
+            with open(out_path, encoding="utf-8") as f:
+                report = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            return {"success": False, "error": f"Could not read ERC report: {exc}"}
+    finally:
+        # Always clean up the temp report, including on the error returns above.
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+
+    violations = _flatten_violations(report)
+    # Excluded markers keep their underlying severity but must not count as
+    # live errors/warnings; they are tallied separately. (With the default
+    # severity mask KiCad omits excluded items entirely; they only appear
+    # under severity="all".)
+    error_count = sum(1 for v in violations if v["severity"] == "error" and not v["excluded"])
+    warning_count = sum(1 for v in violations if v["severity"] == "warning" and not v["excluded"])
+    exclusion_count = sum(1 for v in violations if v["excluded"])
+
+    if ctx is not None:
+        await ctx.report_progress(100, 100)
+        ctx.info(
+            f"ERC complete: {error_count} error(s), {warning_count} warning(s), "
+            f"{exclusion_count} excluded"
+        )
+
+    return {
+        "success": True,
+        "violation_count": len(violations),
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "exclusion_count": exclusion_count,
+        "violations": violations,
+        "kicad_version": report.get("kicad_version"),
+        "source": report.get("source"),
+        "coordinate_units": report.get("coordinate_units"),
+    }
+
+
 def register_erc_tools(mcp: FastMCP) -> None:
     """Register ERC tools against *mcp*."""
 
@@ -93,93 +189,4 @@ def register_erc_tools(mcp: FastMCP) -> None:
             uuid}]}), kicad_version, source, coordinate_units. On failure:
             {success: False, error: str}.
         """
-        if not schematic_path.endswith(".kicad_sch"):
-            return {"success": False, "error": f"Not a .kicad_sch file: {schematic_path!r}"}
-        if not os.path.isfile(schematic_path):
-            return {"success": False, "error": f"Schematic file not found: {schematic_path!r}"}
-        flags = _SEVERITY_FLAGS.get(severity)
-        if flags is None:
-            return {
-                "success": False,
-                "error": f"severity must be one of {sorted(_SEVERITY_FLAGS)} (got {severity!r})",
-            }
-
-        if ctx is not None:
-            ctx.info(f"Running ERC on {os.path.basename(schematic_path)}")
-            await ctx.report_progress(10, 100)
-
-        out_path = create_temp_file(suffix=".json", prefix="kcaa_erc_")
-        # Deliberately omit --exit-code-violations so a schematic with
-        # violations still exits 0; a nonzero code then signals a real failure.
-        command = [
-            "sch",
-            "erc",
-            schematic_path,
-            "--format",
-            "json",
-            "--output",
-            out_path,
-            *flags,
-        ]
-
-        try:
-            try:
-                result = await run_kicad_command_async(
-                    command,
-                    input_files=[schematic_path],
-                    output_files=[out_path],
-                    timeout=120.0,
-                )
-            except KiCadCLIError as exc:
-                return {"success": False, "error": str(exc)}
-            except Exception as exc:  # noqa: BLE001 — surface CLI/subprocess failures
-                return {"success": False, "error": f"Failed to run ERC: {exc}"}
-
-            if result.returncode != 0:
-                stderr = (result.stderr or "").strip()
-                return {
-                    "success": False,
-                    "error": f"kicad-cli ERC failed (exit {result.returncode}): {stderr[:300]}",
-                }
-
-            try:
-                with open(out_path, encoding="utf-8") as f:
-                    report = json.load(f)
-            except (OSError, json.JSONDecodeError) as exc:
-                return {"success": False, "error": f"Could not read ERC report: {exc}"}
-        finally:
-            # Always clean up the temp report, including on the error returns above.
-            try:
-                os.unlink(out_path)
-            except OSError:
-                pass
-
-        violations = _flatten_violations(report)
-        # Excluded markers keep their underlying severity but must not count as
-        # live errors/warnings; they are tallied separately. (With the default
-        # severity mask KiCad omits excluded items entirely; they only appear
-        # under severity="all".)
-        error_count = sum(1 for v in violations if v["severity"] == "error" and not v["excluded"])
-        warning_count = sum(
-            1 for v in violations if v["severity"] == "warning" and not v["excluded"]
-        )
-        exclusion_count = sum(1 for v in violations if v["excluded"])
-
-        if ctx is not None:
-            await ctx.report_progress(100, 100)
-            ctx.info(
-                f"ERC complete: {error_count} error(s), {warning_count} warning(s), "
-                f"{exclusion_count} excluded"
-            )
-
-        return {
-            "success": True,
-            "violation_count": len(violations),
-            "error_count": error_count,
-            "warning_count": warning_count,
-            "exclusion_count": exclusion_count,
-            "violations": violations,
-            "kicad_version": report.get("kicad_version"),
-            "source": report.get("source"),
-            "coordinate_units": report.get("coordinate_units"),
-        }
+        return await run_erc_impl(schematic_path, severity, ctx)

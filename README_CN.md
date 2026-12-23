@@ -290,6 +290,7 @@ kcaa
 | `delete_symbol_property` | 删除已放置符号的属性 |
 | `check_reference_conflicts` | 检查重复的位号 |
 | `schematic_plan_wiring` | 只读、确定性的网级连线方案（兼容平面原理图并支持层次多页：逐页连接/正交走线/junction/标签、local/global/hierarchical 语义、跳过项、冲突与跨页 unresolved） |
+| `schematic_review_wiring` | 只读层次连线评审（full profile）：逐页逻辑/几何连通性、local/global/层次标签作用域、sheet pin 校验、短路、悬空线、junction 问题、美观指标、逐页 ERC 与叠加图 |
 | `schematic_apply_wiring_plan` | 应用连线方案（子集、页过滤、策略/标签覆盖、冲突/unresolved/合法性校验，逐页原子写入 `.bak`，多文件失败回滚） |
 | `delete_wire_from_schematic` | 按端点删除导线段 |
 | `delete_junctions_from_schematic` | 按坐标删除连接点（junction） |
@@ -310,6 +311,7 @@ kcaa
 | `list_symbol_groups` | 列出所有符号摆放分组及其成员数与边界框 |
 | `get_symbol_group` | 获取分组的成员、位置、锚点和边界框 |
 | `schematic_plan_placement` | 只读、确定性的流向感知摆放方案（兼容平面原理图并支持层次多页：逐页分组/行列/朝向、不透明 sheet block 平移、指标、违规项） |
+| `schematic_review_placement` | 只读层次摆放评审：逐页硬性违规、sheet symbol 不透明块类检查、未分组/未放置/孤立符号、对齐/朝向/同类/分组/间距指标与逐页叠加图 |
 | `schematic_apply_placement_plan` | 应用方案（全量、子集、页/sheet block 选择或覆盖），校验层次指纹、导线与硬约束，逐页原子写入 `.bak`，多文件失败回滚 |
 
 ### 原理图分析
@@ -474,6 +476,9 @@ kcaa
 | `save_pcb_checkpoint` | 保存绑定当前 SHA-256 的轻量、字节精确的板级检查点（可选 label/note/iteration）；存于有界的用户数据检查点目录，不污染项目/仓库 |
 | `list_pcb_checkpoints` | 按时间倒序列出已保存的板级检查点（时间、label、note、iteration、hash、id）；不修改板文件 |
 | `restore_pcb_checkpoint` | 校验 id/归档/内容 hash 后按检查点精确恢复板文件，并把当前板保存为 `.bak`；原子写且始终显式调用，不自动挑选最优轮次 |
+| `save_schematic_checkpoint` | 保存绑定当前 SHA-256 的字节精确原理图检查点（label/note/iteration/keep），存于有界用户数据检查点目录，不污染项目 |
+| `list_schematic_checkpoints` | 按时间倒序列出原理图检查点（时间、label、note、iteration、hash、id）；不修改原理图 |
+| `restore_schematic_checkpoint` | 校验 id/归档/内容 hash 后按检查点字节精确恢复原理图，并把当前原理图保存为 `.kicad_sch.bak`；仅显式调用 |
 | `generate_pcb_thumbnail` | 渲染 PCB 缩略图 |
 | `export_pcb_layer_image` | 将整板或单个铜层渲染为图片返回给模型，仅在传入 `output_dir` 时才写出 PNG 文件 |
 

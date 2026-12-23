@@ -2,7 +2,7 @@
 name: schematic-wiring
 priority: 70
 description: "Net-based wiring plan/apply, hierarchical cross-page and global labels, junctions"
-tools: [schematic_plan_wiring, schematic_apply_wiring_plan, delete_wire_from_schematic, delete_junctions_from_schematic, prune_orphan_junctions, add_no_connect, list_no_connects]
+tools: [schematic_plan_wiring, schematic_apply_wiring_plan, save_schematic_checkpoint, list_schematic_checkpoints, restore_schematic_checkpoint, delete_wire_from_schematic, delete_junctions_from_schematic, prune_orphan_junctions, add_no_connect, list_no_connects]
 ---
 # Wiring workflow
 The LLM owns electrical intent (which pins are on which net) and reviews
@@ -87,11 +87,63 @@ label placement and junctions.
    a multi-file write failure rolls back already-written pages and backup
    state (`write_failed`). Single-page responses are unchanged. A review
    failure writes nothing; re-applying the same plan returns `stale_plan`.
-5. **Verify** — run `extract_schematic_netlist` before and after (hierarchical
-   netlist), confirm the target cross-page net merged, different-page local
-   nets stayed separate, and run `run_erc` (see `schematic-erc`) for no new
-   errors/unconnected items. When `kicad-cli` is locally available, export a
-   hierarchical netlist and compare connectivity. Then review readability.
+5. **Verify and review (read-only)** — run `extract_schematic_netlist`
+   before and after (hierarchical netlist), confirm the target cross-page net
+   merged, different-page local nets stayed separate, and run `run_erc` (see
+   `schematic-erc`) for no new errors/unconnected items. When `kicad-cli` is
+   locally available, export a hierarchical netlist and compare connectivity.
+   Then call `schematic_review_wiring(schematic_path, nets?, include_image?)`.
+   It never writes and reviews the whole hierarchy (root + reachable child
+   sheets) per sheet with `sheet_path`/`sheet_file` attribution: `sheets[]`
+   each with `clean`, `summary`, `connectivity`, `label_issues`, `metrics`,
+   `erc`, `render`, plus top-level aggregate fields and `hierarchy` metadata.
+   Connectivity compares the logical netlist baseline vs geometric union-find
+   per sheet (unconnected pins/nets, shorts, dangling wire ends, missing/extra
+   junctions). Local labels are per-sheet scoped — same-name local labels in
+   different child sheets are NOT connected; cross-page connectivity uses
+   global labels and hierarchical label ↔ parent sheet pin pairs.
+   Missing/mismatched hierarchical label↔sheet pin issues and global-label
+   scope are reported in `hierarchy` and mirrored in per-sheet `label_issues`.
+   `cross_sheet_unconnected` (missing/mismatched links or logical cross-sheet
+   nets not physically realized) and `cross_sheet_extra_connections`
+   (global/sheet-pin links joining distinct logical nets; equal power-symbol
+   values like VCC/GND share the global-label net namespace) carry
+   `sheet_path`/`sheet_file`. `nets` is resolved across the selected
+   hierarchy scope; a `sheet_paths` filter still evaluates the whole hierarchy
+   and keeps issues attached to selected sheets (touching issues make that
+   sheet non-clean). `label_issues` also reports stacked same-point
+   duplicates, conflicting names on one node, invalid/unattached labels and
+   labels overlapping symbols/text/wires; distinct-position same-text labels
+   are valid KiCad connectivity and are not flagged. `metrics` covers
+   wirelength, detour ratio, crossings, edge-hugging/tight-channel wires,
+   unaligned stubs and label overlaps. `erc` reuses the existing `run_erc`
+   classification unchanged, summarized per sheet and aggregated by net/ref.
+   `clean` requires matched filters (when `nets`/`sheet_paths` are non-empty),
+   no connectivity/label/hierarchy/aesthetic blocking issue, baseline netlist
+   available, and ERC available with zero counted findings; unavailable ERC
+   keeps the report usable but `clean` false. A non-empty filter matching
+   nothing is `filter_matched: false` and `clean: false`. Render per-sheet
+   overlays with `include_image=True` / `output_dir`
+   (`review_wiring_<sheet_token>_<stem>.png`; single sheet keeps
+   `review_wiring_<stem>.png`); per-sheet render failure preserves the
+   structured report. Review only reports — never auto-fixes, deletes or
+   rolls back. This tool depends on kicad-cli and is registered in the full
+   profile only (placement review and checkpoints remain in the plugin
+   profile).
+6. **Checkpoints (explicit)** — use `save_schematic_checkpoint` before a
+   risky wiring round (saves the WHOLE hierarchy: all reachable `.kicad_sch`
+   with relative paths/hashes in one record) and `restore_schematic_checkpoint`
+   only on explicit request (validates format/id/binding/all hashes, writes
+   all files atomically with per-file `.kicad_sch.bak`, rolls back on any
+   failure); never choose/restore automatically. Old v1 single-file records
+   stay restorable.
+7. **Aesthetic checklist (LLM final judgement)** — use metrics + optional
+   overlay: functional blocks clear, signal flow left→right, balanced
+   whitespace, labels readable and not stacked over symbols/wires/pins,
+   wires short/orthogonal with no needless detours/crossings/tight channels
+   or page-edge hugging, junctions only where three or more arms meet. If a
+   conflict or bad strategy was found, clean up the affected primitives and
+   create a fresh plan.
 
 # Retained repair primitives
 - `delete_wire_from_schematic` / `delete_junctions_from_schematic` /
@@ -104,11 +156,14 @@ label placement and junctions.
   before re-planning unresolved cross-page nets.
 
 # Scope and limits
-- Hierarchical multi-sheet designs are supported, including global labels
-  (must be explicitly allowed with `use_global_labels=True` for generated
-  ones) and existing hierarchical-label ↔ sheet-pin bridges. Bus objects
-  (`bus`/`bus_entry`/`bus_alias`) return `unsupported`; a child sheet file
-  reused by two sheet symbols is `unsupported` (`sheet_reuse`). No automatic
+- Hierarchical multi-sheet designs are supported by planner/apply, reviews
+  and checkpoints, including global labels (must be explicitly allowed with
+  `use_global_labels=True` for generated ones) and existing hierarchical-label
+  ↔ sheet-pin bridges. Planner/apply rejects a child sheet file reused by two
+  sheet symbols (`sheet_reuse`) because edits to the shared file would affect
+  every instance; reviews enumerate each sheet-symbol instance separately and
+  checkpoints deduplicate the shared bytes. Bus objects
+  (`bus`/`bus_entry`/`bus_alias`) return `unsupported`. No automatic
   sheet/sheet-pin/hierarchical-label creation, no symbol movement, no
   automatic deletion/re-routing of existing wires/labels, no ERC fixes, no
   simulation and no guarantee of zero crossings in arbitrary density;

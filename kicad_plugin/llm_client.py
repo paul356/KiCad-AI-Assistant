@@ -418,6 +418,9 @@ QUERY_CATEGORY: dict[str, str] = {
     "get_symbol_group": "symbol_groups",
     "schematic_plan_placement": "placement",
     "schematic_plan_wiring": "netlist",
+    "schematic_review_placement": "placement",
+    "schematic_review_wiring": "netlist",
+    "list_schematic_checkpoints": "schematic_checkpoints",
     "list_zones": "pcb_zones",
     "list_pcb_checkpoints": "pcb_checkpoints",
 }
@@ -485,6 +488,15 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
         "pcb_placement",
         "pcb_properties",
         "pcb_zones",
+    },
+    "restore_schematic_checkpoint": {
+        "symbol_inventory",
+        "symbol_properties",
+        "symbol_pins",
+        "netlist",
+        "labels",
+        "placement",
+        "schematic_checkpoints",
     },
 }
 
