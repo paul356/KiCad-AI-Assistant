@@ -110,13 +110,64 @@ def test_record_format_matches_existing_pcb_records(tmp_path, schematic_path):
     pcb_meta = checkpoint_manager.save_checkpoint(str(pcb_path), storage_dir=str(storage))
     sch_record = json.loads(_record_path(saved_sch).read_text(encoding="utf-8"))
     pcb_record = json.loads(Path(pcb_meta["checkpoint_path"]).read_text(encoding="utf-8"))
-    assert set(sch_record) == set(pcb_record)
-    assert sch_record["format_version"] == 1
+    assert pcb_record["format_version"] == 1
+    assert sch_record["format_version"] == 2
+    assert sch_record["files"] and len(sch_record["files"]) == 1
+    assert sch_record["file_count"] == 1
+    assert sch_record["root_file"] == "design.kicad_sch"
     assert sch_record["content_b64"] == base64.b64encode(schematic_path.read_bytes()).decode(
         "ascii"
     )
     assert sch_record["sha256"] == hashlib.sha256(schematic_path.read_bytes()).hexdigest()
     assert sch_record["size_bytes"] == schematic_path.stat().st_size
+    assert sch_record["files"][0]["sha256"] == sch_record["sha256"]
+    assert sch_record["files"][0]["sheet_file"] == "design.kicad_sch"
+    # Legacy v1 fields remain readable by old tools while format v2 adds files.
+    assert {
+        "format_version",
+        "checkpoint_id",
+        "board_key",
+        "pcb_name",
+        "created_at",
+        "label",
+        "note",
+        "iteration",
+        "sha256",
+        "size_bytes",
+        "content_b64",
+    } <= set(sch_record)
+
+
+def _make_hierarchy(tmp_path: Path) -> dict:
+    """Root + one child schematic with distinct bytes for hierarchy checkpoint tests."""
+    from tests.unit.tools.test_schematic_review_tools import (
+        _add_sheet_symbol,
+        _make_schematic,
+    )
+
+    root_dir = tmp_path / "hierarchy"
+    root_dir.mkdir()
+    child = _make_schematic(
+        root_dir,
+        name="child.kicad_sch",
+        placements=[("R2", 50.8, 50.8, 0)],
+    )
+    root = _make_schematic(
+        root_dir,
+        name="root.kicad_sch",
+        placements=[("R1", 50.8, 50.8, 0)],
+    )
+    sheet = _add_sheet_symbol(
+        root,
+        "Child",
+        "child.kicad_sch",
+        100.33,
+        49.53,
+        39.37,
+        30.48,
+        [("IN", "left", 12.7)],
+    )
+    return {"root": Path(root), "child": Path(child), "sheet_uuid": sheet["sheet_uuid"]}
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +453,193 @@ def test_save_validation_errors(tmp_path):
     assert bad_iteration["success"] is False
     assert bad_iteration["reason"] == "invalid_argument"
     assert not _backup(schematic_path).exists()
+
+
+def test_save_list_restore_whole_hierarchy_from_root_and_child(tmp_path):
+    fx = _make_hierarchy(tmp_path)
+    root, child = fx["root"], fx["child"]
+    original = {p: p.read_bytes() for p in (root, child)}
+    storage = tmp_path / "store"
+    tools = _tools()
+    saved = _run(
+        tools["save_schematic_checkpoint"](
+            schematic_path=str(root),
+            label="whole",
+            storage_dir=str(storage),
+        )
+    )
+    assert saved["success"] is True
+    assert saved["file_count"] == 2
+    assert saved["root_file"] == "root.kicad_sch"
+    assert {f["sheet_file"] for f in saved["files"]} == {"root.kicad_sch", "child.kicad_sch"}
+    assert saved["root_schematic_path"] == str(root.resolve())
+    assert saved["sha256"] == hashlib.sha256(original[root]).hexdigest()
+    assert {p: p.read_bytes() for p in (root, child)} == original
+    assert not _backup(root).exists() and not _backup(child).exists()
+
+    for query in (root, child):
+        listed = _run(
+            tools["list_schematic_checkpoints"](schematic_path=str(query), storage_dir=str(storage))
+        )
+        assert listed["success"] is True
+        assert listed["count"] == 1
+        entry = listed["checkpoints"][0]
+        assert entry["checkpoint_id"] == saved["checkpoint_id"]
+        assert entry["file_count"] == 2
+        assert entry["root_file"] == "root.kicad_sch"
+        assert set(entry["sheet_files"]) == {"root.kicad_sch", "child.kicad_sch"}
+
+    edited = {p: original[p] + b"; edited" for p in (root, child)}
+    for p, data in edited.items():
+        p.write_bytes(data)
+    # Restore by child path still resolves and rewrites the full hierarchy group.
+    restored = _run(
+        tools["restore_schematic_checkpoint"](
+            schematic_path=str(child),
+            checkpoint_id=saved["checkpoint_id"],
+            storage_dir=str(storage),
+        )
+    )
+    assert restored["success"] is True
+    assert restored["written"] is True
+    assert restored["file_count"] == 2
+    assert restored["sha256"] == saved["sha256"]
+    assert restored["backup_path"] == str(_backup(root))
+    assert set(restored["backup_paths"]) == {str(_backup(root)), str(_backup(child))}
+    assert {p: p.read_bytes() for p in (root, child)} == original
+    assert _backup(root).read_bytes() == edited[root]
+    assert _backup(child).read_bytes() == edited[child]
+
+
+def test_restore_hierarchy_write_failure_rolls_back_every_file(tmp_path, monkeypatch):
+    fx = _make_hierarchy(tmp_path)
+    root, child = fx["root"], fx["child"]
+    original = {p: p.read_bytes() for p in (root, child)}
+    storage = tmp_path / "store"
+    tools = _tools()
+    saved = _run(
+        tools["save_schematic_checkpoint"](schematic_path=str(root), storage_dir=str(storage))
+    )
+    edited = {p: original[p] + b"; changed" for p in (root, child)}
+    for p, data in edited.items():
+        p.write_bytes(data)
+
+    real_write = checkpoint_manager.atomic_write_with
+    failed = {"done": False}
+
+    def _flaky_atomic(path, writer, *, create_backup=False):
+        if str(path).endswith("child.kicad_sch") and not failed["done"]:
+            failed["done"] = True
+            raise OSError("simulated disk full")
+        return real_write(path, writer, create_backup=create_backup)
+
+    monkeypatch.setattr(checkpoint_manager, "atomic_write_with", _flaky_atomic)
+    result = _run(
+        tools["restore_schematic_checkpoint"](
+            schematic_path=str(root),
+            checkpoint_id=saved["checkpoint_id"],
+            storage_dir=str(storage),
+        )
+    )
+    assert result["success"] is False
+    assert result["reason"] == "write_failed"
+    assert result["written"] is False
+    assert {p: p.read_bytes() for p in (root, child)} == edited
+    assert not _backup(root).exists() and not _backup(child).exists()
+
+
+def test_restore_format_version_mismatch_rejected_for_schematic_and_pcb(tmp_path):
+    fx = _make_hierarchy(tmp_path)
+    root = fx["root"]
+    storage = tmp_path / "store"
+    tools = _tools()
+    saved = _run(
+        tools["save_schematic_checkpoint"](schematic_path=str(root), storage_dir=str(storage))
+    )
+    record_path = _record_path(saved)
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["format_version"] = 99
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    before = {p: p.read_bytes() for p in (fx["root"], fx["child"])}
+    result = _run(
+        tools["restore_schematic_checkpoint"](
+            schematic_path=str(root),
+            checkpoint_id=saved["checkpoint_id"],
+            storage_dir=str(storage),
+        )
+    )
+    assert result["success"] is False
+    assert result["reason"] == "format_mismatch"
+    assert result["written"] is False
+    assert {p: p.read_bytes() for p in (fx["root"], fx["child"])} == before
+    assert not _backup(fx["root"]).exists() and not _backup(fx["child"]).exists()
+
+    pcb_storage = tmp_path / "pcb-store"
+    pcb_path = tmp_path / "board.kicad_pcb"
+    pcb_path.write_bytes(b"(kicad_pcb (version 20241229))\n")
+    pcb_saved = checkpoint_manager.save_checkpoint(str(pcb_path), storage_dir=str(pcb_storage))
+    pcb_record_path = Path(pcb_saved["checkpoint_path"])
+    pcb_record = json.loads(pcb_record_path.read_text(encoding="utf-8"))
+    pcb_record["format_version"] = 2
+    pcb_record_path.write_text(json.dumps(pcb_record), encoding="utf-8")
+    pcb_before = _snapshot(pcb_path)
+    with pytest.raises(checkpoint_manager.CheckpointError) as excinfo:
+        checkpoint_manager.restore_checkpoint(
+            str(pcb_path), pcb_saved["checkpoint_id"], storage_dir=str(pcb_storage)
+        )
+    assert excinfo.value.reason == "format_mismatch"
+    assert _snapshot(pcb_path) == pcb_before
+    assert not _backup(pcb_path).exists()
+
+
+def test_restore_legacy_format_version_1_schematic_record(tmp_path):
+    schematic_path = tmp_path / "legacy.kicad_sch"
+    schematic_path.write_bytes(TOOLS_FIXTURE.read_bytes())
+    original = schematic_path.read_bytes()
+    storage = tmp_path / "store"
+    binding = os.path.realpath(str(schematic_path))
+    key = hashlib.sha256(binding.encode("utf-8")).hexdigest()
+    checkpoint_id = "legacy-v1-checkpoint"
+    record = {
+        "format_version": 1,
+        "checkpoint_id": checkpoint_id,
+        "board_key": key,
+        "pcb_name": schematic_path.name,
+        "created_at": "2026-01-01T00:00:00.000000Z",
+        "label": "legacy",
+        "note": "single file",
+        "iteration": 1,
+        "sha256": hashlib.sha256(original).hexdigest(),
+        "size_bytes": len(original),
+        "content_b64": base64.b64encode(original).decode("ascii"),
+    }
+    bdir = storage / key
+    bdir.mkdir(parents=True)
+    (bdir / f"{checkpoint_id}.json").write_text(json.dumps(record), encoding="utf-8")
+    schematic_path.write_bytes(original + b"; edited")
+    edited = schematic_path.read_bytes()
+
+    listed = _run(
+        _tools()["list_schematic_checkpoints"](
+            schematic_path=str(schematic_path), storage_dir=str(storage)
+        )
+    )
+    assert listed["count"] == 1
+    assert listed["checkpoints"][0]["format_version"] == 1
+    assert listed["checkpoints"][0]["file_count"] == 1
+    assert listed["checkpoints"][0]["root_file"] == "legacy.kicad_sch"
+
+    restored = _run(
+        _tools()["restore_schematic_checkpoint"](
+            schematic_path=str(schematic_path),
+            checkpoint_id=checkpoint_id,
+            storage_dir=str(storage),
+        )
+    )
+    assert restored["success"] is True
+    assert schematic_path.read_bytes() == original
+    assert _backup(schematic_path).read_bytes() == edited
+    assert restored["file_count"] == 1
 
 
 def test_schematic_checkpoint_tools_policies():

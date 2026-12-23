@@ -17,7 +17,7 @@ KiCad (GUI)
             └─ settings_dialog.py ← Settings dialog
 
 kcaa MCP server (subprocess, streamable-http on localhost)
-  └─ Profile: "plugin" — 162 tools; 28 are the milestone-1 schematic/symbol core below
+  └─ Profile: "plugin" — 161 tools; 27 are the milestone-1 schematic/symbol core below
 ```
 
 ## Installation
@@ -130,12 +130,12 @@ Settings are stored under `<config>/kicad/<ver>/kcaa/kicad_ai_assistant.json`:
 
 ## Available Tools (Milestone 1)
 
-The plugin registers 162 tools in total. The 28 tools below are the milestone-1 schematic/symbol core:
+The plugin registers 161 tools in total (the full profile adds 6 kicad-cli-dependent tools including `schematic_review_wiring`). The 27 tools below are the milestone-1 schematic/symbol core:
 
 - **Netlist inspection:** `extract_schematic_netlist`, `find_component_connections`
 - **Symbol search:** `search_library_symbols`, `get_library_symbol`, `list_symbol_libraries`, `get_library_symbol_pins` + 4 more
 - **Component editing:** `add_symbol_to_schematic`, `remove_symbol_from_schematic`, `set_symbol_property`, `get_symbol_text`, `set_symbol_text` + 6 more
-- **Wire planning/editing:** `schematic_plan_wiring`, `schematic_apply_wiring_plan` (single-page and hierarchical multi-sheet, per-page atomic writes with rollback), `schematic_review_placement`, `schematic_review_wiring`, `delete_wire_from_schematic`, `delete_junctions_from_schematic`, `prune_orphan_junctions`
+- **Wire planning/editing:** `schematic_plan_wiring`, `schematic_apply_wiring_plan` (single-page and hierarchical multi-sheet, per-page atomic writes with rollback), `schematic_review_placement`, `delete_wire_from_schematic`, `delete_junctions_from_schematic`, `prune_orphan_junctions`
 
 See `docs/plugin/tool_contract.md` for full documentation.
 

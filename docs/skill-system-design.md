@@ -119,7 +119,7 @@ Six initial skills extracted from the existing system prompt (no new content inv
 | Skill name | Extracted from | Content |
 |---|---|---|
 | `schematic-placement` | `_PROMPT_SCHEMATIC` | Group → plan → review/adjust → apply workflow, geometry and spacing rules |
-| `schematic-wiring` | `_PROMPT_SCHEMATIC` | Wire routing strategy, pin selection, junction handling, read-only review and checkpoints |
+| `schematic-wiring` | `_PROMPT_SCHEMATIC` | Wire routing strategy, pin selection, junction handling, read-only review, hierarchy scope and whole-hierarchy checkpoints |
 | `pcb-query` | `_PROMPT_PCB` | `get_board_info` / `list_footprints` / `get_ratsnest` workflow |
 | `pcb-placement` | `_PROMPT_PCB` | Footprint positioning, overlap checks, group align/distribute |
 | `pcb-outline` | `_PROMPT_PCB` | `Edge.Cuts` creation and editing workflow |

@@ -16,6 +16,7 @@ from typing import Any
 from fastmcp import Context, FastMCP
 
 from kcaa.utils import checkpoint_manager as _ckpt
+from kcaa.utils.schematic_hierarchy import find_hierarchy_root
 
 
 def register_schematic_checkpoint_tools(mcp: FastMCP) -> None:
@@ -31,32 +32,33 @@ def register_schematic_checkpoint_tools(mcp: FastMCP) -> None:
         storage_dir: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Save a byte-exact schematic checkpoint bound to the current sha256.
+        """Save a byte-exact checkpoint covering the whole schematic hierarchy.
 
-        One JSON checkpoint is written atomically under the user-data
-        checkpoint root (``KCAA_SCHEMATIC_CHECKPOINT_DIR`` or the platform
-        user data directory's ``kcaa/schematic_checkpoints``; never inside
-        the project or repository), in a per-file subdirectory keyed by a
-        hash of the canonical schematic path.  Only the newest 20 checkpoints
-        per schematic are retained by default (override with ``keep``); older
-        ones are pruned on save.  The schematic file itself is never modified
-        and no ``.bak`` is created.  No checkpoint is selected or restored
-        automatically.
+        The hierarchy is enumerated from the root (or the discovered root
+        when a child ``.kicad_sch`` is supplied): every reachable ``.kicad_sch``
+        file is stored in one JSON record with its relative path, exact bytes
+        and SHA-256.  The record is written atomically under the user-data
+        checkpoint root (``KCAA_SCHEMATIC_CHECKPOINT_DIR`` or
+        ``kcaa/schematic_checkpoints``; never in the project), keyed by the
+        hierarchy root's canonical path hash.  Only the newest 20 checkpoints
+        per hierarchy are retained by default; the schematic files themselves
+        are never modified and no ``.bak`` is created.
 
         Args:
-            schematic_path: Path to the .kicad_sch file.
+            schematic_path: Path to the root or any child .kicad_sch file.
             label: Optional short label (for example the round or plan id).
             note: Optional note (plan id, review summary, decision reason).
             iteration: Optional non-negative round/iteration number.
-            keep: Optional retention count for this schematic (default 20).
+            keep: Optional retention count for this hierarchy (default 20).
             storage_dir: Optional explicit checkpoint root override.
             ctx: MCP context (unused).
 
         Returns:
-            Dict with ``success``, ``checkpoint_id``, ``sha256``,
-            ``size_bytes``, ``created_at``, ``schematic_path``, ``label``,
-            ``note``, ``iteration``, ``storage_dir``, ``retained_count`` and
-            ``keep``.
+            Dict with ``success``, ``checkpoint_id``, ``sha256`` (root file),
+            ``manifest_sha256``, ``file_count``, ``root_file``, ``files``
+            (per-sheet metadata), ``size_bytes``, ``created_at``,
+            ``schematic_path``, ``root_schematic_path``, ``label``, ``note``,
+            ``iteration``, ``storage_dir``, ``retained_count`` and ``keep``.
         """
         del ctx
         try:
@@ -80,13 +82,14 @@ def register_schematic_checkpoint_tools(mcp: FastMCP) -> None:
         storage_dir: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """List saved schematic checkpoints newest-first with id, time, label, note and hash.
+        """List saved schematic hierarchy checkpoints newest-first.
 
         Read-only for the schematic: the ``.kicad_sch`` bytes and mtime are
-        unchanged and no ``.bak`` is created.  Storage is the same bounded
-        user-data checkpoint root used by ``save_schematic_checkpoint``
-        (overridable with ``KCAA_SCHEMATIC_CHECKPOINT_DIR`` or
-        ``storage_dir``).
+        unchanged and no ``.bak`` is created.  Each entry shows the root file,
+        ``file_count``, ``sheet_files`` and per-file hashes.  Storage is the
+        same bounded user-data checkpoint root used by
+        ``save_schematic_checkpoint`` (overridable with
+        ``KCAA_SCHEMATIC_CHECKPOINT_DIR`` or ``storage_dir``).
 
         Args:
             schematic_path: Path to the .kicad_sch file.
@@ -104,11 +107,15 @@ def register_schematic_checkpoint_tools(mcp: FastMCP) -> None:
             return {"success": False, "error": str(exc), "reason": exc.reason}
         except (OSError, ValueError) as exc:
             return {"success": False, "error": str(exc), "reason": "error"}
+        abs_path = os.path.abspath(schematic_path)
+        root_path = find_hierarchy_root(abs_path) if os.path.isfile(abs_path) else abs_path
         return {
             "success": True,
-            "schematic_path": os.path.abspath(schematic_path),
+            "schematic_path": abs_path,
+            "root_schematic_path": root_path,
             "checkpoints": entries,
             "count": len(entries),
+            "file_count": entries[0].get("file_count") if entries else 0,
         }
 
     @mcp.tool()
@@ -118,16 +125,18 @@ def register_schematic_checkpoint_tools(mcp: FastMCP) -> None:
         storage_dir: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Restore one saved schematic checkpoint's exact bytes with a pre-restore backup.
+        """Restore one schematic hierarchy checkpoint atomically with backups.
 
-        The checkpoint id, file binding, JSON archive and content sha256 are
-        validated before writing; an unknown id, invalid id, corrupted
-        archive or hash mismatch returns a structured error and writes
-        nothing.  A valid restore serializes on the per-file lock, keeps the
-        current schematic state in ``<schematic_path>.bak`` (returned as
-        ``backup_path``) and replaces the schematic atomically with the saved
-        bytes.  Restore is always explicit; nothing picks a "best" round
-        automatically.
+        The format version, checkpoint id, hierarchy binding, JSON archive and
+        every file's relative path, size and SHA-256 are validated before any
+        write.  An unknown id, invalid id, corrupted archive, format mismatch
+        or any file hash mismatch returns a structured error and writes
+        nothing (no ``.bak``).  A valid restore acquires per-file locks,
+        snapshots all files, writes every sheet atomically with a
+        ``<file>.bak`` pre-restore backup and rolls back every file if any
+        write fails (never half-restores).  Old format_version 1 single-file
+        schematic records remain readable/restorable.  Restore is always
+        explicit; nothing picks a "best" round automatically.
 
         Args:
             schematic_path: Path to the .kicad_sch file.

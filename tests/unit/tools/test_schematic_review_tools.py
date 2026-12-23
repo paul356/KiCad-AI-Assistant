@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import shutil
 import uuid
@@ -78,9 +79,9 @@ def _wire_node(x1: float, y1: float, x2: float, y2: float) -> list:
     ]
 
 
-def _label_node(text: str, x: float, y: float, angle: float = 0) -> list:
-    return [
-        sexpdata.Symbol("label"),
+def _label_node(text: str, x: float, y: float, angle: float = 0, kind: str = "label") -> list:
+    node = [
+        sexpdata.Symbol(kind),
         text,
         [sexpdata.Symbol("at"), x, y, angle],
         [
@@ -90,6 +91,9 @@ def _label_node(text: str, x: float, y: float, angle: float = 0) -> list:
         ],
         [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
     ]
+    if kind in ("global_label", "hierarchical_label"):
+        node.insert(3, [sexpdata.Symbol("shape"), sexpdata.Symbol("input")])
+    return node
 
 
 def _junction_node(x: float, y: float) -> list:
@@ -115,7 +119,7 @@ def _make_schematic(
     placements: list[tuple[str, float, float, int]],
     groups: dict[str, str] | None = None,
     wires: list[tuple[float, float, float, float]] | None = None,
-    labels: list[tuple[str, float, float, float]] | None = None,
+    labels: list[tuple] | None = None,
     junctions: list[tuple[float, float]] | None = None,
 ) -> str:
     path = tmp_path / name
@@ -145,8 +149,13 @@ def _make_schematic(
         )
     for x1, y1, x2, y2 in wires or []:
         sch.new_from_list(_wire_node(x1, y1, x2, y2))
-    for text, x, y, angle in labels or []:
-        sch.new_from_list(_label_node(text, x, y, angle))
+    for label_def in labels or []:
+        if len(label_def) == 5:
+            text, x, y, angle, kind = label_def
+        else:
+            text, x, y, angle = label_def
+            kind = "label"
+        sch.new_from_list(_label_node(text, x, y, angle, kind))
     for x, y in junctions or []:
         sch.new_from_list(_junction_node(x, y))
     save_schematic(str(path), sch)
@@ -161,6 +170,114 @@ def _make_schematic(
     save_schematic(str(path), sch)
     _remove_backup(str(path))
     return str(path)
+
+
+def _add_sheet_symbol(
+    parent_path: str,
+    sheet_name: str,
+    sheet_file: str,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    pins: list[tuple[str, str, float]],
+) -> dict:
+    from kcaa.tools.sheet_tools import _do_add_sheet_symbol
+
+    result = _do_add_sheet_symbol(
+        parent_path,
+        sheet_name,
+        sheet_file,
+        x,
+        y,
+        width,
+        height,
+        [{"name": name, "edge": edge, "distance_mm": distance} for name, edge, distance in pins],
+        False,
+        "A4",
+        None,
+    )
+    assert result.get("success") is True, result
+    _remove_backup(parent_path)
+    return result
+
+
+def _make_hierarchy_fixture(
+    tmp_path: Path,
+    *,
+    child2_pin: str = "IN",
+    overlap_sheets: bool = False,
+) -> dict:
+    """Root + two child sheets: hier labels, globals, repeated local SIG labels."""
+    c1 = _make_schematic(
+        tmp_path,
+        name="child1.kicad_sch",
+        placements=[("R1", 50.8, 50.8, 90), ("R2", 76.2, 50.8, 90)],
+        wires=[
+            (48.26, 50.8, 40.64, 50.8),
+            (53.34, 50.8, 60.96, 50.8),
+            (78.74, 50.8, 86.36, 50.8),
+            (73.66, 50.8, 66.04, 50.8),
+        ],
+        labels=[
+            ("IN", 40.64, 50.8, 180, "hierarchical_label"),
+            ("SIG", 60.96, 50.8, 0, "label"),
+            ("SIG", 66.04, 50.8, 180, "label"),
+            ("GLB", 86.36, 50.8, 0, "global_label"),
+        ],
+    )
+    c2 = _make_schematic(
+        tmp_path,
+        name="child2.kicad_sch",
+        placements=[("R3", 50.8, 50.8, 90), ("R4", 76.2, 50.8, 90)],
+        wires=[
+            (48.26, 50.8, 40.64, 50.8),
+            (53.34, 50.8, 60.96, 50.8),
+            (78.74, 50.8, 86.36, 50.8),
+            (73.66, 50.8, 66.04, 50.8),
+        ],
+        labels=[
+            ("IN", 40.64, 50.8, 180, "hierarchical_label"),
+            ("SIG", 60.96, 50.8, 0, "label"),
+            ("SIG", 66.04, 50.8, 180, "label"),
+            ("GLB", 86.36, 50.8, 0, "global_label"),
+        ],
+    )
+    root = _make_schematic(tmp_path, name="root.kicad_sch", placements=[])
+    s1 = _add_sheet_symbol(
+        root,
+        "Sheet1",
+        "child1.kicad_sch",
+        100.33,
+        49.53,
+        39.37,
+        30.48,
+        [("IN", "left", 12.7)],
+    )
+    s2_x, s2_y = (110.49, 49.53) if overlap_sheets else (199.39, 49.53)
+    s2 = _add_sheet_symbol(
+        root,
+        "Sheet2",
+        "child2.kicad_sch",
+        s2_x,
+        s2_y,
+        39.37,
+        30.48,
+        [(child2_pin, "left", 12.7)],
+    )
+    # Connect the two parent sheet pins with a wire when not overlapping.
+    if not overlap_sheets:
+        sch = safe_schematic(root)
+        sch.new_from_list(_wire_node(100.33, 62.23, 199.39, 62.23))
+        save_schematic(root, sch)
+        _remove_backup(root)
+    return {
+        "root": root,
+        "child1": c1,
+        "child2": c2,
+        "sheet1_uuid": s1["sheet_uuid"],
+        "sheet2_uuid": s2["sheet_uuid"],
+    }
 
 
 def _make_clean(tmp_path: Path, name: str = "clean.kicad_sch") -> str:
@@ -442,21 +559,24 @@ def test_placement_validation_and_unsupported(tmp_path):
     bad_clearance = _run(tools(schematic_path=_make_clean(tmp_path), min_clearance_mm=0.5))
     assert bad_clearance["success"] is False and "min_clearance_mm" in bad_clearance["error"]
 
-    path = _make_clean(tmp_path, "hier.kicad_sch")
+    path = _make_clean(tmp_path, "missing_child.kicad_sch")
     sch = safe_schematic(path)
     sch.new_from_list(
         [
             sexpdata.Symbol("sheet"),
             [sexpdata.Symbol("at"), 100.0, 100.0],
             [sexpdata.Symbol("size"), 20.0, 20.0],
+            [sexpdata.Symbol("property"), "Sheetname", "Missing"],
+            [sexpdata.Symbol("property"), "Sheetfile", "does_not_exist.kicad_sch"],
             [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
         ]
     )
     save_schematic(path, sch)
     _remove_backup(path)
-    unsupported = _run(tools(schematic_path=path))
-    assert unsupported["success"] is False
-    assert unsupported["reason"] == "unsupported_schematic"
+    missing_child = _run(tools(schematic_path=path))
+    assert missing_child["success"] is False
+    assert missing_child["reason"] == "schematic_not_found"
+    assert "does_not_exist.kicad_sch" in missing_child["error"]
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +692,6 @@ def test_bad_wiring_report_locates_all_problem_classes(tmp_path, monkeypatch):
     label_rules = {issue["rule"] for issue in result["label_issues"]}
     assert {
         "stacked_label",
-        "duplicate_label_text",
         "label_unattached",
         "label_overlap_symbol",
         "label_overlap_wire",
@@ -769,24 +888,24 @@ def test_wiring_validation_and_unsupported(tmp_path):
     assert missing["success"] is False and "error" in missing
     bad_nets = _run(tools(schematic_path=_make_clean(tmp_path), nets=[""]))
     assert bad_nets["success"] is False and "nets" in bad_nets["error"]
-    path = _make_clean(tmp_path, "bus.kicad_sch")
+    path = _make_clean(tmp_path, "missing_child_wiring.kicad_sch")
     sch = safe_schematic(path)
     sch.new_from_list(
         [
-            sexpdata.Symbol("bus"),
-            [
-                sexpdata.Symbol("pts"),
-                [sexpdata.Symbol("xy"), 20.0, 20.0],
-                [sexpdata.Symbol("xy"), 40.0, 20.0],
-            ],
+            sexpdata.Symbol("sheet"),
+            [sexpdata.Symbol("at"), 100.0, 100.0],
+            [sexpdata.Symbol("size"), 20.0, 20.0],
+            [sexpdata.Symbol("property"), "Sheetname", "Missing"],
+            [sexpdata.Symbol("property"), "Sheetfile", "missing_wiring.kicad_sch"],
             [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
         ]
     )
     save_schematic(path, sch)
     _remove_backup(path)
-    unsupported = _run(tools(schematic_path=path))
-    assert unsupported["success"] is False
-    assert unsupported["reason"] == "unsupported_schematic"
+    missing_child = _run(tools(schematic_path=path))
+    assert missing_child["success"] is False
+    assert missing_child["reason"] == "schematic_not_found"
+    assert "missing_wiring.kicad_sch" in missing_child["error"]
 
 
 @_REQUIRES_KICAD_CLI
@@ -831,9 +950,204 @@ def test_live_real_erc_and_netlist_review_clean(tmp_path, monkeypatch):
     assert result["clean"] is True
 
 
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_repeated_local_labels_at_distinct_positions_remain_clean(tmp_path, monkeypatch):
+    """Same label text at distinct wire ends is normal KiCad connectivity."""
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    path = _make_schematic(
+        tmp_path,
+        name="repeated_labels.kicad_sch",
+        placements=[("RA", 50.8, 50.8, 90), ("RB", 76.2, 50.8, 90)],
+        wires=[
+            (48.26, 50.8, 40.64, 50.8),
+            (53.34, 50.8, 73.66, 50.8),
+            (78.74, 50.8, 86.36, 50.8),
+        ],
+        labels=[
+            ("SIG", 40.64, 50.8, 180, "label"),
+            ("SIG", 86.36, 50.8, 0, "label"),
+        ],
+    )
+    before = _snapshot(path)
+    result = _run(_tools()["schematic_review_wiring"](schematic_path=path))
+    assert result["success"] is True
+    assert result["clean"] is True
+    assert result["label_issues"] == []
+    assert result["summary"]["label_issue_count"] == 0
+    assert result["metrics"]["label_issue_count"] == 0
+    assert result["connectivity"]["unconnected_pins"] == []
+    assert result["connectivity"]["unconnected_nets"] == []
+    assert _snapshot(path) == before
+
+
 # ---------------------------------------------------------------------------
-# Overlay rendering conventions
+# Multi-page / hierarchy coverage
 # ---------------------------------------------------------------------------
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_hierarchy_placement_review_per_sheet_and_sheet_symbol_class(tmp_path):
+    fx = _make_hierarchy_fixture(tmp_path)
+    result = _run(_tools()["schematic_review_placement"](schematic_path=fx["root"]))
+    assert result["success"] is True
+    assert result["hierarchy_sheet_count"] == 3
+    assert len(result["sheets"]) == 3
+    paths = [s["sheet_path"] for s in result["sheets"]]
+    files = [s["sheet_file"] for s in result["sheets"]]
+    assert paths[0] == "/" + _ROOT_UUID
+    assert files == ["root.kicad_sch", "child1.kicad_sch", "child2.kicad_sch"]
+    assert len(set(paths)) == 3
+    for sheet in result["sheets"]:
+        assert sheet["sheet_path"] in result["sheet_paths"]
+        assert not os.path.isabs(sheet["sheet_file"])
+        assert sheet["render"] == {"rendered": False, "output_path": None, "reason": None}
+    root_sheet = result["sheets"][0]
+    assert root_sheet["metrics"]["sheet_symbol_count"] == 2
+    assert len(root_sheet["metrics"]["sheet_symbols"]) == 2
+    assert root_sheet["metrics"]["orientation_inconsistency_count"] == 0
+    assert root_sheet["metrics"]["same_kind_misaligned_count"] == 0
+    # Sheet symbols participate in parent spacing and alignment as their own class.
+    assert root_sheet["metrics"]["symbol_spacing"]["pair_count"] >= 1
+    # Children are reviewed independently with their own sheet attribution.
+    for child in result["sheets"][1:]:
+        assert child["summary"]["symbol_count"] == 2
+        assert (
+            child["sheet_path"]
+            == paths[[s["sheet_file"] for s in result["sheets"]].index(child["sheet_file"])]
+        )
+
+    # Parent sheet-block overlap + alignment is reported as its own class.
+    overlap_dir = tmp_path / "overlap"
+    overlap_dir.mkdir()
+    overlap_fx = _make_hierarchy_fixture(overlap_dir, overlap_sheets=True)
+    overlap = _run(_tools()["schematic_review_placement"](schematic_path=overlap_fx["root"]))
+    root_overlap = overlap["sheets"][0]
+    rules = {v.get("rule") for v in root_overlap["violations"]}
+    assert "sheet_symbol_overlap" in rules
+    assert any(v.get("kind") == "sheet_symbol" for v in root_overlap["violations"])
+    assert root_overlap["metrics"]["sheet_symbol_alignment_violations"] >= 1
+    assert root_overlap["metrics"]["alignment_violations"] >= 1
+    assert root_overlap["clean"] is False
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_hierarchy_wiring_review_attribution_scope_and_missing_pin(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    fx = _make_hierarchy_fixture(tmp_path, child2_pin="OUT")
+    result = _run(_tools()["schematic_review_wiring"](schematic_path=fx["root"]))
+    assert result["success"] is True
+    assert len(result["sheets"]) == 3
+    root_sheet, child1, child2 = result["sheets"]
+    assert child1["sheet_file"] == "child1.kicad_sch"
+    assert child2["sheet_file"] == "child2.kicad_sch"
+    assert child1["sheet_path"].endswith("/" + fx["sheet1_uuid"])
+    assert child2["sheet_path"].endswith("/" + fx["sheet2_uuid"])
+
+    # Same-name local label SIG appears in both children but is never linked across pages.
+    assert "SIG" in result["hierarchy"]["local_label_scopes"]
+    scopes = result["hierarchy"]["local_label_scopes"]["SIG"]
+    assert {s["sheet_file"] for s in scopes} == {"child1.kicad_sch", "child2.kicad_sch"}
+    assert not any(
+        entry.get("text") == "SIG" for entry in result["hierarchy"]["cross_sheet_connections"]
+    )
+    # Global label scope is listed across both child sheets.
+    glb = next(g for g in result["hierarchy"]["global_labels"] if g["text"] == "GLB")
+    assert glb["cross_sheet"] is True
+    assert {s["sheet_file"] for s in scopes} >= {"child1.kicad_sch", "child2.kicad_sch"}
+    assert set(glb["sheet_files"]) == {"child1.kicad_sch", "child2.kicad_sch"}
+    assert any(
+        c.get("kind") == "global_label" and c.get("text") == "GLB"
+        for c in result["hierarchy"]["cross_sheet_connections"]
+    )
+    # Child1 hier label IN matches pin IN; child2 hier IN vs parent pin OUT is flagged
+    # with sheet_path attribution on both the child and parent reports.
+    issues = result["hierarchy"]["hierarchical_issues"]
+    assert any(
+        i["rule"] == "hierarchical_label_missing_sheet_pin"
+        and i["sheet_path"] == child2["sheet_path"]
+        and i["text"] == "IN"
+        for i in issues
+    )
+    assert any(
+        i["rule"] == "sheet_pin_missing_hierarchical_label"
+        and i["sheet_path"] == root_sheet["sheet_path"]
+        and i["sheet_pin"] == "OUT"
+        and i["child_sheet_path"] == child2["sheet_path"]
+        for i in issues
+    )
+    assert child2["clean"] is False and root_sheet["clean"] is False
+    assert all(item.get("sheet_path") in result["sheet_paths"] for item in result["label_issues"])
+    for sheet in result["sheets"]:
+        assert sheet["erc"]["available"] is True
+        assert "sheet_path" in sheet and "sheet_file" in sheet
+        for item in sheet["connectivity"]["unconnected_pins"]:
+            assert item["sheet_path"] == sheet["sheet_path"]
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_hierarchy_sheet_filter_and_per_sheet_overlay(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    fx = _make_hierarchy_fixture(tmp_path)
+    clean_wiring = _run(_tools()["schematic_review_wiring"](schematic_path=fx["root"]))
+    assert clean_wiring["success"] is True
+    assert clean_wiring["clean"] is True
+    assert all(sheet["clean"] for sheet in clean_wiring["sheets"])
+
+    roots = _run(_tools()["schematic_review_placement"](schematic_path=fx["root"]))
+    child1_path = roots["sheets"][1]["sheet_path"]
+    child1_file = roots["sheets"][1]["sheet_file"]
+
+    placement_filtered = _run(
+        _tools()["schematic_review_placement"](
+            schematic_path=fx["root"],
+            sheet_paths=[child1_path, "/missing-sheet"],
+        )
+    )
+    assert placement_filtered["success"] is True
+    assert placement_filtered["filter_matched"] is True
+    assert len(placement_filtered["sheets"]) == 1
+    assert placement_filtered["sheets"][0]["sheet_path"] == child1_path
+    assert placement_filtered["sheets"][0]["sheet_file"] == child1_file
+    assert placement_filtered["unmatched_sheet_paths"] == ["/missing-sheet"]
+
+    none = _run(
+        _tools()["schematic_review_wiring"](
+            schematic_path=fx["root"], sheet_paths=["/missing-sheet"]
+        )
+    )
+    assert none["success"] is True
+    assert none["filter_matched"] is False
+    assert none["clean"] is False
+    assert none["sheets"] == []
+
+    out_dir = tmp_path / "hier_renders"
+    before = {p: _snapshot(str(p)) for p in (fx["root"], fx["child1"], fx["child2"])}
+    raw = _run(
+        _tools()["schematic_review_wiring"](
+            schematic_path=fx["root"],
+            include_image=True,
+            output_dir=str(out_dir),
+            sheet_paths=[child1_path],
+        )
+    )
+    assert isinstance(raw, tuple)
+    payload = json.loads(raw[0])
+    assert payload["success"] is True
+    assert payload["sheets"][0]["render"]["rendered"] is True
+    out_path = Path(payload["sheets"][0]["render"]["output_path"])
+    assert out_path.is_file()
+    assert out_path.name.startswith("review_wiring_")
+    assert out_path.name.endswith("_child1.png")
+    for p, snap in before.items():
+        assert _snapshot(str(p)) == snap
+        assert not Path(p + ".bak").exists()
 
 
 @pytest.mark.parametrize(

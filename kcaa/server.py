@@ -167,7 +167,7 @@ def _register_plugin_profile(mcp: FastMCP) -> None:
     register_schematic_group_tools(mcp)
     register_schematic_placement_plan_tools(mcp)
     register_schematic_wiring_plan_tools(mcp)
-    register_schematic_review_tools(mcp)
+    register_schematic_review_tools(mcp, include_wiring=False)
     register_schematic_checkpoint_tools(mcp)
     register_pcb_zone_tools(mcp)
     register_pcb_routing_tools(mcp)

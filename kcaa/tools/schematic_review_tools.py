@@ -9,7 +9,7 @@ and layout measurements on the current file and adds readability metrics
 (alignment deviations, orientation consistency, same-kind alignment, group
 density/blank coverage, spacing distribution and isolated/ungrouped symbols).
 ``schematic_review_wiring`` compares the KiCad logical netlist with the
-pure-Python geometric connectivity, reports label overlaps/duplicates and
+pure-Python geometric connectivity, reports label overlaps and
 dangling/missing/extra junctions, aggregates existing ``run_erc`` findings
 unchanged, and adds wire readability metrics (detour, crossings, edge
 hugging, tight channels and unaligned stubs).
@@ -53,7 +53,6 @@ from kcaa.tools.schematic_placement_plan_tools import (
     _collect_units,
     _current_bbox,
     _detect_wired_symbols,
-    _drawing_unsupported_reason,
     _expected_rotation_for_role,
     _extract_drawing_items,
     _finite_rotation,
@@ -67,6 +66,7 @@ from kcaa.tools.schematic_placement_plan_tools import (
     _round4,
     _score_placements,
     _segments_cross,
+    _SymUnit,
     _usable_area_for,
 )
 from kcaa.tools.schematic_wiring_plan_tools import (
@@ -78,9 +78,14 @@ from kcaa.tools.schematic_wiring_plan_tools import (
     _label_text_width,
     _labels_overlap,
     _segment_enters_bbox_open,
-    _wiring_unsupported_reason,
 )
-from kcaa.utils.netlist_parser import extract_netlist, net_name_leaf
+from kcaa.utils.netlist_parser import export_kicad_netlist, extract_netlist, net_name_leaf
+from kcaa.utils.schematic_hierarchy import (
+    SchematicHierarchy,
+    enumerate_schematic_hierarchy,
+    extract_sheet_symbols,
+    parse_raw_tree,
+)
 from kcaa.utils.skip_compat import safe_schematic
 from kcaa.utils.symbol_geometry import BBox, bboxes_overlap, union_bboxes
 
@@ -155,23 +160,59 @@ def _validate_path(schematic_path: Any) -> str | None:
     return None
 
 
-def _load_context(
-    schematic_path: str, *, unsupported_fn: Any
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+def _labels_with_hierarchical(raw_tree: Any) -> list[dict[str, Any]]:
+    """Return local/global/hierarchical labels with text/kind geometry."""
+    labels = [dict(item) for item in _extract_labels_full(raw_tree)]
+    for item in raw_tree[1:] if isinstance(raw_tree, list) else []:
+        if not isinstance(item, list) or not item:
+            continue
+        head = getattr(item[0], "value", None)
+        tag = head() if callable(head) else str(item[0])
+        if tag != "hierarchical_label":
+            continue
+        text = str(item[1]) if len(item) > 1 else ""
+        x = y = angle = 0.0
+        shape = None
+        for child in item[2:]:
+            if not isinstance(child, list) or not child:
+                continue
+            ch = getattr(child[0], "value", None)
+            ctag = ch() if callable(ch) else str(child[0])
+            if ctag == "at":
+                try:
+                    x = float(child[1])
+                    y = float(child[2])
+                    angle = float(child[3]) % 360.0 if len(child) > 3 else 0.0
+                except (TypeError, ValueError, IndexError):
+                    pass
+            elif ctag == "shape" and len(child) > 1:
+                val = child[1]
+                shape = val.value() if hasattr(val, "value") else str(val)
+        labels.append(
+            {
+                "x": x,
+                "y": y,
+                "angle": angle,
+                "text": text,
+                "kind": "hierarchical_label",
+                "shape": shape,
+            }
+        )
+    return labels
+
+
+def _load_context(schematic_path: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     try:
         fingerprint, _text, raw_tree = _read_raw_schematic(schematic_path)
     except Exception as exc:  # noqa: BLE001 - surface parse/read failure
         return None, _failure(f"Failed to read schematic: {exc}", "invalid_argument")
-    unsupported = unsupported_fn(raw_tree)
-    if unsupported:
-        return None, _failure(unsupported, "unsupported_schematic")
     try:
         sch = safe_schematic(schematic_path)
         units = _collect_units(sch)
     except Exception as exc:  # noqa: BLE001 - surface parser failure
         return None, _failure(f"Failed to open schematic: {exc}", "invalid_argument")
     drawing = _extract_drawing_items(raw_tree)
-    full_labels = _extract_labels_full(raw_tree)
+    full_labels = _labels_with_hierarchical(raw_tree)
     usable, title_block = _usable_area_for(schematic_path)
     return (
         {
@@ -182,6 +223,7 @@ def _load_context(
             "full_labels": full_labels,
             "usable_area": usable,
             "title_block": title_block,
+            "sheet_symbols": extract_sheet_symbols(raw_tree),
         },
         None,
     )
@@ -251,7 +293,7 @@ def _mst_manhattan(points: list[tuple[float, float]]) -> float:
     return total
 
 
-def _render_maybe(
+async def _render_maybe(
     report: dict[str, Any],
     schematic_path: str,
     include_image: bool,
@@ -259,11 +301,12 @@ def _render_maybe(
     filename_prefix: str,
     render_fn: Any,
 ) -> dict[str, Any] | tuple[str, Image]:
+    """Render optional overlay off the event loop (same convention as review_tools)."""
     if not include_image:
         report["render"] = {"rendered": False, "output_path": None, "reason": None}
         return report
     try:
-        png = render_fn(schematic_path, report)
+        png = await asyncio.to_thread(render_fn, schematic_path, report)
         output_path: str | None = None
         if output_dir:
             os.makedirs(output_dir, exist_ok=True)
@@ -280,6 +323,77 @@ def _render_maybe(
     except Exception as exc:  # noqa: BLE001 - render failure must not fail the report
         report["render"] = {"rendered": False, "output_path": None, "reason": str(exc)}
         return report
+
+
+def _sheet_render_filename(
+    prefix: str, sheet_path: str, sheet_file: str, sheet_count: int, *, is_root: bool
+) -> str:
+    stem = os.path.splitext(os.path.basename(sheet_file))[0]
+    if sheet_count <= 1:
+        return f"{prefix}_{stem}.png"
+    token = "root" if is_root else re.sub(r"[^A-Za-z0-9_.-]+", "_", sheet_path.strip("/"))
+    return f"{prefix}_{token}_{stem}.png"
+
+
+async def _render_hierarchy_maybe(
+    report: dict[str, Any],
+    include_image: bool,
+    output_dir: str | None,
+    filename_prefix: str,
+    render_fn: Any,
+) -> dict[str, Any] | tuple[str, Image]:
+    """Render per-sheet overlays; write per-sheet PNGs only when output_dir is given."""
+    sheets = report.get("sheets") or []
+    if not include_image:
+        empty = {"rendered": False, "output_path": None, "reason": None}
+        report["render"] = dict(empty)
+        for sheet in sheets:
+            sheet["render"] = dict(empty)
+            sheet.pop("_abs_path", None)
+        return report
+    images: list[bytes] = []
+    for sheet in sheets:
+        empty = {"rendered": False, "output_path": None, "reason": None}
+        if not sheet.get("success", True):
+            sheet["render"] = empty
+            continue
+        try:
+            png = await asyncio.to_thread(render_fn, sheet["_abs_path"], sheet)
+            filename = _sheet_render_filename(
+                filename_prefix,
+                sheet["sheet_path"],
+                sheet["sheet_file"],
+                len(sheets),
+                is_root=bool(sheet.get("is_root")),
+            )
+            output_path: str | None = None
+            if output_dir:
+                os.makedirs(output_dir, exist_ok=True)
+                output_path = os.path.join(output_dir, filename)
+                with open(output_path, "wb") as fh:
+                    fh.write(png)
+            sheet["render"] = {"rendered": True, "output_path": output_path, "reason": None}
+            images.append(png)
+        except Exception as exc:  # noqa: BLE001 - per-sheet failure keeps other sheets
+            sheet["render"] = {
+                "rendered": False,
+                "output_path": None,
+                "reason": str(exc),
+            }
+    report["render"] = {
+        "rendered": bool(images),
+        "output_path": next(
+            (s["render"]["output_path"] for s in sheets if s["render"]["output_path"]), None
+        ),
+        "reason": None if images else (sheets[0]["render"]["reason"] if sheets else None),
+    }
+    for sheet in sheets:
+        sheet.pop("_abs_path", None)
+    if len(sheets) == 1:
+        report["render"] = dict(sheets[0]["render"])
+    if images:
+        return json.dumps(report, ensure_ascii=False), Image(data=images[0], format="png")
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -394,7 +508,11 @@ def _alignment_review(
                     continue
                 values = []
                 for unit in comp:
-                    bx, by = _planned_pin_baseline(unit, unit.x, unit.y, unit.rot_int)
+                    if getattr(unit, "extra", {}).get("is_sheet_symbol"):
+                        center = _bbox_center(bboxes[unit.key])
+                        bx, by = center[0], center[1]
+                    else:
+                        bx, by = _planned_pin_baseline(unit, unit.x, unit.y, unit.rot_int)
                     values.append((unit, by if axis == "row" else bx))
                 ordered_vals = sorted(v for _u, v in values)
                 reference = ordered_vals[len(ordered_vals) // 2]
@@ -566,7 +684,147 @@ def _spacing_metrics(
     }
 
 
-def _placement_review(
+def _sheet_symbol_units(sheet_symbols: list[dict[str, Any]]) -> list[_SymUnit]:
+    """Build opaque placement units for parent-page sub-sheet symbols."""
+    out: list[_SymUnit] = []
+    for sheet in sheet_symbols:
+        uuid = str(sheet.get("uuid") or "sheet")
+        width = float(sheet.get("width") or 0.0)
+        height = float(sheet.get("height") or 0.0)
+        x = float(sheet.get("x") or 0.0)
+        y = float(sheet.get("y") or 0.0)
+        pins = [
+            {
+                "number": str(pin.get("name") or f"PIN{idx}"),
+                "name": str(pin.get("name") or ""),
+                "electrical": "passive",
+                "x": float(pin.get("x") or x),
+                "y": float(pin.get("y") or y),
+                "angle": 0.0,
+            }
+            for idx, pin in enumerate(sheet.get("pins") or [])
+        ]
+        unit = _SymUnit(
+            ref=f"#SHEET_{uuid}",
+            unit=1,
+            sym=None,
+            lib_id="sheet",
+            lib_raw=None,
+            value=str(sheet.get("sheet_name") or sheet.get("sheet_file") or uuid),
+            group=sheet.get("placement_group"),
+            x=x,
+            y=y,
+            rotation=0.0,
+            rot_int=0,
+            mirror=None,
+            body_style=1,
+            lib_bbox=BBox(0.0, 0.0, width, height),
+            lib_pins=[],
+            current_pins=pins,
+            is_power=False,
+            is_ground=False,
+        )
+        unit.role = "sheet"
+        unit.extra["is_sheet_symbol"] = True
+        unit.extra["sheet_uuid"] = uuid
+        unit.extra["sheet_name"] = str(sheet.get("sheet_name") or "")
+        unit.extra["sheet_file"] = str(sheet.get("sheet_file") or "")
+        out.append(unit)
+    return out
+
+
+def _tag_sheet_items(report: dict[str, Any], sheet_path: str, sheet_file: str) -> dict[str, Any]:
+    report["sheet_path"] = sheet_path
+    report["sheet_file"] = sheet_file
+    for key in (
+        "violations",
+        "ungrouped",
+        "unplaced",
+        "alignment_deviations",
+        "orientation_inconsistencies",
+        "same_kind_misaligned",
+        "isolated_symbols",
+        "groups",
+        "alignment_baselines",
+        "label_issues",
+        "unconnected_pins",
+        "unconnected_nets",
+        "multi_connections",
+        "dangling_wire_ends",
+        "missing_junctions",
+        "extra_junctions",
+        "long_wires",
+        "wire_crossing_items",
+        "edge_hugging_wires",
+        "tight_channel_wires",
+        "unaligned_stubs",
+    ):
+        if key in report and isinstance(report[key], list):
+            for item in report[key]:
+                if isinstance(item, dict):
+                    item.setdefault("sheet_path", sheet_path)
+                    item.setdefault("sheet_file", sheet_file)
+    metrics = report.get("metrics")
+    if isinstance(metrics, dict):
+        for key in (
+            "alignment_deviations",
+            "alignment_baselines",
+            "orientation_inconsistencies",
+            "same_kind",
+            "same_kind_misaligned",
+            "groups",
+            "isolated_symbols",
+            "long_wires",
+            "wire_crossing_items",
+            "edge_hugging_wires",
+            "tight_channel_wires",
+            "unaligned_stubs",
+            "sheet_symbols",
+        ):
+            if isinstance(metrics.get(key), list):
+                for item in metrics[key]:
+                    if isinstance(item, dict):
+                        item.setdefault("sheet_path", sheet_path)
+                        item.setdefault("sheet_file", sheet_file)
+    connectivity = report.get("connectivity")
+    if isinstance(connectivity, dict):
+        for key in (
+            "unconnected_pins",
+            "unconnected_nets",
+            "multi_connections",
+            "shorts",
+            "dangling_wire_ends",
+            "missing_junctions",
+            "extra_junctions",
+        ):
+            if isinstance(connectivity.get(key), list):
+                for item in connectivity[key]:
+                    if isinstance(item, dict):
+                        item.setdefault("sheet_path", sheet_path)
+                        item.setdefault("sheet_file", sheet_file)
+    erc = report.get("erc")
+    if isinstance(erc, dict):
+        for item in erc.get("violations", []) if isinstance(erc.get("violations"), list) else []:
+            if isinstance(item, dict):
+                item.setdefault("sheet_path", sheet_path)
+                item.setdefault("sheet_file", sheet_file)
+        for group in erc.get("groups", []) if isinstance(erc.get("groups"), list) else []:
+            if isinstance(group, dict):
+                group.setdefault("sheet_path", sheet_path)
+                group.setdefault("sheet_file", sheet_file)
+        for bucket_key in ("by_net", "by_ref"):
+            bucket = erc.get(bucket_key)
+            if isinstance(bucket, dict):
+                for entries in bucket.values():
+                    if isinstance(entries, list):
+                        for item in entries:
+                            if isinstance(item, dict):
+                                item.setdefault("sheet_path", sheet_path)
+                                item.setdefault("sheet_file", sheet_file)
+    return report
+
+
+def _placement_review_sheet(
     schematic_path: str,
     groups: list[str] | None,
     min_clearance_mm: float,
@@ -595,16 +853,17 @@ def _placement_review(
     if error:
         return _failure(error, "invalid_argument")
 
-    ctx, err = _load_context(schematic_path, unsupported_fn=_drawing_unsupported_reason)
+    ctx, err = _load_context(schematic_path)
     if err is not None or ctx is None:
         return err or _failure("Failed to read schematic")
 
-    units = ctx["units"]
+    component_units = ctx["units"]
     drawing = ctx["drawing"]
     usable = ctx["usable_area"]
     title_block = ctx["title_block"]
+    sheet_units_all = _sheet_symbol_units(ctx.get("sheet_symbols") or [])
 
-    all_groups = sorted({u.group for u in units if u.group})
+    all_groups = sorted({u.group for u in component_units if u.group})
     groups_filter: list[str] | None = None
     unmatched_groups: list[str] = []
     matched_groups: set[str] = set()
@@ -619,21 +878,32 @@ def _placement_review(
         filter_matched = bool(matched_groups)
 
     selected = [
-        u for u in units if not groups_filter or (u.group is not None and u.group in matched_groups)
+        u
+        for u in component_units
+        if not groups_filter or (u.group is not None and u.group in matched_groups)
     ]
     selected.sort(key=lambda u: u.key)
+    selected_sheets = [
+        u
+        for u in sheet_units_all
+        if not groups_filter or (u.group is not None and u.group in matched_groups)
+    ]
+    selected_sheets.sort(key=lambda u: u.key)
+    all_units = sorted(selected + selected_sheets, key=lambda u: u.key)
 
-    pin_to_net, net_pins, power_nets, ground_nets = _build_connectivity(units, drawing)
-    _classify_roles(units, pin_to_net, power_nets, ground_nets)
+    pin_to_net, net_pins, power_nets, ground_nets = _build_connectivity(all_units, drawing)
+    _classify_roles(all_units, pin_to_net, power_nets, ground_nets)
+    for unit in selected_sheets:
+        unit.role = "sheet"
 
-    bboxes = {u.key: _current_bbox(u) for u in selected}
-    units_by_key = {u.key: u for u in selected}
-    final_positions = {u.key: (u.x, u.y, u.rot_int) for u in selected}
+    bboxes = {u.key: _current_bbox(u) for u in all_units}
+    units_by_key = {u.key: u for u in all_units}
+    final_positions = {u.key: (u.x, u.y, u.rot_int) for u in all_units}
 
     violations: list[dict[str, Any]] = []
-    if selected:
+    if all_units:
         raw_layout = _layout_violations(
-            selected,
+            all_units,
             final_positions,
             usable,
             title_block,
@@ -714,6 +984,24 @@ def _placement_review(
                         }
                     )
 
+    for item in violations:
+        ref = item.get("ref")
+        refs = item.get("refs") or []
+        sheet_refs = [
+            r for r in ([ref] if ref else []) + list(refs) if str(r).startswith("#SHEET_")
+        ]
+        if sheet_refs:
+            item["kind"] = "sheet_symbol"
+            item["sheet_refs"] = sorted(set(sheet_refs))
+        if item.get("rule") in ("symbol_overlap", "clearance_violation") and any(
+            str(x).startswith("#SHEET_") for x in ([ref] if ref else []) + list(refs)
+        ):
+            rule_name = (
+                "sheet_symbol_overlap" if item.get("rule") == "symbol_overlap" else item["rule"]
+            )
+            item["rule"] = rule_name
+            item["type"] = rule_name
+
     violations.sort(
         key=lambda v: (
             str(v.get("rule")),
@@ -727,7 +1015,7 @@ def _placement_review(
         title_block["min_x"], title_block["min_y"], title_block["max_x"], title_block["max_y"]
     )
     unplaced: list[dict[str, Any]] = []
-    for unit in selected:
+    for unit in all_units:
         bb = bboxes[unit.key]
         reasons = []
         if (
@@ -740,17 +1028,19 @@ def _placement_review(
         if bboxes_overlap(bb, title_bb):
             reasons.append("title_block_intrusion")
         if reasons:
-            unplaced.append(
-                {
-                    "ref": unit.ref,
-                    "unit": unit.unit,
-                    "value": unit.value,
-                    "reasons": reasons,
-                    "x_mm": _round4(unit.x),
-                    "y_mm": _round4(unit.y),
-                    "bbox": bb.to_dict(),
-                }
-            )
+            entry = {
+                "ref": unit.ref,
+                "unit": unit.unit,
+                "value": unit.value,
+                "reasons": reasons,
+                "x_mm": _round4(unit.x),
+                "y_mm": _round4(unit.y),
+                "bbox": bb.to_dict(),
+            }
+            if unit.extra.get("is_sheet_symbol"):
+                entry["kind"] = "sheet_symbol"
+                entry["sheet_uuid"] = unit.extra.get("sheet_uuid")
+            unplaced.append(entry)
 
     ungrouped = [
         {
@@ -799,6 +1089,16 @@ def _placement_review(
     alignment_deviations, alignment_baselines, max_alignment_deviation = _alignment_review(
         selected, bboxes
     )
+    sheet_alignment_deviations, sheet_alignment_baselines, sheet_max_dev = _alignment_review(
+        selected_sheets, bboxes
+    )
+    for item in sheet_alignment_deviations:
+        item["kind"] = "sheet_symbol"
+    for item in sheet_alignment_baselines:
+        item["kind"] = "sheet_symbol"
+    alignment_deviations = alignment_deviations + sheet_alignment_deviations
+    alignment_baselines = alignment_baselines + sheet_alignment_baselines
+    max_alignment_deviation = max(max_alignment_deviation, sheet_max_dev)
     same_kind_entries, same_kind_misaligned, same_kind_counts = _same_kind_review(selected, bboxes)
 
     orientation_items: list[dict[str, Any]] = []
@@ -847,18 +1147,18 @@ def _placement_review(
         )
 
     usable_area_mm2 = (usable["max_x"] - usable["min_x"]) * (usable["max_y"] - usable["min_y"])
-    total_symbol_area = sum(bboxes[u.key].width * bboxes[u.key].height for u in selected)
+    total_symbol_area = sum(bboxes[u.key].width * bboxes[u.key].height for u in all_units)
     fill_ratio = (total_symbol_area / usable_area_mm2) if usable_area_mm2 > 0 else 0.0
     blank_ratio = max(0.0, 1.0 - fill_ratio)
 
     crossings, wirelength = _score_placements(
         units_by_key,
-        {u.key: (u.x, u.y) for u in selected},
-        {u.key: u.rot_int for u in selected},
+        {u.key: (u.x, u.y) for u in all_units},
+        {u.key: u.rot_int for u in all_units},
         pin_to_net,
     )
-    spacing = _spacing_metrics(selected, bboxes, clearance)
-    occupancy = _occupancy_metrics(selected, bboxes, usable)
+    spacing = _spacing_metrics(all_units, bboxes, clearance)
+    occupancy = _occupancy_metrics(all_units, bboxes, usable)
 
     metrics = {
         "alignment_violations": len(alignment_deviations),
@@ -892,6 +1192,20 @@ def _placement_review(
         "estimated_wirelength_mm": wirelength,
         "placed_symbol_count": len(selected),
         "moved_count": 0,
+        "sheet_symbol_count": len(selected_sheets),
+        "sheet_symbol_alignment_violations": len(sheet_alignment_deviations),
+        "sheet_symbols": [
+            {
+                "ref": unit.ref,
+                "sheet_uuid": unit.extra.get("sheet_uuid"),
+                "sheet_name": unit.extra.get("sheet_name"),
+                "sheet_file": unit.extra.get("sheet_file"),
+                "x_mm": _round4(unit.x),
+                "y_mm": _round4(unit.y),
+                "bbox": bboxes[unit.key].to_dict(),
+            }
+            for unit in selected_sheets
+        ],
     }
 
     clean = bool(
@@ -917,6 +1231,7 @@ def _placement_review(
         "alignment_violations": len(alignment_deviations),
         "orientation_inconsistency_count": len(orientation_items),
         "same_kind_misaligned_count": same_kind_counts["same_kind_misaligned_count"],
+        "sheet_symbol_count": len(selected_sheets),
     }
 
     report = {
@@ -941,6 +1256,249 @@ def _placement_review(
         "metrics": metrics,
         "render": {"rendered": False, "output_path": None, "reason": None},
     }
+    return report
+
+
+def _placement_aggregate_metrics(sheets: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate numeric metrics across sheets for the multi-page report."""
+    numeric_keys = (
+        "alignment_violations",
+        "orientation_inconsistency_count",
+        "same_kind_groups",
+        "same_kind_aligned_count",
+        "same_kind_misaligned_count",
+        "same_kind_orientation_mismatch_count",
+        "group_count",
+        "ungrouped_count",
+        "unplaced_count",
+        "isolated_count",
+        "estimated_crossings",
+        "estimated_wirelength_mm",
+        "placed_symbol_count",
+        "moved_count",
+        "sheet_symbol_count",
+        "sheet_symbol_alignment_violations",
+        "total_symbol_area_mm2",
+        "usable_area_mm2",
+    )
+    aggregate: dict[str, Any] = {"sheet_count": len(sheets)}
+    for key in numeric_keys:
+        values = [s.get("metrics", {}).get(key, 0) for s in sheets]
+        if key in ("estimated_wirelength_mm", "total_symbol_area_mm2", "usable_area_mm2"):
+            aggregate[key] = _round4(sum(float(v or 0.0) for v in values))
+        else:
+            aggregate[key] = sum(int(v or 0) for v in values)
+    aggregate["alignment_deviations"] = [
+        item for s in sheets for item in s.get("metrics", {}).get("alignment_deviations", [])
+    ]
+    aggregate["orientation_inconsistencies"] = [
+        item for s in sheets for item in s.get("metrics", {}).get("orientation_inconsistencies", [])
+    ]
+    aggregate["isolated_symbols"] = [
+        item for s in sheets for item in s.get("metrics", {}).get("isolated_symbols", [])
+    ]
+    aggregate["groups"] = [item for s in sheets for item in s.get("metrics", {}).get("groups", [])]
+    aggregate["symbol_spacing"] = {
+        "pair_count": sum(
+            int(s.get("metrics", {}).get("symbol_spacing", {}).get("pair_count", 0)) for s in sheets
+        ),
+        "below_clearance_count": sum(
+            int(s.get("metrics", {}).get("symbol_spacing", {}).get("below_clearance_count", 0))
+            for s in sheets
+        ),
+    }
+    return aggregate
+
+
+def _placement_review(
+    schematic_path: str,
+    groups: list[str] | None,
+    min_clearance_mm: float,
+    sheet_paths: list[str] | None = None,
+    sheet_path: str | None = None,
+) -> dict[str, Any]:
+    if groups is not None:
+        if not isinstance(groups, list) or any(
+            not isinstance(name, str) or not name.strip() for name in groups
+        ):
+            return _failure("groups must be a list of non-empty group names", "invalid_argument")
+    if (
+        isinstance(min_clearance_mm, bool)
+        or not isinstance(min_clearance_mm, (int, float))
+        or not math.isfinite(float(min_clearance_mm))
+    ):
+        return _failure(
+            f"min_clearance_mm must be a finite number (got {min_clearance_mm!r})",
+            "invalid_argument",
+        )
+    clearance = float(min_clearance_mm)
+    if clearance < MIN_CLEARANCE_FLOOR_MM - 1e-9:
+        return _failure(
+            f"min_clearance_mm must be >= {MIN_CLEARANCE_FLOOR_MM} mm (got {clearance})",
+            "invalid_argument",
+        )
+    error = _validate_path(schematic_path)
+    if error:
+        return _failure(error, "invalid_argument")
+    requested_paths: list[str] | None = None
+    if sheet_paths is not None or sheet_path is not None:
+        raw_paths: list[Any] = []
+        if sheet_path is not None:
+            if not isinstance(sheet_path, str) or not sheet_path.strip():
+                return _failure("sheet_path must be a non-empty string", "invalid_argument")
+            raw_paths.append(sheet_path)
+        if sheet_paths is not None:
+            if not isinstance(sheet_paths, list) or any(
+                not isinstance(name, str) or not name.strip() for name in sheet_paths
+            ):
+                return _failure(
+                    "sheet_paths must be a list of non-empty sheet paths", "invalid_argument"
+                )
+            raw_paths.extend(sheet_paths)
+        requested_paths = _dedupe(raw_paths)
+
+    try:
+        hierarchy = enumerate_schematic_hierarchy(schematic_path)
+    except FileNotFoundError as exc:
+        return _failure(str(exc), "schematic_not_found")
+    except Exception as exc:  # noqa: BLE001 - surface parse/read failure
+        return _failure(f"Failed to read schematic hierarchy: {exc}", "invalid_argument")
+
+    for entry in hierarchy.sheets:
+        if not entry.readable:
+            return _failure(
+                f"Failed to read schematic sheet {entry.sheet_path}: {entry.error}",
+                "schematic_not_found",
+            )
+
+    known_paths = {entry.sheet_path for entry in hierarchy.sheets}
+    selected_entries = hierarchy.sheets
+    unmatched_sheet_paths: list[str] = []
+    sheet_filter_matched = True
+    if requested_paths is not None:
+        matched = [p for p in requested_paths if p in known_paths]
+        unmatched_sheet_paths = [p for p in requested_paths if p not in known_paths]
+        sheet_filter_matched = bool(matched)
+        selected_entries = [entry for entry in hierarchy.sheets if entry.sheet_path in matched]
+
+    sheets: list[dict[str, Any]] = []
+    for entry in selected_entries:
+        sheet_report = _placement_review_sheet(entry.abs_path, groups, clearance)
+        sheet_report.pop("schematic_path", None)
+        sheet_report["sheet_path"] = entry.sheet_path
+        sheet_report["sheet_file"] = entry.sheet_file
+        sheet_report["sheet_name"] = entry.sheet_name
+        sheet_report["is_root"] = entry.is_root
+        sheet_report["parent_sheet_path"] = entry.parent_sheet_path
+        sheet_report["parent_sheet_file"] = entry.parent_sheet_file
+        sheet_report["sheet_symbol_uuid"] = entry.sheet_symbol_uuid
+        sheet_report["_abs_path"] = entry.abs_path
+        if sheet_report.get("success"):
+            _tag_sheet_items(sheet_report, entry.sheet_path, entry.sheet_file)
+        sheets.append(sheet_report)
+
+    filters = [s.get("groups_filter") for s in sheets if s.get("success")]
+    groups_filter = filters[0] if filters else (list(groups) if groups else None)
+    unmatched_groups = sorted(
+        {
+            name
+            for s in sheets
+            for name in (s.get("unmatched_groups") or [])
+            if isinstance(name, str)
+        }
+    )
+    filter_matched = bool(
+        sheet_filter_matched and all(s.get("filter_matched", True) for s in sheets)
+    )
+    root_entry = hierarchy.sheets[0]
+    if len(sheets) == 1 and sheets[0].get("success"):
+        report = dict(sheets[0])
+        report.pop("_abs_path", None)
+        report["schematic_path"] = schematic_path
+        report["root_schematic_path"] = hierarchy.root_path
+        report["sheets"] = [dict(sheets[0])]
+        report["sheet_paths_filter"] = requested_paths
+        report["unmatched_sheet_paths"] = unmatched_sheet_paths
+        report["filter_matched"] = filter_matched
+    else:
+        all_violations = sorted(
+            (item for s in sheets for item in s.get("violations", [])),
+            key=lambda v: (
+                str(v.get("sheet_path")),
+                str(v.get("rule")),
+                str(v.get("ref") or ""),
+                float(v.get("x_mm") or 0.0),
+                float(v.get("y_mm") or 0.0),
+            ),
+        )
+        all_ungrouped = [item for s in sheets for item in s.get("ungrouped", [])]
+        all_unplaced = [item for s in sheets for item in s.get("unplaced", [])]
+        clean = bool(
+            filter_matched
+            and not any(not s.get("success") for s in sheets)
+            and all(s.get("clean") for s in sheets)
+        )
+        summary = {
+            "clean": clean,
+            "filter_matched": filter_matched,
+            "sheet_count": len(sheets),
+            "clean_sheet_count": sum(1 for s in sheets if s.get("clean")),
+            "symbol_count": sum(int(s.get("summary", {}).get("symbol_count", 0)) for s in sheets),
+            "violation_count": len(all_violations),
+            "blocking_violation_count": len(all_violations),
+            "ungrouped_count": len(all_ungrouped),
+            "unplaced_count": len(all_unplaced),
+            "isolated_count": sum(
+                int(s.get("summary", {}).get("isolated_count", 0)) for s in sheets
+            ),
+            "group_count": sum(int(s.get("summary", {}).get("group_count", 0)) for s in sheets),
+            "alignment_violations": sum(
+                int(s.get("summary", {}).get("alignment_violations", 0)) for s in sheets
+            ),
+            "orientation_inconsistency_count": sum(
+                int(s.get("summary", {}).get("orientation_inconsistency_count", 0)) for s in sheets
+            ),
+            "same_kind_misaligned_count": sum(
+                int(s.get("summary", {}).get("same_kind_misaligned_count", 0)) for s in sheets
+            ),
+            "sheet_symbol_count": sum(
+                int(s.get("summary", {}).get("sheet_symbol_count", 0)) for s in sheets
+            ),
+        }
+        report = {
+            "success": True,
+            "schematic_path": schematic_path,
+            "root_schematic_path": hierarchy.root_path,
+            "hierarchy_root_present": True,
+            "groups_filter": groups_filter,
+            "unmatched_groups": unmatched_groups,
+            "unmatched": unmatched_groups,
+            "sheet_paths_filter": requested_paths,
+            "unmatched_sheet_paths": unmatched_sheet_paths,
+            "filter_matched": filter_matched,
+            "clean": clean,
+            "summary": summary,
+            "violations": all_violations,
+            "ungrouped": all_ungrouped,
+            "unplaced": all_unplaced,
+            "metrics": _placement_aggregate_metrics(sheets),
+            "parameters": {
+                "min_clearance_mm": clearance,
+                "grid_mm": GRID_MM,
+                "sheet_count": len(sheets),
+                "root_sheet_file": root_entry.sheet_file,
+                "cycles": hierarchy.cycles,
+            },
+            "sheets": sheets,
+            "render": {"rendered": False, "output_path": None, "reason": None},
+        }
+    # Add hierarchy identity at top level and remove internal abs paths from public sheets.
+    report["sheet_path"] = root_entry.sheet_path
+    report["sheet_file"] = root_entry.sheet_file
+    report["sheet_paths"] = [entry.sheet_path for entry in hierarchy.sheets]
+    report["sheet_files"] = [entry.sheet_file for entry in hierarchy.sheets]
+    report["hierarchy_sheet_count"] = len(hierarchy.sheets)
+    report["hierarchy_cycles"] = hierarchy.cycles
     return report
 
 
@@ -1082,9 +1640,13 @@ def _baseline_logical_maps(
     return pin_to_logical, logical_nets
 
 
-async def _wiring_review(
+async def _wiring_review_sheet(
     schematic_path: str,
     nets: list[str] | None,
+    *,
+    baseline_raw_override: dict[str, Any] | None = None,
+    global_net_pin_counts: dict[str, int] | None = None,
+    erc_raw_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if nets is not None:
         if not isinstance(nets, list) or any(
@@ -1095,11 +1657,14 @@ async def _wiring_review(
     if error:
         return _failure(error, "invalid_argument")
 
-    ctx, err = _load_context(schematic_path, unsupported_fn=_wiring_unsupported_reason)
+    ctx, err = _load_context(schematic_path)
     if err is not None or ctx is None:
         return err or _failure("Failed to read schematic")
 
-    units = ctx["units"]
+    units = sorted(
+        ctx["units"] + _sheet_symbol_units(ctx.get("sheet_symbols") or []),
+        key=lambda u: u.key,
+    )
     drawing = ctx["drawing"]
     full_labels = ctx["full_labels"]
     usable = ctx["usable_area"]
@@ -1107,17 +1672,20 @@ async def _wiring_review(
     # Logical KiCad netlist baseline (may be unavailable when kicad-cli is missing).
     baseline_error: str | None = None
     baseline_raw: dict[str, Any] = {}
-    try:
-        raw = await asyncio.to_thread(extract_netlist, schematic_path)
-    except Exception as exc:  # noqa: BLE001 - unavailable baseline must not fail report
-        raw = None
-        baseline_error = str(exc)
-    if isinstance(raw, dict) and not raw.get("error"):
-        baseline_raw = raw
+    if baseline_raw_override is not None:
+        baseline_raw = baseline_raw_override
     else:
-        baseline_error = baseline_error or (
-            str(raw.get("error")) if isinstance(raw, dict) else "baseline netlist unavailable"
-        )
+        try:
+            raw = await asyncio.to_thread(extract_netlist, schematic_path)
+        except Exception as exc:  # noqa: BLE001 - unavailable baseline must not fail report
+            raw = None
+            baseline_error = str(exc)
+        if isinstance(raw, dict) and not raw.get("error"):
+            baseline_raw = raw
+        else:
+            baseline_error = baseline_error or (
+                str(raw.get("error")) if isinstance(raw, dict) else "baseline netlist unavailable"
+            )
     baseline_available = not baseline_error
     if baseline_available:
         baseline_raw.setdefault("nets", {})
@@ -1259,6 +1827,12 @@ async def _wiring_review(
                     continue
                 if geom_pin_counts.get(rec["canonical_net"], 0) > 1:
                     continue
+                if global_net_pin_counts and global_net_pin_counts.get(canon, 0) > len(keys):
+                    label_kinds_here = {
+                        lbl["kind"] for lbl in labels if _canonical_net(lbl["text"]) == canon
+                    }
+                    if label_kinds_here & {"global_label", "hierarchical_label"}:
+                        continue
                 if not _matches(rec["net"], canon):
                     continue
                 unconnected_pins.append(
@@ -1667,29 +2241,6 @@ async def _wiring_review(
                     }
                 )
 
-    text_counts: dict[str, list[dict[str, Any]]] = {}
-    for lbl in labels:
-        text_counts.setdefault(lbl["text"], []).append(lbl)
-    for text, members in sorted(text_counts.items()):
-        if len(members) < 2:
-            continue
-        if not any(_label_selected(member) for member in members):
-            continue
-        coords = [{"x_mm": _round4(m["x"]), "y_mm": _round4(m["y"])} for m in members]
-        label_issues.append(
-            {
-                "rule": "duplicate_label_text",
-                "type": "duplicate_label_text",
-                "text": text,
-                "count": len(members),
-                "locations": coords,
-                "x_mm": coords[0]["x_mm"],
-                "y_mm": coords[0]["y_mm"],
-                "net": members[0]["net"],
-                "message": f"label text {text!r} appears {len(members)} times",
-            }
-        )
-
     for i in range(len(labels)):
         for j in range(i + 1, len(labels)):
             a, b = labels[i], labels[j]
@@ -1699,6 +2250,9 @@ async def _wiring_review(
                 continue
             same_point = math.hypot(a["x"] - b["x"], a["y"] - b["y"]) <= _PIN_TOL
             if a["text"] == b["text"]:
+                if not same_point:
+                    # Same text at distinct locations is normal KiCad connectivity.
+                    continue
                 label_issues.append(
                     {
                         "rule": "stacked_label",
@@ -1996,10 +2550,13 @@ async def _wiring_review(
     # ERC aggregation (reuses existing run_erc classification unchanged)
     # ------------------------------------------------------------------
     erc_raw: dict[str, Any]
-    try:
-        erc_raw = await erc_tools.run_erc_impl(schematic_path, severity="all")
-    except Exception as exc:  # noqa: BLE001 - ERC failure keeps report usable
-        erc_raw = {"success": False, "error": f"ERC failed: {exc}"}
+    if erc_raw_override is not None:
+        erc_raw = erc_raw_override
+    else:
+        try:
+            erc_raw = await erc_tools.run_erc_impl(schematic_path, severity="all")
+        except Exception as exc:  # noqa: BLE001 - ERC failure keeps report usable
+            erc_raw = {"success": False, "error": f"ERC failed: {exc}"}
 
     erc_block: dict[str, Any] = {
         "available": False,
@@ -2260,6 +2817,616 @@ async def _wiring_review(
     return report
 
 
+def _full_export_to_raw(exported: dict[str, Any]) -> dict[str, Any]:
+    """Convert a KiCad exported netlist into the parser's ``{"nets": ...}`` shape."""
+    nets: dict[str, list[dict[str, str]]] = {}
+    for raw_net in exported.get("nets", []) or []:
+        name = str(raw_net.get("name", ""))
+        members = []
+        for node in raw_net.get("nodes", []) or []:
+            ref = str(node.get("ref", ""))
+            pin = str(node.get("pin", ""))
+            if ref and pin:
+                members.append({"component": ref, "pin": pin})
+        if name and members:
+            nets[name] = members
+    return {"nets": nets}
+
+
+def _global_pin_counts(raw: dict[str, Any] | None) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    if not isinstance(raw, dict):
+        return counts
+    for raw_name, members in (raw.get("nets") or {}).items():
+        canon = _canonical_net(raw_name)
+        if not canon:
+            continue
+        counts[canon] = counts.get(canon, 0) + len(members or [])
+    return counts
+
+
+def _erc_sheet_target(sheet_value: str, hierarchy: SchematicHierarchy) -> str:
+    value = str(sheet_value or "/").strip()
+    root = hierarchy.sheets[0]
+    if value in ("", "/", root.sheet_path, "/" + root.sheet_file, root.sheet_file):
+        return root.sheet_path
+    for entry in hierarchy.sheets:
+        if value in (
+            entry.sheet_path,
+            "/" + entry.sheet_file,
+            entry.sheet_file,
+            "/" + entry.sheet_symbol_uuid if entry.sheet_symbol_uuid else "",
+        ):
+            return entry.sheet_path
+    # KiCad may emit an instance path using only the sheet UUID chain; match
+    # the trailing UUID chain against our stable sheet_path.
+    tail = value.strip("/")
+    for entry in hierarchy.sheets:
+        if tail and (tail == entry.sheet_path.strip("/") or entry.sheet_path.endswith("/" + tail)):
+            return entry.sheet_path
+    return root.sheet_path
+
+
+def _erc_subset_for_sheet(
+    erc_root: dict[str, Any], hierarchy: SchematicHierarchy, sheet_path: str
+) -> dict[str, Any]:
+    if not isinstance(erc_root, dict) or not erc_root.get("success"):
+        return (
+            dict(erc_root)
+            if isinstance(erc_root, dict)
+            else {
+                "success": False,
+                "error": "ERC unavailable",
+            }
+        )
+    filtered = [
+        violation
+        for violation in erc_root.get("violations", []) or []
+        if _erc_sheet_target(str(violation.get("sheet") or "/"), hierarchy) == sheet_path
+    ]
+    subset = dict(erc_root)
+    subset["violations"] = filtered
+    return subset
+
+
+def _hierarchy_review_metadata(
+    hierarchy: SchematicHierarchy,
+    reports_by_path: dict[str, dict[str, Any]],
+    raw_trees: dict[str, list],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Attach hierarchical-label/sheet-pin checks and return hierarchy metadata."""
+    issues: list[dict[str, Any]] = []
+    connections: list[dict[str, Any]] = []
+    global_labels: dict[str, dict[str, Any]] = {}
+    local_label_scopes: dict[str, list[dict[str, str]]] = {}
+
+    for entry in hierarchy.sheets:
+        tree = raw_trees.get(entry.sheet_path) or []
+        labels = _labels_with_hierarchical(tree)
+        for lbl in labels:
+            text = str(lbl.get("text") or "")
+            if not text:
+                continue
+            if lbl.get("kind") == "global_label":
+                bucket = global_labels.setdefault(
+                    text,
+                    {"text": text, "sheet_paths": [], "sheet_files": [], "count": 0},
+                )
+                if entry.sheet_path not in bucket["sheet_paths"]:
+                    bucket["sheet_paths"].append(entry.sheet_path)
+                    bucket["sheet_files"].append(entry.sheet_file)
+                bucket["count"] += 1
+            elif lbl.get("kind") == "label":
+                scope = local_label_scopes.setdefault(text, [])
+                if not any(s["sheet_path"] == entry.sheet_path for s in scope):
+                    scope.append({"sheet_path": entry.sheet_path, "sheet_file": entry.sheet_file})
+
+    for entry in hierarchy.sheets:
+        if entry.is_root or not entry.parent_sheet_path:
+            continue
+        child_report = reports_by_path.get(entry.sheet_path)
+        parent_report = reports_by_path.get(entry.parent_sheet_path)
+        if child_report is None or parent_report is None:
+            continue
+        child_labels = [
+            lbl
+            for lbl in _labels_with_hierarchical(raw_trees.get(entry.sheet_path) or [])
+            if lbl.get("kind") == "hierarchical_label"
+        ]
+        parent_symbols = extract_sheet_symbols(raw_trees.get(entry.parent_sheet_path) or [])
+        parent_symbol = next(
+            (s for s in parent_symbols if str(s.get("uuid")) == str(entry.sheet_symbol_uuid)),
+            None,
+        )
+        parent_pins = list(parent_symbol.get("pins", [])) if parent_symbol else []
+        child_by_name: dict[str, dict[str, Any]] = {}
+        for lbl in child_labels:
+            child_by_name.setdefault(str(lbl.get("text") or ""), lbl)
+        parent_by_name: dict[str, dict[str, Any]] = {}
+        for pin in parent_pins:
+            parent_by_name.setdefault(str(pin.get("name") or ""), pin)
+
+        for name, lbl in sorted(child_by_name.items()):
+            if not name:
+                continue
+            if name not in parent_by_name:
+                issue = {
+                    "rule": "hierarchical_label_missing_sheet_pin",
+                    "type": "hierarchical_label_missing_sheet_pin",
+                    "text": name,
+                    "sheet_path": entry.sheet_path,
+                    "sheet_file": entry.sheet_file,
+                    "parent_sheet_path": entry.parent_sheet_path,
+                    "parent_sheet_file": entry.parent_sheet_file,
+                    "x_mm": _round4(float(lbl.get("x") or 0.0)),
+                    "y_mm": _round4(float(lbl.get("y") or 0.0)),
+                    "message": (
+                        f"hierarchical label {name!r} on {entry.sheet_file} has no matching "
+                        "sheet pin on the parent sheet symbol"
+                    ),
+                }
+                issues.append(issue)
+                child_report.setdefault("label_issues", []).append(issue)
+                child_report.setdefault("hierarchy_issues", []).append(issue)
+            else:
+                pin = parent_by_name[name]
+                connections.append(
+                    {
+                        "kind": "hierarchical_label",
+                        "parent_sheet_path": entry.parent_sheet_path,
+                        "parent_sheet_file": entry.parent_sheet_file,
+                        "sheet_pin": name,
+                        "child_sheet_path": entry.sheet_path,
+                        "child_sheet_file": entry.sheet_file,
+                        "hierarchical_label": name,
+                        "matched": True,
+                    }
+                )
+                label_shape = str(lbl.get("shape") or "")
+                pin_shape = str(pin.get("shape") or "")
+                if label_shape and pin_shape and label_shape != pin_shape:
+                    issue = {
+                        "rule": "hierarchical_label_shape_mismatch",
+                        "type": "hierarchical_label_shape_mismatch",
+                        "text": name,
+                        "hierarchical_shape": label_shape,
+                        "sheet_pin_shape": pin_shape,
+                        "sheet_path": entry.sheet_path,
+                        "sheet_file": entry.sheet_file,
+                        "parent_sheet_path": entry.parent_sheet_path,
+                        "parent_sheet_file": entry.parent_sheet_file,
+                        "x_mm": _round4(float(lbl.get("x") or 0.0)),
+                        "y_mm": _round4(float(lbl.get("y") or 0.0)),
+                        "message": (
+                            f"hierarchical label {name!r} shape {label_shape!r} differs from "
+                            f"parent sheet pin shape {pin_shape!r}"
+                        ),
+                    }
+                    issues.append(issue)
+                    child_report.setdefault("label_issues", []).append(issue)
+                    child_report.setdefault("hierarchy_issues", []).append(issue)
+        for name, pin in sorted(parent_by_name.items()):
+            if not name:
+                continue
+            if name not in child_by_name:
+                issue = {
+                    "rule": "sheet_pin_missing_hierarchical_label",
+                    "type": "sheet_pin_missing_hierarchical_label",
+                    "text": name,
+                    "sheet_pin": name,
+                    "sheet_path": entry.parent_sheet_path,
+                    "sheet_file": entry.parent_sheet_file,
+                    "child_sheet_path": entry.sheet_path,
+                    "child_sheet_file": entry.sheet_file,
+                    "x_mm": _round4(float(pin.get("x") or 0.0)),
+                    "y_mm": _round4(float(pin.get("y") or 0.0)),
+                    "message": (
+                        f"parent sheet pin {name!r} has no matching hierarchical label in "
+                        f"{entry.sheet_file}"
+                    ),
+                }
+                issues.append(issue)
+                parent_report.setdefault("label_issues", []).append(issue)
+                parent_report.setdefault("hierarchy_issues", []).append(issue)
+
+    for text, bucket in sorted(global_labels.items()):
+        bucket["sheet_paths"].sort()
+        bucket["sheet_files"].sort()
+        bucket["cross_sheet"] = len(bucket["sheet_paths"]) > 1
+        if bucket["cross_sheet"]:
+            connections.append(
+                {
+                    "kind": "global_label",
+                    "text": text,
+                    "sheet_paths": list(bucket["sheet_paths"]),
+                    "sheet_files": list(bucket["sheet_files"]),
+                    "matched": True,
+                }
+            )
+
+    # Refresh label counts and clean flags after adding hierarchy issues.
+    for sheet_path, report in reports_by_path.items():
+        report.setdefault("hierarchy_issues", [])
+        if report["hierarchy_issues"]:
+            report["label_issues"] = sorted(
+                report.get("label_issues", []),
+                key=lambda item: (
+                    str(item.get("rule")),
+                    float(item.get("x_mm") or 0.0),
+                    float(item.get("y_mm") or 0.0),
+                    str(item.get("text") or ""),
+                ),
+            )
+            report["summary"]["label_issue_count"] = len(report["label_issues"])
+            report["metrics"]["label_issue_count"] = len(report["label_issues"])
+            report["clean"] = False
+            report["summary"]["clean"] = False
+            _tag_sheet_items(report, report["sheet_path"], report["sheet_file"])
+
+    metadata = {
+        "sheet_paths": hierarchy.sheet_paths(),
+        "sheets": [entry.public_dict() for entry in hierarchy.sheets],
+        "cycles": hierarchy.cycles,
+        "hierarchical_connections": connections,
+        "cross_sheet_connections": connections,
+        "hierarchical_issues": issues,
+        "global_labels": [global_labels[k] for k in sorted(global_labels)],
+        "global_label_scope": {k: global_labels[k] for k in sorted(global_labels)},
+        "local_label_scopes": {k: local_label_scopes[k] for k in sorted(local_label_scopes)},
+        "local_label_semantics": "local labels connect only within their own sheet",
+        "cross_sheet_unconnected": [],
+        "cross_sheet_extra_connections": [],
+    }
+    return metadata, issues
+
+
+def _wiring_aggregate_metrics(sheets: list[dict[str, Any]]) -> dict[str, Any]:
+    sum_keys = (
+        "estimated_wirelength_mm",
+        "wire_count",
+        "wire_detour_excess_mm",
+        "long_wire_count",
+        "wire_crossings",
+        "edge_hugging_wire_count",
+        "tight_channel_wire_count",
+        "unaligned_stub_count",
+        "label_issue_count",
+        "label_overlap_count",
+    )
+    metrics: dict[str, Any] = {"sheet_count": len(sheets)}
+    for key in sum_keys:
+        total = sum(float(s.get("metrics", {}).get(key, 0) or 0) for s in sheets)
+        metrics[key] = _round4(total) if isinstance(total, float) else total
+    metrics["wire_detour_ratio_max"] = max(
+        (float(s.get("metrics", {}).get("wire_detour_ratio_max", 0.0)) for s in sheets),
+        default=0.0,
+    )
+    for key in (
+        "long_wires",
+        "wire_crossing_items",
+        "edge_hugging_wires",
+        "tight_channel_wires",
+        "unaligned_stubs",
+    ):
+        metrics[key] = [item for s in sheets for item in s.get("metrics", {}).get(key, [])]
+    counts: dict[str, int] = {}
+    for sheet in sheets:
+        for rule, count in (sheet.get("metrics", {}).get("label_issue_counts") or {}).items():
+            counts[rule] = counts.get(rule, 0) + int(count)
+    metrics["label_issue_counts"] = counts
+    return metrics
+
+
+def _merge_erc_blocks(sheets: list[dict[str, Any]]) -> dict[str, Any]:
+    blocks = [s.get("erc", {}) for s in sheets]
+    available = bool(blocks) and all(bool(b.get("available")) for b in blocks)
+    success = bool(blocks) and all(bool(b.get("success")) for b in blocks)
+    first_error = next((b.get("error") for b in blocks if b.get("error")), None)
+    merged: dict[str, Any] = {
+        "available": available,
+        "success": success,
+        "error": first_error,
+        "violation_count": sum(int(b.get("violation_count", 0) or 0) for b in blocks),
+        "error_count": sum(int(b.get("error_count", 0) or 0) for b in blocks),
+        "warning_count": sum(int(b.get("warning_count", 0) or 0) for b in blocks),
+        "exclusion_count": sum(int(b.get("exclusion_count", 0) or 0) for b in blocks),
+        "counted_count": sum(int(b.get("counted_count", 0) or 0) for b in blocks),
+        "violations": [v for b in blocks for v in (b.get("violations") or [])],
+        "groups": [g for b in blocks for g in (b.get("groups") or [])],
+        "by_net": {},
+        "by_ref": {},
+    }
+    for b in blocks:
+        for net, items in (b.get("by_net") or {}).items():
+            merged["by_net"].setdefault(net, []).extend(items)
+        for ref, items in (b.get("by_ref") or {}).items():
+            merged["by_ref"].setdefault(ref, []).extend(items)
+    return merged
+
+
+def _wiring_aggregate_report(
+    schematic_path: str,
+    hierarchy: SchematicHierarchy,
+    sheets: list[dict[str, Any]],
+    hierarchy_meta: dict[str, Any],
+    requested_paths: list[str] | None,
+    unmatched_sheet_paths: list[str],
+    sheet_filter_matched: bool,
+) -> dict[str, Any]:
+    if len(sheets) == 1 and sheets[0].get("success"):
+        report = dict(sheets[0])
+        report.pop("_abs_path", None)
+        report["sheets"] = [dict(sheets[0])]
+    else:
+        all_conn_keys = (
+            "unconnected_pins",
+            "unconnected_nets",
+            "multi_connections",
+            "shorts",
+            "dangling_wire_ends",
+            "missing_junctions",
+            "extra_junctions",
+        )
+        connectivity: dict[str, Any] = {
+            "baseline": {
+                "available": bool(sheets)
+                and all(
+                    s.get("connectivity", {}).get("baseline", {}).get("available") for s in sheets
+                ),
+                "success": bool(sheets)
+                and all(
+                    s.get("connectivity", {}).get("baseline", {}).get("success") for s in sheets
+                ),
+                "error": next(
+                    (
+                        s.get("connectivity", {}).get("baseline", {}).get("error")
+                        for s in sheets
+                        if s.get("connectivity", {}).get("baseline", {}).get("error")
+                    ),
+                    None,
+                ),
+                "net_count": sum(
+                    int(s.get("connectivity", {}).get("baseline", {}).get("net_count", 0))
+                    for s in sheets
+                ),
+                "pin_count": sum(
+                    int(s.get("connectivity", {}).get("baseline", {}).get("pin_count", 0))
+                    for s in sheets
+                ),
+            },
+            "geometric": {
+                "net_count": sum(
+                    int(s.get("connectivity", {}).get("geometric", {}).get("net_count", 0))
+                    for s in sheets
+                ),
+                "pin_count": sum(
+                    int(s.get("connectivity", {}).get("geometric", {}).get("pin_count", 0))
+                    for s in sheets
+                ),
+            },
+        }
+        for key in all_conn_keys:
+            connectivity[key] = [
+                item for s in sheets for item in (s.get("connectivity", {}).get(key) or [])
+            ]
+        connectivity["shorts"] = connectivity["multi_connections"]
+        all_labels = [item for s in sheets for item in (s.get("label_issues") or [])]
+        metrics = _wiring_aggregate_metrics(sheets)
+        erc = _merge_erc_blocks(sheets)
+        unmatched_nets = sorted({name for s in sheets for name in (s.get("unmatched_nets") or [])})
+        nets_filter_values = [
+            s.get("nets_filter") for s in sheets if s.get("nets_filter") is not None
+        ]
+        filter_matched = bool(
+            sheet_filter_matched and all(s.get("filter_matched", True) for s in sheets)
+        )
+        clean = bool(filter_matched and bool(sheets) and all(s.get("clean") for s in sheets))
+        summary_keys = (
+            "unconnected_pin_count",
+            "unconnected_net_count",
+            "short_count",
+            "dangling_wire_end_count",
+            "missing_junction_count",
+            "extra_junction_count",
+            "label_issue_count",
+            "long_wire_count",
+            "wire_crossing_count",
+            "edge_hugging_wire_count",
+            "tight_channel_wire_count",
+            "unaligned_stub_count",
+            "erc_error_count",
+            "erc_warning_count",
+            "erc_counted_count",
+        )
+        summary: dict[str, Any] = {
+            "clean": clean,
+            "filter_matched": filter_matched,
+            "sheet_count": len(sheets),
+            "clean_sheet_count": sum(1 for s in sheets if s.get("clean")),
+            "baseline_available": bool(sheets)
+            and all(s.get("summary", {}).get("baseline_available") for s in sheets),
+            "erc_available": bool(sheets)
+            and all(s.get("summary", {}).get("erc_available") for s in sheets),
+        }
+        for key in summary_keys:
+            summary[key] = sum(int(s.get("summary", {}).get(key, 0) or 0) for s in sheets)
+        affected = sorted(
+            {net for s in sheets for net in (s.get("summary", {}).get("affected_nets") or [])}
+        )
+        summary["affected_nets"] = affected
+        report = {
+            "success": True,
+            "schematic_path": schematic_path,
+            "root_schematic_path": hierarchy.root_path,
+            "nets_filter": nets_filter_values[0] if nets_filter_values else None,
+            "unmatched_nets": unmatched_nets,
+            "sheet_paths_filter": requested_paths,
+            "unmatched_sheet_paths": unmatched_sheet_paths,
+            "filter_matched": filter_matched,
+            "clean": clean,
+            "summary": summary,
+            "connectivity": connectivity,
+            "label_issues": all_labels,
+            "hierarchy_issues": hierarchy_meta["hierarchical_issues"],
+            "metrics": metrics,
+            "erc": erc,
+            "render": {"rendered": False, "output_path": None, "reason": None},
+        }
+    report["schematic_path"] = schematic_path
+    report["sheet_paths_filter"] = requested_paths
+    report["unmatched_sheet_paths"] = unmatched_sheet_paths
+    report["sheet_paths"] = [entry.sheet_path for entry in hierarchy.sheets]
+    report["sheet_files"] = [entry.sheet_file for entry in hierarchy.sheets]
+    report["hierarchy_sheet_count"] = len(hierarchy.sheets)
+    report["hierarchy_cycles"] = hierarchy.cycles
+    report["hierarchy"] = hierarchy_meta
+    report["hierarchical_issues"] = hierarchy_meta["hierarchical_issues"]
+    report["hierarchical_connections"] = hierarchy_meta["hierarchical_connections"]
+    report["global_labels"] = hierarchy_meta["global_labels"]
+    report.pop("_abs_path", None)
+    report["sheets"] = sheets
+    report["sheet_path"] = hierarchy.sheets[0].sheet_path
+    report["sheet_file"] = hierarchy.sheets[0].sheet_file
+    if len(sheets) != 1:
+        report["filter_matched"] = bool(
+            sheet_filter_matched and all(s.get("filter_matched", True) for s in sheets)
+        )
+    return report
+
+
+async def _wiring_review(
+    schematic_path: str,
+    nets: list[str] | None,
+    sheet_paths: list[str] | None = None,
+    sheet_path: str | None = None,
+) -> dict[str, Any]:
+    if nets is not None:
+        if not isinstance(nets, list) or any(
+            not isinstance(name, str) or not name.strip() for name in nets
+        ):
+            return _failure("nets must be a list of non-empty net names", "invalid_argument")
+    error = _validate_path(schematic_path)
+    if error:
+        return _failure(error, "invalid_argument")
+    requested_paths: list[str] | None = None
+    if sheet_paths is not None or sheet_path is not None:
+        raw_paths: list[Any] = []
+        if sheet_path is not None:
+            if not isinstance(sheet_path, str) or not sheet_path.strip():
+                return _failure("sheet_path must be a non-empty string", "invalid_argument")
+            raw_paths.append(sheet_path)
+        if sheet_paths is not None:
+            if not isinstance(sheet_paths, list) or any(
+                not isinstance(name, str) or not name.strip() for name in sheet_paths
+            ):
+                return _failure(
+                    "sheet_paths must be a list of non-empty sheet paths", "invalid_argument"
+                )
+            raw_paths.extend(sheet_paths)
+        requested_paths = _dedupe(raw_paths)
+    try:
+        hierarchy = enumerate_schematic_hierarchy(schematic_path)
+    except FileNotFoundError as exc:
+        return _failure(str(exc), "schematic_not_found")
+    except Exception as exc:  # noqa: BLE001
+        return _failure(f"Failed to read schematic hierarchy: {exc}", "invalid_argument")
+    for entry in hierarchy.sheets:
+        if not entry.readable:
+            return _failure(
+                f"Failed to read schematic sheet {entry.sheet_path}: {entry.error}",
+                "schematic_not_found",
+            )
+    known_paths = {entry.sheet_path for entry in hierarchy.sheets}
+    selected_entries = hierarchy.sheets
+    unmatched_sheet_paths: list[str] = []
+    sheet_filter_matched = True
+    if requested_paths is not None:
+        matched = [p for p in requested_paths if p in known_paths]
+        unmatched_sheet_paths = [p for p in requested_paths if p not in known_paths]
+        sheet_filter_matched = bool(matched)
+        selected_entries = [entry for entry in hierarchy.sheets if entry.sheet_path in matched]
+
+    raw_trees = {entry.sheet_path: parse_raw_tree(entry.abs_path) for entry in hierarchy.sheets}
+
+    # Single-sheet path keeps the original single call shape for existing tests.
+    if len(selected_entries) == 1 and not requested_paths:
+        entry = selected_entries[0]
+        report = await _wiring_review_sheet(entry.abs_path, nets)
+        if not report.get("success"):
+            return report
+        report["sheet_path"] = entry.sheet_path
+        report["sheet_file"] = entry.sheet_file
+        report["sheet_name"] = entry.sheet_name
+        report["is_root"] = entry.is_root
+        report["parent_sheet_path"] = entry.parent_sheet_path
+        report["parent_sheet_file"] = entry.parent_sheet_file
+        report["sheet_symbol_uuid"] = entry.sheet_symbol_uuid
+        report["hierarchy_issues"] = []
+        report["_abs_path"] = entry.abs_path
+        _tag_sheet_items(report, entry.sheet_path, entry.sheet_file)
+        meta, _issues = _hierarchy_review_metadata(hierarchy, {entry.sheet_path: report}, raw_trees)
+        return _wiring_aggregate_report(
+            schematic_path,
+            hierarchy,
+            [report],
+            meta,
+            requested_paths,
+            unmatched_sheet_paths,
+            sheet_filter_matched,
+        )
+
+    # Multi-page: one shared logical baseline + one root ERC pass distributed by sheet.
+    full_raw: dict[str, Any] | None = None
+    try:
+        exported = await asyncio.to_thread(export_kicad_netlist, hierarchy.root_path)
+        full_raw = _full_export_to_raw(exported)
+    except Exception:  # noqa: BLE001 - fall back to per-sheet extract_netlist
+        full_raw = None
+    global_counts = _global_pin_counts(full_raw)
+    try:
+        erc_root = await erc_tools.run_erc_impl(hierarchy.root_path, severity="all")
+    except Exception as exc:  # noqa: BLE001
+        erc_root = {"success": False, "error": f"ERC failed: {exc}"}
+
+    sheet_reports: list[dict[str, Any]] = []
+    for entry in selected_entries:
+        subset_erc = _erc_subset_for_sheet(erc_root, hierarchy, entry.sheet_path)
+        report = await _wiring_review_sheet(
+            entry.abs_path,
+            nets,
+            baseline_raw_override=full_raw,
+            global_net_pin_counts=global_counts,
+            erc_raw_override=subset_erc,
+        )
+        if not report.get("success"):
+            return report
+        report["sheet_path"] = entry.sheet_path
+        report["sheet_file"] = entry.sheet_file
+        report["sheet_name"] = entry.sheet_name
+        report["is_root"] = entry.is_root
+        report["parent_sheet_path"] = entry.parent_sheet_path
+        report["parent_sheet_file"] = entry.parent_sheet_file
+        report["sheet_symbol_uuid"] = entry.sheet_symbol_uuid
+        report["hierarchy_issues"] = []
+        report["_abs_path"] = entry.abs_path
+        _tag_sheet_items(report, entry.sheet_path, entry.sheet_file)
+        sheet_reports.append(report)
+
+    reports_by_path = {s["sheet_path"]: s for s in sheet_reports}
+    # Need parent reports for cross-sheet issues even if filtered out.
+    all_reports_by_path = dict(reports_by_path)
+    meta, _issues = _hierarchy_review_metadata(hierarchy, all_reports_by_path, raw_trees)
+    return _wiring_aggregate_report(
+        schematic_path,
+        hierarchy,
+        sheet_reports,
+        meta,
+        requested_paths,
+        unmatched_sheet_paths,
+        sheet_filter_matched,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Overlay rendering (matplotlib Agg)
 # ---------------------------------------------------------------------------
@@ -2391,7 +3558,7 @@ def _new_schematic_figure(schematic_path: str) -> tuple[Any, Any]:
 @render_locked
 def _render_placement_image(schematic_path: str, report: dict[str, Any]) -> bytes:
     """Render the placement review overlay as PNG bytes (read-only)."""
-    ctx, err = _load_context(schematic_path, unsupported_fn=_drawing_unsupported_reason)
+    ctx, err = _load_context(schematic_path)
     if err is not None or ctx is None:
         raise RuntimeError(err.get("error") if err else "Cannot read schematic for render")
     fig, ax = _new_schematic_figure(schematic_path)
@@ -2542,7 +3709,7 @@ def _draw_wire_highlight(ax: Any, wire: dict[str, Any], color: str, width: float
 @render_locked
 def _render_wiring_image(schematic_path: str, report: dict[str, Any]) -> bytes:
     """Render the wiring review overlay as PNG bytes (read-only)."""
-    ctx, err = _load_context(schematic_path, unsupported_fn=_wiring_unsupported_reason)
+    ctx, err = _load_context(schematic_path)
     if err is not None or ctx is None:
         raise RuntimeError(err.get("error") if err else "Cannot read schematic for render")
     fig, ax = _new_schematic_figure(schematic_path)
@@ -2626,8 +3793,13 @@ def _render_wiring_image(schematic_path: str, report: dict[str, Any]) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def register_schematic_review_tools(mcp: FastMCP) -> None:
-    """Register read-only schematic placement and wiring review tools."""
+def register_schematic_review_tools(mcp: FastMCP, *, include_wiring: bool = True) -> None:
+    """Register read-only schematic review tools.
+
+    ``schematic_review_wiring`` hard-depends on kicad-cli (logical netlist
+    baseline + ERC), so the plugin profile registers only the file-only
+    placement review and the full profile includes both.
+    """
 
     @mcp.tool()
     async def schematic_review_placement(
@@ -2636,14 +3808,23 @@ def register_schematic_review_tools(mcp: FastMCP) -> None:
         min_clearance_mm: float = DEFAULT_MIN_CLEARANCE_MM,
         include_image: bool = False,
         output_dir: str | None = None,
+        sheet_paths: list[str] | None = None,
+        sheet_path: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any] | tuple[str, Image]:
         """Read-only schematic placement review report with readability metrics and overlay.
 
-        Strictly read-only: the ``.kicad_sch`` bytes, mtime and backups are
-        untouched, no lock is acquired and no apply tool is called.  Single
-        sheet v1: multi-sheet/hierarchical schematics return
-        ``{"success": False, "error": ..., "reason": "unsupported_schematic"}``.
+        Strictly read-only: no ``.kicad_sch`` bytes, mtime or backups are
+        touched, no lock is acquired and no apply tool is called.  Recursively
+        enumerates the root and every reachable child sheet (cycle-safe) and
+        reviews each sheet independently with stable ``sheet_path``
+        (``/<root_uuid>/<sheet_uuid>...``) and relative ``sheet_file``
+        identities; parent pages treat sub-sheet symbols as opaque block
+        symbols (bbox/overlap/alignment/spacing as their own class, never
+        expanded).  Returns per-sheet ``sheets[]`` (each with ``sheet_path``,
+        ``sheet_file``, ``clean``, ``summary``, ``violations``, ``ungrouped``,
+        ``unplaced``, ``metrics``, ``render``) plus aggregate ``clean`` /
+        counts; single-sheet reports keep the existing top-level fields.
 
         Reuses the placement-plan geometry and rules on the CURRENT file:
         hard ``violations`` cover usable-page/title-block bounds
@@ -2671,112 +3852,137 @@ def register_schematic_review_tools(mcp: FastMCP) -> None:
         listed in ``unmatched_groups`` and a non-empty filter matching
         nothing sets ``filter_matched``/``clean`` false with empty sections.
 
-        With ``include_image=True`` an Agg PNG overlay (page, symbol bboxes,
-        refs/pins, wires/labels, group boxes, alignment baselines, violation
-        and ungrouped/unplaced/isolated markers) is returned as
-        ``(json_text, Image)``; a render failure keeps every structured field
-        and sets ``render`` ``{rendered, output_path, reason}``.  With
-        ``output_dir`` (only when ``include_image=True``) the PNG is written as
-        ``review_placement_<schematic_stem>.png``.  ``include_image=False``
+        With ``include_image=True`` per-sheet Agg PNG overlays (page, symbol
+        bboxes, refs/pins, wires/labels, group boxes, alignment baselines,
+        violation and ungrouped/unplaced/isolated markers, sheet symbols) are
+        returned as ``(json_text, Image)`` with the first sheet image; a
+        render failure per sheet keeps every structured field and sets that
+        sheet's ``render`` ``{rendered, output_path, reason}``.  With
+        ``output_dir`` (only when ``include_image=True``) each sheet PNG is
+        written as ``review_placement_<sheet_token>_<stem>.png`` (one-sheet
+        designs keep ``review_placement_<stem>.png``).  ``include_image=False``
         writes no files.
 
         Args:
-            schematic_path: Path to the .kicad_sch file.
+            schematic_path: Root or child .kicad_sch path.
             groups: Optional placement_group names to filter the report to.
             min_clearance_mm: Minimum edge-to-edge symbol clearance in mm
                 (default 2.54, must be >= 1.27 and finite).
-            include_image: Return ``(json_text, Image)`` with an overlay.
-            output_dir: Optional directory for the overlay PNG.
+            include_image: Return ``(json_text, Image)`` with overlays.
+            output_dir: Optional directory for overlay PNGs.
+            sheet_paths: Optional hierarchy sheet_path filter list.
+            sheet_path: Optional single hierarchy sheet_path filter.
             ctx: MCP context (unused).
 
         Returns:
-            ``{success, schematic_path, groups_filter, unmatched_groups,
-            filter_matched, clean, summary, violations, ungrouped, unplaced,
-            metrics, render, parameters}``.
+            ``{success, schematic_path, sheet_paths, sheet_files,
+            hierarchy_sheet_count, sheets, groups_filter, unmatched_groups,
+            unmatched_sheet_paths, filter_matched, clean, summary, violations,
+            ungrouped, unplaced, metrics, render, parameters}`` (single-sheet
+            also exposes those fields at top level).
         """
         del ctx
-        report = _placement_review(schematic_path, groups, min_clearance_mm)
+        report = _placement_review(
+            schematic_path, groups, min_clearance_mm, sheet_paths, sheet_path
+        )
         if not report.get("success"):
             return report
-        return _render_maybe(
+        return await _render_hierarchy_maybe(
             report,
-            schematic_path,
             include_image,
             output_dir,
             "review_placement",
             _render_placement_image,
         )
 
-    @mcp.tool()
-    async def schematic_review_wiring(
-        schematic_path: str,
-        nets: list[str] | None = None,
-        include_image: bool = False,
-        output_dir: str | None = None,
-        ctx: Context | None = None,
-    ) -> dict[str, Any] | tuple[str, Image]:
-        """Read-only schematic wiring review report with ERC summary and overlay.
+    if include_wiring:
 
-        Strictly read-only: the ``.kicad_sch`` bytes, mtime and backups are
-        untouched, no lock is acquired and no apply tool is called.  Single
-        sheet v1: multi-sheet/hierarchical/bus schematics return
-        ``{"success": False, "error": ..., "reason": "unsupported_schematic"}``.
+        @mcp.tool()
+        async def schematic_review_wiring(
+            schematic_path: str,
+            nets: list[str] | None = None,
+            include_image: bool = False,
+            output_dir: str | None = None,
+            sheet_paths: list[str] | None = None,
+            sheet_path: str | None = None,
+            ctx: Context | None = None,
+        ) -> dict[str, Any] | tuple[str, Image]:
+            """Read-only schematic wiring review report with ERC summary and overlay.
 
-        Compares the KiCad logical baseline netlist (existing
-        ``extract_netlist``) with the pure-Python geometric connectivity
-        (reusing #497's ``_build_wiring_connectivity``) and reports located
-        ``connectivity`` items: ``unconnected_pins``, ``unconnected_nets``
-        (logical net split across geometric clusters), ``multi_connections``
-        (geometric net merging pins of different logical nets),
-        ``dangling_wire_ends``, ``missing_junctions`` (wire branch without a
-        junction dot, reusing #497's detector) and ``extra_junctions``.
-        ``label_issues`` reports invalid/unattached labels, duplicate label
-        text, stacked duplicates, conflicting names on one node, and labels
-        overlapping symbol bodies, other label text or wires.  ``metrics``
-        carries wire detour excess/ratio over the Manhattan MST baseline,
-        wire crossings, edge-hugging wires, tight-channel wires, unaligned
-        (diagonal/off-grid) label stubs, estimated wirelength and label
-        overlap counts.  ``erc`` wraps existing ``run_erc`` (severity "all",
-        classification unchanged) with ``available`` / ``success`` / counts /
-        ``error`` and groups by type, net and ref; ERC unavailability keeps
-        the report usable with ``clean`` false.  ``clean`` is true only when
-        the filter matched (if given), the baseline netlist and ERC were
-        available with zero counted non-excluded ERC findings, and there are
-        no connectivity, label or aesthetic blocking items.  ``nets`` limits
-        connectivity, label items, metrics, ERC groups and summary to matching
-        nets; unmatched names are listed in ``unmatched_nets`` and a non-empty
-        filter matching nothing sets ``filter_matched``/``clean`` false with
-        empty sections.
+            Strictly read-only: no ``.kicad_sch`` bytes, mtime or backups are
+            touched, no lock is acquired and no apply tool is called.
+            Recursively reviews every reachable sheet with
+            ``sheet_path``/``sheet_file`` attribution.  Local labels are
+            per-sheet scoped (same-name local labels in different child sheets
+            are never reported connected); cross-page connectivity uses global
+            labels and hierarchical label ↔ parent sheet-pin pairs.  Missing/
+            mismatched hierarchical-label ↔ sheet-pin issues, global label
+            scope, local label scopes and cross-sheet connections are in
+            ``hierarchy`` (and per-sheet ``label_issues``).  Per-sheet ERC and
+            clean are returned in ``sheets[]`` with aggregate fields.
 
-        With ``include_image=True`` an Agg PNG overlay (base schematic plus
-        unconnected/short/dangling/junction/label/ERC markers and highlighted
-        wires) is returned as ``(json_text, Image)``; render failure keeps
-        the structured report with ``render`` ``{rendered, output_path,
-        reason}``.  With ``output_dir`` (only when ``include_image=True``)
-        the PNG is written as ``review_wiring_<schematic_stem>.png``.
-        ``include_image=False`` writes no files.
+            Compares the KiCad logical baseline netlist (existing
+            ``extract_netlist``) with the pure-Python geometric connectivity
+            (reusing #497's ``_build_wiring_connectivity``) and reports located
+            ``connectivity`` items: ``unconnected_pins``, ``unconnected_nets``
+            (logical net split across geometric clusters), ``multi_connections``
+            (geometric net merging pins of different logical nets),
+            ``dangling_wire_ends``, ``missing_junctions`` (wire branch without a
+            junction dot, reusing #497's detector) and ``extra_junctions``.
+            ``label_issues`` reports invalid/unattached labels, stacked
+            same-point duplicates, conflicting names on one node, hierarchy
+            sheet-pin mismatches, and labels overlapping symbol bodies, other
+            label text or wires (same-text labels at distinct positions are
+            valid connectivity and are not flagged).  ``metrics``
+            carries wire detour excess/ratio over the Manhattan MST baseline,
+            wire crossings, edge-hugging wires, tight-channel wires, unaligned
+            (diagonal/off-grid) label stubs, estimated wirelength and label
+            overlap counts.  ``erc`` wraps existing ``run_erc`` (severity "all",
+            classification unchanged) with ``available`` / ``success`` / counts /
+            ``error`` and groups by type, net and ref; ERC unavailability keeps
+            the report usable with ``clean`` false.  ``clean`` is true only when
+            the filter matched (if given), the baseline netlist and ERC were
+            available with zero counted non-excluded ERC findings, and there are
+            no connectivity, label or aesthetic blocking items.  ``nets`` limits
+            connectivity, label items, metrics, ERC groups and summary to matching
+            nets; unmatched names are listed in ``unmatched_nets`` and a non-empty
+            filter matching nothing sets ``filter_matched``/``clean`` false with
+            empty sections.
 
-        Args:
-            schematic_path: Path to the .kicad_sch file.
-            nets: Optional net names to filter the report to.
-            include_image: Return ``(json_text, Image)`` with an overlay.
-            output_dir: Optional directory for the overlay PNG.
-            ctx: MCP context (unused).
+            With ``include_image=True`` per-sheet Agg PNG overlays (base
+            schematic plus unconnected/short/dangling/junction/label/ERC
+            markers and highlighted wires) are returned as
+            ``(json_text, Image)`` with the first sheet image; render failure
+            per sheet keeps the structured report with that sheet's ``render``
+            ``{rendered, output_path, reason}``.  With ``output_dir`` (only
+            when ``include_image=True``) each sheet PNG is written as
+            ``review_wiring_<sheet_token>_<stem>.png`` (one-sheet designs keep
+            ``review_wiring_<stem>.png``).  ``include_image=False`` writes no
+            files.
 
-        Returns:
-            ``{success, schematic_path, nets_filter, unmatched_nets,
-            filter_matched, clean, summary, connectivity, label_issues,
-            metrics, erc, render}``.
-        """
-        del ctx
-        report = await _wiring_review(schematic_path, nets)
-        if not report.get("success"):
-            return report
-        return _render_maybe(
-            report,
-            schematic_path,
-            include_image,
-            output_dir,
-            "review_wiring",
-            _render_wiring_image,
-        )
+            Args:
+                schematic_path: Root or child .kicad_sch path.
+                nets: Optional net names to filter the report to.
+                include_image: Return ``(json_text, Image)`` with overlays.
+                output_dir: Optional directory for overlay PNGs.
+                sheet_paths: Optional hierarchy sheet_path filter list.
+                sheet_path: Optional single hierarchy sheet_path filter.
+                ctx: MCP context (unused).
+
+            Returns:
+                ``{success, schematic_path, sheet_paths, sheet_files,
+                hierarchy_sheet_count, sheets, hierarchy, nets_filter,
+                unmatched_nets, unmatched_sheet_paths, filter_matched, clean,
+                summary, connectivity, label_issues, metrics, erc, render}``.
+            """
+            del ctx
+            report = await _wiring_review(schematic_path, nets, sheet_paths, sheet_path)
+            if not report.get("success"):
+                return report
+            return await _render_hierarchy_maybe(
+                report,
+                include_image,
+                output_dir,
+                "review_wiring",
+                _render_wiring_image,
+            )
