@@ -296,6 +296,7 @@ kcaa
 | `delete_symbol_property` | Delete a property from a placed symbol |
 | `check_reference_conflicts` | Check for duplicate reference designators |
 | `schematic_plan_wiring` | Read-only deterministic net-based wiring plan (single-page or hierarchical multi-sheet: per-page routes, junctions, labels, local/global/hierarchical semantics, skipped items, conflicts, unresolved cross-page links) |
+| `schematic_review_wiring` | Read-only hierarchy wiring review (full profile): per-sheet logical-vs-geometric connectivity, label scope/sheet-pin checks, shorts, dangling wires, junction issues, aesthetics, per-sheet ERC and overlays |
 | `schematic_apply_wiring_plan` | Apply a wiring plan (subsets, page filter, strategy/label overrides, conflict/unresolved/legality checks, per-page atomic write + `.bak` with multi-file rollback) |
 | `delete_wire_from_schematic` | Remove wire segments by endpoints |
 | `delete_junctions_from_schematic` | Remove junction dots by coordinate |
@@ -316,6 +317,7 @@ kcaa
 | `list_symbol_groups` | List all symbol placement groups with member counts and bounding boxes |
 | `get_symbol_group` | Get a group's members, positions, anchor and bounding box |
 | `schematic_plan_placement` | Read-only deterministic flow-aware placement plan (single-page or hierarchical multi-sheet: per-page groups/rows/cols/orientations, opaque sheet-block moves, metrics, violations) |
+| `schematic_review_placement` | Read-only hierarchy placement review: per-sheet hard violations, opaque sheet-symbol class checks, ungrouped/unplaced/isolated symbols, alignment/orientation/same-kind/group/spacing metrics and per-sheet overlays |
 | `schematic_apply_placement_plan` | Apply a plan (full, subset, page/sheet-block selectors or overrides) with hierarchy fingerprint, wire and hard-constraint validation, per-page atomic write + `.bak` with multi-file rollback |
 
 ### Schematic Analysis
@@ -481,6 +483,9 @@ plan → review → cleanup/checkpoint outer loop and stop criteria.
 | `save_pcb_checkpoint` | Save a lightweight byte-exact board checkpoint bound to the current SHA-256 (optional label/note/iteration); stored in the bounded user-data checkpoint directory, never inside the project/repository |
 | `list_pcb_checkpoints` | List saved board checkpoints newest-first with time, label, note, iteration, hash and id; read-only for the board |
 | `restore_pcb_checkpoint` | Restore one board checkpoint's exact bytes after validating id/archive/content hash, keeping the current board in `.bak`; atomic and explicit—no automatic best-round choice |
+| `save_schematic_checkpoint` | Save a byte-exact schematic checkpoint bound to the current SHA-256 (label/note/iteration/keep), stored under the bounded user-data checkpoint root, never in the project |
+| `list_schematic_checkpoints` | List saved schematic checkpoints newest-first with time, label, note, iteration, hash and id; read-only for the schematic |
+| `restore_schematic_checkpoint` | Restore one schematic checkpoint byte-exactly after id/archive/hash validation, keeping the current schematic in `.kicad_sch.bak`; explicit only |
 | `generate_pcb_thumbnail` | Render a PCB thumbnail image |
 | `export_pcb_layer_image` | Render the board — or a single copper layer — as an image returned to the model; writes a PNG file only when `output_dir` is given |
 

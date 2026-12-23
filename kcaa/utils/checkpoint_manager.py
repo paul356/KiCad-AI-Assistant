@@ -1,26 +1,33 @@
-"""Bounded, byte-exact iteration checkpoints for one ``.kicad_pcb`` board.
+"""Bounded, byte-exact iteration checkpoints for one ``.kicad_pcb`` board or
+one ``.kicad_sch`` schematic.
 
-Checkpoints are a lightweight per-board history, separate from the whole
+Checkpoints are a lightweight per-file history, separate from the whole
 project version archives in :mod:`kcaa.utils.version_manager`.  Each
-checkpoint is one JSON file containing the board's exact bytes (base64) and
+checkpoint is one JSON file containing the file's exact bytes (base64) and
 metadata (checkpoint id, creation time, label, note, iteration, size and the
 SHA-256 digest of the stored bytes).
 
 Storage is bounded and outside the project tree:
 
-* By default the root is ``kcaa/pcb_checkpoints`` under the platform user-data
+* By default the root is ``kcaa/pcb_checkpoints`` for boards and
+  ``kcaa/schematic_checkpoints`` for schematics under the platform user-data
   directory (``XDG_DATA_HOME`` on Linux, the Application Support directory on
   macOS, ``LOCALAPPDATA`` on Windows).
-* ``KCAA_PCB_CHECKPOINT_DIR`` overrides that root; callers and tests can also
-  pass an explicit ``storage_dir``.
-* Each board gets a sub-directory named by the SHA-256 of its canonical path,
+* ``KCAA_PCB_CHECKPOINT_DIR`` / ``KCAA_SCHEMATIC_CHECKPOINT_DIR`` override the
+  respective root; callers and tests can also pass an explicit
+  ``storage_dir``.
+* Each file gets a sub-directory named by the SHA-256 of its canonical path,
   and each checkpoint is ``<checkpoint_id>.json`` written atomically.
-* Only the newest ``keep`` checkpoints per board are retained (default 20);
+* Only the newest ``keep`` checkpoints per file are retained (default 20);
   older files are pruned when a new checkpoint is saved.
 
-Restore validates the checkpoint id, board binding, archive JSON and content
-SHA-256 before touching the board, keeps the current board state in
-``<pcb_path>.bak`` via the atomic write helper, and writes the restored bytes
+Both kinds share one record format (``format_version`` 1): the historical
+``board_key``/``pcb_name`` binding fields hold the canonical path hash and
+basename for either file kind so existing PCB records stay readable.
+
+Restore validates the checkpoint id, file binding, archive JSON and content
+SHA-256 before touching the target, keeps the current state in
+``<path>.bak`` via the atomic write helper, and writes the restored bytes
 atomically.  Nothing here chooses or restores a checkpoint automatically.
 """
 
@@ -44,10 +51,28 @@ from kcaa.utils.board_locks import route_lock_for
 log = logging.getLogger(__name__)
 
 CHECKPOINT_DIR_ENV = "KCAA_PCB_CHECKPOINT_DIR"
+PCB_CHECKPOINT_DIR_ENV = CHECKPOINT_DIR_ENV
+SCHEMATIC_CHECKPOINT_DIR_ENV = "KCAA_SCHEMATIC_CHECKPOINT_DIR"
 DEFAULT_KEEP_CHECKPOINTS = 20
 BOARD_LOCK_TIMEOUT_S = 3.0
 _FORMAT_VERSION = 1
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+_CHECKPOINT_KINDS = ("pcb", "schematic")
+_ENV_BY_KIND = {
+    "pcb": PCB_CHECKPOINT_DIR_ENV,
+    "schematic": SCHEMATIC_CHECKPOINT_DIR_ENV,
+}
+_SUBDIR_BY_KIND = {
+    "pcb": "pcb_checkpoints",
+    "schematic": "schematic_checkpoints",
+}
+_PATH_ARG_BY_KIND = {"pcb": "pcb_path", "schematic": "schematic_path"}
+_NOT_FOUND_REASON_BY_KIND = {
+    "pcb": "pcb_not_found",
+    "schematic": "schematic_not_found",
+}
+_FILE_LABEL_BY_KIND = {"pcb": "PCB", "schematic": "Schematic"}
 
 
 class CheckpointError(RuntimeError):
@@ -58,8 +83,18 @@ class CheckpointError(RuntimeError):
         self.reason = reason
 
 
-def _default_storage_root() -> str:
-    """Return the platform user-data root for board checkpoints."""
+def _validate_kind(kind: str) -> str:
+    if kind not in _CHECKPOINT_KINDS:
+        raise CheckpointError(
+            f"checkpoint kind must be one of {list(_CHECKPOINT_KINDS)} (got {kind!r})",
+            "invalid_argument",
+        )
+    return kind
+
+
+def _default_storage_root(kind: str = "pcb") -> str:
+    """Return the platform user-data root for *kind* checkpoints."""
+    kind = _validate_kind(kind)
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
     elif sys.platform == "darwin":
@@ -68,23 +103,29 @@ def _default_storage_root() -> str:
         base = os.environ.get("XDG_DATA_HOME") or os.path.join(
             os.path.expanduser("~"), ".local", "share"
         )
-    return os.path.join(base, "kcaa", "pcb_checkpoints")
+    return os.path.join(base, "kcaa", _SUBDIR_BY_KIND[kind])
 
 
-def resolve_storage_root(storage_dir: str | None = None) -> str:
+def resolve_storage_root(storage_dir: str | None = None, *, kind: str = "pcb") -> str:
     """Resolve the checkpoint storage root (explicit, env override, or default)."""
-    explicit = storage_dir or os.environ.get(CHECKPOINT_DIR_ENV)
+    kind = _validate_kind(kind)
+    explicit = storage_dir or os.environ.get(_ENV_BY_KIND[kind])
     if explicit:
         if not isinstance(explicit, str) or not explicit.strip():
             raise CheckpointError("storage_dir must be a non-empty path", "invalid_argument")
         return os.path.abspath(os.path.expanduser(explicit))
-    return _default_storage_root()
+    return _default_storage_root(kind)
 
 
 def board_key(pcb_path: str) -> str:
-    """Return the stable storage key for *pcb_path* (canonical path SHA-256)."""
+    """Return the stable storage key for a file (canonical path SHA-256)."""
     canonical = os.path.realpath(os.path.abspath(pcb_path))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def file_key(path: str) -> str:
+    """Alias of :func:`board_key` for either checkpoint kind."""
+    return board_key(path)
 
 
 def _board_dir(root: str, pcb_path: str) -> str:
@@ -152,33 +193,44 @@ def _prune_board_dir(board_dir: str, keep: int, current_name: str) -> int:
     return len(names) - len(victims)
 
 
-def save_checkpoint(
-    pcb_path: str,
+def _validate_path_argument(path: str, kind: str) -> str:
+    kind = _validate_kind(kind)
+    field = _PATH_ARG_BY_KIND[kind]
+    if not isinstance(path, str) or not path:
+        raise CheckpointError(f"{field} must be a non-empty path string", "invalid_argument")
+    return path
+
+
+def _save_checkpoint(
+    path_arg: str,
     *,
+    kind: str,
     label: str | None = None,
     note: str | None = None,
     iteration: int | None = None,
     keep: int | None = None,
     storage_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Save the current board bytes as a checkpoint and return its metadata."""
-    if not isinstance(pcb_path, str) or not pcb_path:
-        raise CheckpointError("pcb_path must be a non-empty path string", "invalid_argument")
-    board_path = os.path.abspath(pcb_path)
-    if not os.path.isfile(board_path):
-        raise CheckpointError(f"PCB not found: {pcb_path}", "pcb_not_found")
+    kind = _validate_kind(kind)
+    _validate_path_argument(path_arg, kind)
+    file_path = os.path.abspath(path_arg)
+    label_word = _FILE_LABEL_BY_KIND[kind]
+    if not os.path.isfile(file_path):
+        raise CheckpointError(
+            f"{label_word} not found: {path_arg}", _NOT_FOUND_REASON_BY_KIND[kind]
+        )
     label, note, iteration = _validate_metadata(label, note, iteration)
     keep_value = _validate_keep(keep)
 
     try:
-        with open(board_path, "rb") as fh:
+        with open(file_path, "rb") as fh:
             payload = fh.read()
     except OSError as exc:
-        raise CheckpointError(f"Cannot read PCB: {exc}", "read_failed") from exc
+        raise CheckpointError(f"Cannot read {label_word}: {exc}", "read_failed") from exc
 
     digest = _sha256_bytes(payload)
-    root = resolve_storage_root(storage_dir)
-    bdir = _board_dir(root, board_path)
+    root = resolve_storage_root(storage_dir, kind=kind)
+    bdir = _board_dir(root, file_path)
     try:
         os.makedirs(bdir, exist_ok=True)
     except OSError as exc:
@@ -195,8 +247,8 @@ def save_checkpoint(
     record = {
         "format_version": _FORMAT_VERSION,
         "checkpoint_id": checkpoint_id,
-        "board_key": board_key(board_path),
-        "pcb_name": os.path.basename(board_path),
+        "board_key": board_key(file_path),
+        "pcb_name": os.path.basename(file_path),
         "created_at": created_at,
         "label": label,
         "note": note,
@@ -212,12 +264,13 @@ def save_checkpoint(
         raise CheckpointError(f"Cannot write checkpoint: {exc}", "write_failed") from exc
 
     retained = _prune_board_dir(bdir, keep_value, os.path.basename(checkpoint_path))
+    field = _PATH_ARG_BY_KIND[kind]
     return {
         "checkpoint_id": checkpoint_id,
         "sha256": digest,
         "size_bytes": len(payload),
         "created_at": created_at,
-        "pcb_path": board_path,
+        field: file_path,
         "label": label,
         "note": note,
         "iteration": iteration,
@@ -226,6 +279,48 @@ def save_checkpoint(
         "retained_count": retained,
         "keep": keep_value,
     }
+
+
+def save_checkpoint(
+    pcb_path: str,
+    *,
+    label: str | None = None,
+    note: str | None = None,
+    iteration: int | None = None,
+    keep: int | None = None,
+    storage_dir: str | None = None,
+) -> dict[str, Any]:
+    """Save the current board bytes as a checkpoint and return its metadata."""
+    return _save_checkpoint(
+        pcb_path,
+        kind="pcb",
+        label=label,
+        note=note,
+        iteration=iteration,
+        keep=keep,
+        storage_dir=storage_dir,
+    )
+
+
+def save_schematic_checkpoint(
+    schematic_path: str,
+    *,
+    label: str | None = None,
+    note: str | None = None,
+    iteration: int | None = None,
+    keep: int | None = None,
+    storage_dir: str | None = None,
+) -> dict[str, Any]:
+    """Save the current schematic bytes as a checkpoint and return its metadata."""
+    return _save_checkpoint(
+        schematic_path,
+        kind="schematic",
+        label=label,
+        note=note,
+        iteration=iteration,
+        keep=keep,
+        storage_dir=storage_dir,
+    )
 
 
 def _metadata_from_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -240,13 +335,14 @@ def _metadata_from_record(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def list_checkpoints(pcb_path: str, *, storage_dir: str | None = None) -> list[dict[str, Any]]:
-    """Return checkpoint metadata for *pcb_path*, newest first."""
-    if not isinstance(pcb_path, str) or not pcb_path:
-        raise CheckpointError("pcb_path must be a non-empty path string", "invalid_argument")
-    board_path = os.path.abspath(pcb_path)
-    root = resolve_storage_root(storage_dir)
-    bdir = _board_dir(root, board_path)
+def _list_checkpoints(
+    path_arg: str, *, kind: str, storage_dir: str | None = None
+) -> list[dict[str, Any]]:
+    kind = _validate_kind(kind)
+    _validate_path_argument(path_arg, kind)
+    file_path = os.path.abspath(path_arg)
+    root = resolve_storage_root(storage_dir, kind=kind)
+    bdir = _board_dir(root, file_path)
     if not os.path.isdir(bdir):
         return []
     entries: list[dict[str, Any]] = []
@@ -271,15 +367,33 @@ def list_checkpoints(pcb_path: str, *, storage_dir: str | None = None) -> list[d
     return entries
 
 
-def restore_checkpoint(
-    pcb_path: str, checkpoint_id: str, *, storage_dir: str | None = None
+def list_checkpoints(pcb_path: str, *, storage_dir: str | None = None) -> list[dict[str, Any]]:
+    """Return checkpoint metadata for *pcb_path*, newest first."""
+    return _list_checkpoints(pcb_path, kind="pcb", storage_dir=storage_dir)
+
+
+def list_schematic_checkpoints(
+    schematic_path: str, *, storage_dir: str | None = None
+) -> list[dict[str, Any]]:
+    """Return checkpoint metadata for *schematic_path*, newest first."""
+    return _list_checkpoints(schematic_path, kind="schematic", storage_dir=storage_dir)
+
+
+def _restore_checkpoint(
+    path_arg: str,
+    checkpoint_id: str,
+    *,
+    kind: str,
+    storage_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Restore one checkpoint's exact board bytes, keeping a pre-restore ``.bak``."""
-    if not isinstance(pcb_path, str) or not pcb_path:
-        raise CheckpointError("pcb_path must be a non-empty path string", "invalid_argument")
-    board_path = os.path.abspath(pcb_path)
-    if not os.path.isfile(board_path):
-        raise CheckpointError(f"PCB not found: {pcb_path}", "pcb_not_found")
+    kind = _validate_kind(kind)
+    _validate_path_argument(path_arg, kind)
+    file_path = os.path.abspath(path_arg)
+    label_word = _FILE_LABEL_BY_KIND[kind]
+    if not os.path.isfile(file_path):
+        raise CheckpointError(
+            f"{label_word} not found: {path_arg}", _NOT_FOUND_REASON_BY_KIND[kind]
+        )
     if (
         not isinstance(checkpoint_id, str)
         or not checkpoint_id
@@ -288,16 +402,16 @@ def restore_checkpoint(
     ):
         raise CheckpointError(f"Invalid checkpoint id: {checkpoint_id!r}", "invalid_checkpoint_id")
 
-    initial_identity = _file_identity(board_path)
+    initial_identity = _file_identity(file_path)
     if initial_identity is None:
-        raise CheckpointError(f"Cannot read PCB: {board_path}", "read_failed")
+        raise CheckpointError(f"Cannot read {label_word}: {file_path}", "read_failed")
 
-    root = resolve_storage_root(storage_dir)
-    bdir = _board_dir(root, board_path)
+    root = resolve_storage_root(storage_dir, kind=kind)
+    bdir = _board_dir(root, file_path)
     checkpoint_path = os.path.join(bdir, f"{checkpoint_id}.json")
     if not os.path.isfile(checkpoint_path):
         raise CheckpointError(
-            f"Unknown checkpoint {checkpoint_id!r} for this board", "checkpoint_not_found"
+            f"Unknown checkpoint {checkpoint_id!r} for this file", "checkpoint_not_found"
         )
     try:
         with open(checkpoint_path, encoding="utf-8") as fh:
@@ -314,11 +428,9 @@ def restore_checkpoint(
         raise CheckpointError(
             f"Checkpoint record id mismatch for {checkpoint_id!r}", "checkpoint_id_mismatch"
         )
-    current_key = board_key(board_path)
+    current_key = board_key(file_path)
     if record.get("board_key") != current_key:
-        raise CheckpointError(
-            "Checkpoint belongs to a different board", "checkpoint_board_mismatch"
-        )
+        raise CheckpointError("Checkpoint belongs to a different file", "checkpoint_board_mismatch")
     encoded = record.get("content_b64")
     expected_hash = record.get("sha256")
     if not isinstance(encoded, str) or not isinstance(expected_hash, str):
@@ -348,16 +460,16 @@ def restore_checkpoint(
             "hash_mismatch",
         )
 
-    lock = route_lock_for(board_path)
+    lock = route_lock_for(file_path)
     if not lock.acquire(timeout=BOARD_LOCK_TIMEOUT_S):
         raise CheckpointError(
-            f"Board {board_path!r} is busy; retry after the current operation finishes",
+            f"File {file_path!r} is busy; retry after the current operation finishes",
             "board_busy",
         )
     try:
-        if _file_identity(board_path) != initial_identity:
+        if _file_identity(file_path) != initial_identity:
             raise CheckpointError(
-                "Board changed externally during checkpoint restore; nothing written",
+                "File changed externally during checkpoint restore; nothing written",
                 "external_conflict",
             )
 
@@ -366,21 +478,22 @@ def restore_checkpoint(
                 fh.write(payload)
 
         try:
-            backup_path = atomic_write_with(board_path, _write, create_backup=True)
+            backup_path = atomic_write_with(file_path, _write, create_backup=True)
         except OSError as exc:
             raise CheckpointError(f"Cannot restore checkpoint: {exc}", "write_failed") from exc
 
-        if _file_identity(board_path) != (len(payload), actual_hash):
-            raise CheckpointError("Restored board bytes could not be verified", "write_failed")
+        if _file_identity(file_path) != (len(payload), actual_hash):
+            raise CheckpointError("Restored file bytes could not be verified", "write_failed")
     finally:
         lock.release()
 
     restored_at = (
         datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
     )
+    field = _PATH_ARG_BY_KIND[kind]
     return {
         "checkpoint_id": checkpoint_id,
-        "pcb_path": board_path,
+        field: file_path,
         "sha256": actual_hash,
         "size_bytes": len(payload),
         "label": record.get("label"),
@@ -389,3 +502,19 @@ def restore_checkpoint(
         "restored_at": restored_at,
         "backup_path": backup_path,
     }
+
+
+def restore_checkpoint(
+    pcb_path: str, checkpoint_id: str, *, storage_dir: str | None = None
+) -> dict[str, Any]:
+    """Restore one checkpoint's exact board bytes, keeping a pre-restore ``.bak``."""
+    return _restore_checkpoint(pcb_path, checkpoint_id, kind="pcb", storage_dir=storage_dir)
+
+
+def restore_schematic_checkpoint(
+    schematic_path: str, checkpoint_id: str, *, storage_dir: str | None = None
+) -> dict[str, Any]:
+    """Restore one checkpoint's exact schematic bytes, keeping a pre-restore ``.bak``."""
+    return _restore_checkpoint(
+        schematic_path, checkpoint_id, kind="schematic", storage_dir=storage_dir
+    )

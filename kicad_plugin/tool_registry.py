@@ -407,6 +407,15 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "schematic_plan_placement": ToolPolicy(kind="query"),
     "schematic_apply_placement_plan": ToolPolicy(kind="file_mutation"),
     "schematic_plan_wiring": ToolPolicy(kind="query"),
+    "schematic_review_placement": ToolPolicy(kind="query"),
+    "schematic_review_wiring": ToolPolicy(kind="query"),
+    "save_schematic_checkpoint": ToolPolicy(kind="versioning", path_arg="schematic_path"),
+    "list_schematic_checkpoints": ToolPolicy(kind="query"),
+    "restore_schematic_checkpoint": ToolPolicy(
+        kind="versioning",
+        path_arg="schematic_path",
+        mark_dirty=True,
+    ),
     "schematic_apply_wiring_plan": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",

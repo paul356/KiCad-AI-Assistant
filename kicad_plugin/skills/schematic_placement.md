@@ -2,7 +2,7 @@
 name: schematic-placement
 priority: 70
 description: "Group symbols, plan flow-aware placement, review/adjust, apply with wire and geometry checks"
-tools: [assign_symbols_to_group, list_symbol_groups, get_symbol_group, schematic_plan_placement, schematic_apply_placement_plan, get_schematic_sheet_info, extract_schematic_netlist, add_symbol_to_schematic, update_schematic_symbol_pin]
+tools: [assign_symbols_to_group, list_symbol_groups, get_symbol_group, schematic_plan_placement, schematic_apply_placement_plan, schematic_review_placement, save_schematic_checkpoint, list_schematic_checkpoints, restore_schematic_checkpoint, get_schematic_sheet_info, extract_schematic_netlist, add_symbol_to_schematic, update_schematic_symbol_pin]
 ---
 # Flow-aware schematic placement
 The LLM owns groups and exceptions; the planner owns geometry.
@@ -72,11 +72,60 @@ The LLM owns groups and exceptions; the planner owns geometry.
    results and `backup_paths`; single-page responses are unchanged. Sheet
    block moves change only parent-page sheet position (never child files,
    size, pins or metadata).
-5. **Wire next** — after placement is applied, call `schematic_plan_wiring`
+5. **Review (read-only)** — call
+   `schematic_review_placement(schematic_path, groups?, include_image?)` on the
+   current hierarchy (root + reachable child sheets, no apply, no writes, no
+   `.bak`, no mtime change). It returns per-sheet `sheets[]` with
+   `sheet_path`/`sheet_file`, `clean`, `summary`, `violations`, `ungrouped`,
+   `unplaced`, `metrics`, `render` plus aggregate fields; every item carries
+   `sheet_path`/`sheet_file`. Parent pages treat sub-sheet symbols as opaque
+   block symbols (bbox/overlap/alignment/spacing as their own `sheet_symbol`
+   class, no child expansion); child pages are reviewed independently with
+   their own paper/title block. Violations cover page/title-block bounds,
+   symbol overlap, off-grid, illegal rotation, clearance and pin-on-other-net
+   wire collision; metrics cover alignment violations/deviations, orientation
+   inconsistency, same-kind alignment, group bbox/density/blank ratio,
+   spacing distribution, isolated symbols, estimated crossings and
+   wirelength. `clean` is true only when hard violations and blocking
+   readability problems (ungrouped/unplaced/isolated symbols, alignment/
+   orientation/same-kind deviations) are zero on a matched filter (empty
+   filter result is not clean). A groups filter is resolved across the
+   selected hierarchy scope (a group on one sheet does not become unmatched on
+   another); `sheet_paths` selects pages, and `unmatched_groups`/
+   `unmatched_sheet_paths` list names absent from every selected sheet. Render
+   overlays with `include_image=True` / `output_dir`
+   (`review_placement_<sheet_token>_<stem>.png`; single sheet keeps
+   `review_placement_<stem>.png`); render failure keeps the report intact.
+   Review only reports — it never fixes, applies or rolls back.
+6. **Checkpoints (explicit)** — before an edit round use
+   `save_schematic_checkpoint(schematic_path, label?, note?, iteration?,
+   keep?)`; list with `list_schematic_checkpoints`; restore only on explicit
+   request with `restore_schematic_checkpoint` (byte-exact for the WHOLE
+   hierarchy: all reachable `.kicad_sch`, per-file relative paths/hashes,
+   validates format/id/binding/all hashes before writing, keeps per-file
+   `.kicad_sch.bak`, rolls back on failure). Checkpoints live outside the
+   project; never restore automatically. After a review, decide from metrics
+   + optional image and save/restore only when the user or plan asks.
+7. **Wire next** — after placement is applied, call `schematic_plan_wiring`
    (read-only) to review nets/strategies/conflicts/unresolved cross-page
    links, then `schematic_apply_wiring_plan` to append the selected wires,
    junctions and labels per page; see the `schematic-wiring` skill and
    `run_erc` afterwards.
+
+# LLM aesthetic / readability checklist
+The LLM owns final visual judgement using the report metrics and rendered
+overlay; rules alone cannot capture intent. Check:
+- Functional blocks are obvious and grouped (`group_count`, group bboxes,
+  density/blank ratios, ungrouped count); groups do not overlap or drift.
+- Signal flow reads left→right (and power top / GND bottom): orientation
+  inconsistencies, same-kind alignment and row/column baselines.
+- Layout is balanced: fill/blank ratios and occupancy variation are
+  reasonable, not cramped against page/title-block edges.
+- Labels and reference text are readable: no symbol overlap, off-grid,
+  clearance or pin-collision violations, spacing distribution not cramped.
+- Readability metrics (alignment deviations, isolated symbols, estimated
+  crossings/wirelength) are understood before accepting a plan; if the
+  overlay looks wrong, adjust with the plan/overrides, never by guessing.
 
 # Adding and fixing symbols
 - `add_symbol_to_schematic` places a library symbol on the 1.27 mm grid and

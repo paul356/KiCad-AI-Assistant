@@ -1,0 +1,924 @@
+"""Behavioural tests for the read-only schematic placement/wiring reviews."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import shutil
+import uuid
+
+from fastmcp.utilities.types import Image
+import pytest
+import sexpdata
+
+from kcaa.tools import erc_tools
+from kcaa.tools import schematic_review_tools as review_tools
+from kcaa.tools.schematic_group_tools import _GROUP_PROPERTY, _set_sym_property
+from kcaa.tools.schematic_review_tools import register_schematic_review_tools
+from kcaa.tools.symbol_edit_tools import (
+    _build_placed_symbol,
+    _cached_lib_symbol_raw,
+)
+from kcaa.utils.kicad_cli import is_kicad_cli_available
+from kcaa.utils.netlist_parser import clear_netlist_cache
+from kcaa.utils.schematic_sexp_utils import save_schematic
+from kcaa.utils.skip_compat import safe_schematic
+
+TOOLS_FIXTURE = Path(__file__).parent / "fixtures" / "tools_test.kicad_sch"
+_ROOT_UUID = "3464dcbd-1ccc-4401-a327-014edd11314f"
+_REQUIRES_KICAD_CLI = pytest.mark.skipif(
+    not is_kicad_cli_available(), reason="kicad-cli not installed"
+)
+
+
+class _MockMCP:
+    def __init__(self) -> None:
+        self.tools: dict = {}
+
+    def tool(self):
+        def decorator(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+
+def _tools() -> dict:
+    mock = _MockMCP()
+    register_schematic_review_tools(mock)
+    return mock.tools
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+@pytest.fixture(autouse=True)
+def _clear_netlist_cache():
+    clear_netlist_cache()
+    yield
+    clear_netlist_cache()
+
+
+def _wire_node(x1: float, y1: float, x2: float, y2: float) -> list:
+    return [
+        sexpdata.Symbol("wire"),
+        [
+            sexpdata.Symbol("pts"),
+            [sexpdata.Symbol("xy"), x1, y1],
+            [sexpdata.Symbol("xy"), x2, y2],
+        ],
+        [
+            sexpdata.Symbol("stroke"),
+            [sexpdata.Symbol("width"), 0],
+            [sexpdata.Symbol("type"), sexpdata.Symbol("default")],
+        ],
+        [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+    ]
+
+
+def _label_node(text: str, x: float, y: float, angle: float = 0) -> list:
+    return [
+        sexpdata.Symbol("label"),
+        text,
+        [sexpdata.Symbol("at"), x, y, angle],
+        [
+            sexpdata.Symbol("effects"),
+            [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]],
+            [sexpdata.Symbol("justify"), sexpdata.Symbol("left"), sexpdata.Symbol("bottom")],
+        ],
+        [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+    ]
+
+
+def _junction_node(x: float, y: float) -> list:
+    return [
+        sexpdata.Symbol("junction"),
+        [sexpdata.Symbol("at"), x, y],
+        [sexpdata.Symbol("diameter"), 0],
+        [sexpdata.Symbol("color"), 0, 0, 0, 0],
+        [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+    ]
+
+
+def _remove_backup(path: str) -> None:
+    bak = Path(str(path) + ".bak")
+    if bak.exists():
+        bak.unlink()
+
+
+def _make_schematic(
+    tmp_path: Path,
+    *,
+    name: str,
+    placements: list[tuple[str, float, float, int]],
+    groups: dict[str, str] | None = None,
+    wires: list[tuple[float, float, float, float]] | None = None,
+    labels: list[tuple[str, float, float, float]] | None = None,
+    junctions: list[tuple[float, float]] | None = None,
+) -> str:
+    path = tmp_path / name
+    shutil.copy(TOOLS_FIXTURE, path)
+    sch = safe_schematic(str(path))
+    for sym in list(sch.symbol):
+        sym.delete()
+    save_schematic(str(path), sch)
+    _remove_backup(str(path))
+
+    sch = safe_schematic(str(path))
+    raw = _cached_lib_symbol_raw(sch, "Device:R_Small")
+    for ref, x, y, rot in placements:
+        sch.new_from_list(
+            _build_placed_symbol(
+                "Device:R_Small",
+                x,
+                y,
+                rot,
+                1,
+                ref,
+                "10k",
+                _ROOT_UUID,
+                "fixture",
+                raw,
+            )
+        )
+    for x1, y1, x2, y2 in wires or []:
+        sch.new_from_list(_wire_node(x1, y1, x2, y2))
+    for text, x, y, angle in labels or []:
+        sch.new_from_list(_label_node(text, x, y, angle))
+    for x, y in junctions or []:
+        sch.new_from_list(_junction_node(x, y))
+    save_schematic(str(path), sch)
+    _remove_backup(str(path))
+
+    sch = safe_schematic(str(path))
+    for sym in sch.symbol:
+        ref = sym.property.Reference.value
+        group = (groups or {}).get(ref)
+        if group:
+            _set_sym_property(sym, _GROUP_PROPERTY, group)
+    save_schematic(str(path), sch)
+    _remove_backup(str(path))
+    return str(path)
+
+
+def _make_clean(tmp_path: Path, name: str = "clean.kicad_sch") -> str:
+    return _make_schematic(
+        tmp_path,
+        name=name,
+        placements=[("RA", 50.8, 50.8, 0), ("RB", 76.2, 50.8, 0)],
+        groups={"RA": "g1", "RB": "g1"},
+        wires=[
+            (50.8, 48.26, 76.2, 48.26),
+            (50.8, 53.34, 76.2, 53.34),
+        ],
+    )
+
+
+def _make_bad_placement(tmp_path: Path) -> str:
+    return _make_schematic(
+        tmp_path,
+        name="bad_placement.kicad_sch",
+        placements=[
+            ("RA", 50.8, 50.8, 0),
+            ("RB", 51.5, 50.8, 0),
+            ("RC", 76.2, 52.07, 0),
+            ("RD", 100.0, 100.0, 0),
+            ("RE", 295.0, 205.0, 0),
+            ("RF", 53.34, 50.8, 0),
+        ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g1", "RF": "g1", "RE": "g2"},
+    )
+
+
+def _make_bad_wiring(tmp_path: Path, name: str = "bad_wiring.kicad_sch") -> str:
+    return _make_schematic(
+        tmp_path,
+        name=name,
+        placements=[
+            ("RA", 50.8, 50.8, 0),
+            ("RB", 76.2, 50.8, 0),
+            ("RC", 200.0, 100.0, 0),
+            ("RD", 203.048, 100.0, 0),
+            ("RE", 150.0, 100.0, 0),
+            ("RF", 176.2, 100.0, 0),
+            ("RX", 90.0, 130.0, 0),
+        ],
+        groups={"RA": "g1", "RB": "g1"},
+        wires=[
+            # Main wire with a T branch missing a junction at (63.5, 48.26).
+            (50.8, 48.26, 76.2, 48.26),
+            (50.8, 53.34, 63.5, 53.34),
+            (63.5, 53.34, 63.5, 48.26),
+            # Dangling stub off RB pin 2.
+            (76.2, 53.34, 90.0, 53.34),
+            # Long detour from RE pin 1 to RF pin 1.
+            (150.0, 97.46, 140.0, 97.46),
+            (140.0, 97.46, 140.0, 120.0),
+            (140.0, 120.0, 176.2, 120.0),
+            (176.2, 120.0, 176.2, 97.46),
+            # Strict wire crossing at (30, 120).
+            (20.0, 120.0, 40.0, 120.0),
+            (30.0, 110.0, 30.0, 130.0),
+            # Edge-hugging wire near the bottom usable boundary (y=11).
+            (30.0, 11.0, 45.0, 11.0),
+            # Vertical wire squeezed between RC and RD.
+            (201.524, 94.0, 201.524, 106.0),
+            # Diagonal label stub.
+            (130.0, 120.0, 140.0, 130.0),
+        ],
+        labels=[
+            ("DUP", 150.0, 150.0, 0),
+            ("DUP", 150.0, 150.0, 0),
+            ("ORPHAN", 160.0, 140.0, 0),
+            ("SYM", 200.0, 100.0, 0),
+            ("OVL", 60.0, 48.26, 0),
+            ("STUB", 140.0, 130.0, 0),
+        ],
+        junctions=[(100.0, 60.0)],
+    )
+
+
+def _fake_erc_ok():
+    calls: list[tuple[str, str]] = []
+
+    async def _fake(schematic_path, severity="default", ctx=None):
+        calls.append((schematic_path, severity))
+        return {
+            "success": True,
+            "violation_count": 0,
+            "error_count": 0,
+            "warning_count": 0,
+            "exclusion_count": 0,
+            "violations": [],
+            "kicad_version": "10.0.6",
+            "source": "fixture.kicad_sch",
+            "coordinate_units": "mm",
+        }
+
+    return _fake, calls
+
+
+def _fake_erc_findings():
+    calls: list[tuple[str, str]] = []
+
+    async def _fake(schematic_path, severity="default", ctx=None):
+        calls.append((schematic_path, severity))
+        return {
+            "success": True,
+            "violation_count": 3,
+            "error_count": 1,
+            "warning_count": 1,
+            "exclusion_count": 1,
+            "violations": [
+                {
+                    "type": "pin_not_connected",
+                    "severity": "error",
+                    "description": "Pin not connected",
+                    "sheet": "/",
+                    "excluded": False,
+                    "comment": "",
+                    "items": [
+                        {
+                            "description": "Symbol RA Pin 2",
+                            "x": 50.8,
+                            "y": 53.34,
+                            "uuid": "u1",
+                        }
+                    ],
+                },
+                {
+                    "type": "lib_symbol_issues",
+                    "severity": "warning",
+                    "description": "Symbol differs from library",
+                    "sheet": "/",
+                    "excluded": False,
+                    "comment": "",
+                    "items": [],
+                },
+                {
+                    "type": "excluded_marker",
+                    "severity": "warning",
+                    "description": "Excluded RA marker",
+                    "sheet": "/",
+                    "excluded": True,
+                    "comment": "waived",
+                    "items": [
+                        {
+                            "description": "Symbol RA Pin 1",
+                            "x": 50.8,
+                            "y": 48.26,
+                            "uuid": "u2",
+                        }
+                    ],
+                },
+            ],
+            "kicad_version": "10.0.6",
+            "source": "fixture.kicad_sch",
+            "coordinate_units": "mm",
+        }
+
+    return _fake, calls
+
+
+def _snapshot(path: str) -> tuple[bytes, int]:
+    p = Path(path)
+    return p.read_bytes(), p.stat().st_mtime_ns
+
+
+# ---------------------------------------------------------------------------
+# Placement review
+# ---------------------------------------------------------------------------
+
+
+def test_clean_placement_report_is_clean_and_read_only(tmp_path):
+    path = _make_clean(tmp_path)
+    before = _snapshot(path)
+    out_dir = tmp_path / "not_created"
+    result = _run(
+        _tools()["schematic_review_placement"](
+            schematic_path=path, include_image=False, output_dir=str(out_dir)
+        )
+    )
+
+    assert result["success"] is True
+    assert result["clean"] is True
+    assert result["summary"]["violation_count"] == 0
+    assert result["violations"] == []
+    assert result["ungrouped"] == []
+    assert result["unplaced"] == []
+    metrics = result["metrics"]
+    assert metrics["alignment_violations"] == 0
+    assert metrics["orientation_inconsistency_count"] == 0
+    assert metrics["same_kind_misaligned_count"] == 0
+    assert metrics["isolated_count"] == 0
+    assert metrics["ungrouped_count"] == 0
+    assert metrics["unplaced_count"] == 0
+    assert metrics["group_count"] == 1
+    assert metrics["groups"][0]["density"] > 0
+    assert metrics["groups"][0]["blank_ratio"] >= 0
+    assert metrics["symbol_spacing"]["pair_count"] == 1
+    assert metrics["symbol_spacing"]["min_mm"] > 2.54
+    assert metrics["estimated_wirelength_mm"] > 0
+    assert metrics["placed_symbol_count"] == 2
+    assert result["render"] == {"rendered": False, "output_path": None, "reason": None}
+
+    assert _snapshot(path) == before
+    assert not Path(path + ".bak").exists()
+    assert not out_dir.exists()
+    assert _run(_tools()["schematic_review_placement"](schematic_path=path)) == result
+
+
+def test_bad_placement_report_locates_hard_and_readability_issues(tmp_path):
+    path = _make_bad_placement(tmp_path)
+    before = _snapshot(path)
+    result = _run(_tools()["schematic_review_placement"](schematic_path=path))
+
+    assert result["success"] is True
+    assert result["clean"] is False
+    rules = {(v["rule"], v.get("ref"), tuple(v.get("refs") or [])) for v in result["violations"]}
+    assert ("symbol_overlap", "RA", ("RA", "RB")) in rules
+    assert any(v["rule"] == "clearance_violation" for v in result["violations"])
+    assert ("off_grid", "RD", ()) in rules
+    assert any(v["rule"] == "out_of_page" and v.get("ref") == "RE" for v in result["violations"])
+    assert any(
+        v["rule"] == "title_block_intrusion" and v.get("ref") == "RE" for v in result["violations"]
+    )
+    off_grid = next(v for v in result["violations"] if v["rule"] == "off_grid" and v["ref"] == "RD")
+    assert off_grid["x_mm"] == 100.0 and off_grid["y_mm"] == 100.0
+
+    assert [entry["ref"] for entry in result["ungrouped"]] == ["RD"]
+    assert [entry["ref"] for entry in result["unplaced"]] == ["RE"]
+    metrics = result["metrics"]
+    assert metrics["alignment_violations"] >= 1
+    assert any(d["ref"] == "RC" and d["axis"] == "row" for d in metrics["alignment_deviations"])
+    assert metrics["alignment_max_deviation_mm"] >= 1.27
+    assert metrics["orientation_inconsistency_count"] >= 1
+    assert metrics["same_kind_misaligned_count"] >= 1
+    assert metrics["isolated_count"] >= 1
+    assert metrics["groups"][0]["symbol_count"] >= 4
+    assert metrics["symbol_spacing"]["min_mm"] == 0.0
+    assert metrics["symbol_spacing"]["below_clearance_count"] >= 2
+
+    assert _snapshot(path) == before
+    assert not Path(path + ".bak").exists()
+
+
+def test_placement_groups_filter_and_unmatched(tmp_path):
+    path = _make_bad_placement(tmp_path)
+    tools = _tools()["schematic_review_placement"]
+
+    filtered = _run(tools(schematic_path=path, groups=["g1", "NOPE"]))
+    assert filtered["success"] is True
+    assert filtered["filter_matched"] is True
+    assert filtered["unmatched_groups"] == ["NOPE"]
+    assert filtered["unmatched"] == ["NOPE"]
+    assert filtered["summary"]["symbol_count"] == 4
+    assert all(v.get("ref") != "RD" for v in filtered["violations"])
+    assert filtered["ungrouped"] == []
+    assert filtered["clean"] is False
+
+    none = _run(tools(schematic_path=path, groups=["NOPE"]))
+    assert none["success"] is True
+    assert none["filter_matched"] is False
+    assert none["clean"] is False
+    assert none["unmatched_groups"] == ["NOPE"]
+    assert none["violations"] == []
+    assert none["ungrouped"] == []
+    assert none["unplaced"] == []
+    assert none["summary"]["symbol_count"] == 0
+    assert none["metrics"]["alignment_violations"] == 0
+
+
+def test_placement_validation_and_unsupported(tmp_path):
+    tools = _tools()["schematic_review_placement"]
+    missing = _run(tools(schematic_path=str(tmp_path / "missing.kicad_sch")))
+    assert missing["success"] is False and "error" in missing
+    bad_ext = _run(tools(schematic_path=str(tmp_path / "x.txt")))
+    assert bad_ext["success"] is False and "error" in bad_ext
+    bad_groups = _run(tools(schematic_path=_make_clean(tmp_path), groups=[""]))
+    assert bad_groups["success"] is False and "groups" in bad_groups["error"]
+    bad_clearance = _run(tools(schematic_path=_make_clean(tmp_path), min_clearance_mm=0.5))
+    assert bad_clearance["success"] is False and "min_clearance_mm" in bad_clearance["error"]
+
+    path = _make_clean(tmp_path, "hier.kicad_sch")
+    sch = safe_schematic(path)
+    sch.new_from_list(
+        [
+            sexpdata.Symbol("sheet"),
+            [sexpdata.Symbol("at"), 100.0, 100.0],
+            [sexpdata.Symbol("size"), 20.0, 20.0],
+            [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+        ]
+    )
+    save_schematic(path, sch)
+    _remove_backup(path)
+    unsupported = _run(tools(schematic_path=path))
+    assert unsupported["success"] is False
+    assert unsupported["reason"] == "unsupported_schematic"
+
+
+# ---------------------------------------------------------------------------
+# Wiring review
+# ---------------------------------------------------------------------------
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_clean_wiring_report_is_clean_and_read_only(tmp_path, monkeypatch):
+    fake_erc, erc_calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    path = _make_clean(tmp_path)
+    before = _snapshot(path)
+    out_dir = tmp_path / "not_created"
+    result = _run(
+        _tools()["schematic_review_wiring"](
+            schematic_path=path, include_image=False, output_dir=str(out_dir)
+        )
+    )
+
+    assert result["success"] is True
+    assert result["clean"] is True
+    assert result["filter_matched"] is True
+    assert result["nets_filter"] is None
+    assert result["unmatched_nets"] == []
+    assert erc_calls == [(path, "all")]
+    summary = result["summary"]
+    for key in (
+        "unconnected_pin_count",
+        "unconnected_net_count",
+        "short_count",
+        "dangling_wire_end_count",
+        "missing_junction_count",
+        "extra_junction_count",
+        "label_issue_count",
+        "long_wire_count",
+        "wire_crossing_count",
+        "edge_hugging_wire_count",
+        "tight_channel_wire_count",
+        "unaligned_stub_count",
+        "erc_counted_count",
+    ):
+        assert summary[key] == 0, key
+    connectivity = result["connectivity"]
+    assert connectivity["baseline"]["available"] is True
+    for key in (
+        "unconnected_pins",
+        "unconnected_nets",
+        "multi_connections",
+        "shorts",
+        "dangling_wire_ends",
+        "missing_junctions",
+        "extra_junctions",
+    ):
+        assert connectivity[key] == [], key
+    assert result["label_issues"] == []
+    metrics = result["metrics"]
+    assert metrics["wire_detour_excess_mm"] == 0.0
+    assert metrics["wire_detour_ratio_max"] == 1.0
+    assert metrics["long_wire_count"] == 0
+    assert metrics["wire_crossings"] == 0
+    assert metrics["edge_hugging_wire_count"] == 0
+    assert metrics["tight_channel_wire_count"] == 0
+    assert metrics["unaligned_stub_count"] == 0
+    assert metrics["label_issue_count"] == 0
+    assert metrics["label_overlap_count"] == 0
+    assert metrics["estimated_wirelength_mm"] == pytest.approx(50.8, abs=1e-6)
+    assert result["erc"]["available"] is True
+    assert result["erc"]["success"] is True
+    assert result["erc"]["error_count"] == 0
+    assert result["erc"]["counted_count"] == 0
+
+    assert _snapshot(path) == before
+    assert not Path(path + ".bak").exists()
+    assert not out_dir.exists()
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_bad_wiring_report_locates_all_problem_classes(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_findings()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    path = _make_bad_wiring(tmp_path)
+    before = _snapshot(path)
+    result = _run(_tools()["schematic_review_wiring"](schematic_path=path))
+
+    assert result["success"] is True
+    assert result["clean"] is False
+    conn = result["connectivity"]
+    assert conn["baseline"]["available"] is True
+
+    # Unconnected pin (RX is completely unwired), located by ref/pin/coords/net.
+    rx_pins = [
+        item for item in conn["unconnected_pins"] if item["ref"] == "RX" and item["pin"] == "1"
+    ]
+    assert rx_pins and rx_pins[0]["x_mm"] == 90.0 and rx_pins[0]["y_mm"] == 127.46
+    assert rx_pins[0]["net"]
+
+    # Dangling wire end off RB pin 2.
+    assert any(
+        item["x_mm"] == 90.0 and item["y_mm"] == 53.34 for item in conn["dangling_wire_ends"]
+    )
+    # Missing junction at the T branch and extra junction with no arms.
+    missing = conn["missing_junctions"]
+    assert any(item["x_mm"] == 63.5 and item["y_mm"] == 48.26 for item in missing)
+    assert missing[0]["arms"] == 3
+    assert any(
+        item["x_mm"] == 100.0 and item["y_mm"] == 60.0 and item["arms"] == 0
+        for item in conn["extra_junctions"]
+    )
+
+    label_rules = {issue["rule"] for issue in result["label_issues"]}
+    assert {
+        "stacked_label",
+        "duplicate_label_text",
+        "label_unattached",
+        "label_overlap_symbol",
+        "label_overlap_wire",
+    } <= label_rules
+    assert any(
+        issue["rule"] == "stacked_label" and issue["text"] == "DUP"
+        for issue in result["label_issues"]
+    )
+    assert any(
+        issue["rule"] == "label_overlap_symbol"
+        and issue["text"] == "SYM"
+        and issue.get("ref") == "RC"
+        for issue in result["label_issues"]
+    )
+    assert any(
+        issue["rule"] == "label_overlap_wire" and issue["text"] == "OVL"
+        for issue in result["label_issues"]
+    )
+
+    metrics = result["metrics"]
+    assert metrics["estimated_wirelength_mm"] > 0
+    assert metrics["wire_detour_excess_mm"] > 0
+    assert metrics["wire_detour_ratio_max"] > 1.5
+    assert metrics["long_wire_count"] >= 1
+    assert metrics["wire_crossings"] >= 1
+    assert metrics["edge_hugging_wire_count"] >= 1
+    assert metrics["tight_channel_wire_count"] >= 1
+    assert metrics["unaligned_stub_count"] >= 1
+    assert metrics["label_overlap_count"] >= 1
+    assert metrics["label_issue_count"] >= 5
+
+    # ERC aggregation reflects the existing run_erc output unchanged.
+    erc = result["erc"]
+    assert erc["available"] is True and erc["success"] is True
+    assert erc["violation_count"] == 3
+    assert erc["error_count"] == 1
+    assert erc["warning_count"] == 1
+    assert erc["exclusion_count"] == 1
+    assert erc["counted_count"] == 2
+    assert {group["type"] for group in erc["groups"]} == {
+        "pin_not_connected",
+        "lib_symbol_issues",
+        "excluded_marker",
+    }
+    assert "RA" in erc["by_ref"]
+    assert "pin_not_connected" in {item["type"] for item in erc["by_ref"]["RA"]}
+    assert "N$" in json.dumps(erc["by_net"]) or "OVL" in erc["by_net"]
+
+    assert _snapshot(path) == before
+    assert not Path(path + ".bak").exists()
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_wiring_nets_filter_matched_unmatched_and_empty(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    path = _make_bad_wiring(tmp_path)
+    tools = _tools()["schematic_review_wiring"]
+
+    full = _run(tools(schematic_path=path))
+    filtered = _run(tools(schematic_path=path, nets=["OVL", "NOPE"]))
+    assert filtered["success"] is True
+    assert filtered["filter_matched"] is True
+    assert filtered["nets_filter"] == ["OVL"]
+    assert filtered["unmatched_nets"] == ["NOPE"]
+    assert filtered["summary"]["unconnected_pin_count"] == 0
+    # The T branch joins the selected OVL wire and an anonymous net, so its
+    # missing junction remains in the filtered report.
+    assert filtered["summary"]["missing_junction_count"] == 1
+    assert filtered["summary"]["label_issue_count"] == 1
+    assert filtered["summary"]["label_issue_count"] < full["summary"]["label_issue_count"]
+    assert filtered["metrics"]["estimated_wirelength_mm"] == pytest.approx(25.4, abs=1e-4)
+    assert filtered["label_issues"] == [
+        issue
+        for issue in filtered["label_issues"]
+        if issue.get("text") == "OVL" or issue.get("texts") == ["OVL"]
+    ]
+    assert filtered["clean"] is False
+
+    none = _run(tools(schematic_path=path, nets=["NOPE"]))
+    assert none["success"] is True
+    assert none["filter_matched"] is False
+    assert none["clean"] is False
+    assert none["nets_filter"] == []
+    assert none["unmatched_nets"] == ["NOPE"]
+    assert none["connectivity"]["unconnected_pins"] == []
+    assert none["connectivity"]["missing_junctions"] == []
+    assert none["label_issues"] == []
+    assert none["metrics"]["estimated_wirelength_mm"] == 0.0
+    assert none["summary"]["unconnected_pin_count"] == 0
+    assert none["summary"]["label_issue_count"] == 0
+
+    # Empty list means whole sheet (no filter), matching PCB review conventions.
+    whole = _run(tools(schematic_path=path, nets=[]))
+    assert whole["nets_filter"] is None
+    assert whole["filter_matched"] is True
+    assert whole["summary"]["label_issue_count"] == full["summary"]["label_issue_count"]
+
+
+def test_wiring_connectivity_baseline_comparison_unconnected_net_and_short(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    path = _make_clean(tmp_path, "compare.kicad_sch")
+    # Add an unwired third pin so a mocked logical net can split geometrically.
+    sch = safe_schematic(path)
+    raw = _cached_lib_symbol_raw(sch, "Device:R_Small")
+    sch.new_from_list(
+        _build_placed_symbol(
+            "Device:R_Small",
+            110.0,
+            50.8,
+            0,
+            1,
+            "RX",
+            "10k",
+            _ROOT_UUID,
+            "fixture",
+            raw,
+        )
+    )
+    save_schematic(path, sch)
+    _remove_backup(path)
+    tools = _tools()["schematic_review_wiring"]
+
+    def _fake_netlist(logical_nets):
+        def _extract(_path):
+            return {"nets": logical_nets}
+
+        return _extract
+
+    monkeypatch.setattr(
+        review_tools,
+        "extract_netlist",
+        _fake_netlist(
+            {
+                "N1": [
+                    {"component": "RA", "pin": "1"},
+                    {"component": "RB", "pin": "1"},
+                    {"component": "RX", "pin": "1"},
+                ]
+            }
+        ),
+    )
+    split = _run(tools(schematic_path=path))
+    assert split["connectivity"]["unconnected_nets"], split
+    net_item = split["connectivity"]["unconnected_nets"][0]
+    assert net_item["net"] == "N1"
+    assert net_item["cluster_count"] == 2
+    assert any(pin["ref"] == "RX" for pin in net_item["missing_pins"])
+    assert split["clean"] is False
+
+    monkeypatch.setattr(
+        review_tools,
+        "extract_netlist",
+        _fake_netlist(
+            {
+                "N1": [{"component": "RA", "pin": "1"}],
+                "N2": [{"component": "RB", "pin": "1"}],
+            }
+        ),
+    )
+    short = _run(tools(schematic_path=path))
+    shorts = short["connectivity"]["multi_connections"]
+    assert len(shorts) == 1
+    assert short["connectivity"]["shorts"] == shorts
+    assert shorts[0]["rule"] == "short"
+    assert shorts[0]["logical_nets"] == ["N1", "N2"]
+    assert {pin["ref"] for pin in shorts[0]["pins"]} == {"RA", "RB"}
+    assert short["summary"]["short_count"] == 1
+    assert short["clean"] is False
+
+
+def test_wiring_erc_unavailable_keeps_report_usable(tmp_path, monkeypatch):
+    async def _unavailable(schematic_path, severity="default", ctx=None):
+        return {"success": False, "error": "kicad-cli not found"}
+
+    monkeypatch.setattr(erc_tools, "run_erc_impl", _unavailable)
+    path = _make_clean(tmp_path)
+    result = _run(_tools()["schematic_review_wiring"](schematic_path=path))
+    assert result["success"] is True
+    assert result["clean"] is False
+    assert result["erc"]["available"] is False
+    assert result["erc"]["success"] is False
+    assert "kicad-cli not found" in result["erc"]["error"]
+    assert result["erc"]["counted_count"] == 0
+    assert result["connectivity"]["baseline"]["available"] is True
+    assert result["summary"]["clean"] is False
+
+
+def test_wiring_validation_and_unsupported(tmp_path):
+    tools = _tools()["schematic_review_wiring"]
+    missing = _run(tools(schematic_path=str(tmp_path / "missing.kicad_sch")))
+    assert missing["success"] is False and "error" in missing
+    bad_nets = _run(tools(schematic_path=_make_clean(tmp_path), nets=[""]))
+    assert bad_nets["success"] is False and "nets" in bad_nets["error"]
+    path = _make_clean(tmp_path, "bus.kicad_sch")
+    sch = safe_schematic(path)
+    sch.new_from_list(
+        [
+            sexpdata.Symbol("bus"),
+            [
+                sexpdata.Symbol("pts"),
+                [sexpdata.Symbol("xy"), 20.0, 20.0],
+                [sexpdata.Symbol("xy"), 40.0, 20.0],
+            ],
+            [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+        ]
+    )
+    save_schematic(path, sch)
+    _remove_backup(path)
+    unsupported = _run(tools(schematic_path=path))
+    assert unsupported["success"] is False
+    assert unsupported["reason"] == "unsupported_schematic"
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.requires_kicad
+def test_live_real_erc_and_netlist_review_clean(tmp_path, monkeypatch):
+    """End-to-end real kicad-cli netlist + ERC path on a clean schematic."""
+    from kcaa.utils import path_validator as path_validator_mod
+    from kcaa.utils import secure_subprocess as secure_subprocess_mod
+    from kcaa.utils.config import config
+
+    project = tmp_path / "project"
+    project.mkdir()
+    path = _make_clean(project, "board.kicad_sch")
+    (project / "board.kicad_pro").write_text("{}\n", encoding="utf-8")
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "written_at": "2026-12-23T00:00:00Z",
+                "project_root": str(project),
+                "profile_file": "board.kicad_pro",
+                "pcb_files": [],
+                "schematic_files": ["board.kicad_sch"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KCAA_PROJECT_STATE_FILE", str(state_file))
+    monkeypatch.setattr(config, "get_kcaa_data_dir", lambda: str(tmp_path / "kcaa_data"))
+    monkeypatch.setattr(path_validator_mod, "_default_validator", None)
+    monkeypatch.setattr(secure_subprocess_mod, "_subprocess_runner", None)
+    clear_netlist_cache()
+
+    result = _run(_tools()["schematic_review_wiring"](schematic_path=path))
+    assert result["success"] is True, result
+    assert result["connectivity"]["baseline"]["available"] is True
+    assert result["erc"]["available"] is True
+    assert result["erc"]["success"] is True
+    assert result["erc"]["error_count"] == 0
+    assert result["erc"]["warning_count"] == 0
+    assert result["clean"] is True
+
+
+# ---------------------------------------------------------------------------
+# Overlay rendering conventions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tool_name,fixture_fn,prefix",
+    [
+        ("schematic_review_placement", _make_bad_placement, "review_placement"),
+        ("schematic_review_wiring", _make_bad_wiring, "review_wiring"),
+    ],
+)
+def test_overlay_render_returns_image_and_writes_with_output_dir(
+    tmp_path, monkeypatch, tool_name, fixture_fn, prefix
+):
+    if tool_name == "schematic_review_wiring":
+        fake_erc, _calls = _fake_erc_ok()
+        monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    path = fixture_fn(tmp_path)
+    before = _snapshot(path)
+    out_dir = tmp_path / "renders"
+    raw = _run(
+        _tools()[tool_name](schematic_path=path, include_image=True, output_dir=str(out_dir))
+    )
+    assert isinstance(raw, tuple)
+    payload = json.loads(raw[0])
+    assert payload["success"] is True
+    assert payload["render"]["rendered"] is True
+    expected = out_dir / f"{prefix}_{Path(path).stem}.png"
+    assert payload["render"]["output_path"] == str(expected)
+    assert payload["render"]["reason"] is None
+    assert expected.is_file()
+    assert expected.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert isinstance(raw[1], Image)
+    assert raw[1].data[:8] == b"\x89PNG\r\n\x1a\n"
+    assert _snapshot(path) == before
+    assert not Path(path + ".bak").exists()
+
+
+@pytest.mark.parametrize(
+    "tool_name,fixture_fn,render_attr",
+    [
+        (
+            "schematic_review_placement",
+            _make_clean,
+            "_render_placement_image",
+        ),
+        (
+            "schematic_review_wiring",
+            _make_clean,
+            "_render_wiring_image",
+        ),
+    ],
+)
+def test_overlay_render_failure_keeps_structured_report(
+    tmp_path, monkeypatch, tool_name, fixture_fn, render_attr
+):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+
+    def _boom(schematic_path, report):
+        raise RuntimeError("overlay render unavailable")
+
+    monkeypatch.setattr(review_tools, render_attr, _boom)
+    path = fixture_fn(tmp_path)
+    out_dir = tmp_path / "failed_renders"
+    result = _run(
+        _tools()[tool_name](schematic_path=path, include_image=True, output_dir=str(out_dir))
+    )
+    assert isinstance(result, dict)
+    assert result["success"] is True
+    assert result["clean"] is True
+    assert result["render"]["rendered"] is False
+    assert result["render"]["output_path"] is None
+    assert "overlay render unavailable" in result["render"]["reason"]
+    assert "metrics" in result and "summary" in result
+    assert not out_dir.exists()
+    assert not Path(path + ".bak").exists()
+
+
+def test_review_tools_registration_and_read_only_policies():
+    from kicad_plugin.tool_registry import TOOL_POLICIES, get_tool_policy
+
+    assert set(_tools()) == {"schematic_review_placement", "schematic_review_wiring"}
+    for name in ("schematic_review_placement", "schematic_review_wiring"):
+        policy = get_tool_policy(name)
+        assert policy.kind == "query"
+        assert policy.kind == TOOL_POLICIES[name].kind
+    assert not any(
+        "review" in name and policy.kind != "query" for name, policy in TOOL_POLICIES.items()
+    )
