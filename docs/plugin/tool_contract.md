@@ -897,7 +897,7 @@ automatic pick/best/restore. PCB checkpoint behavior remains
 
 #### `create_project(project_dir, name, *, board_layers=2, create_lib_tables=False, overwrite=False)`
 
-**Purpose:** Creates a minimal KiCad 10 project skeleton so a design can start from an empty directory without the GUI: `<name>.kicad_pro` (meta record, default design-rule minimums, `Default` net class 0.2 mm clearance / 0.25 mm track width), `<name>.kicad_sch` (empty root sheet with a fresh UUID, empty `lib_symbols`, `sheet_instances` page 1) and `<name>.kicad_pcb` (empty two-copper-layer board, F.Cu/B.Cu plus the standard user layers, no footprints or tracks). Every file is replaced atomically.
+**Purpose:** Creates a minimal KiCad 10 project skeleton so a design can start from an empty directory without the GUI: `<name>.kicad_pro` (meta record, default design-rule minimums, `Default` net class 0.2 mm clearance / 0.25 mm track width, and the root `schematic.top_level_sheets` entry with the root schematic filename and matching top-level UUID), `<name>.kicad_sch` (empty root sheet with a fresh UUID, empty `lib_symbols`, `sheet_instances` page 1) and `<name>.kicad_pcb` (empty two-copper-layer board, F.Cu/B.Cu plus the standard user layers, no footprints or tracks). Every file is replaced atomically.
 
 **Key parameters:**
 - `project_dir` (`str`) — destination directory; created when missing and validated against the path trust roots.

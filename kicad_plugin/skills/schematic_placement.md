@@ -139,8 +139,10 @@ labels) → local symbol/footprint libs and placed symbols → groups →
   explicit request; keep reports free of absolute host paths.  If a later
   placement change invalidates wiring, review the evidence and replan/apply
   the affected wiring rather than hiding conflicts.
+- A fresh `create_project` project already includes the root
+  `schematic.top_level_sheets` entry (root filename + matching top-level
+  UUID), so hierarchical sheet tools work without patching `.kicad_pro`.
 - Known pilot gaps with workarounds isolated in the reference fixture:
-  `create_project` omits `schematic.top_level_sheets` (#507);
   `schematic_apply_placement_plan` misses a lone child sheet (#508);
   review sheet-block Y convention flags near-top sheet moves (#510).
 
