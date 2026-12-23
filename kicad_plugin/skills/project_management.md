@@ -47,8 +47,30 @@ tools: [create_project, validate_project, sync_pcb_from_schematic]
 5. **add_symbol_to_schematic** — build the schematic from library symbols.
 6. **sync_pcb_from_schematic** — headless, pure-file sync of schematic
    components+nets onto the board (no KiCad instance, deterministic).  Pass
-   `schematic_path` + `pcb_path`; `dry_run=True` (default) returns the plan
-   (`added` / `updated` / `unchanged` / `unmatched` / `missing_nets`)
-   without writing.  `dry_run=False` writes; `place_missing=False` /
-   `update_nets=False` / `write_sheet_link=False` narrow the sync.  This is
-   the sole schematic-to-board sync entry and needs no running KiCad instance.
+   the root `schematic_path` + `pcb_path`; single-page schematics keep the
+   root-page sync, while hierarchical multi-sheet schematics sync every
+   reachable page from the root (all real components, multi-unit symbols as
+   one reference — including units split across pages, placed once with pad
+   nets covering every unit's pins and one sheet link from KiCad's exported
+   association — and full hierarchical net names so same-named local labels
+   on different sub-pages stay separate and globals/power/hierarchical sheet
+   pins connect as KiCad exports them).  `dry_run=True` (default) returns
+   the plan (`added` / `updated` / `unchanged` / `unmatched` /
+   `missing_nets`) without writing; only `dry_run=False` writes atomically
+   with a `.bak`.  `place_missing=False` / `update_nets=False` /
+   `write_sheet_link=False` narrow the sync.  Sheet-link properties are
+   `Sheetfile` / `Sheetname` / `path`: single-page uses the legacy historical
+   convention (file name, project stem or `"Root"`, `"/"`) rather than KiCad's
+   exported association; multi-page uses KiCad's exported `Sheetfile` (a
+   nested child page's value is relative to its parent page directory, e.g.
+   `nested.kicad_sch` for `sub/power.kicad_sch` referencing
+   `sub/nested.kicad_sch`), exported `Sheetname` (root devices report
+   `"Root"`) and `path` (`"/"` for root, `"/<sheet-uuid>/"`,
+   `"/<parent-uuid>/<child-uuid>/"`), never host absolute paths, and returns
+   `sheet_links` plus per-item sheet fields.  Each component is reported in
+   `unmatched` when its footprint is empty, its footprint library/name
+   cannot be resolved, its sheet path is invalid, or `place_missing=False`
+   skipped it; `missing_nets` lists footprint pads with no schematic net.
+   Power/flag (`#...`) symbols and sheet pseudo-symbols are skipped; the
+   sheet hierarchy itself is never edited.  This is the sole
+   schematic-to-board sync entry and needs no running KiCad instance.

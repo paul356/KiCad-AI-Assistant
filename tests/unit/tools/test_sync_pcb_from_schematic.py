@@ -589,7 +589,7 @@ class TestSkipNonComponents:
 
 
 # ---------------------------------------------------------------------------
-# Sheet association mapping ties to list_sheet_symbols (root-sheet scope)
+# Sheet association mapping uses the legacy single-page sheet-link convention
 # ---------------------------------------------------------------------------
 
 
@@ -894,8 +894,8 @@ class TestEndToEndRealCli:
             }
             assert _pad_nets(refs[ref]) == expected
 
-        # Sheet-link values: create_project writes demo.kicad_pro, so the
-        # project-mode name is the project stem "demo".
+        # Sheet-link values: legacy single-page convention uses the project
+        # stem "demo" from create_project's demo.kicad_pro.
         for ref in ("R1", "R2"):
             node = refs[ref]
             assert get_fp_property(node, "Sheetfile") == "demo.kicad_sch"
