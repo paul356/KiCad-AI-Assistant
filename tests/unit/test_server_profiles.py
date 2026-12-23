@@ -94,7 +94,10 @@ def test_plugin_profile_exposes_file_only_analysis_and_validation_tools():
     names = _tool_names("plugin")
     assert "validate_project" in names
     assert "identify_circuit_patterns" in names
-    assert len(names) == 157
+    assert len(names) == 161
+    # kicad-cli-dependent wiring review stays out of the plugin profile.
+    assert "schematic_review_placement" in names
+    assert "schematic_review_wiring" not in names
     # kicad-cli / KiCad-Python dependent tools stay out of the plugin profile.
     for tool in (
         "analyze_bom",
@@ -110,11 +113,12 @@ def test_full_profile_tool_set_is_plugin_plus_kicad_cli_dependent_tools():
     """The full profile equals the plugin set plus the documented extras."""
     plugin_names = _tool_names("plugin")
     full_names = _tool_names("full")
-    assert len(full_names) == 162
+    assert len(full_names) == 167
     assert full_names - plugin_names == {
         "analyze_bom",
         "export_bom_csv",
         "generate_pcb_thumbnail",
         "list_projects",
         "open_project",
+        "schematic_review_wiring",
     }

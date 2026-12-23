@@ -316,3 +316,52 @@ Failed applies leave the plan and all files untouched.
   on the hierarchical design.  The pure-Python hierarchy/partition checks do
   not require `kicad-cli`, so core tests run without it; CLI checks skip when
   it is absent.
+
+## Read-only wiring review and checkpoints (#498)
+
+`schematic_review_wiring` is strictly read-only and hierarchy-aware: it walks
+the root and all reachable child `.kicad_sch` files with cycle detection,
+reviews each sheet independently and attaches `sheet_path`/`sheet_file` to
+every item. Parent sub-sheet symbols are opaque blocks; local labels are
+scoped to one sheet and same-name local labels in different children are
+never merged; cross-page connectivity uses global labels and hierarchical
+label ↔ parent sheet-pin pairs. Missing/mismatched hierarchical label ↔ sheet
+pin issues, global label scope, local label scopes and cross-sheet
+connections are reported in `hierarchy` (and hierarchy issues are mirrored in
+per-sheet `label_issues`). `cross_sheet_unconnected` lists missing/mismatched
+hierarchical links and logical nets spanning sheets whose pins are not joined
+by actual geometry/links; `cross_sheet_extra_connections` lists actual
+global/hierarchical links that join pins from distinct logical nets. Global
+labels and equal power-symbol values (`VCC`, `GND`, ...) share one canonical
+global-net namespace in the same comparison, matching KiCad's power-rail
+semantics (a `VCC` global label connects to a `VCC` power symbol). Both are located by
+`sheet_path`/`sheet_file`. `nets` is matched across the selected
+hierarchy scope (a net present on one selected sheet is not unmatched on the
+others), and a `sheet_paths` subset keeps cross-sheet issues attached to the
+selected sheets (selected sheets touching them are non-clean) while evaluating
+the whole hierarchy. Each sheet compares logical netlist with geometric
+connectivity (unconnected pins/nets, shorts, dangling wire ends, missing/
+extra junctions), reports stacked/conflicting/overlapping label issues
+(distinct-position same-text labels are valid connectivity), computes
+aesthetic metrics (wirelength, detour/excess, crossings, edge hugging, tight
+channels, unaligned stubs, label overlaps), and carries an unchanged
+per-sheet `erc` summary aggregated at top level. `clean` per sheet/aggregate
+requires matched filters, no connectivity/label/hierarchy/aesthetic blocking
+problems and ERC available with zero counted findings; a non-empty `nets` or
+`sheet_paths` filter matching nothing returns `filter_matched: false`, empty
+sections and `clean: false`.
+
+Optional `include_image=True` renders per-sheet diagnostic overlays (returned
+as `(json_text, Image)` with the first sheet image and, when `output_dir` is
+given, saved as `review_wiring_<sheet_token>_<stem>.png`; per-sheet
+`sheets[].render` records status). Render failure per sheet keeps the
+structured report. No files are written and mtime is unchanged when rendering
+is off.
+
+Schematic checkpoints (`save_schematic_checkpoint`, `list_schematic_checkpoints`,
+`restore_schematic_checkpoint`) save the whole hierarchy in one record
+(relative path + bytes + SHA-256 per `.kicad_sch`; `format_version` 2, old v1
+single-file records still restored), validate every file before writing,
+write all files atomically with per-file `.bak` backups and roll back on any
+failure (never half-restore). Use them explicitly around review/edit rounds;
+reviews only report and never auto-fix or auto-rollback.

@@ -50,6 +50,11 @@
 | `delete_label_from_schematic` | `symbol_edit_tools` | Remove a net label by text and coordinates |
 | `schematic_plan_wiring` | `schematic_wiring_plan_tools` | Read-only deterministic net-based wiring plan for single-page or hierarchical multi-sheet schematics (per-page routes, junctions, labels, conflicts, unresolved cross-page links) |
 | `schematic_apply_wiring_plan` | `schematic_wiring_plan_tools` | Apply a reviewed wiring plan (subset/page filter/strategy/label overrides) with conflict, unresolved and hierarchy netlist-equivalence checks; transactional multi-page atomic writes with rollback |
+| `schematic_review_placement` | `schematic_review_tools` | Strictly read-only placement review on the current file (hard violations, readability metrics, optional PNG overlay) |
+| `schematic_review_wiring` | `schematic_review_tools` | Strictly read-only wiring review (logical/geometric connectivity, labels, aesthetics, existing ERC summary, optional PNG overlay) |
+| `save_schematic_checkpoint` | `schematic_checkpoint_tools` | Save a byte-exact schematic checkpoint under the bounded user-data store |
+| `list_schematic_checkpoints` | `schematic_checkpoint_tools` | List saved schematic checkpoints newest-first (read-only) |
+| `restore_schematic_checkpoint` | `schematic_checkpoint_tools` | Explicit byte-exact restore with id/hash validation and pre-restore `.bak` |
 | `delete_wire_from_schematic` | `wire_edit_tools` | Remove a wire segment matching given start/end coordinates |
 | `delete_junctions_from_schematic` | `wire_edit_tools` | Remove junction dots matching given coordinates |
 | `prune_orphan_junctions` | `wire_edit_tools` | Delete unreferenced junction dots — no pin or label and at most one wire or bus (dry run by default) |
@@ -65,6 +70,11 @@ A typical LLM editing session follows this pattern:
 3. **Place / edit / connect** — use the symbol-editing and wire-editing tools to make changes. After placing a symbol, call `extract_schematic_netlist` to get the new pin positions before routing wires.
 4. **Verify** — call `extract_schematic_netlist` again after all edits. Confirm expected nets exist in `analysis.signal_nets` or `analysis.power_nets` and that `analysis.floating_nets` is empty.
 
+> **Profiles:** the plugin profile (file-only, no kicad-cli) registers
+> `schematic_review_placement`, the schematic checkpoint tools and the
+> planning/apply tools; `schematic_review_wiring` (logical netlist + ERC
+> baseline from kicad-cli) is registered in the full profile only.
+>
 > **Tip:** Use `schematic_plan_wiring` → review → `schematic_apply_wiring_plan` for net-based wiring. Existing pair-wire helpers were removed in #497; clean up existing wires/junctions with the retained delete/prune primitives and re-plan.
 
 ---
@@ -636,6 +646,75 @@ and contradictory project metadata return `unsupported` with
 `hierarchy_error`. The planner never returns an out-of-bounds plan; the file
 bytes, mtime and backups are untouched.
 
+#### `schematic_review_placement(schematic_path, groups=None, min_clearance_mm=2.54, include_image=False, output_dir=None, sheet_paths=None, sheet_path=None)`
+
+**Purpose:** Strictly read-only hierarchy-wide placement/readability review
+(no apply, no writes, no `.bak`, no mtime change). The root and every
+reachable child `.kicad_sch` are enumerated recursively (cycle-safe) with
+stable `sheet_path` (`/<root_uuid>/<sheet_uuid>...`) and relative
+`sheet_file` identities. Each sheet is reviewed independently: parent pages
+treat sub-sheet symbols as opaque block symbols (bbox/overlap/clearance/row-
+col alignment/spacing as their own `sheet_symbol` class; no component pin-1 or
+same-kind rules and no child expansion), while child pages are reviewed on
+their own paper/title block. Every item/entry carries `sheet_path` and
+`sheet_file`. Returns per-sheet `sheets[]` (each with `sheet_path`,
+`sheet_file`, `clean`, `summary`, `violations`, `ungrouped`, `unplaced`,
+`metrics`, `render`) plus aggregate `clean`, `summary`, `violations`,
+`ungrouped`, `unplaced` and `metrics` (single-sheet reports keep the existing
+top-level fields directly). Hard violations cover out-of-page, title-block
+intrusion, symbol/sheet-symbol overlap, off-grid 1.27 mm, illegal rotation,
+clearance and pin-on-other-net collisions; `metrics` includes alignment
+violations/deviations/baselines, orientation inconsistency, same-kind
+alignment, group bbox/density/blank ratio, spacing distribution, isolated
+symbols, estimated crossings/wirelength and `sheet_symbols`. `clean` is true
+only when the sheet/filter matched, hard violations are zero and blocking
+readability problems are zero (ungrouped, unplaced, isolated, alignment/
+orientation/same-kind deviations); empty filters are never clean. `groups`
+and `sheet_paths`/`sheet_path` filter the report; unmatched names are in
+`unmatched_groups`/`unmatched` and `unmatched_sheet_paths`. With
+`include_image=True`, per-sheet overlays are returned as `(json_text, Image)`
+(first sheet image) and, with `output_dir`, written as
+`review_placement_<sheet_token>_<stem>.png` (single-sheet keeps
+`review_placement_<stem>.png`); each `sheets[].render` records
+`{rendered, output_path, reason}` and render failure never fails structured
+fields.
+
+#### `schematic_review_wiring(schematic_path, nets=None, include_image=False, output_dir=None, sheet_paths=None, sheet_path=None)`
+
+**Purpose:** Strictly read-only hierarchy wiring review. Recursively reviews
+every reachable sheet with `sheet_path`/`sheet_file` attribution and
+per-sheet ERC/clean. Local labels are per-sheet scoped (geometric union-find
+never merges same-name local labels from different child pages); cross-page
+connectivity only uses global labels and hierarchical label ↔ parent sheet
+pin pairs. Reports missing/mismatched hierarchical-label↔sheet-pin issues,
+global-label scope (`global_labels`, `global_label_scope`),
+`hierarchical_connections`, `cross_sheet_connections`, `local_label_scopes`,
+`cross_sheet_unconnected` (missing/mismatched hierarchical links and logical
+nets not realized by actual sheet geometry/links) and
+`cross_sheet_extra_connections` (actual global/hierarchical links joining
+pins from distinct logical nets), each located by `sheet_path`/`sheet_file`.
+`nets` is matched once across the selected hierarchy scope (a net present on
+any selected sheet is not unmatched on another), and `sheet_paths` filters
+attached cross-sheet issues to selected sheets while still evaluating the
+whole hierarchy; per-sheet `hierarchy_issues`/`cross_sheet_*` and `clean`
+reflect the issues touching that sheet. Per sheet it compares the logical netlist baseline with
+geometric connectivity (unconnected pins/nets, shorts, dangling wire ends,
+missing/extra junctions), reports label issues (stacked same-point duplicates,
+conflicting names on one node, invalid/misnamed/unattached labels and overlaps
+with symbols/text/wires — distinct-position same-text labels are valid
+connectivity and are not flagged), aesthetic metrics (wirelength, detour,
+crossings, edge hugging, tight channels, unaligned stubs, label overlaps), and
+embeds existing `run_erc` output unchanged (aggregated per sheet/ref/net) in
+`erc`. `clean` requires matched filters (when supplied), no connectivity/label/
+hierarchy/aesthetic blocking issue, and ERC available with zero counted
+findings; unavailable ERC keeps the report usable but `clean: false`. A
+non-empty `nets` or `sheet_paths` filter matching nothing returns
+`filter_matched: false` and `clean: false`. Overlay convention matches
+placement review (`review_wiring_<sheet_token>_<stem>.png`; single-sheet
+keeps `review_wiring_<stem>.png`). Review only reports — never fixes or
+rolls back. Registered in the full profile only (kicad-cli netlist/ERC
+dependency); plugin profile registers the file-only placement review.
+
 #### `schematic_apply_placement_plan(plan_id, refs=None, units=None, overrides=None, sheet_paths=None, sheet_blocks=None)`
 
 **Purpose:** Applies a reviewed plan, optionally to a `refs`/`units` subset
@@ -774,6 +853,43 @@ Everything else is kept. The rule is deliberately conservative because KiCad can
 **Pre-restore backup:** before extracting, the tool archives the current on-disk state of every safe file member of the selected archive (manifest, non-files, absolute paths, `..`, symlinked parents and members that resolve outside the project are refused). This is the archive's file set — including nested sheets such as `hardware/main_bus.kicad_sch` — not just the default project trio; safe members that no longer exist on disk are skipped. The backup's path and version id are returned as `backup_of_current` and `backup_version_id`, so restoring that backup rolls the edited nested file back too. Unsafe members are never extracted, cannot abort the restore, and are counted in `backup_skipped`. The source archive is excluded from retention pruning while it is being restored. Archives written before manifests existed are restored from their member list alone.
 
 **Success response:** `{"success": true, "restored_from": "...", "backup_of_current": "...", "backup_version_id": "...", "backup_skipped": 0, "files": [...]}`
+
+---
+
+#### `save_schematic_checkpoint(schematic_path, label=None, note=None, iteration=None, keep=None, storage_dir=None)`
+
+**Purpose:** Saves a whole-hierarchy schematic checkpoint: from the root (or
+the discovered root when a child `.kicad_sch` is passed) every reachable
+`.kicad_sch` file is stored in one JSON record with relative path, exact
+bytes and SHA-256. Uses the shared bounded store (default platform data root
+`kcaa/schematic_checkpoints`, `KCAA_SCHEMATIC_CHECKPOINT_DIR` override, or
+explicit `storage_dir`; path-hash subdir; atomic write; newest 20 kept by
+default; never inside the project). New records use `format_version` 2 with a
+`files` array plus legacy root fields; old `format_version` 1 single-file
+schematic records remain readable/restorable. Saving is read-only for all
+schematic files and creates no `.bak`.
+
+#### `list_schematic_checkpoints(schematic_path, storage_dir=None)`
+
+**Purpose:** Lists saved schematic hierarchy checkpoints newest-first with
+`checkpoint_id`, `created_at`, `label`, `note`, `iteration`, `sha256`,
+`size_bytes`, `format_version`, `root_file`, `file_count`, `sheet_files`,
+`sheets` (every sheet-symbol instance, including reused child files) and
+deduplicated per-file `files` metadata (`sheet_paths` lists all instances);
+read-only.
+
+#### `restore_schematic_checkpoint(schematic_path, checkpoint_id, storage_dir=None)`
+
+**Purpose:** Explicitly restores one whole-hierarchy checkpoint. Validates
+format version, checkpoint id/record id, hierarchy binding, every file's
+safe relative path and size/SHA-256 (including same-length corruption) before
+writing any file; unknown/invalid/corrupted/format-mismatched/hash-mismatched
+checkpoints return structured errors (`format_mismatch`, `hash_mismatch`, …)
+and write nothing (no `.bak`). On success all hierarchy files are written
+atomically under per-file locks with `<file>.bak` pre-restore backups; any
+write failure rolls back every file (never a half-restore). There is no
+automatic pick/best/restore. PCB checkpoint behavior remains
+`format_version` 1 and validates that version on restore too.
 
 ---
 
