@@ -24,10 +24,13 @@ next.
   ``[{"reference": "U1", "x": 100.0, "y": 50.0}, {"reference": "R2",
   "rotation": 90}]``).  Any of x/y/rotation omitted (or ``null``) in an
   entry leaves that coordinate unchanged; at least one must be provided per
-  entry.  If a requested position causes a courtyard collision, the tool
-  automatically adjusts to the nearest free spot; if none is found within
-  20 mm, that footprint keeps a per-reference error while the rest of the
-  batch is still applied.
+  entry.  All references are validated against the board before any move:
+  an unknown reference rejects the whole batch with ``success: false``,
+  ``applied_count: 0`` and no file change.  After that pre-check, if a
+  requested position causes a courtyard collision, the tool automatically
+  adjusts to the nearest free spot; if none is found within 20 mm, that
+  footprint keeps a per-reference error while the rest of the batch is still
+  applied.  A write failure leaves the original board untouched.
 - Flip a footprint between F.Cu and B.Cu: **flip_footprint(pcb_path,
   reference)**.  All child layer items are updated automatically, and the
   geometry is mirrored by KiCad's flip rules (pad local coordinates/angles,

@@ -640,8 +640,8 @@ def _redact_local_paths(
 def _synthesize_fp_property(fp_node: list[Any], name: str, value: str) -> None:
     """Create a full KiCad-shaped hidden property for a footprint with no Value.
 
-    ``add_footprints_to_pcb``-placed footprints carry an ``fp_text value``
-    node but no ``(property "Value" ...)``, so ``create_fp_property`` has
+    A minimal board footprint may carry no ``(property "Value" ...)`` even
+    after legacy ``fp_text`` normalization, so ``create_fp_property`` has
     nothing to clone.  Build the same node shape KiCad 10 writes for a
     hidden property directly (``at``/``layer``/``uuid``/``effects`` plus
     ``(hide yes)``) and insert it after the last property child.
@@ -675,11 +675,11 @@ def _apply_sheet_link(fp_node: list[Any], values: dict[str, str]) -> bool:
     full KiCad-shaped node cloned from the footprint's ``Value`` property
     (keeping its ``at``/``layer``/``effects``, a fresh uuid, and marked
     hidden with ``(hide yes)`` — the shape KiCad itself writes for sheet
-    association).  A footprint with no ``Value`` to clone (an
-    ``add_footprints_to_pcb`` placement, which only carries ``fp_text
-    value``) gets an equivalent full-shape node built directly.  An existing
-    property is updated in place, and a value that already matches is left
-    alone so a re-sync is byte-idempotent.
+    association).  A footprint with no ``Value`` to clone (for example a
+    minimal board footprint carrying no Value property) gets an equivalent
+    full-shape node built directly.  An existing property is updated in
+    place, and a value that already matches is left alone so a re-sync is
+    byte-idempotent.
     """
     changed = False
     for name in _SHEET_LINK_PROPERTIES:

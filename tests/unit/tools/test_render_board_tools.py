@@ -1012,9 +1012,10 @@ class TestTextVariableExpansion:
         assert "LEGACY_REF" not in all_labels
         assert "LEGACY_VAL" not in all_labels
 
-    def test_fp_text_user_expands_to_defaults_without_properties(self, tmp_path):
-        """Without property nodes the variables use their defaults; legacy
-        ``fp_text reference``/``value`` text is not used as a fallback."""
+    def test_fp_text_user_expands_normalized_legacy_reference_and_value(self, tmp_path):
+        """A KiCad 6/7-shaped footprint with only ``fp_text reference/value``
+        is normalized to properties on load; reference/value labels and text
+        variables use the normalized values."""
         board_path = tmp_path / "legacy_only.kicad_pcb"
         board_path.write_text(
             "(kicad_pcb\n"
@@ -1041,10 +1042,9 @@ class TestTextVariableExpansion:
         )
         board = parse_board(str(board_path))
         user_labels = {t["label"] for t in board.texts if t["text_kind"] == "user"}
-        assert user_labels == {"?", ""}
+        assert user_labels == {"LEGACY_REF", "LEGACY_VAL"}
         all_labels = {t["label"] for t in board.texts}
-        assert "LEGACY_REF" not in all_labels
-        assert "LEGACY_VAL" not in all_labels
+        assert {"LEGACY_REF", "LEGACY_VAL"} <= all_labels
 
 
 class TestToolRegistration:

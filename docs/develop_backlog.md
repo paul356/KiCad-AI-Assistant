@@ -503,8 +503,10 @@ retained per maintainer decision)
    optional but at least one required per entry), `set_footprint_property`
    (`property_name` + `value`).  Targets may carry different values in one
    call.  One parse + one save per call, single `.bak`.  Per-target results
-   in `results[]`; partial-apply semantics (successful targets saved,
-   failures keep their per-ref error — per `docs/plugin/mutation_safety.md`).
+   in `results[]`; partial-apply semantics for placement collisions
+   (successful targets saved, failures keep their per-ref error — per
+   `docs/plugin/mutation_safety.md`).  Unknown references are validated
+   before any move and reject the whole batch with no file change.
    Duplicate references or unknown item fields are rejected.
    `set_net_class_rules` stays single-class.
 2. List tools stay lean (decided 2026-09-07 — filters/fields projection

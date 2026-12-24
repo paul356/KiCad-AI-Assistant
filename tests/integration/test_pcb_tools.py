@@ -470,10 +470,11 @@ class TestSetFootprintPosition:
         assert abs(result["results"][1]["placed_at"]["x"] - 61.0) < 0.001
         assert abs(result["results"][1]["placed_at"]["y"] - 72.0) < 0.001
 
-    def test_partial_apply_reports_per_ref_errors(self, mcp_server, tmp_path):
+    def test_unknown_reference_rejects_whole_batch_without_moving(self, mcp_server, tmp_path):
         port, sid = mcp_server
         pcb = tmp_path / "board.kicad_pcb"
         shutil.copy2(BOARD_FIXTURE, pcb)
+        before = pcb.read_bytes()
         result = _call_tool(
             port,
             sid,
@@ -486,20 +487,26 @@ class TestSetFootprintPosition:
                 ],
             },
         )
-        assert result.get("success") is False
-        assert result["applied_count"] == 1
-        assert result["failure_count"] == 1
-        placed = result["results"][0]
-        assert placed.get("success") is True
-        assert abs(placed["placed_at"]["x"] - 99.0) < 0.001
+        assert result.get("success") is False, result
+        assert result["applied_count"] == 0
+        assert result["failure_count"] == len(result["results"]) == 2
+        assert result["backup_path"] is None
+        assert pcb.read_bytes() == before
+        assert not os.path.exists(str(pcb) + ".bak")
+        # Both items keep a per-reference error explaining why nothing moved.
+        valid_item = result["results"][0]
+        assert "error" in valid_item
+        assert "not found" in valid_item["error"]
         failed = result["results"][1]
         assert "error" in failed
         assert "U99" in failed["error"]
-        # The successful target really was saved: re-read through the MCP.
+        assert "not found" in failed["error"]
+        # Re-read through the MCP: R1 stayed at its fixture position (10, 20).
         reread = _call_tool(
             port, sid, "get_footprint", {"pcb_path": str(pcb), "references": ["R1"]}
         )
-        assert abs(reread["results"][0]["x"] - 99.0) < 0.001
+        assert abs(reread["results"][0]["x"] - 10.0) < 0.001
+        assert abs(reread["results"][0]["y"] - 20.0) < 0.001
 
     def test_duplicate_references_rejected(self, mcp_server, tmp_path):
         port, sid = mcp_server

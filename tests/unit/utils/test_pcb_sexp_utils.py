@@ -10,7 +10,7 @@ import pytest
 import sexpdata
 
 from kcaa.utils import atomic_io, pcb_sexp_utils
-from kcaa.utils.pcb_footprint_utils import iter_footprint_nodes
+from kcaa.utils.pcb_footprint_utils import get_fp_property, get_fp_reference, iter_footprint_nodes
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 
 PCB_TEXT = '(kicad_pcb (version 20240108) (generator "kcaa") (layers))\n'
@@ -436,6 +436,110 @@ def test_load_pcb_upgrades_modern_footprint_and_board_legacy_arcs(
     assert "angle" not in heads
 
     saved = tmp_path / "legacy_arcs_saved.kicad_pcb"
+    save_pcb(str(saved), data)
+    _assert_kicad_cli_loads_board(saved)
+
+
+def test_load_pcb_upgrades_kicad67_fp_text_footprint(tmp_path: Path) -> None:
+    path = tmp_path / "kicad67.kicad_pcb"
+    path.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20221018)\n"
+        '\t(generator "pcbnew")\n'
+        '\t(layers (0 "F.Cu" signal) (31 "B.Cu" signal) (25 "Edge.Cuts" user))\n'
+        "\t(gr_rect (start 0 0) (end 40 40) (stroke (width 0.1) (type solid)) "
+        '(fill no) (layer "Edge.Cuts"))\n'
+        '\t(footprint "Test:R7"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(tstamp 11111111-1111-1111-1111-111111111111)\n"
+        "\t\t(at 10 20)\n"
+        '\t\t(fp_text reference "R7" (at 0 -1.5) (layer "F.SilkS")\n'
+        "\t\t\t(effects (font (size 1 1)) (justify left) hide) "
+        "(tstamp 22222222-2222-2222-2222-222222222222))\n"
+        '\t\t(fp_text value "10k" (at 0 1.5) (layer "F.Fab")\n'
+        "\t\t\t(effects (font (size 1.25 1.25) (thickness 0.2))))\n"
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) '
+        '(layers "F.Cu" "F.Paste" "F.Mask"))\n'
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    data = load_pcb(str(path))
+
+    fps = list(iter_footprint_nodes(data))
+    assert len(fps) == 1
+    fp = fps[0]
+    assert get_fp_reference(fp) == "R7"
+    assert get_fp_property(fp, "Reference") == "R7"
+    assert get_fp_property(fp, "Value") == "10k"
+    assert not any(isinstance(sub, list) and str(sub[0]) == "fp_text" for sub in fp), (
+        "fp_text reference/value should be normalized to properties"
+    )
+    properties = [
+        sub for sub in fp if isinstance(sub, list) and len(sub) >= 3 and str(sub[0]) == "property"
+    ]
+    assert [str(sub[1]) for sub in properties] == ["Reference", "Value"]
+
+    ref_prop, val_prop = properties
+    assert any(
+        isinstance(sub, list) and len(sub) >= 2 and str(sub[0]) == "hide" and str(sub[1]) == "yes"
+        for sub in ref_prop
+    )
+    ref_effects = next(
+        sub for sub in ref_prop if isinstance(sub, list) and str(sub[0]) == "effects"
+    )
+    assert not any(isinstance(eff, sexpdata.Symbol) and str(eff) == "hide" for eff in ref_effects)
+    assert any(isinstance(eff, list) and str(eff[0]) == "justify" for eff in ref_effects)
+    assert any(isinstance(sub, list) and str(sub[0]) == "tstamp" for sub in ref_prop)
+    val_effects = next(
+        sub for sub in val_prop if isinstance(sub, list) and str(sub[0]) == "effects"
+    )
+    font = next(eff for eff in val_effects if isinstance(eff, list) and str(eff[0]) == "font")
+    assert any(isinstance(f, list) and str(f[0]) == "size" and f[1] == 1.25 for f in font)
+    assert not any(isinstance(sub, list) and str(sub[0]) == "hide" for sub in val_prop)
+
+    saved = tmp_path / "kicad67_saved.kicad_pcb"
+    save_pcb(str(saved), data)
+    _assert_kicad_cli_loads_board(saved)
+
+
+def test_load_pcb_prefers_existing_property_over_fp_text(tmp_path: Path) -> None:
+    path = tmp_path / "mixed_props.kicad_pcb"
+    path.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20221018)\n"
+        '\t(generator "pcbnew")\n'
+        '\t(layers (0 "F.Cu" signal) (31 "B.Cu" signal) (25 "Edge.Cuts" user))\n'
+        "\t(gr_rect (start 0 0) (end 40 40) (stroke (width 0.1) (type solid)) "
+        '(fill no) (layer "Edge.Cuts"))\n'
+        '\t(footprint "Test:R9"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(property "Reference" "KEEP" (at 0 0) (layer "F.SilkS"))\n'
+        '\t\t(property "Value" "KEEPVAL" (at 0 0) (layer "F.Fab"))\n'
+        '\t\t(fp_text reference "LEGACY" (at 0 -2) (layer "F.SilkS"))\n'
+        '\t\t(fp_text value "LEGVAL" (at 0 2) (layer "F.Fab"))\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) '
+        '(layers "F.Cu" "F.Paste" "F.Mask"))\n'
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    data = load_pcb(str(path))
+    fp = next(iter_footprint_nodes(data))
+    assert get_fp_reference(fp) == "KEEP"
+    assert get_fp_property(fp, "Value") == "KEEPVAL"
+    props = [
+        str(sub[1])
+        for sub in fp
+        if isinstance(sub, list) and len(sub) >= 3 and str(sub[0]) == "property"
+    ]
+    assert props.count("Reference") == 1
+    assert props.count("Value") == 1
+
+    saved = tmp_path / "mixed_props_saved.kicad_pcb"
     save_pcb(str(saved), data)
     _assert_kicad_cli_loads_board(saved)
 

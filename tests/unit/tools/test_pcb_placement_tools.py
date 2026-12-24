@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import subprocess
 
 import pytest
 import sexpdata
@@ -17,12 +18,14 @@ from kcaa.tools.pcb_placement_helpers import (
     _bboxes_overlap,
     _get_all_footprint_bboxes,
 )
+from kcaa.utils.kicad_cli import find_kicad_cli
 from kcaa.utils.pcb_footprint_utils import (
     find_footprint,
     flip_fp_geometry,
     get_copper_layer_count,
     get_fp_at,
     get_fp_layer,
+    get_fp_property,
 )
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 
@@ -384,6 +387,84 @@ class TestSetFootprintPosition:
         x, y, _ = get_fp_at(find_footprint(data, "R1"))
         assert x == pytest.approx(106.68)
         assert y == pytest.approx(80.01)
+
+    def test_batch_moves_kicad67_fp_text_footprints(self, tools, tmp_path):
+        board = tmp_path / "kicad67.kicad_pcb"
+        board.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20221018)\n"
+            '\t(generator "pcbnew")\n'
+            "\t(layers\n"
+            '\t\t(0 "F.Cu" signal)\n'
+            '\t\t(31 "B.Cu" signal)\n'
+            '\t\t(25 "Edge.Cuts" user)\n'
+            "\t)\n"
+            "\t(gr_rect (start 0 0) (end 100 100) (stroke (width 0.1) (type solid)) "
+            '(fill no) (layer "Edge.Cuts"))\n'
+            '\t(footprint "Test:R7"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 10 20)\n"
+            '\t\t(fp_text reference "R7" (at 0 -1.5) (layer "F.SilkS")\n'
+            "\t\t\t(effects (font (size 1 1))))\n"
+            '\t\t(fp_text value "10k" (at 0 1.5) (layer "F.Fab")\n'
+            "\t\t\t(effects (font (size 1 1))))\n"
+            '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) '
+            '(layers "F.Cu" "F.Paste" "F.Mask"))\n'
+            "\t)\n"
+            '\t(footprint "Test:R8"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 30 20)\n"
+            '\t\t(property "Reference" "R8" (at 0 0) (layer "F.SilkS"))\n'
+            '\t\t(property "Value" "20k" (at 0 0) (layer "F.Fab"))\n'
+            '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) '
+            '(layers "F.Cu" "F.Paste" "F.Mask"))\n'
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+
+        result = _run(
+            tools["set_footprint_position"](
+                pcb_path=str(board),
+                items=[
+                    {"reference": "R7", "x": 50.0, "y": 60.0, "rotation": 90.0},
+                    {"reference": "R8", "x": 80.0, "y": 70.0, "rotation": 0.0},
+                ],
+                ctx=None,
+            )
+        )
+        assert result["success"] is True, result
+        assert result["applied_count"] == 2
+        assert result["failure_count"] == 0
+
+        text = board.read_text(encoding="utf-8")
+        assert "fp_text reference" not in text
+        assert "fp_text value" not in text
+        data = load_pcb(str(board))
+        r7 = find_footprint(data, "R7")
+        assert get_fp_property(r7, "Reference") == "R7"
+        assert get_fp_property(r7, "Value") == "10k"
+        assert get_fp_at(r7) == pytest.approx((50.0, 60.0, 90.0))
+        assert get_fp_at(find_footprint(data, "R8")) == pytest.approx((80.0, 70.0, 0.0))
+
+        cli = find_kicad_cli()
+        if cli:
+            proc = subprocess.run(
+                [
+                    cli,
+                    "pcb",
+                    "drc",
+                    "--output",
+                    str(tmp_path / "kicad67-drc.rpt"),
+                    str(board),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            combined = proc.stdout + proc.stderr
+            assert "Failed to load board" not in combined, combined
+            assert proc.returncode != 3, combined
 
 
 def _child(node: list, key: str) -> list | None:

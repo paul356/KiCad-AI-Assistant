@@ -162,25 +162,67 @@ def upgrade_legacy_arc(node: list[Any]) -> bool:
     return True
 
 
-def _upgrade_legacy_fp_text(node: list[Any]) -> bool:
+def _strip_legacy_fp_text_hide(node: list[Any]) -> bool:
+    """Remove legacy hide markers from *node* and return whether it was hidden.
+
+    KiCad 6/7 writes visibility as a bare ``hide`` token (directly or inside
+    ``(effects ...)``); KiCad 10 writes a node-level ``(hide yes)`` on the
+    property.  Removing every legacy marker lets the caller re-emit one
+    canonical node-level marker while preserving all effects/justify data.
+    """
+    hidden = False
+    for index in range(len(node) - 1, 2, -1):
+        sub = node[index]
+        if isinstance(sub, sexpdata.Symbol) and str(sub) == "hide":
+            hidden = True
+            del node[index]
+            continue
+        if not (isinstance(sub, list) and sub):
+            continue
+        key = _sym(sub[0])
+        if key == "hide":
+            if not (len(sub) > 1 and _sym(sub[1]) == "no"):
+                hidden = True
+            del node[index]
+        elif key == "effects":
+            for eff_index in range(len(sub) - 1, 0, -1):
+                eff = sub[eff_index]
+                if isinstance(eff, sexpdata.Symbol) and str(eff) == "hide":
+                    hidden = True
+                    del sub[eff_index]
+                elif isinstance(eff, list) and eff and _sym(eff[0]) == "hide":
+                    if not (len(eff) > 1 and _sym(eff[1]) == "no"):
+                        hidden = True
+                    del sub[eff_index]
+    return hidden
+
+
+def _upgrade_legacy_fp_text(node: list[Any], existing_properties: set[str]) -> bool:
     """Convert a legacy ``fp_text reference/value`` to a board ``property``.
 
-    Legacy modules carry the designator/value as library ``fp_text`` nodes;
-    KiCad 10 board footprints expose them as ``property`` children, which is
-    also what every kcaa board reader looks up.  A bare legacy ``hide`` token
-    becomes the ``(hide yes)`` node KiCad 10 writes.
+    Legacy modules and KiCad 6/7-shaped ``(footprint ...)`` board nodes carry
+    the designator/value as ``fp_text`` children; KiCad 10 board footprints
+    expose them as ``property`` nodes, which is also what every kcaa board
+    reader looks up.  An existing property of the same name wins: the legacy
+    ``fp_text`` is left untouched instead of creating a duplicate.  Position,
+    layer, text, effects and justification are preserved; bare legacy hide
+    markers become the node-level ``(hide yes)`` KiCad 10 writes.
     """
     if not (isinstance(node, list) and len(node) >= 3 and _sym(node[0]) == "fp_text"):
         return False
     prop_name = _LEGACY_TEXT_PROPERTIES.get(_sym(node[1]))
-    if prop_name is None:
+    if prop_name is None or prop_name in existing_properties:
         return False
+    value = node[2]
+    if isinstance(value, bool) or not isinstance(value, (str, sexpdata.Symbol, int, float)):
+        return False
+    hidden = _strip_legacy_fp_text_hide(node)
     node[0] = sexpdata.Symbol("property")
     node[1] = prop_name
-    node[2] = str(node[2])
-    for index, sub in enumerate(node):
-        if isinstance(sub, sexpdata.Symbol) and str(sub) == "hide":
-            node[index] = [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]
+    node[2] = str(value)
+    if hidden:
+        _set_fp_property_hidden(node)
+    existing_properties.add(prop_name)
     return True
 
 
@@ -190,10 +232,12 @@ def upgrade_legacy_footprint_node(node: list[Any]) -> list[Any]:
     Accepts a parsed ``.kicad_mod`` or board footprint node.  A legacy
     ``(module ...)`` head becomes ``(footprint ...)`` (and its unquoted name
     is normalized to a string); legacy ``fp_text reference``/``value``
-    children become board ``property`` nodes; legacy
-    ``(start/end/angle)`` arcs become KiCad 10 ``(start/mid/end)`` arcs.
-    Modern ``(footprint ...)`` nodes keep their ``fp_text`` children as-is
-    but still get legacy arcs repaired.  Returns *node*.
+    children become board ``property`` nodes whenever no property of that
+    field already exists (an existing property wins, so mixed files never
+    gain duplicate properties); legacy ``(start/end/angle)`` arcs become
+    KiCad 10 ``(start/mid/end)`` arcs.  Modern ``(footprint ...)`` nodes keep
+    unrelated ``fp_text user`` children as-is and still get legacy arcs
+    repaired.  Returns *node*.
     """
     if not (
         isinstance(node, list)
@@ -202,19 +246,23 @@ def upgrade_legacy_footprint_node(node: list[Any]) -> list[Any]:
         and _sym(node[0]) in ("footprint", "module")
     ):
         return node
-    legacy_module = _sym(node[0]) == "module"
-    if legacy_module:
+    if _sym(node[0]) == "module":
         node[0] = sexpdata.Symbol("footprint")
     if isinstance(node[1], sexpdata.Symbol):
         node[1] = str(node[1])
+    existing_properties = {
+        _sym(child[1])
+        for child in node[2:]
+        if isinstance(child, list) and len(child) >= 2 and _sym(child[0]) == "property"
+    }
     for child in node[2:]:
         if not (isinstance(child, list) and child):
             continue
         head = _sym(child[0])
         if head in _LEGACY_ARC_TAGS:
             upgrade_legacy_arc(child)
-        elif legacy_module and head == "fp_text":
-            _upgrade_legacy_fp_text(child)
+        elif head == "fp_text":
+            _upgrade_legacy_fp_text(child, existing_properties)
     return node
 
 
@@ -551,6 +599,20 @@ def create_fp_property(fp_node: list[Any], name: str, value: str) -> bool:
             break
     else:
         new_prop.append([sexpdata.Symbol("uuid"), fresh_uuid])
+    if not any(
+        isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == "effects" for sub in new_prop
+    ):
+        # Keep the created property full-shape even when its template is a
+        # legacy fp_text/Value node that omitted effects (KiCad's default).
+        new_prop.append(
+            [
+                sexpdata.Symbol("effects"),
+                [
+                    sexpdata.Symbol("font"),
+                    [sexpdata.Symbol("size"), 1.27, 1.27],
+                ],
+            ]
+        )
     _set_fp_property_hidden(new_prop)
     fp_node.insert(insert_at, new_prop)
     return True
