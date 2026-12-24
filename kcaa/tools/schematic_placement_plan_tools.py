@@ -2810,6 +2810,42 @@ def _drawing_item_nets(
     return uf, root_nets
 
 
+def _is_own_no_connect(
+    key: tuple[str, int],
+    number: str,
+    no_connect: tuple[float, float],
+    current_pins: list[tuple[tuple[str, int], str, float, float]],
+    final_pins: list[tuple[tuple[str, int], str, float, float]],
+    tol: float,
+) -> bool:
+    """Return True when *no_connect* is the checked pin's intentional flag.
+
+    A KiCad ``no_connect`` flag stores only a coordinate, so ownership is
+    inferred geometrically.  The flag is treated as intentional for the
+    checked pin only when that pin's current endpoint already coincided with
+    it and the checked pin is the sole pin endpoint at that coordinate in the
+    evaluated (final) layout; the caller separately requires the evaluated
+    pin endpoint to coincide with the flag.  Review evaluates current
+    positions as final positions, so a flag on its own pin is exempt unless
+    another pin shares the point; placement plans require the destination pin
+    to remain on its own current flag, so a different pin (or a flag placed at
+    a mover's new destination) still reports ``pin_no_connect_collision``.
+    """
+    nx, ny = no_connect
+    own_current = any(
+        pin_key == key and pin_num == number and math.hypot(cx - nx, cy - ny) <= tol
+        for pin_key, pin_num, cx, cy in current_pins
+    )
+    if not own_current:
+        return False
+    coincident = [
+        (pin_key, pin_num)
+        for pin_key, pin_num, fx, fy in final_pins
+        if math.hypot(fx - nx, fy - ny) <= tol
+    ]
+    return coincident == [(key, number)]
+
+
 def _destination_pin_collisions(
     units_by_key: dict[tuple[str, int], _SymUnit],
     final_positions: dict[tuple[str, int], tuple[float, float, int]],
@@ -2823,7 +2859,11 @@ def _destination_pin_collisions(
     (unmoved) wires, junctions, labels and no-connect flags.  Tolerance is the
     shared 0.01 mm wire tolerance.  Every hit at the pin point is collected:
     same-net hits are allowed only when all wire/junction/label hits resolve
-    to the pin's own net and no no-connect (or unresolved) hit exists.
+    to the pin's own net and no foreign or unresolved hit exists.  A
+    no-connect flag on the checked pin's own endpoint (``_is_own_no_connect``)
+    is an intentional pin no-connect and is exempt; a flag colliding with a
+    different pin, a flag added at a mover's destination, or a flag on a point
+    shared by multiple pins still reports ``pin_no_connect_collision``.
     """
     if not drawing or not selected_keys:
         return []
@@ -2837,6 +2877,16 @@ def _destination_pin_collisions(
     nets_map = pin_to_net or {}
     uf, root_nets = _drawing_item_nets(list(units_by_key.values()), drawing, nets_map)
     tol = WIRE_TOLERANCE_MM
+    current_pins: list[tuple[tuple[str, int], str, float, float]] = []
+    final_pins: list[tuple[tuple[str, int], str, float, float]] = []
+    for unit_key, unit in units_by_key.items():
+        for pin_num, _pin_name, cx, cy in _pin_positions_at(unit, unit.x, unit.y, unit.rot_int):
+            current_pins.append((unit_key, pin_num, cx, cy))
+        final = final_positions.get(unit_key, (unit.x, unit.y, unit.rot_int))
+        for pin_num, _pin_name, fx, fy in _pin_positions_at(
+            unit, float(final[0]), float(final[1]), int(final[2])
+        ):
+            final_pins.append((unit_key, pin_num, fx, fy))
     violations: list[dict[str, Any]] = []
     for key in sorted(selected_keys):
         unit = units_by_key.get(key)
@@ -2891,16 +2941,20 @@ def _destination_pin_collisions(
                     )
             for nx, ny in no_connects:
                 if math.hypot(px - nx, py - ny) <= tol:
-                    hits.append(
-                        {
-                            "type": "pin_no_connect_collision",
-                            "connection": "no_connect",
-                            "net": None,
-                            "nets": [],
-                            "no_connect": {"x_mm": _round4(nx), "y_mm": _round4(ny)},
-                        }
-                    )
+                    nc_hit: dict[str, Any] = {
+                        "type": "pin_no_connect_collision",
+                        "connection": "no_connect",
+                        "net": None,
+                        "nets": [],
+                        "no_connect": {"x_mm": _round4(nx), "y_mm": _round4(ny)},
+                    }
+                    if _is_own_no_connect(key, number, (nx, ny), current_pins, final_pins, tol):
+                        nc_hit["_own_no_connect"] = True
+                    hits.append(nc_hit)
             for hit in hits:
+                if hit.pop("_own_no_connect", False):
+                    # Intentional no-connect flag on its own pin.
+                    continue
                 found_nets = hit.get("nets") or []
                 if (
                     hit["type"] != "pin_no_connect_collision"
@@ -4489,11 +4543,17 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
         overlap, and units of the same multi-unit symbol must not overlap.
         Destination wiring is also checked: if any pin of a selected mover at
         its final position lands within 0.01 mm of an existing wire segment
-        (endpoint or interior), junction dot, label anchor, or no-connect
-        flag belonging to another net (or whose net cannot be resolved), the
-        call refuses with structured ``pin_wire_collision``,
-        ``pin_label_collision`` or ``pin_no_connect_collision`` violations
-        (with ref, pin, connection, tolerance and detected net where known).
+        (endpoint or interior), junction dot or label anchor belonging to
+        another net (or whose net cannot be resolved), or of a no-connect flag
+        not intentionally owned by that same pin, the call refuses with
+        structured ``pin_wire_collision``, ``pin_label_collision`` or
+        ``pin_no_connect_collision`` violations (with ref, pin, connection,
+        tolerance and detected net where known).  A no-connect flag is
+        intentionally owned only when the destination pin was already on that
+        flag at its current position and remains the sole pin endpoint there
+        (so an unchanged/own flag is allowed while a pin moving onto another
+        pin's flag, or onto a flag newly placed at its destination, is still
+        refused).
         Any violation returns ``reason: "legality_failed"`` with structured
         ``violations`` and writes nothing.  Wired protection: if any pin of a
         symbol to be moved lies within 0.01 mm of a wire segment (endpoint or

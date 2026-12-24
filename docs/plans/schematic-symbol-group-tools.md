@@ -81,9 +81,14 @@ geometry. There are no random or annealing-based placement heuristics.
      block, and has no symbol or multi-unit bbox overlap (`violations`
      refusal, no write);
    - destination pins of selected movers do not land within 0.01 mm of
-     existing wires, junctions, labels or no-connect flags belonging to
-     another net or with an unresolved net (`pin_wire_collision` /
-     `pin_label_collision` / `pin_no_connect_collision` violations, no write).
+     existing wires, junctions or labels belonging to another net or with an
+     unresolved net, or of a no-connect flag not intentionally owned by that
+     same pin (`pin_wire_collision` / `pin_label_collision` /
+     `pin_no_connect_collision` violations, no write).  Ownership means the
+     destination pin was already on the flag at its current position and
+     remains the sole pin endpoint there, so unchanged own flags are allowed
+     while pins moved onto another pin's flag or a destination-only flag are
+     refused.
 
    Only selected symbols/units move; all others keep their exact parsed
    position/rotation. The write uses the shared atomic schematic save with a
