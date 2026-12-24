@@ -48,6 +48,7 @@ from kcaa.tools.schematic_placement_plan_tools import (
     GRID_MM,
     MIN_CLEARANCE_FLOOR_MM,
     WIRE_TOLERANCE_MM,
+    _alignment_review_geometry,
     _build_connectivity,
     _classify_roles,
     _collect_units,
@@ -414,100 +415,13 @@ def _normalize_layout_violations(
 def _alignment_review(
     units: list[Any], bboxes: dict[tuple[str, int], BBox]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float]:
-    """Row/column baseline deviations within each placement_group.
+    """Row/column origin-baseline deviations within each placement_group.
 
-    Units whose current bboxes overlap along an axis belong to the same
-    candidate row/column; their geometry pin baselines are compared to the
-    median baseline.  This mirrors the plan metric's tolerance and geometry
-    baseline without assuming hidden plan row/column metadata.
+    Delegates to the planner's shared alignment geometry so plan predictions
+    and review results use one placement-origin convention (mixed-shape
+    pin/body offsets are not flagged; genuine row/column drift is).
     """
-    buckets: dict[str, list[Any]] = {}
-    for unit in units:
-        buckets.setdefault(unit.group or "__ungrouped__", []).append(unit)
-
-    deviations: list[dict[str, Any]] = []
-    baselines: list[dict[str, Any]] = []
-    max_dev = 0.0
-
-    def _components(members: list[Any], axis: str) -> list[list[Any]]:
-        n = len(members)
-        parent = list(range(n))
-
-        def find(i: int) -> int:
-            while parent[i] != i:
-                parent[i] = parent[parent[i]]
-                i = parent[i]
-            return i
-
-        def union(i: int, j: int) -> None:
-            ri, rj = find(i), find(j)
-            if ri != rj:
-                parent[rj] = ri
-
-        for i in range(n):
-            bi = bboxes[members[i].key]
-            for j in range(i + 1, n):
-                bj = bboxes[members[j].key]
-                if axis == "row":
-                    overlap = min(bi.max_y, bj.max_y) - max(bi.min_y, bj.min_y)
-                else:
-                    overlap = min(bi.max_x, bj.max_x) - max(bi.min_x, bj.min_x)
-                if overlap > 1e-6:
-                    union(i, j)
-        comps: dict[int, list[Any]] = {}
-        for i in range(n):
-            comps.setdefault(find(i), []).append(members[i])
-        return [comps[k] for k in sorted(comps)]
-
-    for group in sorted(buckets):
-        members = sorted(buckets[group], key=lambda u: u.key)
-        for axis in ("row", "col"):
-            for comp in _components(members, axis):
-                if len(comp) < 2:
-                    continue
-                values = []
-                for unit in comp:
-                    if getattr(unit, "extra", {}).get("is_sheet_symbol"):
-                        center = _bbox_center(bboxes[unit.key])
-                        bx, by = center[0], center[1]
-                    else:
-                        bx, by = _planned_pin_baseline(unit, unit.x, unit.y, unit.rot_int)
-                    values.append((unit, by if axis == "row" else bx))
-                ordered_vals = sorted(v for _u, v in values)
-                reference = ordered_vals[len(ordered_vals) // 2]
-                baselines.append(
-                    {
-                        "axis": axis,
-                        "group": group,
-                        "coordinate_mm": _round4(reference),
-                        "refs": [u.ref for u, _v in sorted(values, key=lambda item: item[0].key)],
-                    }
-                )
-                for unit, value in sorted(values, key=lambda item: item[0].key):
-                    deviation = abs(value - reference)
-                    if deviation > ALIGNMENT_TOLERANCE_MM:
-                        max_dev = max(max_dev, deviation)
-                        deviations.append(
-                            {
-                                "rule": "alignment_violation",
-                                "type": "alignment_violation",
-                                "group": group,
-                                "axis": "row" if axis == "row" else "column",
-                                "ref": unit.ref,
-                                "unit": unit.unit,
-                                "baseline_mm": _round4(value),
-                                "reference_mm": _round4(reference),
-                                "deviation_mm": _round4(deviation),
-                                "x_mm": _round4(unit.x),
-                                "y_mm": _round4(unit.y),
-                                "message": (
-                                    f"{unit.ref} unit {unit.unit} breaks {group} "
-                                    f"{'row' if axis == 'row' else 'column'} baseline by "
-                                    f"{deviation:.4f} mm"
-                                ),
-                            }
-                        )
-    return deviations, baselines, _round4(max_dev)
+    return _alignment_review_geometry(units, bboxes)
 
 
 def _same_kind_review(
@@ -4307,7 +4221,12 @@ def register_schematic_review_tools(mcp: FastMCP, *, include_wiring: bool = True
         lists symbols without a ``placement_group`` property and ``unplaced``
         lists symbols outside the usable area or overlapping the title block.
         ``metrics`` carries plan-compatible ``alignment_violations`` (with
-        per-unit deviations and baselines), ``orientation_inconsistency_count``,
+        per-unit deviations and baselines) using the shared placement-origin
+        convention: symbols aligned by their placement origins are not flagged
+        for mixed-shape pin-mean/body-center offsets, while genuine origin row/
+        column drift beyond tolerance is still reported; same-kind alignment
+        keeps its geometry check.  It also carries
+        ``orientation_inconsistency_count``,
         same-kind alignment, group bbox/density/blank ratio, page fill/blank
         ratio, 4x4 coverage uniformity, pairwise symbol spacing distribution
         (min/median/p90/max), isolated symbols, and estimated crossings and

@@ -316,8 +316,8 @@ kcaa
 | `assign_symbols_to_group` | Assign symbols to a named placement group (stored as the `placement_group` property) |
 | `list_symbol_groups` | List all symbol placement groups with member counts and bounding boxes |
 | `get_symbol_group` | Get a group's members, positions, anchor and bounding box |
-| `schematic_plan_placement` | Read-only deterministic flow-aware placement plan (single-page or hierarchical multi-sheet: per-page groups/rows/cols/orientations, opaque sheet-block moves, metrics, violations) |
-| `schematic_review_placement` | Read-only hierarchy placement review: per-sheet hard violations, opaque sheet-symbol class checks, ungrouped/unplaced/isolated symbols, alignment/orientation/same-kind/group/spacing metrics and per-sheet overlays |
+| `schematic_plan_placement` | Read-only deterministic flow-aware placement plan (single-page or hierarchical multi-sheet: per-page groups/rows/cols/orientations, opaque sheet-block moves, metrics, predicted review alignment (`predicted_review`/`predicted_review_clean`), violations) |
+| `schematic_review_placement` | Read-only hierarchy placement review: per-sheet hard violations, opaque sheet-symbol class checks, ungrouped/unplaced/isolated symbols, origin-based alignment with genuine-drift detection, orientation/same-kind/group/spacing metrics and per-sheet overlays |
 | `schematic_apply_placement_plan` | Apply a plan (full, subset, page/sheet-block selectors or overrides) with hierarchy fingerprint, wire and hard-constraint validation, per-page atomic write + `.bak` with multi-file rollback |
 
 ### Schematic Analysis

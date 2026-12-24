@@ -310,8 +310,8 @@ kcaa
 | `assign_symbols_to_group` | 将符号分配到命名摆放分组（保存在 `placement_group` 属性中） |
 | `list_symbol_groups` | 列出所有符号摆放分组及其成员数与边界框 |
 | `get_symbol_group` | 获取分组的成员、位置、锚点和边界框 |
-| `schematic_plan_placement` | 只读、确定性的流向感知摆放方案（兼容平面原理图并支持层次多页：逐页分组/行列/朝向、不透明 sheet block 平移、指标、违规项） |
-| `schematic_review_placement` | 只读层次摆放评审：逐页硬性违规、sheet symbol 不透明块类检查、未分组/未放置/孤立符号、对齐/朝向/同类/分组/间距指标与逐页叠加图 |
+| `schematic_plan_placement` | 只读、确定性的流向感知摆放方案（兼容平面原理图并支持层次多页：逐页分组/行列/朝向、不透明 sheet block 平移、指标、预测的评审对齐状态 `predicted_review`/`predicted_review_clean`、违规项） |
+| `schematic_review_placement` | 只读层次摆放评审：逐页硬性违规、sheet symbol 不透明块类检查、未分组/未放置/孤立符号、以摆放原点为基准且能检出真实偏移的对齐检查、朝向/同类/分组/间距指标与逐页叠加图 |
 | `schematic_apply_placement_plan` | 应用方案（全量、子集、页/sheet block 选择或覆盖），校验层次指纹、导线与硬约束，逐页原子写入 `.bak`，多文件失败回滚 |
 
 ### 原理图分析

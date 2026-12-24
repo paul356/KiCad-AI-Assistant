@@ -17,12 +17,16 @@ from kcaa.tools import erc_tools
 from kcaa.tools import schematic_review_tools as review_tools
 from kcaa.tools.schematic_checkpoint_tools import register_schematic_checkpoint_tools
 from kcaa.tools.schematic_group_tools import _GROUP_PROPERTY, _set_sym_property
-from kcaa.tools.schematic_placement_plan_tools import register_schematic_placement_plan_tools
+from kcaa.tools.schematic_placement_plan_tools import (
+    _collect_units,
+    register_schematic_placement_plan_tools,
+)
 from kcaa.tools.schematic_review_tools import register_schematic_review_tools
 from kcaa.tools.symbol_edit_tools import (
     _add_lib_symbol,
     _build_placed_symbol,
     _cached_lib_symbol_raw,
+    _placement_at_value,
 )
 from kcaa.utils.kicad_cli import is_kicad_cli_available
 from kcaa.utils.netlist_parser import clear_netlist_cache
@@ -30,6 +34,7 @@ from kcaa.utils.schematic_sexp_utils import save_schematic
 from kcaa.utils.skip_compat import safe_schematic
 
 TOOLS_FIXTURE = Path(__file__).parent / "fixtures" / "tools_test.kicad_sch"
+MIXED_SHAPE_FIXTURE = Path(__file__).parent / "fixtures" / "mixed_shape_placement.kicad_sch"
 _ROOT_UUID = "3464dcbd-1ccc-4401-a327-014edd11314f"
 _REQUIRES_KICAD_CLI = pytest.mark.skipif(
     not is_kicad_cli_available(), reason="kicad-cli not installed"
@@ -587,6 +592,58 @@ def _snapshot(path: str) -> tuple[bytes, int]:
     return p.read_bytes(), p.stat().st_mtime_ns
 
 
+def _make_mixed_shape_fixture(tmp_path: Path, name: str = "mixed_shape.kicad_sch") -> str:
+    path = tmp_path / name
+    shutil.copy(MIXED_SHAPE_FIXTURE, path)
+    return str(path)
+
+
+def _connect_mixed_shape_fixture(path: str) -> None:
+    labels = {
+        "connectors": "CONN",
+        "power": "DECOUPLE",
+        "sensing": "SENSE",
+        "series": "SERIES",
+        "mech": "MECH",
+    }
+    sch = safe_schematic(path)
+    for unit in _collect_units(sch):
+        if unit.is_power or not unit.group:
+            continue
+        for pin in unit.current_pins:
+            sch.new_from_list(_label_node(labels[unit.group], float(pin["x"]), float(pin["y"])))
+    save_schematic(path, sch)
+    _remove_backup(path)
+
+
+def _move_symbol(path: str, ref: str, x: float, y: float) -> None:
+    sch = safe_schematic(path)
+    for sym in sch.symbol:
+        if sym.property.Reference.value == ref:
+            old_at = list(sym.at.value)
+            rot = float(old_at[2]) if len(old_at) > 2 else 0.0
+            sym.at.value = _placement_at_value(old_at, x, y, rot)
+    save_schematic(path, sch)
+    _remove_backup(path)
+
+
+def _apply_mixed_shape_plan(path: str, *, min_clearance_mm: float = 2.54) -> dict:
+    order = ["connectors", "power", "sensing", "series", "mech"]
+    plan = _run(
+        _plan_tools()["schematic_plan_placement"](
+            schematic_path=path,
+            group_order=order,
+            min_clearance_mm=min_clearance_mm,
+        )
+    )
+    assert plan.get("success") is True, plan
+    applied = _run(_plan_tools()["schematic_apply_placement_plan"](plan_id=plan["plan_id"]))
+    assert applied.get("success") is True, applied
+    assert applied["applied_count"] == 17
+    _connect_mixed_shape_fixture(path)
+    return plan
+
+
 # ---------------------------------------------------------------------------
 # Placement review
 # ---------------------------------------------------------------------------
@@ -757,6 +814,55 @@ def test_placement_validation_and_unsupported(tmp_path):
     assert missing_child["success"] is False
     assert missing_child["reason"] == "schematic_not_found"
     assert "does_not_exist.kicad_sch" in missing_child["error"]
+
+
+def test_mixed_shape_rows_aligned_by_origin_are_clean(tmp_path):
+    path = _make_mixed_shape_fixture(tmp_path)
+    plan = _apply_mixed_shape_plan(path)
+    assert plan["metrics"]["alignment_violations"] == 0
+    assert plan["predicted_review"]["alignment_violations"] == 0
+
+    review = _run(_tools()["schematic_review_placement"](schematic_path=path))
+    assert review["success"] is True, review
+    assert review["clean"] is True, review
+    assert review["metrics"]["alignment_violations"] == 0
+    assert review["metrics"]["alignment_deviations"] == []
+    assert review["metrics"]["same_kind_misaligned_count"] == 0
+    assert review["metrics"]["alignment_baselines"]
+
+
+def test_misaligned_row_is_still_flagged(tmp_path):
+    path = _make_mixed_shape_fixture(tmp_path)
+    plan = _apply_mixed_shape_plan(path)
+    j2 = next(m for m in plan["moves"] if m["ref"] == "J2")
+    _move_symbol(path, "J2", j2["to"]["x_mm"], j2["to"]["y_mm"] + 1.27)
+
+    review = _run(_tools()["schematic_review_placement"](schematic_path=path))
+    assert review["success"] is True, review
+    assert review["clean"] is False
+    assert review["metrics"]["alignment_violations"] >= 1
+    row_devs = [d for d in review["metrics"]["alignment_deviations"] if d["axis"] == "row"]
+    assert any(d["ref"] == "J2" and d["deviation_mm"] == pytest.approx(1.27) for d in row_devs)
+
+
+def test_misaligned_column_is_still_flagged(tmp_path):
+    path = _make_mixed_shape_fixture(tmp_path)
+    plan = _apply_mixed_shape_plan(path)
+    u1 = next(m for m in plan["moves"] if m["ref"] == "U1")
+    ux, uy = u1["to"]["x_mm"], u1["to"]["y_mm"]
+    # Stack the mixed-shape mounting pad under the IC at the same origin X.
+    _move_symbol(path, "MH1", ux, uy + 20.32)
+    aligned = _run(_tools()["schematic_review_placement"](schematic_path=path))
+    assert aligned["success"] is True, aligned
+    assert aligned["metrics"]["alignment_violations"] == 0, aligned
+
+    _move_symbol(path, "MH1", ux + 1.27, uy + 20.32)
+    misaligned = _run(_tools()["schematic_review_placement"](schematic_path=path))
+    assert misaligned["success"] is True, misaligned
+    assert misaligned["clean"] is False
+    col_devs = [d for d in misaligned["metrics"]["alignment_deviations"] if d["axis"] == "column"]
+    assert col_devs
+    assert any(d["deviation_mm"] == pytest.approx(1.27) for d in col_devs)
 
 
 # ---------------------------------------------------------------------------

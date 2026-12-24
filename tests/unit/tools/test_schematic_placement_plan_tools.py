@@ -30,6 +30,7 @@ from kcaa.tools.schematic_placement_plan_tools import (
     _usable_area_for,
     register_schematic_placement_plan_tools,
 )
+from kcaa.tools.schematic_review_tools import register_schematic_review_tools
 from kcaa.tools.symbol_edit_tools import (
     _add_lib_symbol,
     _build_placed_symbol,
@@ -40,6 +41,7 @@ from kcaa.utils.skip_compat import safe_schematic
 from kcaa.utils.symbol_geometry import bboxes_overlap
 
 TOOLS_FIXTURE = Path(__file__).parent / "fixtures" / "tools_test.kicad_sch"
+MIXED_SHAPE_FIXTURE = Path(__file__).parent / "fixtures" / "mixed_shape_placement.kicad_sch"
 _SCH_UUID = "3464dcbd-1ccc-4401-a327-014edd11314f"
 
 _IC4_LIB = """
@@ -192,6 +194,12 @@ def _plan(**kwargs):
 
 def _apply(**kwargs):
     return asyncio.run(_tools()["schematic_apply_placement_plan"](**kwargs))
+
+
+def _review(**kwargs):
+    mock = _MockMCP()
+    register_schematic_review_tools(mock)
+    return asyncio.run(mock.tools["schematic_review_placement"](**kwargs))
 
 
 def _wire_node(x1: float, y1: float, x2: float, y2: float) -> list:
@@ -415,6 +423,33 @@ def _move_map(plan: dict) -> dict[tuple[str, int], dict]:
 
 def _group_map(plan: dict) -> dict[str, dict]:
     return {g["group"]: g for g in plan["groups"]}
+
+
+def _make_mixed_shape_fixture(tmp_path: Path, name: str = "mixed_shape.kicad_sch") -> str:
+    path = tmp_path / name
+    shutil.copy(MIXED_SHAPE_FIXTURE, path)
+    return str(path)
+
+
+def _connect_mixed_shape_fixture(path: str) -> None:
+    """Attach one shared label per non-power symbol group (prevents isolated)."""
+    labels = {
+        "connectors": "CONN",
+        "power": "DECOUPLE",
+        "sensing": "SENSE",
+        "series": "SERIES",
+        "mech": "MECH",
+    }
+    sch = safe_schematic(path)
+    for unit in _collect_units(sch):
+        if unit.is_power or not unit.group:
+            continue
+        for pin in unit.current_pins:
+            sch.new_from_list(_label_node(labels[unit.group], float(pin["x"]), float(pin["y"])))
+    save_schematic(path, sch)
+    bak = Path(path + ".bak")
+    if bak.exists():
+        bak.unlink()
 
 
 def _assert_no_layout_violations(path: str) -> None:
@@ -1278,3 +1313,53 @@ class TestMirrorOrientation:
             for number, _name, px, py in _pin_positions_at(unit, 0.0, 0.0, rotation_y)
         }
         assert pins_y["1"][0] < pins_y["3"][0]
+
+
+class TestMixedShapeAlignmentConsistency:
+    def test_mixed_shape_plan_apply_review_clean_and_predicted(self, tmp_path):
+        path = _make_mixed_shape_fixture(tmp_path)
+        order = ["connectors", "power", "sensing", "series", "mech"]
+        before = Path(path).read_bytes()
+
+        plan = _plan(schematic_path=path, group_order=order, min_clearance_mm=2.54)
+        assert plan.get("success") is True, plan
+        assert plan["violations"] == []
+        assert plan["metrics"]["group_count"] == 5
+        assert plan["metrics"]["placed_symbol_count"] == 17
+        assert plan["metrics"]["moved_count"] == 17
+        assert [g["group"] for g in plan["groups"]] == order
+        assert plan["metrics"]["alignment_violations"] == 0
+        predicted = plan["predicted_review"]
+        assert plan["predicted_review_clean"] is True
+        assert predicted["clean"] is True
+        assert predicted["alignment_violations"] == 0
+        assert predicted["alignment_deviations"] == []
+        assert predicted["alignment_max_deviation_mm"] == 0.0
+        assert Path(path).read_bytes() == before
+        assert not Path(path + ".bak").exists()
+
+        applied = _apply(plan_id=plan["plan_id"])
+        assert applied.get("success") is True, applied
+        assert applied["applied_count"] == 17
+        assert applied["metrics"]["alignment_violations"] == 0
+        _assert_no_layout_violations(path)
+
+        _connect_mixed_shape_fixture(path)
+        review = _review(schematic_path=path)
+        assert review.get("success") is True, review
+        assert review["clean"] is True, review
+        assert review["summary"]["violation_count"] == 0
+        assert review["summary"]["blocking_violation_count"] == 0
+        assert review["summary"]["ungrouped_count"] == 0
+        assert review["summary"]["unplaced_count"] == 0
+        assert review["summary"]["isolated_count"] == 0
+        assert review["summary"]["same_kind_misaligned_count"] == 0
+        assert review["metrics"]["alignment_violations"] == 0
+        assert review["metrics"]["alignment_deviations"] == []
+        assert review["metrics"]["alignment_max_deviation_mm"] == 0.0
+        assert review["metrics"]["alignment_violations"] == predicted["alignment_violations"]
+        assert review["metrics"]["alignment_deviations"] == predicted["alignment_deviations"]
+        assert (
+            review["metrics"]["alignment_max_deviation_mm"]
+            == predicted["alignment_max_deviation_mm"]
+        )
