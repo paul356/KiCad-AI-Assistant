@@ -90,6 +90,7 @@ schematic_plan_wiring(
     cross_group: str = "label",
     use_power_symbols: bool = True,
     use_global_labels: bool = False,
+    wire_labeled_nets: bool = False,
 ) -> dict
 ```
 
@@ -107,7 +108,10 @@ Hierarchical labels and sheets are supported.
   junctions, same-name local labels, same-name hierarchical labels and power
   symbols/power pins.  Same-name local labels connect only inside their own
   `.kicad_sch`; identical local-label names on two child pages are two
-  distinct design nets and are never merged by name.
+  distinct design nets and are never merged by name.  Logical net identity
+  always follows these label/bridge rules; `wire_labeled_nets=True` only
+  changes routing clusters to wire-only geometry on each page (see
+  **Existing connections and skips**).
 - **Hierarchical bridge** — a child hierarchical label named `H` joins the
   parent sheet symbol pin named `H` that references that child page (the pin
   position is the parent-side anchor).  A disconnected parent pin, an orphan
@@ -129,9 +133,22 @@ Hierarchical labels and sheets are supported.
   existing wire geometry, same-name labels, global/power unions or a valid
   hierarchical bridge are skipped rather than duplicated.  Skips record
   `already_connected`, `existing_label`, `power_symbol` or `no_connect`.
-  Power nets are recognized only by a power-symbol pin (`#PWR`/`#FLG` or a
-  `power:` symbol), never by name substrings.  `use_power_symbols=False`
-  treats a power-symbol net as an ordinary net for explicit routing/labels.
+  By default same-name labels also merge pin clusters, so a label-defined
+  net is skipped as `existing_label`.  With `wire_labeled_nets=True`
+  existing labels are treated as **net intent** instead of pre-existing
+  geometric connections: routing uses wire-only geometric clusters, so
+  pins joined only by labels are planned with real wire spans (the net is
+  no longer skipped as `existing_label`) while pins already joined by
+  existing wires remain `already_connected` and are not duplicated.
+  Existing labels are kept in place (never modified or deleted) and are
+  still used for net identity and as routing obstacles.  This is opt-in and
+  backward compatible: omitting the flag or passing `False` keeps the
+  label-first behavior.  `wire_labeled_nets` affects routing only and is
+  replayed by `schematic_apply_wiring_plan` from the recorded plan
+  parameters (including override re-plans).  Power nets are recognized only
+  by a power-symbol pin (`#PWR`/`#FLG` or a `power:` symbol), never by name
+  substrings.  `use_power_symbols=False` treats a power-symbol net as an
+  ordinary net for explicit routing/labels.
 - **Topology** — each net is decomposed by a deterministic Manhattan minimum
   spanning tree over geometric clusters within each page, favouring pins in
   the same non-empty `placement_group` and same row/column, with a fixed
@@ -142,6 +159,13 @@ Hierarchical labels and sheets are supported.
   use `cross_group="label"` (default: one label per group-connected cluster,
   or global with `use_global_labels=True`, placed at a free pin anchor or a
   short stub) or `cross_group="wire"` (route wires throughout the page).
+  With `wire_labeled_nets=True` the recommended pairing is
+  `cross_group="wire"`, which routes wires for all same-net clusters.
+  With `cross_group="label"`, within-group clusters still route wires, while
+  a cross-group edge whose two clusters already carry the net label is
+  reported explicitly as `edges[].status == "skipped"` /
+  `reason == "existing_label"` (span kind `"existing"`) instead of adding a
+  duplicate label; missing labels are placed normally.
   Label text defaults to the net name and must not overlap symbol bodies,
   pins, text, existing wires, any planned wire or other labels.  A generated
   label is scoped `"global"` (global label) only for an allowed cross-page
@@ -189,7 +213,9 @@ Hierarchical labels and sheets are supported.
     `sheet_file`, `nets` in old per-net shape, `conflicts`, `unresolved`),
   - `metrics` adds `unresolved_count`.
   `plan_id` derives from the hierarchy fingerprint, selected nets and
-  parameters (`schematic-wiring-hierarchy-v1`).
+  parameters (`schematic-wiring-hierarchy-v1`), including
+  `wire_labeled_nets` so opt-in and default plans never share a cached id or
+  payload.
 
 ### Response schema (multi-page additions)
 
@@ -204,6 +230,7 @@ Hierarchical labels and sheets are supported.
     "cross_group": "label",
     "use_power_symbols": false,
     "use_global_labels": false,
+    "wire_labeled_nets": false,
     "grid_mm": 1.27,
     "sheet_paths": ["/<root-uuid>", "/<root-uuid>/<sheet-uuid>"]
   },

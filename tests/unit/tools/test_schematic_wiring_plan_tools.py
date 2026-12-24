@@ -1668,3 +1668,340 @@ def test_plan_parameters_nets_are_sorted_and_cached(tmp_path):
     assert second["plan_id"] == first["plan_id"]
     assert second["parameters"]["nets"] == ["N1", "N2"]
     assert first == second
+
+
+# ---------------------------------------------------------------------------
+# Opt-in wiring of label-defined nets (#520)
+# ---------------------------------------------------------------------------
+
+
+def _labeled_net_fixture(tmp_path: Path, *, name: str = "wiring_labeled_optin.kicad_sch") -> str:
+    return _make_fixture(
+        tmp_path,
+        name=name,
+        resistors=[
+            ("RA", 50.8, 50.8),
+            ("RB", 76.2, 50.8),
+            ("RC", 63.5, 63.5),
+        ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g2"},
+        labels=[
+            ("N1", 50.8, 48.26),
+            ("N1", 76.2, 48.26),
+            ("N1", 63.5, 60.96),
+        ],
+    )
+
+
+def _n1_labels(path: str) -> list[tuple[str, float, float, str, str]]:
+    _fp, _text, tree = _read_raw_schematic(path)
+    return [
+        (
+            lbl["text"],
+            float(lbl["x"]),
+            float(lbl["y"]),
+            float(lbl["angle"]),
+            str(lbl["kind"]),
+        )
+        for lbl in wiring._extract_labels_full(tree)
+        if lbl["text"] == "N1"
+    ]
+
+
+@pytest.fixture(autouse=True)
+def _reset_wiring_plan_store():
+    with wiring._WIRING_PLANS_LOCK:
+        wiring._WIRING_PLANS.clear()
+    yield
+    with wiring._WIRING_PLANS_LOCK:
+        wiring._WIRING_PLANS.clear()
+
+
+def test_wire_labeled_nets_defaults_false_and_skips_existing_label(tmp_path):
+    path = _labeled_net_fixture(tmp_path)
+    default = _plan(schematic_path=path, nets=["N1"], cross_group="wire")
+    explicit = _plan(schematic_path=path, nets=["N1"], cross_group="wire", wire_labeled_nets=False)
+    assert default["success"] is True, default
+    assert default == explicit
+    assert default["parameters"]["wire_labeled_nets"] is False
+    net = default["nets"][0]
+    assert net["segments"] == []
+    assert net["spans"] == []
+    assert net["labels"] == []
+    assert any(s["reason"] == "existing_label" for s in net["skipped"])
+
+
+def test_wire_labeled_nets_opt_in_routes_apply_and_replan_no_duplicates(tmp_path):
+    path = _labeled_net_fixture(tmp_path)
+    before_bytes = Path(path).read_bytes()
+    before_partition = _partition(path)
+
+    plan = _plan(
+        schematic_path=path,
+        nets=["N1"],
+        cross_group="wire",
+        wire_labeled_nets=True,
+    )
+    assert plan["success"] is True, plan
+    assert plan["parameters"]["wire_labeled_nets"] is True
+    net = plan["nets"][0]
+    assert net["net"] == "N1"
+    assert net["segments"]
+    assert net["spans"]
+    assert not any(s["reason"] == "existing_label" for s in net["skipped"])
+    assert all(e["status"] == "routed" for e in net["edges"])
+    assert net["conflicts"] == []
+    _assert_segments_avoid_bodies(path, net)
+
+    repeat = _plan(
+        schematic_path=path,
+        nets=["N1"],
+        cross_group="wire",
+        wire_labeled_nets=True,
+    )
+    assert repeat == plan
+    assert repeat["plan_id"] == plan["plan_id"]
+
+    default = _plan(schematic_path=path, nets=["N1"], cross_group="wire")
+    assert default["plan_id"] != plan["plan_id"]
+    assert default["parameters"]["wire_labeled_nets"] is False
+    assert default["nets"][0]["segments"] == []
+    assert Path(path).read_bytes() == before_bytes
+
+    labels_before = _n1_labels(path)
+    assert len(labels_before) == 3
+    sch_before = safe_schematic(path)
+    wires_before = len(list(sch_before.wire))
+
+    applied = _apply(plan_id=plan["plan_id"], schematic_path=path)
+    assert applied["success"] is True, applied
+    assert applied["applied"]["segments"] == len(net["segments"]) > 0
+    assert applied["applied"]["labels"] == 0
+    assert applied["backup_path"] and Path(applied["backup_path"]).exists()
+    assert Path(path + ".bak").exists()
+    assert _partition(path) == before_partition
+
+    assert _n1_labels(path) == labels_before
+    sch_after = safe_schematic(path)
+    assert len(list(sch_after.wire)) == wires_before + len(net["segments"])
+
+    replan = _plan(
+        schematic_path=path,
+        nets=["N1"],
+        cross_group="wire",
+        wire_labeled_nets=True,
+    )
+    assert replan["plan_id"] != plan["plan_id"]
+    renet = replan["nets"][0]
+    assert renet["segments"] == []
+    assert renet["labels"] == []
+    assert any(s["reason"] == "already_connected" for s in renet["skipped"])
+
+    again = _apply(plan_id=plan["plan_id"], schematic_path=path)
+    assert again["reason"] == "stale_plan"
+    assert len(list(safe_schematic(path).wire)) == wires_before + len(net["segments"])
+
+
+def test_wire_labeled_nets_cross_group_label_rule_and_override_replay(tmp_path):
+    path = _make_fixture(
+        tmp_path,
+        name="wiring_labeled_crossgroup_label.kicad_sch",
+        resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8)],
+        groups={"RA": "g1", "RB": "g2"},
+        labels=[("N1", 50.8, 48.26), ("N1", 63.5, 48.26)],
+    )
+    plan = _plan(
+        schematic_path=path,
+        nets=["N1"],
+        cross_group="label",
+        wire_labeled_nets=True,
+    )
+    assert plan["success"] is True, plan
+    net = plan["nets"][0]
+    assert net["segments"] == []
+    assert net["labels"] == []
+    assert [(e["kind"], e["status"], e["reason"]) for e in net["edges"]] == [
+        ("label", "skipped", "existing_label")
+    ]
+    assert any(s["reason"] == "existing_label" for s in net["skipped"])
+    assert net["spans"] and net["spans"][0]["kind"] == "existing"
+
+    applied = _apply(
+        plan_id=plan["plan_id"],
+        schematic_path=path,
+        net_strategies={"N1": "wire"},
+        label_names={"N1": "N1"},
+    )
+    assert applied["success"] is True, applied
+    assert applied["applied"]["segments"] > 0
+    assert applied["applied"]["labels"] == 0
+    assert applied["applied"]["per_net"][0]["cross_group"] == "wire"
+    assert len(_n1_labels(path)) == 2
+
+    same_group_path = _make_fixture(
+        tmp_path,
+        name="wiring_labeled_crossgroup_label_same.kicad_sch",
+        resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8)],
+        groups={"RA": "g1", "RB": "g1"},
+        labels=[("N1", 50.8, 48.26), ("N1", 63.5, 48.26)],
+    )
+    same_plan = _plan(
+        schematic_path=same_group_path,
+        nets=["N1"],
+        cross_group="label",
+        wire_labeled_nets=True,
+    )
+    assert same_plan["success"] is True, same_plan
+    same_net = same_plan["nets"][0]
+    assert same_net["segments"]
+    assert same_net["labels"] == []
+    assert [(e["kind"], e["status"]) for e in same_net["edges"]] == [("within_group", "routed")]
+
+
+def test_wire_labeled_nets_guards_and_validation(tmp_path):
+    wired_path = _make_fixture(
+        tmp_path,
+        name="wiring_wired_guard.kicad_sch",
+        resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8)],
+        groups={"RA": "g1", "RB": "g2"},
+        wires=[(50.8, 48.26, 63.5, 48.26)],
+    )
+    wired_plan = _plan(schematic_path=wired_path, wire_labeled_nets=True)
+    assert wired_plan["success"] is True, wired_plan
+    wired_net = next(
+        n
+        for n in wired_plan["nets"]
+        if any(p["ref"] == "RA" and p["pin"] == "1" for p in n["pins"])
+        and any(p["ref"] == "RB" and p["pin"] == "1" for p in n["pins"])
+    )
+    assert wired_net["segments"] == []
+    assert wired_net["labels"] == []
+    assert any(s["reason"] == "already_connected" for s in wired_net["skipped"])
+
+    power_path = _make_fixture(
+        tmp_path,
+        name="wiring_power_guard.kicad_sch",
+        resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8)],
+        power=[("#PWR01", 50.8, 48.26), ("#PWR02", 63.5, 48.26)],
+        groups={"RA": "g1", "RB": "g2"},
+    )
+    power_plan = _plan(schematic_path=power_path, nets=["VCC"], wire_labeled_nets=True)
+    assert power_plan["success"] is True, power_plan
+    power_net = power_plan["nets"][0]
+    assert any(s["reason"] == "power_symbol" for s in power_net["skipped"])
+    assert power_net["segments"] == []
+    assert power_net["labels"] == []
+
+    nc_path = _make_fixture(
+        tmp_path,
+        name="wiring_nc_guard.kicad_sch",
+        resistors=[("RA", 50.8, 50.8), ("RB", 63.5, 50.8)],
+        groups={"RA": "g1", "RB": "g2"},
+        labels=[("N2", 50.8, 48.26), ("N2", 63.5, 48.26)],
+        extra_nodes=[
+            [
+                sexpdata.Symbol("no_connect"),
+                [sexpdata.Symbol("at"), 50.8, 48.26],
+                [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+            ]
+        ],
+    )
+    nc_plan = _plan(
+        schematic_path=nc_path,
+        nets=["N2"],
+        cross_group="wire",
+        wire_labeled_nets=True,
+    )
+    assert nc_plan["success"] is True, nc_plan
+    nc_net = nc_plan["nets"][0]
+    assert any(
+        s["reason"] == "no_connect" and any(p["ref"] == "RA" and p["pin"] == "1" for p in s["pins"])
+        for s in nc_net["skipped"]
+    )
+    assert nc_net["edges"] == []
+    assert nc_net["segments"] == []
+    assert nc_net["labels"] == []
+
+    for bad_value in ("yes", 1):
+        bad = _plan(schematic_path=wired_path, wire_labeled_nets=bad_value)
+        assert bad["reason"] == "invalid_argument", bad
+        assert "wire_labeled_nets must be a bool" in bad["error"]
+
+
+@pytest.mark.skipif(shutil.which("kicad-cli") is None, reason="kicad-cli not installed")
+def test_real_erc_label_defined_opt_in_apply_keeps_rules_unchanged(tmp_path, monkeypatch):
+    from collections import Counter
+
+    from kcaa.tools.erc_tools import register_erc_tools
+    from kcaa.utils import path_validator as path_validator_mod
+    from kcaa.utils import secure_subprocess as secure_subprocess_mod
+    from kcaa.utils.config import config
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    path = _make_fixture(
+        project,
+        name="board.kicad_sch",
+        resistors=[
+            ("RA", 50.8, 50.8),
+            ("RB", 76.2, 50.8),
+            ("RC", 63.5, 63.5),
+        ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g2"},
+        labels=[
+            ("N1", 50.8, 48.26),
+            ("N1", 76.2, 48.26),
+            ("N1", 63.5, 60.96),
+        ],
+    )
+    (project / "board.kicad_pro").write_text("{}\n", encoding="utf-8")
+    state_file = tmp_path / "project_state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "written_at": "2026-12-23T00:00:00Z",
+                "project_root": str(project),
+                "profile_file": "board.kicad_pro",
+                "pcb_files": [],
+                "schematic_files": ["board.kicad_sch"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KCAA_PROJECT_STATE_FILE", str(state_file))
+    monkeypatch.setattr(config, "get_kcaa_data_dir", lambda: str(tmp_path / "kcaa_data"))
+    monkeypatch.setattr(path_validator_mod, "_default_validator", None)
+    monkeypatch.setattr(secure_subprocess_mod, "_subprocess_runner", None)
+
+    erc_mock = _MockMCP()
+    register_erc_tools(erc_mock)
+
+    def _erc():
+        return asyncio.run(erc_mock.tools["run_erc"](schematic_path=path))
+
+    def _signature(result: dict) -> Counter:
+        return Counter((v.get("type"), v.get("severity")) for v in result.get("violations", []))
+
+    before = _erc()
+    assert before.get("success") is True, before
+    plan = _plan(
+        schematic_path=path,
+        nets=["N1"],
+        cross_group="wire",
+        wire_labeled_nets=True,
+    )
+    assert plan["success"] is True, plan
+    assert plan["nets"][0]["segments"]
+    applied = _apply(plan_id=plan["plan_id"], schematic_path=path)
+    assert applied["success"] is True, applied
+    assert applied["applied"]["segments"] == len(plan["nets"][0]["segments"])
+
+    after = _erc()
+    assert after.get("success") is True, after
+    assert _signature(after) == _signature(before), (
+        before.get("violations"),
+        after.get("violations"),
+    )
+    assert after.get("error_count") == before.get("error_count")
+    assert after.get("warning_count") == before.get("warning_count")

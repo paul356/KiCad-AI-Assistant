@@ -14,7 +14,8 @@ label placement and junctions.
    the current placement and the `placement_group` properties; it never moves
    symbols.
 2. **Plan (read-only)** — call `schematic_plan_wiring(schematic_path, nets?,
-   cross_group="label", use_power_symbols=True, use_global_labels=False)`.
+   cross_group="label", use_power_symbols=True, use_global_labels=False,
+   wire_labeled_nets=False)`.
    The input may be a root or child `.kicad_sch`; a hierarchical design is
    resolved to its root and every reachable page is planned independently.
    It writes nothing, creates no `.bak` and returns a deterministic `plan_id`
@@ -53,6 +54,15 @@ label placement and junctions.
      name substrings. `use_power_symbols=False` treats them as ordinary nets.
      Pins with no-connect flags are skipped; existing wires and same-label
      connections are skipped (`already_connected` / `existing_label`).
+     By default same-name labels also merge pin clusters, so a label-defined
+     net is skipped as `existing_label`. Pass `wire_labeled_nets=True`
+     (recommended with `cross_group="wire"`) to treat existing labels as net
+     intent: routing uses wire-only clusters and plans real wire spans for
+     label-defined nets without deleting or modifying the existing labels.
+     With `cross_group="label"`, cross-group edges whose labels already exist
+     remain explicitly `skipped`/`existing_label` (labels are the requested
+     connection); within-group edges still route wires. Apply replays the
+     recorded flag, including override re-plans.
    - Routing avoids symbol bodies, pins, existing wires/junctions/labels,
      no-connect flags, sheet blocks/sheet pins, all planned wires/labels and
      page/title-block bounds. If a path or label anchor cannot be placed
