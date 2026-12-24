@@ -5249,9 +5249,13 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         """Plan net-based schematic wiring without writing the schematic.
 
         Read-only: the ``.kicad_sch`` bytes, mtime and backups are untouched
-        and no ``.bak`` is created.  Flat (non-hierarchical) input keeps the
-        original single-page payload exactly; a root or child ``.kicad_sch`` in a
-        hierarchical design resolves all reachable pages through the project
+        and no ``.bak`` is created.  Flat (non-hierarchical) input preserves
+        the existing single-page payload fields and behavior; #520 adds
+        ``parameters.wire_labeled_nets`` to both single-page and multi-page
+        payloads and includes it in the plan-id hash, so deterministic/cached
+        plan IDs are recomputed versus pre-#520 (clients must not compare old
+        cached plan IDs).  A root or child ``.kicad_sch`` in a hierarchical
+        design resolves all reachable pages through the project
         root and plans every page independently.  Every page carries its
         ``sheet_path``/``sheet_file``; geometry (wires/junctions) is only
         generated within a page.  Cross-page connectivity follows KiCad
@@ -5279,12 +5283,17 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         existing labels are treated as net intent rather than pre-existing
         geometry: wire-only clusters are routed and same-name labels no longer
         collapse distinct pin clusters or skip the net as ``existing_label``.
-        Existing labels are never modified or deleted; use this with
-        ``cross_group="wire"`` (recommended) to generate real wires for a
-        label-defined design.  With ``cross_group="label"`` cross-group edges
-        whose labels already exist still report ``skipped``/``existing_label``
-        because labels are the requested connection mechanism, while
-        within-group edges route wires.  Power nets
+        Existing labels are never modified or deleted.  Recommended ordering:
+        place labels as net intent first, then call this tool with
+        ``wire_labeled_nets=True`` and ``cross_group="wire"`` to add real
+        wires while keeping the labels; default ``False`` leaves
+        label-defined nets as ``existing_label`` skips.  With
+        ``cross_group="label"`` cross-group edges whose labels already exist
+        still report ``skipped``/``existing_label`` because labels are the
+        requested connection mechanism, while within-group edges route wires.
+        ``schematic_apply_wiring_plan`` replays the recorded
+        ``wire_labeled_nets`` value when re-planning in memory (including
+        override re-plans).  Power nets
         are skipped only when the net contains a power-symbol pin, never by
         name substrings.  Multi-pin nets are decomposed into a deterministic
         Manhattan minimum spanning tree, favouring pins in the same non-empty

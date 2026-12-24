@@ -11,10 +11,13 @@ deterministic planner owns orthogonal routing, obstacle avoidance, label
 placement and junctions.  No random choices are used.
 
 Both placement and wiring plan/apply accept a single-page schematic or any
-page of a hierarchical (multi-sheet) design.  A single-page payload keeps the
-original schema and `plan_id` rules unchanged.  Multi-page payloads extend the
-same keys with `sheet_path` attribution and per-page objects; geometry is
-always written only inside its own `.kicad_sch`.
+page of a hierarchical (multi-sheet) design.  Existing single-page fields and
+behavior are preserved; #520 adds the `wire_labeled_nets` key to `parameters`
+for both single-page and multi-page plans and includes it in the `plan_id`
+hash, so deterministic/cached plan IDs are recomputed versus pre-#520
+(clients must not compare old cached plan IDs).  Multi-page payloads also add
+`sheet_path` attribution and per-page objects; geometry is always written only
+inside its own `.kicad_sch`.
 
 ## Reference end-to-end baseline
 
@@ -143,9 +146,13 @@ Hierarchical labels and sheets are supported.
   Existing labels are kept in place (never modified or deleted) and are
   still used for net identity and as routing obstacles.  This is opt-in and
   backward compatible: omitting the flag or passing `False` keeps the
-  label-first behavior.  `wire_labeled_nets` affects routing only and is
-  replayed by `schematic_apply_wiring_plan` from the recorded plan
-  parameters (including override re-plans).  Power nets are recognized only
+  label-first behavior.  Recommended ordering is to place labels as net
+  intent first, then call with `wire_labeled_nets=True` and
+  `cross_group="wire"` to add real wires while keeping the labels; default
+  `False` leaves label-defined nets as `existing_label` skips.
+  `wire_labeled_nets` affects routing only and is replayed by
+  `schematic_apply_wiring_plan` from the recorded plan parameters
+  (including override re-plans).  Power nets are recognized only
   by a power-symbol pin (`#PWR`/`#FLG` or a `power:` symbol), never by name
   substrings.  `use_power_symbols=False` treats a power-symbol net as an
   ordinary net for explicit routing/labels.
@@ -201,8 +208,10 @@ Hierarchical labels and sheets are supported.
   `skipped`, `conflicts`, `unresolved`).  Top-level per-net flattened items
   carry `sheet_path`/`sheet_file`, and ids (`PREFIX/S0`, `/J0`, `/L0`, `/E0`,
   `/C0`) are globally unique.
-- **Single-page payload** is unchanged from #497: no `unresolved`, no
-  `pages`, no `parameters.sheet_paths`.
+- **Single-page payload** preserves the #497 fields and behavior, with the
+  additive `parameters.wire_labeled_nets` key (also included in the
+  single-page `plan_id` hash): no `unresolved`, no `pages`, no
+  `parameters.sheet_paths`.
 - **Multi-page payload** keeps all old top-level keys and adds:
   - `parameters.sheet_paths` (ordered page paths),
   - per-net `name`, `scope`, `sheet_paths`, `pages[]`, `unresolved`,

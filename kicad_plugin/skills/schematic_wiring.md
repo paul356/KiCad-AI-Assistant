@@ -25,8 +25,9 @@ label placement and junctions.
    `conflicts`, `pages[]` per-page blocks and `unresolved`; plus aggregate
    `metrics` and flattened top-level `conflicts`/`unresolved`/`pages` on
    multi-page plans. All planned coordinates are on the 1.27 mm grid
-   (Manhattan routes, pin endpoints preserved). Single-page plans keep the
-   old payload keys.
+   (Manhattan routes, pin endpoints preserved). Single-page plans preserve
+   existing payload fields and add `parameters.wire_labeled_nets` (included
+   in the plan-id hash).
    - **Hierarchy semantics** — wires and junctions stay within one
      `.kicad_sch`. Same-name local labels connect only within their own page;
      identical local names on two child pages are distinct nets and are never
@@ -55,10 +56,11 @@ label placement and junctions.
      Pins with no-connect flags are skipped; existing wires and same-label
      connections are skipped (`already_connected` / `existing_label`).
      By default same-name labels also merge pin clusters, so a label-defined
-     net is skipped as `existing_label`. Pass `wire_labeled_nets=True`
-     (recommended with `cross_group="wire"`) to treat existing labels as net
-     intent: routing uses wire-only clusters and plans real wire spans for
-     label-defined nets without deleting or modifying the existing labels.
+     net is skipped as `existing_label`. Recommended order: place labels as
+     net intent first, then pass `wire_labeled_nets=True` with
+     `cross_group="wire"` to treat existing labels as net intent and plan
+     real wire spans for label-defined nets using wire-only clusters, without
+     deleting or modifying the existing labels.
      With `cross_group="label"`, cross-group edges whose labels already exist
      remain explicitly `skipped`/`existing_label` (labels are the requested
      connection); within-group edges still route wires. Apply replays the
