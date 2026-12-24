@@ -15,6 +15,7 @@ def _isolate_config(monkeypatch):
     """Clear inherited KiCad directory variables for deterministic detection."""
     for name in (
         "KICAD_APP_PATH",
+        "KICAD_CONFIG_DIR",
         "KICAD_STOCK_DATA_HOME",
         "KICAD10_SYMBOL_DIR",
         "KICAD_SYMBOL_DIR",
@@ -25,6 +26,8 @@ def _isolate_config(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("KICAD_VERSION", "10.0")
+    # No ambient kicad-cli on PATH: tests opt in explicitly when needed.
+    monkeypatch.setenv("PATH", "")
     monkeypatch.setattr(config_module, "_SYSTEM", "Linux")
 
 
@@ -179,3 +182,59 @@ def test_major_only_version_uses_versioned_default_root(tmp_path, monkeypatch):
     assert cfg.kicad_version == "10"
     assert cfg.kicad_app_path == str(kicad_root / "10.0")
     assert cfg.kicad_symbol_dir == str(kicad_root / "10.0" / "share" / "kicad" / "symbols")
+
+
+def _make_executable_cli(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\necho 10.0.6\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_app_path_derived_from_cli_symlink_on_path(tmp_path, monkeypatch):
+    """A kicad-cli symlink on PATH resolves to its AppDir install root."""
+    app = tmp_path / "AppDir"
+    cli = _make_executable_cli(app / "bin" / "kicad-cli")
+    footprints = app / "share" / "kicad" / "footprints"
+    footprints.mkdir(parents=True)
+    link_dir = tmp_path / "local-bin"
+    link_dir.mkdir()
+    (link_dir / "kicad-cli").symlink_to(cli)
+    monkeypatch.setenv("PATH", str(link_dir))
+
+    cfg = ServerConfig()
+
+    assert cfg.kicad_app_path == str(app)
+    assert cfg.kicad_footprint_dir == str(footprints)
+    assert cfg.get_env_vars()["KICAD10_FOOTPRINT_DIR"] == str(footprints)
+
+
+def test_stale_footprint_env_falls_back_to_installed_tree(tmp_path, monkeypatch):
+    """A nonexistent KICAD10_FOOTPRINT_DIR does not mask the installed tree."""
+    app = tmp_path / "AppDir"
+    _make_executable_cli(app / "bin" / "kicad-cli")
+    footprints = app / "share" / "kicad" / "footprints"
+    footprints.mkdir(parents=True)
+    monkeypatch.setenv("PATH", str(app / "bin"))
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path / "stale" / "footprints"))
+
+    cfg = ServerConfig()
+
+    assert cfg.kicad_footprint_dir == str(footprints)
+    assert cfg.get_env_vars()["KICAD10_FOOTPRINT_DIR"] == str(footprints)
+
+
+def test_valid_footprint_dir_override_is_honored(tmp_path, monkeypatch):
+    """An existing explicit footprint directory still wins over auto-detection."""
+    app = tmp_path / "AppDir"
+    _make_executable_cli(app / "bin" / "kicad-cli")
+    (app / "share" / "kicad" / "footprints").mkdir(parents=True)
+    custom = tmp_path / "custom-footprints"
+    custom.mkdir()
+    monkeypatch.setenv("PATH", str(app / "bin"))
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(custom))
+
+    cfg = ServerConfig()
+
+    assert cfg.kicad_footprint_dir == str(custom)
+    assert cfg.get_env_vars()["KICAD10_FOOTPRINT_DIR"] == str(custom)

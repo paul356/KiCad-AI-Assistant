@@ -491,11 +491,13 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         """List all available KiCad footprint libraries, optionally scoped to a project.
 
-        Returns libraries from the footprint index if it has been built;
-        falls back to a live fp-lib-table scan otherwise.  Run
-        ``sync_footprint_index`` first to populate the index.  With a
-        project_path only global libraries plus that project's own
-        fp-lib-table entries are listed; without one, global libraries only.
+        Library names and resolved paths come from the live effective
+        fp-lib-table list (the same resolution used by sync and placement);
+        the footprint index only enriches matching entries with cached
+        footprint counts.  Stale index rows whose path no longer matches the
+        resolved library are ignored.  With a project_path only global
+        libraries plus that project's own fp-lib-table entries are listed;
+        without one, global libraries only.
 
         Args:
             ctx: MCP context for progress reporting.
@@ -508,8 +510,10 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
 
         Returns:
             dict with:
-                libraries: list of {nickname, uri, description, footprint_count}
-                source: "index" or "live_scan"
+                libraries: list of {nickname, uri, raw_uri, description,
+                footprint_count, exists, indexed, ...}
+                source: "index" (all metadata matched the index) or
+                "live_scan"
                 count: total number of libraries found
         """
         if ctx:
@@ -517,60 +521,64 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
 
         mgr = get_footprint_index_manager(project_path)
         db_stats = mgr.get_stats()
-
-        if db_stats.library_count > 0:
-            lib_records = mgr.get_all_libraries()
-            libraries = [
-                {
-                    "nickname": r.library_name,
-                    "uri": r.dir_path,
-                    "description": r.description,
-                    "footprint_count": r.footprint_count,
-                }
-                for r in lib_records
-            ]
-            out: dict[str, Any] = {
-                "libraries": libraries,
-                "source": "index",
-                "count": len(libraries),
-                "scope": _footprint_scope(project_path),
-            }
-            hint = _footprint_scope_hint(project_path)
-            if not libraries and hint:
-                out["hint"] = hint
-            return out
-
-        # Fallback: live scan from fp-lib-table files
         table_paths = find_fp_lib_tables(project_path)
-        if not table_paths:
-            out = {
-                "libraries": [],
-                "table_files": [],
-                "count": 0,
-                "scope": _footprint_scope(project_path),
-                "warning": (f"No fp-lib-table files found for {_footprint_scope(project_path)}."),
-            }
+        # The live effective fp-lib-table list is the single source of truth
+        # shared with sync/placement resolution.  Index metadata is attached
+        # only when its stored dir_path still matches the resolved path, so a
+        # stale index row can never make a library look available while sync
+        # resolves a different (or missing) directory.
+        all_libraries = build_effective_library_list(project_path)
+
+        index_records: dict[str, Any] = {}
+        if db_stats.library_count > 0:
+            for rec in mgr.get_all_libraries():
+                index_records[rec.library_name] = rec
+
+        libraries: list[dict[str, Any]] = []
+        matched_index = 0
+        for lib in all_libraries:
+            uri = lib.get("uri", "")
+            exists = bool(uri) and os.path.isdir(uri)
+            rec = index_records.get(lib["nickname"])
+            indexed = False
+            footprint_count = 0
+            if (
+                rec is not None
+                and exists
+                and rec.dir_path
+                and os.path.realpath(rec.dir_path) == os.path.realpath(uri)
+            ):
+                indexed = True
+                matched_index += 1
+                footprint_count = rec.footprint_count
+            elif exists:
+                footprint_count = len(scan_footprint_library(uri))
+            entry = dict(lib)
+            entry["exists"] = exists
+            entry["footprint_count"] = footprint_count
+            entry["indexed"] = indexed
+            libraries.append(entry)
+
+        source = (
+            "index"
+            if db_stats.library_count > 0 and libraries and matched_index == len(libraries)
+            else "live_scan"
+        )
+        out: dict[str, Any] = {
+            "libraries": libraries,
+            "table_files": table_paths,
+            "source": source,
+            "count": len(libraries),
+            "scope": _footprint_scope(project_path),
+        }
+        if not table_paths and not libraries:
+            out["warning"] = f"No fp-lib-table files found for {_footprint_scope(project_path)}."
+        if source == "live_scan" and libraries:
+            out["hint"] = "Run sync_footprint_index to build the index for faster search."
+        if not libraries:
             hint = _footprint_scope_hint(project_path)
             if hint:
                 out["hint"] = hint
-            return out
-
-        all_libraries = build_effective_library_list(project_path)
-        for lib in all_libraries:
-            lib["exists"] = os.path.isdir(lib["uri"])
-
-        out = {
-            "libraries": all_libraries,
-            "table_files": table_paths,
-            "source": "live_scan",
-            "count": len(all_libraries),
-            "scope": _footprint_scope(project_path),
-            "hint": "Run sync_footprint_index to build the index for faster search.",
-        }
-        if not all_libraries:
-            project_hint = _footprint_scope_hint(project_path)
-            if project_hint:
-                out["hint"] = project_hint
         return out
 
     @mcp.tool()
@@ -706,12 +714,17 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
         db_stats = mgr.get_stats()
 
         lib_path: str | None = None
+        live_libs = {lib["nickname"]: lib for lib in build_effective_library_list(project_path)}
+        live_lib = live_libs.get(library_name)
 
-        if db_stats.library_count > 0:
+        if live_lib is not None:
+            # Live fp-lib-table resolution (with project-over-global
+            # precedence) is authoritative when the nickname is registered.
+            lib_path = live_lib.get("uri") or None
+        elif db_stats.library_count > 0:
             lib_records = mgr.get_all_libraries()
             project_id = normalize_project_id(project_path)
-            # Project-owned libraries take precedence over the global one
-            # with the same nickname.
+            # Project-owned index rows take precedence over global rows.
             for rec in lib_records:
                 if rec.library_name == library_name and rec.project == project_id:
                     lib_path = rec.dir_path
@@ -721,14 +734,6 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
                     if rec.library_name == library_name:
                         lib_path = rec.dir_path
                         break
-
-        if not lib_path:
-            # Fallback: live fp-lib-table scan
-            all_libs = build_effective_library_list(project_path)
-            for lib in all_libs:
-                if lib["nickname"] == library_name:
-                    lib_path = lib["uri"]
-                    break
 
         if not lib_path:
             out = {
@@ -838,14 +843,21 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
                 (rec for rec in mgr.get_all_libraries() if rec.library_name == library_name),
                 None,
             )
-        lib_path: str | None = index_rec.dir_path if index_rec is not None else None
-
-        if not lib_path:
-            # Fallback: live fp-lib-table scan
-            for lib in build_effective_library_list(project_path):
-                if lib["nickname"] == library_name:
-                    lib_path = lib["uri"]
-                    break
+        live_libs = {lib["nickname"]: lib for lib in build_effective_library_list(project_path)}
+        live_lib = live_libs.get(library_name)
+        stale_index = False
+        if live_lib is not None:
+            lib_path = live_lib.get("uri") or None
+            if index_rec is not None and not (
+                lib_path
+                and os.path.isdir(lib_path)
+                and index_rec.dir_path
+                and os.path.realpath(index_rec.dir_path) == os.path.realpath(lib_path)
+            ):
+                index_rec = None
+                stale_index = True
+        else:
+            lib_path = index_rec.dir_path if index_rec is not None else None
 
         if not lib_path:
             out = {
@@ -862,15 +874,15 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
             return out
 
         if not os.path.isdir(lib_path):
-            # Stale index entry, or a table URI that points nowhere: prefer
-            # any usable directory with the same nickname and scan it live.
+            # Table URI (or stale index path) that points nowhere: prefer any
+            # usable directory with the same nickname and scan it live.
             usable: str | None = None
-            for lib in build_effective_library_list(project_path):
-                if lib["nickname"] == library_name and os.path.isdir(lib["uri"]):
-                    usable = lib["uri"]
+            for lib in live_libs.values():
+                if lib["nickname"] == library_name and os.path.isdir(lib.get("uri", "")):
+                    usable = lib.get("uri")
                     break
             if usable is None:
-                if index_rec is not None:
+                if index_rec is not None or stale_index:
                     hint = "Run sync_footprint_index to refresh the index."
                 else:
                     hint = (

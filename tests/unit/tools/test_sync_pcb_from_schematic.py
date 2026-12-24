@@ -1270,3 +1270,149 @@ def test_greenfield_sync_with_project_local_legacy_parts(tools, tmp_path, monkey
     for item in moves:
         x, y, rotation = _fp_at(after[item["reference"]])
         assert (x, y, rotation) == pytest.approx((item["x"], item["y"], item["rotation"]))
+
+
+def _minimal_mod(name: str) -> str:
+    return (
+        f'(footprint "{name}"\n'
+        '\t(layer "F.Cu")\n'
+        "\t(attr smd)\n"
+        '\t(fp_text reference "REF**" (at 0 -1.5) (layer "F.SilkS") hide)\n'
+        f'\t(fp_text value "{name}" (at 0 1.5) (layer "F.Fab"))\n'
+        '\t(pad "1" smd rect (at -0.5 0) (size 0.5 0.5) '
+        '(layers "F.Cu" "F.Paste" "F.Mask"))\n'
+        '\t(pad "2" smd rect (at 0.5 0) (size 0.5 0.5) '
+        '(layers "F.Cu" "F.Paste" "F.Mask"))\n'
+        ")\n"
+    )
+
+
+def _isolate_fake_kicad_env(monkeypatch, app, xdg):
+    for key in list(os.environ):
+        if key.startswith("KICAD"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("KICAD_VERSION", "10")
+    monkeypatch.setenv("PATH", str(app / "bin"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+
+def test_fresh_project_resolves_global_libraries_end_to_end(tmp_path, monkeypatch):
+    """Regression #519: a fresh project with only a local ``parts`` table
+    resolves standard global libraries through the installed KiCad app tree
+    for both ``list_footprint_libraries`` and ``sync_pcb_from_schematic``."""
+    from kcaa.tools.pcb_library_tools import register_pcb_library_tools
+    from kcaa.tools.project_tools import _PCB_SKELETON
+    import kcaa.tools.sync_tools as sync_tools
+    import kcaa.utils.footprint_index_manager as fim
+
+    app = tmp_path / "AppDir"
+    cli = app / "bin" / "kicad-cli"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("#!/bin/sh\necho 10.0.6\n")
+    cli.chmod(0o755)
+    fp_root = app / "share" / "kicad" / "footprints"
+    global_libs = {
+        "Capacitor_SMD": ["C_0603_1608Metric"],
+        "Resistor_SMD": ["R_0603_1608Metric"],
+        "Diode_SMD": ["D_SOD-123F"],
+        "Package_SO": ["SO-8_3.9x4.9mm_P1.27mm"],
+        "Connector_PinHeader_2.54mm": ["PinHeader_1x02_P2.54mm_Vertical"],
+    }
+    for lib, names in global_libs.items():
+        d = fp_root / f"{lib}.pretty"
+        d.mkdir(parents=True)
+        for name in names:
+            (d / f"{name}.kicad_mod").write_text(_minimal_mod(name))
+
+    xdg = tmp_path / "xdg"
+    cfg_dir = xdg / "kicad" / "10.0"
+    cfg_dir.mkdir(parents=True)
+    table_entries = "\n".join(
+        f'\t(lib (name "{lib}") (type "KiCad") '
+        f'(uri "${{KICAD10_FOOTPRINT_DIR}}/{lib}.pretty") (options "") (descr ""))'
+        for lib in global_libs
+    )
+    (cfg_dir / "fp-lib-table").write_text(f"(fp_lib_table\n\t(version 7)\n{table_entries}\n)\n")
+
+    proj = tmp_path / "fresh"
+    parts = proj / "parts.pretty"
+    parts.mkdir(parents=True)
+    (parts / "LocalPart.kicad_mod").write_text(_minimal_mod("LocalPart"))
+    (proj / "fp-lib-table").write_text(
+        "(fp_lib_table\n\t(version 7)\n"
+        '\t(lib (name "parts") (type "KiCad") '
+        '(uri "${KIPRJMOD}/parts.pretty") (options "") (descr ""))\n)\n'
+    )
+    schematic = proj / "fresh.kicad_sch"
+    schematic.write_text("(kicad_sch\n\t(version 20231120)\n)\n")
+    board = proj / "fresh.kicad_pcb"
+    board.write_text(_PCB_SKELETON)
+
+    _isolate_fake_kicad_env(monkeypatch, app, xdg)
+    monkeypatch.setattr(fim, "_DEFAULT_DB_PATH", tmp_path / "fp_index.db")
+    monkeypatch.setattr(fim, "_singleton", None)
+
+    mcp = _MockMCP()
+    sync_tools.register_sync_tools(mcp)
+    register_pcb_library_tools(mcp)
+
+    listed = _run(mcp.tools["list_footprint_libraries"](project_path=str(proj), ctx=None))
+    by_nick = {lib["nickname"]: lib for lib in listed["libraries"]}
+    assert set(by_nick) == {"parts", *global_libs}
+    for lib_name in global_libs:
+        entry = by_nick[lib_name]
+        assert entry["uri"] == str(fp_root / f"{lib_name}.pretty")
+        assert entry["exists"] is True
+        assert entry["footprint_count"] == 1
+
+    components = {
+        "J2": {"footprint": "parts:LocalPart", "value": "J2", "lib_id": "X"},
+        "U1": {"footprint": "parts:LocalPart", "value": "U1", "lib_id": "X"},
+        "C1": {"footprint": "Capacitor_SMD:C_0603_1608Metric", "value": "C1", "lib_id": "X"},
+        "C2": {"footprint": "Capacitor_SMD:C_0603_1608Metric", "value": "C2", "lib_id": "X"},
+        "D1": {"footprint": "Diode_SMD:D_SOD-123F", "value": "D1", "lib_id": "X"},
+        "J1": {
+            "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+            "value": "J1",
+            "lib_id": "X",
+        },
+        "R1": {"footprint": "Resistor_SMD:R_0603_1608Metric", "value": "R1", "lib_id": "X"},
+        "R2": {"footprint": "Resistor_SMD:R_0603_1608Metric", "value": "R2", "lib_id": "X"},
+        "R3": {"footprint": "Resistor_SMD:R_0603_1608Metric", "value": "R3", "lib_id": "X"},
+        "TH1": {"footprint": "Resistor_SMD:R_0603_1608Metric", "value": "TH1", "lib_id": "X"},
+        "U2": {"footprint": "Package_SO:SO-8_3.9x4.9mm_P1.27mm", "value": "U2", "lib_id": "X"},
+    }
+    nets: dict[str, list[dict[str, str]]] = {}
+    for ref in components:
+        nets.setdefault(f"N_{ref}", []).append({"component": ref, "pin": "1"})
+        nets.setdefault("GND", []).append({"component": ref, "pin": "2"})
+    monkeypatch.setattr(
+        sync_tools,
+        "extract_netlist",
+        lambda _path: {"components": components, "nets": nets},
+    )
+
+    before = _board_bytes(str(board))
+    plan = _run(
+        mcp.tools["sync_pcb_from_schematic"](
+            schematic_path=str(schematic), pcb_path=str(board), dry_run=True, ctx=None
+        )
+    )
+    assert plan["success"] is True, plan
+    assert plan["unmatched"] == []
+    assert len(plan["added"]) == 11
+    assert {item["ref"] for item in plan["added"]} == set(components)
+    assert _board_bytes(str(board)) == before
+    assert not os.path.exists(str(board) + ".bak")
+
+    written = _run(
+        mcp.tools["sync_pcb_from_schematic"](
+            schematic_path=str(schematic), pcb_path=str(board), dry_run=False, ctx=None
+        )
+    )
+    assert written["success"] is True, written
+    assert written["unmatched"] == []
+    assert len(written["added"]) == 11
+    data = load_pcb(str(board))
+    refs = {get_fp_property(node, "Reference"): node for node in iter_footprint_nodes(data)}
+    assert set(refs) == set(components)
