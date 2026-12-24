@@ -708,6 +708,54 @@ class TestRegionConflictAvoidance:
         assert payload["converged"] is True
         assert payload["iterations"] == 1
 
+    def test_other_net_interior_traversal_of_endpoint_cell_is_avoided(self, tmp_path: Path):
+        text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+        body = [
+            _footprint("X40", [_pad(1, 40.5, 24.5, "XA"), _pad(2, 40.5, 30.5, "XA")]),
+            _footprint("X41", [_pad(1, 35.5, 24.5, "XB"), _pad(2, 45.5, 24.5, "XB")]),
+        ]
+        board = tmp_path / "endpoint_block.kicad_pcb"
+        board.write_text(text[:-1] + "\n" + "\n".join(body) + "\n)\n", encoding="utf-8")
+        shutil.copy(
+            _INTEGRATION_FIXTURE.with_suffix(".kicad_pro"),
+            board.with_suffix(".kicad_pro"),
+        )
+
+        def path_cells(payload: dict, net: str) -> list[tuple[str, int, int]]:
+            subnet = next(item for item in payload["subnets"] if item["net"] == net)
+            return [(node["layer"], node["col"], node["row"]) for node in subnet["path"]]
+
+        endpoint_cell = ("F.Cu", 20, 4)
+        baseline = assign_subnets(
+            str(board),
+            nets=["XA", "XB"],
+            pitch_mm=_PITCH,
+            track_width_mm=_TRACK_WIDTH,
+            clearance_mm=_CLEARANCE,
+            max_iterations=1,
+        )
+        assert endpoint_cell in path_cells(baseline, "XA")
+        assert endpoint_cell in path_cells(baseline, "XB")[1:-1]
+
+        negotiated = assign_subnets(
+            str(board),
+            nets=["XA", "XB"],
+            pitch_mm=_PITCH,
+            track_width_mm=_TRACK_WIDTH,
+            clearance_mm=_CLEARANCE,
+            max_iterations=10,
+            avoid_region_conflicts=True,
+        )
+        assert negotiated["all_routed"] is True
+        assert negotiated["unrouted"] == []
+        assert negotiated["total_overflow"] == 0.0
+        assert negotiated["converged"] is True
+        xa_cells = path_cells(negotiated, "XA")
+        xb_cells = path_cells(negotiated, "XB")
+        assert endpoint_cell in xa_cells
+        assert endpoint_cell not in xb_cells
+        assert set(xa_cells).isdisjoint(xb_cells)
+
     def test_avoid_region_conflicts_rejects_non_bool(self):
         with pytest.raises(ValueError, match="avoid_region_conflicts"):
             assign_subnets(
