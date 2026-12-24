@@ -17,7 +17,14 @@ The LLM owns groups and exceptions; the planner owns geometry.
    group_order?, min_clearance_mm?)` returns a deterministic `plan_id`,
    `groups[]` (bbox, rows, cols, members), per-unit `moves[]`
    (`from`/`to` `{x_mm, y_mm, rotation_deg}`, group, row, col, alignment and
-   orientation rationale), `metrics`, `violations` and `ungrouped`. It never
+   orientation rationale), `metrics`, `predicted_review`,
+   `predicted_review_clean`, `violations` and `ungrouped`. `predicted_review`
+   is the predicted alignment component of `schematic_review_placement` for
+   the planned movers at planned geometry (clean flag, `alignment_violations`,
+   deviations with group/axis/ref/unit/baseline, baselines and max deviation)
+   and matches the actual review alignment after apply, including sheet-block
+   review identities (`#SHEET_<uuid>`, resolved `placement_group` or
+   `__ungrouped__`, `kind: "sheet_symbol"`). It never
    writes the file or creates a `.bak`. Use `group_order` for flow hints
    (e.g. power → input → processing → output → connector); groups without a
    hint follow shared signal-net connectivity, never power/GND rails. If
@@ -39,15 +46,17 @@ The LLM owns groups and exceptions; the planner owns geometry.
      Multi-page payloads add `pages[]` (per-page plan objects), flattened
      top-level items with `sheet_path`/`sheet_file`, aggregate
      `metrics.page_count`/`per_page`, and `parameters.sheet_paths`;
-     single-page payloads keep the old schema exactly.
+     single-page payloads keep the existing schema plus the added
+     `predicted_review`/`predicted_review_clean` keys.
 3. **Review / adjust** — read `moves`, `metrics` and `violations`. The
    planner orders series chains left-to-right in one row, puts parallel
    2-pin branches (shared two signal nets, including multi-connection nets)
    above/below the trunk, aligns power/GND symbols on a rail column, places
    decoupling near its power pin, unifies pin-1 direction (accounting for an
    existing mirror) and keeps power up / GND down (rotations 0/90/180/270
-   only, never auto-mirror). Alignment and orientation metrics are checked
-   against independent layout anchors/geometry and the role rule table. The
+   only, never auto-mirror). Alignment uses placement origins shared with the
+   reviewer (mixed-shape pin/body offsets in a row/column are not flagged;
+   genuine origin drift is), and orientation uses the role rule table. The
    LLM may adjust exceptional symbols with `refs` / `units` subsets and
    `overrides` (`{"REF": {"x_mm": ...}}`, `{"REF.UNIT": {"rotation_deg": ...}}`
    or `{"SHEET:<uuid>": {"x_mm": ..., "y_mm": ...}}` for sheet blocks;
@@ -83,7 +92,9 @@ The LLM owns groups and exceptions; the planner owns geometry.
    class, no child expansion); child pages are reviewed independently with
    their own paper/title block. Violations cover page/title-block bounds,
    symbol overlap, off-grid, illegal rotation, clearance and pin-on-other-net
-   wire collision; metrics cover alignment violations/deviations, orientation
+   wire collision; metrics cover alignment violations/deviations (shared
+   placement-origin row/column baselines, so mixed-shape aligned rows/columns
+   are not flagged while genuine origin drift still is), orientation
    inconsistency, same-kind alignment, group bbox/density/blank ratio,
    spacing distribution, isolated symbols, estimated crossings and
    wirelength. `clean` is true only when hard violations and blocking

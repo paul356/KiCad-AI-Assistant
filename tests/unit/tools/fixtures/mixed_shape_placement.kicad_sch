@@ -1,0 +1,317 @@
+(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "3464dcbd-1ccc-4401-a327-014edd11314f") (paper "A4") (lib_symbols
+
+(symbol "Device:R_Small" (pin_numbers (hide yes)) (pin_names (offset 0.254) (hide yes)) (exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (duplicate_pin_numbers_are_jumpers no)
+
+(property "Reference" "R" (at 0 0 90) (show_name no) (do_not_autoplace no) (effects (font (size 1.016 1.016))))
+
+(property "Value" "R_Small" (at 1.778 0 90) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))
+
+(property "Footprint" "" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+
+(property "Datasheet" "" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+
+(property "Description" "Resistor, small symbol" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+
+(property "ki_keywords" "R resistor" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+
+(property "ki_fp_filters" "R_*" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+
+(symbol "R_Small_0_1"
+
+(rectangle (start -0.762 1.778) (end 0.762 -1.778) (stroke (width 0.2032) (type default)) (fill (type none))))
+
+(symbol "R_Small_1_1" (pin passive line (at 0 2.54 270) (length 0.762) (name "" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))) (pin passive line (at 0 -2.54 90) (length 0.762) (name "" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))) (embedded_fonts no))
+
+(symbol "Device:C" (pin_numbers (hide yes)) (pin_names (offset 0.254)) (exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (duplicate_pin_numbers_are_jumpers no)
+
+(property "Reference" "C" (at 0.635 2.54 0) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27)) (justify left)))
+
+(property "Value" "C" (at 0.635 -2.54 0) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27)) (justify left)))
+
+(property "Footprint" "" (at 0.9652 -3.81 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+
+(property "Datasheet" "" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+
+(property "Description" "Unpolarized capacitor" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+
+(property "ki_keywords" "cap capacitor" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+
+(property "ki_fp_filters" "C_*" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+
+(symbol "C_0_1"
+
+(polyline (pts
+
+(xy -2.032 0.762)
+
+(xy 2.032 0.762)) (stroke (width 0.508) (type default)) (fill (type none)))
+
+(polyline (pts
+
+(xy -2.032 -0.762)
+
+(xy 2.032 -0.762)) (stroke (width 0.508) (type default)) (fill (type none))))
+
+(symbol "C_1_1" (pin passive line (at 0 3.81 270) (length 2.794) (name "" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))) (pin passive line (at 0 -3.81 90) (length 2.794) (name "" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))) (embedded_fonts no))
+
+(symbol "Test:Conn3"
+
+(property "Reference" "J" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "Conn3" (at 0 -1 0) (effects (font (size 1.27 1.27))))
+
+(symbol "Conn3_0_1"
+
+(rectangle (start -2.54 1.27) (end 0 -6.35)))
+
+(symbol "Conn3_1_1" (pin passive line (at -5.08 -0.0 0) (length 2.54) (name "Pin_1" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))) (pin passive line (at -5.08 -2.54 0) (length 2.54) (name "Pin_2" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27))))) (pin passive line (at -5.08 -5.08 0) (length 2.54) (name "Pin_3" (effects (font (size 1.27 1.27)))) (number "3" (effects (font (size 1.27 1.27)))))))
+
+(symbol "Test:Conn6"
+
+(property "Reference" "J" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "Conn6" (at 0 -1 0) (effects (font (size 1.27 1.27))))
+
+(symbol "Conn6_0_1"
+
+(rectangle (start -2.54 1.27) (end 0 -13.969999999999999)))
+
+(symbol "Conn6_1_1" (pin passive line (at -5.08 -0.0 0) (length 2.54) (name "Pin_1" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))) (pin passive line (at -5.08 -2.54 0) (length 2.54) (name "Pin_2" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27))))) (pin passive line (at -5.08 -5.08 0) (length 2.54) (name "Pin_3" (effects (font (size 1.27 1.27)))) (number "3" (effects (font (size 1.27 1.27))))) (pin passive line (at -5.08 -7.62 0) (length 2.54) (name "Pin_4" (effects (font (size 1.27 1.27)))) (number "4" (effects (font (size 1.27 1.27))))) (pin passive line (at -5.08 -10.16 0) (length 2.54) (name "Pin_5" (effects (font (size 1.27 1.27)))) (number "5" (effects (font (size 1.27 1.27))))) (pin passive line (at -5.08 -12.7 0) (length 2.54) (name "Pin_6" (effects (font (size 1.27 1.27)))) (number "6" (effects (font (size 1.27 1.27)))))))
+
+(symbol "Test:MechIc"
+
+(property "Reference" "U" (at 0 5.08 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "MechIc" (at 0 -5.08 0) (effects (font (size 1.27 1.27))))
+
+(symbol "MechIc_0_1"
+
+(rectangle (start -5.08 5.08) (end 2.54 -5.08)))
+
+(symbol "MechIc_1_1" (pin passive line (at -7.62 2.54 0) (length 2.54) (name "P1" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))) (pin passive line (at -7.62 1.27 0) (length 2.54) (name "P2" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27))))) (pin passive line (at -7.62 0.0 0) (length 2.54) (name "P3" (effects (font (size 1.27 1.27)))) (number "3" (effects (font (size 1.27 1.27))))) (pin passive line (at -7.62 -1.27 0) (length 2.54) (name "P4" (effects (font (size 1.27 1.27)))) (number "4" (effects (font (size 1.27 1.27)))))))
+
+(symbol "Test:SensorIc"
+
+(property "Reference" "U" (at 0 5.08 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "SensorIc" (at 0 -5.08 0) (effects (font (size 1.27 1.27))))
+
+(symbol "SensorIc_0_1"
+
+(rectangle (start -5.08 5.08) (end 2.54 -5.08)))
+
+(symbol "SensorIc_1_1" (pin passive line (at -7.62 1.27 0) (length 2.54) (name "P1" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))) (pin passive line (at -7.62 0.635 0) (length 2.54) (name "P2" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27))))) (pin passive line (at -7.62 0.0 0) (length 2.54) (name "P3" (effects (font (size 1.27 1.27)))) (number "3" (effects (font (size 1.27 1.27))))) (pin passive line (at -7.62 -0.635 0) (length 2.54) (name "P4" (effects (font (size 1.27 1.27)))) (number "4" (effects (font (size 1.27 1.27)))))))
+
+(symbol "Test:MountPad"
+
+(property "Reference" "H" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "MountPad" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))
+
+(symbol "MountPad_0_1" (circle (center 0 0) (radius 1.27) (stroke (width 0) (type default)) (fill (type none))))
+
+(symbol "MountPad_1_1" (pin passive line (at 0 0 0) (length 0) (name "1" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))))
+
+(symbol "power:VCC" (power)
+
+(property "Reference" "#PWR" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Value" "VCC" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+
+(symbol "VCC_0_1"
+
+(polyline (pts
+
+(xy 0 0)
+
+(xy 0 2.54)) (stroke (width 0) (type default)) (fill (type none))))
+
+(symbol "VCC_1_1" (pin power_in line (at 0 0 90) (length 0) (name "VCC" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))))
+
+(symbol "power:GND" (power)
+
+(property "Reference" "#PWR" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Value" "GND" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))
+
+(symbol "GND_0_1"
+
+(polyline (pts
+
+(xy 0 0)
+
+(xy 0 -2.54)) (stroke (width 0) (type default)) (fill (type none))))
+
+(symbol "GND_1_1" (pin power_in line (at 0 0 270) (length 0) (name "GND" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))))) (sheet_instances (path "/" (page "1"))) (embedded_fonts no)
+
+(symbol (lib_id "Test:Conn3") (at 20.0 30.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "ad2d8ec3-528e-4f01-a663-f6632ea9328c")
+
+(property "Reference" "J1" (at 17.46 26.13 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "Conn3" (at 17.46 28.53 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "6389f6ce-f728-4708-be0a-735533c137e9")) (pin "2" (uuid "40de42c6-9685-4df7-8b7b-f64062e95903")) (pin "3" (uuid "8f4bf1fd-e1e5-41f9-bd9e-6256786e4348")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "J1") (unit 1))))
+
+(property "placement_group" "connectors" (at 17.46 28.53 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Test:Conn6") (at 30.0 30.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "42a25ca1-035d-4032-a6dd-f2994fbdbc01")
+
+(property "Reference" "J2" (at 27.46 26.13 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "Conn6" (at 27.46 28.53 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "2fee60ad-04a3-4ad4-8923-1d9c01510531")) (pin "2" (uuid "802815ab-54de-49ff-8e3e-b56681487373")) (pin "3" (uuid "f12687f9-50af-44ad-af2e-97e2b1fefd3b")) (pin "4" (uuid "929bbdc3-8db4-4092-a237-6a23447717f2")) (pin "5" (uuid "e453e593-92dd-46c3-90e2-0c2d8c7dd824")) (pin "6" (uuid "56bd551f-efe2-4871-9753-de4e53ab068e")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "J2") (unit 1))))
+
+(property "placement_group" "connectors" (at 27.46 28.53 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Test:Conn3") (at 40.0 30.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "9d03cc69-b836-421c-8abc-2ae3ca6c8170")
+
+(property "Reference" "J3" (at 37.46 26.13 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "Conn3" (at 37.46 28.53 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "818c49d4-7715-45fe-b013-0a30a922134a")) (pin "2" (uuid "aea7cab4-bdb4-4c01-9386-e33eba55301a")) (pin "3" (uuid "d8df7871-9da3-4a5c-87fb-ac730db99f5b")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "J3") (unit 1))))
+
+(property "placement_group" "connectors" (at 37.46 28.53 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Test:Conn3") (at 50.0 30.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "7c8da297-579e-4d33-88cc-163b0a804929")
+
+(property "Reference" "J4" (at 47.46 26.13 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "Conn3" (at 47.46 28.53 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "f55b3d8f-b7be-43e5-859e-ffa3761aa25e")) (pin "2" (uuid "f644c648-d952-4aad-839e-718f672dc69b")) (pin "3" (uuid "5c2d2fa3-5aec-49b4-9e69-1a9496a6987e")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "J4") (unit 1))))
+
+(property "placement_group" "connectors" (at 47.46 28.53 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Test:Conn3") (at 60.0 30.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "692b1025-9be8-4e40-971e-f4dd20b6c8f4")
+
+(property "Reference" "J5" (at 57.46 26.13 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "Conn3" (at 57.46 28.53 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "ccc849d9-ec8c-4a5e-97a8-1c68d10d6132")) (pin "2" (uuid "10d4d709-4b06-48ff-a046-615136b9485b")) (pin "3" (uuid "96c0d27b-2d54-4576-acc9-b9bb4beebe01")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "J5") (unit 1))))
+
+(property "placement_group" "connectors" (at 57.46 28.53 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "power:VCC") (at 20.0 50.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "3fc62e79-be10-49bf-bc61-bd8137c2c794")
+
+(property "Reference" "#PWR01" (at 20.0 44.86 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Value" "VCC" (at 20.0 47.26 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "91284b4b-7baf-431c-8360-d3e6b8b9173d")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "#PWR01") (unit 1))))
+
+(property "placement_group" "power" (at 20.0 47.26 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "power:GND") (at 30.0 50.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "e238bed1-a897-43a3-9571-d6d81197c98d")
+
+(property "Reference" "#PWR02" (at 30.0 47.4 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Value" "GND" (at 30.0 49.8 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "91387e45-bfce-4c4a-8386-4b4e5c84bd64")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "#PWR02") (unit 1))))
+
+(property "placement_group" "power" (at 30.0 49.8 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Device:C") (at 40.0 50.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "77e54fbb-a926-4943-950e-e439ecdf7469")
+
+(property "Reference" "C101" (at 40.0 43.59 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "100n" (at 40.0 45.99 0) (effects (font (size 1.27 1.27))))
+
+(property "Footprint" "" (at 40.9652 53.81 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Datasheet" "" (at 40.0 50.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Description" "Unpolarized capacitor" (at 40.0 50.0 0) (effects (font (size 1.27 1.27)) (hide yes))) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "C101") (unit 1))))
+
+(property "placement_group" "power" (at 40.0 45.99 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Test:SensorIc") (at 20.0 70.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "b1f78add-2677-47e1-bc90-6255b7b26a88")
+
+(property "Reference" "U2" (at 17.46 62.32 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "SensorIc" (at 17.46 64.72 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "d26da0ad-2867-43a6-b966-df011d7b0c55")) (pin "2" (uuid "a01c2df6-7e94-450b-9791-93a5c2d4a881")) (pin "3" (uuid "aa45a042-97ca-4a5d-8dbf-8050c6821fa6")) (pin "4" (uuid "a08af29f-6416-42c9-b629-b82dd1ed2d49")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "U2") (unit 1))))
+
+(property "placement_group" "sensing" (at 17.46 64.72 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Device:R_Small") (at 30.0 70.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "aa24f12a-5261-4880-bd19-a166efb2289b")
+
+(property "Reference" "R201" (at 30.0 64.86 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "10k" (at 30.0 67.26 0) (effects (font (size 1.27 1.27))))
+
+(property "Footprint" "" (at 30.0 70.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Datasheet" "" (at 30.0 70.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Description" "Resistor, small symbol" (at 30.0 70.0 0) (effects (font (size 1.27 1.27)) (hide yes))) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "R201") (unit 1))))
+
+(property "placement_group" "sensing" (at 30.0 67.26 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Device:R_Small") (at 40.0 70.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "e35ad231-6b08-4a64-86ad-43808f032570")
+
+(property "Reference" "R202" (at 40.0 64.86 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "10k" (at 40.0 67.26 0) (effects (font (size 1.27 1.27))))
+
+(property "Footprint" "" (at 40.0 70.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Datasheet" "" (at 40.0 70.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Description" "Resistor, small symbol" (at 40.0 70.0 0) (effects (font (size 1.27 1.27)) (hide yes))) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "R202") (unit 1))))
+
+(property "placement_group" "sensing" (at 40.0 67.26 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Device:R_Small") (at 20.0 90.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "f749dbb5-0790-45a7-be80-30f22a8f93d3")
+
+(property "Reference" "R101" (at 20.0 84.86 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "10k" (at 20.0 87.26 0) (effects (font (size 1.27 1.27))))
+
+(property "Footprint" "" (at 20.0 90.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Datasheet" "" (at 20.0 90.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Description" "Resistor, small symbol" (at 20.0 90.0 0) (effects (font (size 1.27 1.27)) (hide yes))) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "R101") (unit 1))))
+
+(property "placement_group" "series" (at 20.0 87.26 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Device:R_Small") (at 30.0 90.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "595f6d35-b6c0-421b-af8d-d1901bf7b48d")
+
+(property "Reference" "R102" (at 30.0 84.86 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "10k" (at 30.0 87.26 0) (effects (font (size 1.27 1.27))))
+
+(property "Footprint" "" (at 30.0 90.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Datasheet" "" (at 30.0 90.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Description" "Resistor, small symbol" (at 30.0 90.0 0) (effects (font (size 1.27 1.27)) (hide yes))) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "R102") (unit 1))))
+
+(property "placement_group" "series" (at 30.0 87.26 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Device:R_Small") (at 40.0 90.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "d0d69cce-77ae-4c21-b02f-92a8373f0450")
+
+(property "Reference" "R103" (at 40.0 84.86 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "10k" (at 40.0 87.26 0) (effects (font (size 1.27 1.27))))
+
+(property "Footprint" "" (at 40.0 90.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Datasheet" "" (at 40.0 90.0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+
+(property "Description" "Resistor, small symbol" (at 40.0 90.0 0) (effects (font (size 1.27 1.27)) (hide yes))) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "R103") (unit 1))))
+
+(property "placement_group" "series" (at 40.0 87.26 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Test:MechIc") (at 20.0 110.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "0f02a0d3-8026-4f8e-a46d-fff38cdb4c87")
+
+(property "Reference" "U1" (at 17.46 102.32 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "MechIc" (at 17.46 104.72 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "ab792ec7-6cd6-4985-9a94-d96c0b5566a5")) (pin "2" (uuid "eb68a4bb-aab4-4aa6-a641-e84fd880e095")) (pin "3" (uuid "329f8c60-dfbd-48bc-a02c-494690f4dc4c")) (pin "4" (uuid "730cf187-06db-42fc-b13c-c29a2d6373ea")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "U1") (unit 1))))
+
+(property "placement_group" "mech" (at 17.46 104.72 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Test:MountPad") (at 30.0 110.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "e7d52480-8270-458d-89e9-ba32dc04a367")
+
+(property "Reference" "MH1" (at 30.0 106.13 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "MountPad" (at 30.0 108.53 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "0b26327d-6f62-482e-893a-34d9c80b62db")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "MH1") (unit 1))))
+
+(property "placement_group" "mech" (at 30.0 108.53 0) (effects (font (size 1.27 1.27)) (hide yes))))
+
+(symbol (lib_id "Test:MountPad") (at 40.0 110.0 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (fields_autoplaced yes) (uuid "fc52f595-94a9-459f-89c9-96a76a2d6553")
+
+(property "Reference" "MH2" (at 40.0 106.13 0) (effects (font (size 1.27 1.27))))
+
+(property "Value" "MountPad" (at 40.0 108.53 0) (effects (font (size 1.27 1.27)))) (pin "1" (uuid "35eadde7-c6a8-48f5-b63d-46d9cf426fb0")) (instances (project "fixture" (path "/3464dcbd-1ccc-4401-a327-014edd11314f" (reference "MH2") (unit 1))))
+
+(property "placement_group" "mech" (at 40.0 108.53 0) (effects (font (size 1.27 1.27)) (hide yes)))))

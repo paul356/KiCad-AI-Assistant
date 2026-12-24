@@ -19,6 +19,7 @@ import pytest
 import sexpdata
 
 from kcaa.tools.schematic_group_tools import _GROUP_PROPERTY, _set_sym_property
+import kcaa.tools.schematic_placement_plan_tools as placement_mod
 from kcaa.tools.schematic_placement_plan_tools import (
     GRID_MM,
     _alignment_violations,
@@ -27,9 +28,12 @@ from kcaa.tools.schematic_placement_plan_tools import (
     _current_bbox,
     _expected_rotation_for_role,
     _pin_positions_at,
+    _predicted_alignment_review,
     _usable_area_for,
+    _world_bbox_at,
     register_schematic_placement_plan_tools,
 )
+from kcaa.tools.schematic_review_tools import register_schematic_review_tools
 from kcaa.tools.symbol_edit_tools import (
     _add_lib_symbol,
     _build_placed_symbol,
@@ -40,6 +44,7 @@ from kcaa.utils.skip_compat import safe_schematic
 from kcaa.utils.symbol_geometry import bboxes_overlap
 
 TOOLS_FIXTURE = Path(__file__).parent / "fixtures" / "tools_test.kicad_sch"
+MIXED_SHAPE_FIXTURE = Path(__file__).parent / "fixtures" / "mixed_shape_placement.kicad_sch"
 _SCH_UUID = "3464dcbd-1ccc-4401-a327-014edd11314f"
 
 _IC4_LIB = """
@@ -192,6 +197,12 @@ def _plan(**kwargs):
 
 def _apply(**kwargs):
     return asyncio.run(_tools()["schematic_apply_placement_plan"](**kwargs))
+
+
+def _review(**kwargs):
+    mock = _MockMCP()
+    register_schematic_review_tools(mock)
+    return asyncio.run(mock.tools["schematic_review_placement"](**kwargs))
 
 
 def _wire_node(x1: float, y1: float, x2: float, y2: float) -> list:
@@ -415,6 +426,33 @@ def _move_map(plan: dict) -> dict[tuple[str, int], dict]:
 
 def _group_map(plan: dict) -> dict[str, dict]:
     return {g["group"]: g for g in plan["groups"]}
+
+
+def _make_mixed_shape_fixture(tmp_path: Path, name: str = "mixed_shape.kicad_sch") -> str:
+    path = tmp_path / name
+    shutil.copy(MIXED_SHAPE_FIXTURE, path)
+    return str(path)
+
+
+def _connect_mixed_shape_fixture(path: str) -> None:
+    """Attach one shared label per non-power symbol group (prevents isolated)."""
+    labels = {
+        "connectors": "CONN",
+        "power": "DECOUPLE",
+        "sensing": "SENSE",
+        "series": "SERIES",
+        "mech": "MECH",
+    }
+    sch = safe_schematic(path)
+    for unit in _collect_units(sch):
+        if unit.is_power or not unit.group:
+            continue
+        for pin in unit.current_pins:
+            sch.new_from_list(_label_node(labels[unit.group], float(pin["x"]), float(pin["y"])))
+    save_schematic(path, sch)
+    bak = Path(path + ".bak")
+    if bak.exists():
+        bak.unlink()
 
 
 def _assert_no_layout_violations(path: str) -> None:
@@ -1278,3 +1316,127 @@ class TestMirrorOrientation:
             for number, _name, px, py in _pin_positions_at(unit, 0.0, 0.0, rotation_y)
         }
         assert pins_y["1"][0] < pins_y["3"][0]
+
+
+class TestMixedShapeAlignmentConsistency:
+    def test_mixed_shape_plan_apply_review_clean_and_predicted(self, tmp_path):
+        path = _make_mixed_shape_fixture(tmp_path)
+        order = ["connectors", "power", "sensing", "series", "mech"]
+        before = Path(path).read_bytes()
+
+        plan = _plan(schematic_path=path, group_order=order, min_clearance_mm=2.54)
+        assert plan.get("success") is True, plan
+        assert plan["violations"] == []
+        assert plan["metrics"]["group_count"] == 5
+        assert plan["metrics"]["placed_symbol_count"] == 17
+        assert plan["metrics"]["moved_count"] == 17
+        assert [g["group"] for g in plan["groups"]] == order
+        assert plan["metrics"]["alignment_violations"] == 0
+        predicted = plan["predicted_review"]
+        assert plan["predicted_review_clean"] is True
+        assert predicted["clean"] is True
+        assert predicted["alignment_violations"] == 0
+        assert predicted["alignment_deviations"] == []
+        assert predicted["alignment_max_deviation_mm"] == 0.0
+        assert predicted["alignment_baselines"]
+        assert Path(path).read_bytes() == before
+        assert not Path(path + ".bak").exists()
+
+        applied = _apply(plan_id=plan["plan_id"])
+        assert applied.get("success") is True, applied
+        assert applied["applied_count"] == 17
+        assert applied["metrics"]["alignment_violations"] == 0
+        _assert_no_layout_violations(path)
+
+        _connect_mixed_shape_fixture(path)
+        review = _review(schematic_path=path)
+        assert review.get("success") is True, review
+        assert review["clean"] is True, review
+        assert review["summary"]["violation_count"] == 0
+        assert review["summary"]["blocking_violation_count"] == 0
+        assert review["summary"]["ungrouped_count"] == 0
+        assert review["summary"]["unplaced_count"] == 0
+        assert review["summary"]["isolated_count"] == 0
+        assert review["summary"]["same_kind_misaligned_count"] == 0
+        assert review["metrics"]["alignment_violations"] == 0
+        assert review["metrics"]["alignment_deviations"] == []
+        assert review["metrics"]["alignment_baselines"] == predicted["alignment_baselines"]
+        assert review["metrics"]["alignment_max_deviation_mm"] == 0.0
+        assert review["metrics"]["alignment_violations"] == predicted["alignment_violations"]
+        assert review["metrics"]["alignment_deviations"] == predicted["alignment_deviations"]
+        assert (
+            review["metrics"]["alignment_max_deviation_mm"]
+            == predicted["alignment_max_deviation_mm"]
+        )
+
+    def test_prediction_reports_nonzero_alignment_deviation_fields(self, tmp_path):
+        path = _make_mixed_shape_fixture(tmp_path)
+        units = _collect_units(safe_schematic(path))
+        positions = {unit.key: (unit.x, unit.y, unit.rot_int) for unit in units}
+        j2 = next(unit for unit in units if unit.key == ("J2", 1))
+        positions[j2.key] = (j2.x, j2.y + 1.27, j2.rot_int)
+        bboxes = {unit.key: _world_bbox_at(unit, *positions[unit.key]) for unit in units}
+
+        predicted = _predicted_alignment_review(units, bboxes, positions)
+
+        assert predicted["clean"] is False
+        assert predicted["alignment_violations"] == 1
+        assert predicted["alignment_max_deviation_mm"] == pytest.approx(1.27)
+        assert predicted["alignment_deviations"] == [
+            {
+                "rule": "alignment_violation",
+                "type": "alignment_violation",
+                "group": "connectors",
+                "axis": "row",
+                "ref": "J2",
+                "unit": 1,
+                "baseline_mm": 31.27,
+                "reference_mm": 30.0,
+                "deviation_mm": 1.27,
+                "x_mm": 30.0,
+                "y_mm": 31.27,
+                "message": "J2 unit 1 breaks connectors row baseline by 1.2700 mm",
+            }
+        ]
+        assert predicted["alignment_baselines"]
+
+    def test_plan_metrics_follow_nonzero_predicted_review(self, tmp_path, monkeypatch):
+        path = _make_mixed_shape_fixture(tmp_path)
+        original = placement_mod._predicted_alignment_review
+
+        def shifted_prediction(units, bboxes, positions):
+            shifted = dict(positions)
+            key = ("J2", 1)
+            x, y, rotation = shifted[key]
+            shifted[key] = (x, y + 1.27, rotation)
+            shifted_bboxes = {unit.key: _world_bbox_at(unit, *shifted[unit.key]) for unit in units}
+            return original(units, shifted_bboxes, shifted)
+
+        monkeypatch.setattr(placement_mod, "_predicted_alignment_review", shifted_prediction)
+        order = ["connectors", "power", "sensing", "series", "mech"]
+        plan = _plan(schematic_path=path, group_order=order, min_clearance_mm=2.54)
+        assert plan.get("success") is True, plan
+        predicted = plan["predicted_review"]
+        assert plan["predicted_review_clean"] is False
+        assert predicted["clean"] is False
+        assert predicted["alignment_violations"] == 1
+        assert plan["metrics"]["alignment_violations"] == predicted["alignment_violations"]
+        assert predicted["alignment_deviations"] == [
+            {
+                "rule": "alignment_violation",
+                "type": "alignment_violation",
+                "group": "connectors",
+                "axis": "row",
+                "ref": "J2",
+                "unit": 1,
+                "baseline_mm": 12.7,
+                "reference_mm": 11.43,
+                "deviation_mm": 1.27,
+                "x_mm": 15.24,
+                "y_mm": 12.7,
+                "message": "J2 unit 1 breaks connectors row baseline by 1.2700 mm",
+                "sheet_path": f"/{_SCH_UUID}",
+                "sheet_file": "mixed_shape.kicad_sch",
+            }
+        ]
+        assert predicted["alignment_baselines"]

@@ -629,15 +629,34 @@ two signal nets use rows above/below the trunk (even when a net touches more
 than two connected nodes), power/GND symbols align on a rail column and
 decoupling devices sit next to their power row. Rotations are 0/90/180/270
 only; multi-pin pin-1 direction accounts for an existing mirror without
-changing it. Alignment/orientation metrics are verified against independent
-layout anchors/geometry and the role rule table. All coordinates are on the
-1.27 mm grid inside the usable page area (margins and title block excluded).
+changing it. Plan `predicted_review` and `metrics.alignment_violations` use
+the shared bbox-overlap placement-origin alignment geometry (same rule as
+`schematic_review_placement`); apply-time metrics verify selected moves
+against independent layout row/column anchors and the same origin baseline,
+and orientation metrics against the role rule table. Alignment shares the
+reviewer's placement-origin convention: symbols aligned by origin in a
+row/column are not flagged for mixed-shape pin-mean or body-center offsets
+(connectors of different pin counts, IC vs power/mounting symbols), while
+genuine origin drift is reported. All coordinates are on the 1.27 mm grid
+inside the usable page area (margins and title block excluded).
 Returns `plan_id` (bound to the file/hierarchy fingerprint and options),
-`groups`, per-unit `moves`, `metrics`, `violations` and `ungrouped`.
-Single-page payloads keep that schema exactly. For hierarchical multi-sheet
+`groups`, per-unit `moves`, `metrics`, `predicted_review`,
+`predicted_review_clean`, `violations` and `ungrouped`. `predicted_review`
+reports the predicted `schematic_review_placement` alignment status for the
+planned movers at their planned geometry with the review field names:
+`clean` (alignment-clean boolean), `alignment_violations`,
+`alignment_deviations` (group/axis/ref/unit/baseline/reference/deviation and
+message), `alignment_baselines` and `alignment_max_deviation_mm` (entries
+carry `sheet_path`/`sheet_file` like review); `predicted_review_clean`
+mirrors `clean`, and `metrics.alignment_violations` equals the predicted
+count. Sheet blocks use review identifiers in predicted entries:
+`#SHEET_<uuid>` refs, resolved `placement_group` (or `__ungrouped__`) and
+`kind: "sheet_symbol"`. Single-page
+payloads keep that schema plus these added keys. For hierarchical multi-sheet
 input (root or child page) every reachable page is planned independently;
-the payload adds `pages[]`, flattens top-level items with `sheet_path`/
-`sheet_file`, aggregates `metrics.page_count`/`per_page`, and adds
+the payload adds `pages[]` (each page also carries `predicted_review`),
+flattens top-level items with `sheet_path`/`sheet_file`, aggregates `metrics`
+(and `predicted_review`) with `page_count`/`per_page`, and adds
 `parameters.sheet_paths`. Parent sheet symbols become opaque
 `sheet_symbol`/`sheet_block` movers (bbox plus sheet pins; translation only,
 never rotation or child expansion) in their `placement_group` or implicit
@@ -666,14 +685,22 @@ intrusion, symbol/sheet-symbol overlap, off-grid 1.27 mm, illegal rotation,
 clearance and pin-on-other-net wire/label or non-own no-connect collisions
 (a no-connect flag on its own uniquely placed pin is intentional and
 exempt); `metrics` includes alignment
-violations/deviations/baselines, orientation inconsistency, same-kind
-alignment, group bbox/density/blank ratio, spacing distribution, isolated
-symbols, estimated crossings/wirelength and `sheet_symbols`. `clean` is true
+violations/deviations/baselines/max deviation, orientation inconsistency,
+same-kind alignment, group bbox/density/blank ratio, spacing distribution,
+isolated symbols, estimated crossings/wirelength and `sheet_symbols`;
+multi-sheet aggregate `metrics` concatenates alignment deviations/baselines
+and takes the maximum deviation across sheets. `clean` is true
 only when the sheet/filter matched, hard violations are zero and blocking
 readability problems are zero (ungrouped, unplaced, isolated, alignment/
 orientation/same-kind deviations); empty filters are never clean. `groups`
 and `sheet_paths`/`sheet_path` filter the report; unmatched names are in
-`unmatched_groups`/`unmatched` and `unmatched_sheet_paths`. With
+`unmatched_groups`/`unmatched` and `unmatched_sheet_paths`.
+`alignment_violations`/`alignment_deviations` compare placement origins
+(row/column baselines) within bbox-overlap candidate groups: mixed-shape
+pin-mean/body-center offsets do not flag symbols that share their placement
+origin, while genuine origin row/column drift beyond the fixed tolerance
+still does; same-kind alignment still uses the geometry baseline and keeps
+its existing rules. With
 `include_image=True`, per-sheet overlays are returned as `(json_text, Image)`
 (first sheet image) and, with `output_dir`, written as
 `review_placement_<sheet_token>_<stem>.png` (single-sheet keeps
