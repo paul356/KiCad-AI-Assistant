@@ -17,6 +17,7 @@ import subprocess
 from types import SimpleNamespace
 
 import pytest
+import sexpdata
 
 from kcaa.utils.kicad_cli import find_kicad_cli
 from kcaa.utils.netlist_parser import KICAD_CLI_NOT_FOUND, clear_netlist_cache
@@ -252,6 +253,59 @@ def _assert_name_only_net_refs(board_path) -> None:
 def _sync(tools, schematic_path, pcb_path, **kwargs):
     return _run(
         tools["sync_pcb_from_schematic"](schematic_path=schematic_path, pcb_path=pcb_path, **kwargs)
+    )
+
+
+def _legacy_local_mod(name: str, pad_count: int, value: str) -> str:
+    """Return a KiCad ≤5 (module ...) .kicad_mod with old-style fp_arc syntax."""
+    lines = [
+        f'(module "{name}"',
+        "  (layer F.Cu)",
+        "  (tedit 5A0F0A2B)",
+        "  (at 0 0)",
+        '  (descr "legacy \\"quoted\\" \\\\ (mid 1 2) (net 3) (footprint \\"fake\\")")',
+        '  (tags "local (gr_line (start 0 0) (end 1 1))")',
+        "  (attr through_hole)",
+        "  (fp_text reference REF** (at 0 -3) (layer F.SilkS) hide)",
+        f"  (fp_text value {sexpdata.dumps(value)} (at 0 3) (layer F.Fab))",
+        "  (fp_arc (start 0 0) (end 1 0) (angle 90) (layer F.SilkS) (width 0.12))",
+        "  (fp_arc (start 5 5) (end 6 5) (angle -90) (layer F.Fab) (width 0.12))",
+        "  (fp_line (start -1 -1) (end 1 -1) (layer F.SilkS) (width 0.12))",
+    ]
+    for index in range(pad_count):
+        x = 2.54 * index
+        lines.append(
+            f"  (pad {index + 1} thru_hole circle (at {x:.2f} 0) "
+            "(size 1.7 1.7) (drill 1.0) (layers *.Cu *.Mask))"
+        )
+    lines.append(")")
+    return "\n".join(lines) + "\n"
+
+
+def _modern_local_mod(name: str) -> str:
+    """Return a compact KiCad 10 .kicad_mod with two SMD pads."""
+    return (
+        f'(footprint "{name}"\n'
+        "  (version 20260206)\n"
+        '  (generator "pcbnew")\n'
+        '  (layer "F.Cu")\n'
+        '  (property "Reference" "REF**" (at 0 -1.5 0) (layer "F.SilkS")\n'
+        "    (effects (font (size 1 1) (thickness 0.15))))\n"
+        f'  (property "Value" "{name}" (at 0 1.5 0) (layer "F.Fab"))\n'
+        "  (attr smd)\n"
+        "  (fp_line (start -1.05 -0.6) (end 1.05 -0.6) "
+        '(stroke (width 0.05) (type solid)) (layer "F.CrtYd"))\n'
+        "  (fp_line (start 1.05 -0.6) (end 1.05 0.6) "
+        '(stroke (width 0.05) (type solid)) (layer "F.CrtYd"))\n'
+        "  (fp_line (start 1.05 0.6) (end -1.05 0.6) "
+        '(stroke (width 0.05) (type solid)) (layer "F.CrtYd"))\n'
+        "  (fp_line (start -1.05 0.6) (end -1.05 -0.6) "
+        '(stroke (width 0.05) (type solid)) (layer "F.CrtYd"))\n'
+        '  (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) '
+        '(layers "F.Cu" "F.Paste" "F.Mask"))\n'
+        '  (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) '
+        '(layers "F.Cu" "F.Paste" "F.Mask"))\n'
+        ")\n"
     )
 
 
@@ -931,3 +985,172 @@ class TestEndToEndRealCli:
         parity = report.get("schematic_parity", [])
         assert not any(v.get("type") == "net_conflict" for v in parity), parity
         assert not any(v.get("type") == "missing_footprint" for v in parity), parity
+
+
+def test_greenfield_sync_with_project_local_legacy_parts(tools, tmp_path, monkeypatch):
+    """Regression #516: sync places project-local legacy footprints as KiCad 10
+    ``(footprint ...)`` nodes, keeps their data, and produces a loadable board."""
+    from kcaa.tools.pcb_placement_tools import register_pcb_placement_tools
+    from kcaa.tools.pcb_query_tools import register_pcb_query_tools
+    from kcaa.tools.project_tools import _PCB_SKELETON
+    from kcaa.tools.review_tools import register_review_tools
+
+    proj = tmp_path / "love_project"
+    pretty = proj / "parts.pretty"
+    pretty.mkdir(parents=True)
+    j2_value = 'Molex "shared" \\ (mid 1 2) (net 3) ü 中文\nline2'
+    u1_value = 'love (footprint "fake") (net 3) \\ end'
+    (pretty / "Molex_KK-254_1x06_P2.54mm_Horizontal.kicad_mod").write_text(
+        _legacy_local_mod("Molex_KK-254_1x06_P2.54mm_Horizontal", 6, j2_value),
+        encoding="utf-8",
+    )
+    (pretty / "love_small.kicad_mod").write_text(
+        _legacy_local_mod("love_small", 2, u1_value), encoding="utf-8"
+    )
+    (pretty / "R_0402.kicad_mod").write_text(_modern_local_mod("R_0402"), encoding="utf-8")
+    (proj / "fp-lib-table").write_text(
+        "(fp_lib_table\n"
+        "\t(version 7)\n"
+        '\t(lib (name "parts") (type "KiCad") (uri "${KIPRJMOD}/parts.pretty") '
+        '(options "") (descr ""))\n'
+        ")\n",
+        encoding="utf-8",
+    )
+    schematic = proj / "demo.kicad_sch"
+    schematic.write_text("(kicad_sch\n\t(version 20231120)\n)\n", encoding="utf-8")
+    board = proj / "demo.kicad_pcb"
+    board.write_text(_PCB_SKELETON, encoding="utf-8")
+
+    pad_assignment = {
+        "J2": {str(i): f"/J2_{i}" for i in range(1, 7)},
+        "J1": {"1": "/J1_1", "2": "/J1_2"},
+        "U1": {"1": "VCC", "2": "GND"},
+        "U2": {"1": "VCC", "2": "/J1_1"},
+        "R1": {"1": "/J2_1", "2": "/J2_2"},
+        "R2": {"1": "/J2_3", "2": "/J2_4"},
+        "R3": {"1": "/J2_5", "2": "/J2_6"},
+        "R4": {"1": "/J1_2", "2": "VCC"},
+        "R5": {"1": "VCC", "2": "GND"},
+        "R6": {"1": "VCC", "2": "GND"},
+        "R7": {"1": "VCC", "2": "GND"},
+        "R8": {"1": "VCC", "2": "GND"},
+        "C1": {"1": "VCC", "2": "GND"},
+        "C2": {"1": "VCC", "2": "GND"},
+        "C3": {"1": "NET_A", "2": "GND"},
+    }
+    component_mods = {
+        "J2": "parts:Molex_KK-254_1x06_P2.54mm_Horizontal",
+        "U1": "parts:love_small",
+    }
+    components = {
+        ref: {
+            "footprint": component_mods.get(ref, "parts:R_0402"),
+            "value": ref,
+            "lib_id": "Device:Part",
+        }
+        for ref in pad_assignment
+    }
+    nets: dict[str, list[dict[str, str]]] = {}
+    for ref, pads in pad_assignment.items():
+        for pin, net_name in pads.items():
+            nets.setdefault(net_name, []).append({"component": ref, "pin": pin})
+    assert len(pad_assignment) == 15
+    assert len(nets) == 11
+
+    monkeypatch.setattr(
+        "kcaa.tools.sync_tools.extract_netlist",
+        lambda _path: {"components": components, "nets": nets},
+    )
+
+    before = _board_bytes(str(board))
+    plan = _sync(tools, str(schematic), str(board))
+    assert plan["success"] is True, plan
+    assert len(plan["added"]) == 15
+    assert _board_bytes(str(board)) == before
+    assert not os.path.exists(str(board) + ".bak")
+
+    write = _sync(tools, str(schematic), str(board), dry_run=False)
+    assert write["success"] is True, write
+    assert len(write["added"]) == 15
+    assert write["unmatched"] == []
+    assert write["missing_nets"] == []
+    assert write["errors"] == []
+
+    raw = board.read_text(encoding="utf-8")
+    assert raw.count('\n(footprint "') == 15
+    assert '(module "' not in raw
+    assert "(fp_text " not in raw
+
+    data = load_pcb(str(board))
+    refs = {get_fp_property(node, "Reference"): node for node in iter_footprint_nodes(data)}
+    assert set(refs) == set(pad_assignment)
+    assert get_fp_property(refs["J2"], "Value") == j2_value
+    assert get_fp_property(refs["U1"], "Value") == u1_value
+    for ref, pads in pad_assignment.items():
+        assert _pad_nets(refs[ref]) == pads
+
+    query_mock = _MockMCP()
+    register_pcb_query_tools(query_mock)
+    query = query_mock.tools
+    info = _run(query["get_board_info"](pcb_path=str(board), ctx=None))
+    assert info["footprint_count"] == 15
+    assert info["net_count"] == 11
+    listed = _run(query["list_footprints"](pcb_path=str(board), ctx=None))
+    assert listed["count"] == 15
+    assert {"J1", "J2", "U1", "U2"} <= {
+        footprint["reference"] for footprint in listed["footprints"]
+    }
+    listed_nets = _run(query["list_nets"](pcb_path=str(board), ctx=None))
+    net_names = {net["name"] for net in listed_nets["nets"]}
+    assert {f"/J2_{i}" for i in range(1, 7)} <= net_names
+    ratsnest = _run(query["get_ratsnest"](pcb_path=str(board), ctx=None, get_connected_pads=True))
+    assert ratsnest["unconnected_count"] > 0
+    assert {"/J2_2", "/J2_3", "/J2_4"} <= {item["net"] for item in ratsnest["unconnected"]}
+
+    async def _fake_indicators(*args, **kwargs):
+        return {}
+
+    monkeypatch.setattr("kcaa.tools.pcb_query_tools.build_indicators", _fake_indicators)
+    review_mock = _MockMCP()
+    register_review_tools(review_mock)
+    report = _run(review_mock.tools["pcb_review_placement"](pcb_path=str(board), top_n=20))
+    assert report["success"] is True, report
+    contributor_refs = {item["reference"] for item in report["hotspots"]["hpwl_contributors"]}
+    assert {"J2", "U1"} <= contributor_refs
+
+    if CLI:
+        proc = subprocess.run(
+            [
+                CLI,
+                "pcb",
+                "drc",
+                "--output",
+                str(tmp_path / "greenfield-drc.rpt"),
+                str(board),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        combined = proc.stdout + proc.stderr
+        assert "Failed to load board" not in combined, combined
+        assert proc.returncode != 3, combined
+
+    placement_mock = _MockMCP()
+    register_pcb_placement_tools(placement_mock)
+    moves = [
+        {"reference": "J1", "x": 10.0, "y": 10.0, "rotation": 0.0},
+        {"reference": "J2", "x": 30.0, "y": 10.0, "rotation": 0.0},
+        {"reference": "U2", "x": 10.0, "y": 30.0, "rotation": 0.0},
+        {"reference": "U1", "x": 30.0, "y": 30.0, "rotation": 0.0},
+    ]
+    moved = _run(
+        placement_mock.tools["set_footprint_position"](pcb_path=str(board), items=moves, ctx=None)
+    )
+    assert moved["success"] is True, moved
+    assert moved["applied_count"] == 4
+    assert moved["failure_count"] == 0
+    after = _refs(str(board))
+    for item in moves:
+        x, y, rotation = _fp_at(after[item["reference"]])
+        assert (x, y, rotation) == pytest.approx((item["x"], item["y"], item["rotation"]))

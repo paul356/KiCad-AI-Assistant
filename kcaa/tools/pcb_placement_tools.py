@@ -52,6 +52,8 @@ from kcaa.utils.pcb_footprint_utils import (
     get_copper_layer_stack,
     get_fp_at,
     get_fp_layer,
+    get_fp_property,
+    iter_footprint_nodes,
     set_fp_at,
 )
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
@@ -564,11 +566,15 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
         each with its own coordinates.  The courtyard collision guard is
         evaluated per footprint against the board state at that point in
         the batch (earlier items in this call have already been moved).
-        Partial-apply: a footprint that cannot be found or placed keeps its
-        own error in ``results`` while the remaining footprints are still
-        applied and saved.  Empty or duplicate items are rejected up
-        front, and malformed items (non-numeric coordinates) are
-        rejected before anything is applied.
+        Empty or duplicate items and malformed items (non-numeric
+        coordinates) are rejected up front, and every reference is
+        validated against the board before any move is applied: an unknown
+        reference rejects the whole batch with no file change.  For the
+        remaining per-footprint placement outcome, partial-apply: a
+        footprint whose proposed position cannot be placed (courtyard
+        collision with no free spot) keeps its own error in ``results``
+        while the remaining footprints are still applied and saved.  A
+        write failure leaves the original file untouched (atomic write).
 
         Board access is serialized per file with the analytic-placement job:
         if a placement job or a routing operation holds the board, this tool waits up
@@ -636,6 +642,44 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
             with _board_lock(pcb_path):
                 data = load_pcb(pcb_path)
 
+                # Validate every reference up front: an unknown reference in
+                # a batch must not leave earlier items partially moved.
+                on_board = {
+                    get_fp_property(node, "Reference") for node in iter_footprint_nodes(data)
+                }
+                missing_refs = {ref for ref in refs if ref not in on_board}
+                if missing_refs:
+                    results: list[dict[str, Any]] = []
+                    missing_label = ", ".join(sorted(missing_refs))
+                    for item in items:
+                        ref = item["reference"]
+                        if ref in missing_refs:
+                            results.append(
+                                {
+                                    "error": f"Footprint '{ref}' not found in PCB",
+                                    "reference": ref,
+                                }
+                            )
+                        else:
+                            results.append(
+                                {
+                                    "error": (
+                                        "Not applied: reference(s) not found on the "
+                                        f"board: {missing_label}"
+                                    ),
+                                    "reference": ref,
+                                }
+                            )
+                    return {
+                        "success": False,
+                        "results": results,
+                        "count": len(results),
+                        "applied_count": 0,
+                        "failure_count": len(results),
+                        "backup_path": None,
+                        "pcb_path": pcb_path,
+                    }
+
                 def place_one(item: dict[str, Any]) -> dict[str, Any]:
                     ref = item["reference"]
                     x = item.get("x")
@@ -689,14 +733,15 @@ def register_pcb_placement_tools(mcp: FastMCP) -> None:
                         }
                     return result
 
-                results: list[dict[str, Any]] = []
+                batch_results: list[dict[str, Any]] = []
                 for item in items:
                     ref = item["reference"]
                     try:
-                        results.append(place_one(item))
+                        batch_results.append(place_one(item))
                     except Exception as exc:
                         log.warning("set_footprint_position: reference %r failed: %s", ref, exc)
-                        results.append({"error": f"{ref}: {exc}", "reference": ref})
+                        batch_results.append({"error": f"{ref}: {exc}", "reference": ref})
+                results = batch_results
 
                 applied_count = sum(1 for r in results if r.get("success"))
 

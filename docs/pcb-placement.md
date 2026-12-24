@@ -647,6 +647,16 @@ When the hard gate refuses a placement:
   writing;
 * there is no force flag and no silent relaxation.
 
+For direct manual batches (`set_footprint_position`), two failure classes
+are deliberately distinct: invalid batches (empty/duplicate/malformed items)
+and unknown references are validated against the board before any move, so
+they reject the whole batch (`success: false`, `applied_count: 0`,
+`backup_path: null`) with no file change.  After that pre-check, a
+per-footprint placement failure (for example a courtyard collision with no
+free spot in the 20 mm search) keeps a per-reference error while the other
+items in the batch are still applied and saved.  A write failure leaves the
+original board untouched.
+
 ### Diagnostics in `score_placement`
 
 `score_placement(..., edge_clearance_mm=None)` adds a `legality` key:

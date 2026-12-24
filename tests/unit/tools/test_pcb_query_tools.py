@@ -1212,7 +1212,7 @@ class TestGetFootprintText:
         assert item["size_width_mm"] == pytest.approx(1.27)
         assert item["thickness_mm"] == pytest.approx(0.1)
 
-    def test_reads_property_and_fp_text_user_ignores_legacy_reference(self, tools, tmp_path):
+    def test_reads_property_and_normalizes_legacy_value(self, tools, tmp_path):
         board = _write_text_board(
             tmp_path / "mixed_text.kicad_pcb",
             "10 20",
@@ -1234,9 +1234,13 @@ class TestGetFootprintText:
             "\t\t)\n",
         )
         result = _run(tools["get_footprint_text"](pcb_path=board, references=["R1"], ctx=None))
+        assert len(result["items"]) == 3
         by_field = {item["field"]: item for item in result["items"]}
-        assert set(by_field) == {"Reference", "NAME"}
+        assert set(by_field) == {"Reference", "Value", "NAME"}
+        # Existing property wins over the duplicate legacy reference; the
+        # legacy value has no property and is normalized so readers see it.
         assert by_field["Reference"]["text"] == "R1"
+        assert by_field["Value"]["text"] == "10k"
         assert by_field["NAME"]["text"] == "NAME"
 
 

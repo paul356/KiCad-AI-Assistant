@@ -24,6 +24,7 @@ import sexpdata
 
 from kcaa.router.length import parse_stackup
 from kcaa.utils.atomic_io import atomic_write_text
+from kcaa.utils.pcb_sexp_utils import validate_and_upgrade_board
 from kcaa.utils.sexp_utils import scan_bare_atom, scan_string, skip_whitespace
 
 # The scanner skips a leading byte-order mark so the BOM of a KiCad file is
@@ -260,13 +261,16 @@ def set_stackup_layer(
         document = parse_document(text)
     except ValueError as exc:
         return {"error": f"Cannot parse PCB text: {exc}"}
+
+    try:
+        parsed_tree = validate_and_upgrade_board(sexpdata.loads(text.lstrip("\ufeff")), path)
+    except PARSE_ERRORS as exc:
+        return {"error": f"Cannot read PCB stackup: {exc}"}
     setup = child(document, "setup")
     stackup_node = child(setup, "stackup") if setup is not None else None
     if stackup_node is None:
         return {"error": "board has no (stackup ...) block; define a stackup in KiCad first"}
-
     try:
-        parsed_tree = sexpdata.loads(text.lstrip("\ufeff"))
         stackup = parse_stackup(path, data=parsed_tree)
     except PARSE_ERRORS as exc:
         return {"error": f"Cannot read PCB stackup: {exc}"}
@@ -315,7 +319,7 @@ def set_stackup_layer(
     # Validate the intended result through the same parser the readers use
     # before anything touches the disk.
     try:
-        new_tree = sexpdata.loads(new_text.lstrip("\ufeff"))
+        new_tree = validate_and_upgrade_board(sexpdata.loads(new_text.lstrip("\ufeff")), path)
         new_stackup = parse_stackup(path, data=new_tree)
     except PARSE_ERRORS as exc:
         return {"error": f"edited stackup would be unreadable: {exc}"}

@@ -37,6 +37,7 @@ from kcaa.router.stackup_write import (
     parse_document,
 )
 from kcaa.utils.atomic_io import atomic_write_text, detect_newline
+from kcaa.utils.pcb_sexp_utils import validate_and_upgrade_board
 
 # KiCad 10 layer ids (verified with pcbnew 10.0.6 ``SetCopperLayerCount``):
 # F.Cu=0, B.Cu=2, In1.Cu=4, In2.Cu=6, In3.Cu=8, In4.Cu=10.
@@ -890,7 +891,7 @@ def set_board_layer_count(
     current_layers_payload = _layers_payload(entries)
 
     try:
-        original_tree = sexpdata.loads(text.lstrip("\ufeff"))
+        original_tree = validate_and_upgrade_board(sexpdata.loads(text.lstrip("\ufeff")), path)
         original_stackup = parse_stackup(path, data=original_tree)
     except PARSE_ERRORS as exc:
         message = f"Cannot read PCB stackup: {exc}"
@@ -1000,7 +1001,7 @@ def set_board_layer_count(
         )
 
     try:
-        new_tree = sexpdata.loads(new_text.lstrip("\ufeff"))
+        new_tree = validate_and_upgrade_board(sexpdata.loads(new_text.lstrip("\ufeff")), path)
     except PARSE_ERRORS as exc:
         message = f"edited board would be unreadable: {exc}"
         return _error_result(

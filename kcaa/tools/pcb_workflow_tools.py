@@ -31,6 +31,7 @@ from kcaa.utils import checkpoint_manager as _ckpt
 from kcaa.utils.atomic_io import atomic_write_with
 from kcaa.utils.board_locks import route_lock_for
 from kcaa.utils.pcb_footprint_utils import get_fp_property, iter_footprint_nodes
+from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import balanced_close, read_token, scan_string
 from kcaa.utils.sexp_utils import sym_str as _sym
 
@@ -336,11 +337,11 @@ def _analyze_board(pcb_path: str, refs: list[str]) -> tuple[dict[str, Any] | Non
     except UnicodeDecodeError as exc:
         return None, f"Cannot decode PCB as UTF-8: {exc}"
     try:
-        data = sexpdata.loads(text)
-    except Exception as exc:  # noqa: BLE001 - parse errors are reported
-        return None, f"Failed to parse PCB file: {exc}"
-    if not isinstance(data, list) or not data or _sym(data[0]) != "kicad_pcb":
-        return None, f"Not a KiCad PCB file: {pcb_path}"
+        data = load_pcb(pcb_path)
+    except ValueError as exc:
+        return None, str(exc)
+    except OSError as exc:
+        return None, f"Cannot read PCB: {exc}"
 
     footprints: dict[str, list[Any]] = {}
     for fp in iter_footprint_nodes(data):
@@ -376,6 +377,8 @@ def _analyze_board(pcb_path: str, refs: list[str]) -> tuple[dict[str, Any] | Non
         keyword, _, _, _ = read_token(text, start + 1, end=end)
         if keyword not in _COPPER_TAGS:
             continue
+        # The whole board was validated/upgraded by load_pcb above; parse
+        # only this validated top-level copper record for its summary spans.
         try:
             child = sexpdata.loads(text[start:end])
         except Exception as exc:  # noqa: BLE001 - malformed top-level record

@@ -11,6 +11,7 @@ import time
 import pytest
 
 from kcaa.tools import pcb_workflow_tools
+from kcaa.utils.pcb_footprint_utils import get_fp_property, iter_footprint_nodes
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
@@ -293,6 +294,86 @@ class TestAffectedNetCleanup:
             original_data, "via", "N3"
         )
         assert _top_level_zones(after_data) == _top_level_zones(original_data)
+
+    def test_malformed_nested_board_is_rejected(self, workflow_tools, tmp_path):
+        path = tmp_path / "malformed.kicad_pcb"
+        path.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(layers (0 "F.Cu" signal))\n'
+            '\t(footprint "Test:R1"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 0 0)\n"
+            '\t\t(property "Reference" "R1" (at 0 0) (layer "F.SilkS"))\n'
+            '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))\n'
+            '\t\t(footprint "Test:R2"\n'
+            '\t\t\t(layer "F.Cu")\n'
+            "\t\t\t(at 10 10)\n"
+            '\t\t\t(property "Reference" "R2" (at 10 10) (layer "F.SilkS"))\n'
+            '\t\t\t(pad "1" smd rect (at 10 10) (size 0.5 0.5) (layers "F.Cu") (net "N1"))\n'
+            "\t\t)\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        before = _snapshot(path)
+        for dry_run in (True, False):
+            result = _run(
+                workflow_tools["pcb_clear_affected_nets"](
+                    pcb_path=str(path), refs=["R1"], dry_run=dry_run
+                )
+            )
+            assert result["success"] is False
+            assert result["reason"] == "invalid_board"
+            assert "nested" in result["error"]
+            assert result["written"] is False
+            assert result["backup_path"] is None
+            assert _snapshot(path) == before
+            assert not _backup(path).exists()
+
+    def test_legacy_module_footprint_is_upgraded_for_analysis(self, workflow_tools, tmp_path):
+        path = tmp_path / "legacy_module.kicad_pcb"
+        path.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20221018)\n"
+            "\t(generator pcbnew)\n"
+            '\t(layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '\t(module "Test:R1"\n'
+            "\t\t(layer F.Cu)\n"
+            "\t\t(at 10 10)\n"
+            '\t\t(fp_text reference "R1" (at 0 -1.5) (layer "F.SilkS")\n'
+            "\t\t\t(effects (font (size 1 1))))\n"
+            '\t\t(fp_text value "10k" (at 0 1.5) (layer "F.Fab")\n'
+            "\t\t\t(effects (font (size 1 1))))\n"
+            '\t\t(pad 1 smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net "N1"))\n'
+            "\t)\n"
+            '\t(segment (start 10 10) (end 30 10) (width 0.25) (layer "F.Cu") (net "N1") '
+            '(uuid "legacy-seg"))\n'
+            ")\n",
+            encoding="utf-8",
+        )
+        before = _snapshot(path)
+        dry = _run(workflow_tools["pcb_clear_affected_nets"](pcb_path=str(path), refs=["R1"]))
+        assert dry["success"] is True, dry
+        assert dry["footprints"]["R1"]["nets"] == ["N1"]
+        assert dry["affected_nets"][0]["net"] == "N1"
+        assert dry["written"] is False
+        assert _snapshot(path) == before
+
+        result = _run(
+            workflow_tools["pcb_clear_affected_nets"](
+                pcb_path=str(path), refs=["R1"], dry_run=False
+            )
+        )
+        assert result["success"] is True, result
+        assert result["written"] is True
+        assert result["deleted_counts"]["total"] == 1
+        text = path.read_text(encoding="utf-8")
+        assert "legacy-seg" not in text
+        # The deletion is span-based: footprint/module bytes are untouched.
+        assert text.count('(module "Test:R1"') == 1
+        data = load_pcb(str(path))
+        assert [get_fp_property(node, "Reference") for node in iter_footprint_nodes(data)] == ["R1"]
 
     def test_no_affected_nets_is_noop(self, workflow_tools, tmp_path):
         path = tmp_path / "empty.kicad_pcb"

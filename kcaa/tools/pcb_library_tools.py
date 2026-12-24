@@ -35,6 +35,7 @@ from kcaa.utils.pcb_footprint_utils import (
     normalize_footprint_for_library,
     set_fp_at,
     split_footprint_header,
+    upgrade_legacy_footprint_node,
     upsert_fp_property,
     write_footprint_mod,
 )
@@ -202,6 +203,12 @@ async def _place_one_footprint(
             or _sym(mod_data[0]) not in ("footprint", "module")
         ):
             return {"error": f"{mod_path} is not a KiCad footprint file"}
+        # Legacy KiCad ≤5 library files use a (module ...) head with
+        # (start/end/angle) arcs and fp_text reference/value fields.  Upgrade
+        # them to KiCad 10 board form before splicing into the board: a
+        # preserved (module ...) head is invisible to the board readers and a
+        # missing arc mid makes KiCad 10 refuse to load the board.
+        upgrade_legacy_footprint_node(mod_data)
 
         # Every pad of the footprint must be covered by nets — a missing pad
         # is a hard error so a partial nets dict can never silently land the
@@ -966,9 +973,12 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
         as a new ``(footprint ...)`` node to the ``.kicad_pcb`` board at the
         given world position, and writes the board back after every item
         (atomic write plus a ``.bak`` backup).  The library file is only read
-        — nothing in the library is modified.  Placement tools like
-        ``set_footprint_position`` only move footprints already on the board;
-        this tool adds new ones.
+        — nothing in the library is modified.  Legacy KiCad ≤5 library files
+        using ``(module ...)`` heads, old ``(start/end/angle)`` arcs, or
+        ``fp_text reference/value`` are upgraded to KiCad 10
+        ``(footprint ...)`` form before being appended.  Placement tools
+        like ``set_footprint_position`` only move footprints already on the
+        board; this tool adds new ones.
 
         Footprint resolution: ``footprint`` may be ``"Library:Name"`` or a
         bare ``"Name"`` searched across every library resolved from
