@@ -419,7 +419,8 @@ def _alignment_review(
 
     Delegates to the planner's shared alignment geometry so plan predictions
     and review results use one placement-origin convention (mixed-shape
-    pin/body offsets are not flagged; genuine row/column drift is).
+    pin/body offsets are not flagged; genuine row/column drift is) and one
+    normalized identifier/group/kind mapping for sheet symbols.
     """
     return _alignment_review_geometry(units, bboxes)
 
@@ -979,10 +980,6 @@ def _placement_review_sheet(
     sheet_alignment_deviations, sheet_alignment_baselines, sheet_max_dev = _alignment_review(
         selected_sheets, bboxes
     )
-    for item in sheet_alignment_deviations:
-        item["kind"] = "sheet_symbol"
-    for item in sheet_alignment_baselines:
-        item["kind"] = "sheet_symbol"
     alignment_deviations = alignment_deviations + sheet_alignment_deviations
     alignment_baselines = alignment_baselines + sheet_alignment_baselines
     max_alignment_deviation = max(max_alignment_deviation, sheet_max_dev)
@@ -1178,6 +1175,13 @@ def _placement_aggregate_metrics(sheets: list[dict[str, Any]]) -> dict[str, Any]
     aggregate["alignment_deviations"] = [
         item for s in sheets for item in s.get("metrics", {}).get("alignment_deviations", [])
     ]
+    aggregate["alignment_baselines"] = [
+        item for s in sheets for item in s.get("metrics", {}).get("alignment_baselines", [])
+    ]
+    aggregate["alignment_max_deviation_mm"] = max(
+        (float(s.get("metrics", {}).get("alignment_max_deviation_mm", 0.0) or 0.0) for s in sheets),
+        default=0.0,
+    )
     aggregate["orientation_inconsistencies"] = [
         item for s in sheets for item in s.get("metrics", {}).get("orientation_inconsistencies", [])
     ]

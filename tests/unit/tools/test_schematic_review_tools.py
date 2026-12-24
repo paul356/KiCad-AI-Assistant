@@ -819,8 +819,10 @@ def test_placement_validation_and_unsupported(tmp_path):
 def test_mixed_shape_rows_aligned_by_origin_are_clean(tmp_path):
     path = _make_mixed_shape_fixture(tmp_path)
     plan = _apply_mixed_shape_plan(path)
+    predicted = plan["predicted_review"]
     assert plan["metrics"]["alignment_violations"] == 0
-    assert plan["predicted_review"]["alignment_violations"] == 0
+    assert predicted["alignment_violations"] == 0
+    assert predicted["alignment_baselines"]
 
     review = _run(_tools()["schematic_review_placement"](schematic_path=path))
     assert review["success"] is True, review
@@ -828,7 +830,7 @@ def test_mixed_shape_rows_aligned_by_origin_are_clean(tmp_path):
     assert review["metrics"]["alignment_violations"] == 0
     assert review["metrics"]["alignment_deviations"] == []
     assert review["metrics"]["same_kind_misaligned_count"] == 0
-    assert review["metrics"]["alignment_baselines"]
+    assert review["metrics"]["alignment_baselines"] == predicted["alignment_baselines"]
 
 
 def test_misaligned_row_is_still_flagged(tmp_path):

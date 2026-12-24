@@ -20,9 +20,11 @@ The LLM owns groups and exceptions; the planner owns geometry.
    orientation rationale), `metrics`, `predicted_review`,
    `predicted_review_clean`, `violations` and `ungrouped`. `predicted_review`
    is the predicted alignment component of `schematic_review_placement` for
-   the planned movers (clean flag, `alignment_violations`, deviations with
-   group/axis/ref/unit/baseline, baselines and max deviation) and matches the
-   actual review alignment after apply. It never
+   the planned movers at planned geometry (clean flag, `alignment_violations`,
+   deviations with group/axis/ref/unit/baseline, baselines and max deviation)
+   and matches the actual review alignment after apply, including sheet-block
+   review identities (`#SHEET_<uuid>`, resolved `placement_group` or
+   `__ungrouped__`, `kind: "sheet_symbol"`). It never
    writes the file or creates a `.bak`. Use `group_order` for flow hints
    (e.g. power → input → processing → output → connector); groups without a
    hint follow shared signal-net connectivity, never power/GND rails. If
@@ -44,7 +46,8 @@ The LLM owns groups and exceptions; the planner owns geometry.
      Multi-page payloads add `pages[]` (per-page plan objects), flattened
      top-level items with `sheet_path`/`sheet_file`, aggregate
      `metrics.page_count`/`per_page`, and `parameters.sheet_paths`;
-     single-page payloads keep the old schema exactly.
+     single-page payloads keep the existing schema plus the added
+     `predicted_review`/`predicted_review_clean` keys.
 3. **Review / adjust** — read `moves`, `metrics` and `violations`. The
    planner orders series chains left-to-right in one row, puts parallel
    2-pin branches (shared two signal nets, including multi-connection nets)

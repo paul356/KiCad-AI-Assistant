@@ -18,6 +18,7 @@ from kcaa.tools.schematic_group_tools import _GROUP_PROPERTY, _set_sym_property
 from kcaa.tools.schematic_placement_plan_tools import (
     register_schematic_placement_plan_tools,
 )
+from kcaa.tools.schematic_review_tools import register_schematic_review_tools
 from kcaa.tools.schematic_wiring_plan_tools import register_schematic_wiring_plan_tools
 from kcaa.utils.schematic_sexp_utils import save_schematic
 from kcaa.utils.skip_compat import safe_schematic
@@ -44,6 +45,7 @@ def _tools() -> dict:
     if _TOOLS is None:
         mock = _MockMCP()
         register_schematic_placement_plan_tools(mock)
+        register_schematic_review_tools(mock)
         register_schematic_wiring_plan_tools(mock)
         _TOOLS = mock.tools
     return _TOOLS
@@ -55,6 +57,10 @@ def _plan_placement(**kwargs):
 
 def _apply_placement(**kwargs):
     return asyncio.run(_tools()["schematic_apply_placement_plan"](**kwargs))
+
+
+def _review_placement(**kwargs):
+    return asyncio.run(_tools()["schematic_review_placement"](**kwargs))
 
 
 def _plan_wiring(**kwargs):
@@ -353,6 +359,132 @@ def test_multipage_placement_plan_structure_and_child_input(tmp_path):
     assert from_child["fingerprint"] == first["fingerprint"]
     assert from_child["pages"] == first["pages"]
     assert from_child["moves"] == first["moves"]
+
+
+@pytest.mark.parametrize(
+    ("sheet_groups", "expected_group"),
+    [
+        ((None, None), "__ungrouped__"),
+        (("root_sheets", "root_sheets"), "root_sheets"),
+    ],
+)
+def test_multipage_placement_predicted_review_matches_sheet_review_identity(
+    tmp_path, sheet_groups, expected_group
+):
+    fx = build_hierarchy_fixture(
+        tmp_path,
+        sheet1_group=sheet_groups[0],
+        sheet2_group=sheet_groups[1],
+    )
+    plan = _plan_placement(schematic_path=fx["root_path"])
+    assert plan.get("success") is True, plan
+    root_predicted = plan["pages"][0]["predicted_review"]
+    sheet_refs = sorted([f"#SHEET_{fx['sheet1_uuid']}", f"#SHEET_{fx['sheet2_uuid']}"])
+    sheet_baselines = [
+        item for item in root_predicted["alignment_baselines"] if item.get("kind") == "sheet_symbol"
+    ]
+    assert sheet_baselines == [
+        {
+            "axis": "row",
+            "group": expected_group,
+            "coordinate_mm": 10.16,
+            "refs": sheet_refs,
+            "kind": "sheet_symbol",
+            "sheet_path": f"/{fx['root_uuid']}",
+            "sheet_file": "root.kicad_sch",
+        }
+    ]
+    assert not any(ref.startswith("SHEET:") for item in sheet_baselines for ref in item["refs"])
+
+    applied = _apply_placement(plan_id=plan["plan_id"])
+    assert applied.get("success") is True, applied
+    review = _review_placement(schematic_path=fx["root_path"])
+    assert review.get("success") is True, review
+    review_by_path = {sheet["sheet_path"]: sheet["metrics"] for sheet in review["sheets"]}
+    for page in plan["pages"]:
+        predicted = page["predicted_review"]
+        actual = review_by_path[page["sheet_path"]]
+        assert predicted["alignment_baselines"] == actual["alignment_baselines"]
+        assert predicted["alignment_deviations"] == actual["alignment_deviations"]
+        assert predicted["alignment_violations"] == actual["alignment_violations"]
+        assert predicted["alignment_max_deviation_mm"] == actual["alignment_max_deviation_mm"]
+        assert predicted["clean"] is (actual["alignment_violations"] == 0)
+    root_actual = review_by_path[plan["pages"][0]["sheet_path"]]
+    assert any(
+        item.get("kind") == "sheet_symbol"
+        and item["group"] == expected_group
+        and item["refs"] == sheet_refs
+        for item in root_actual["alignment_baselines"]
+    )
+    assert (
+        plan["predicted_review"]["alignment_baselines"] == review["metrics"]["alignment_baselines"]
+    )
+    assert (
+        plan["predicted_review"]["alignment_deviations"]
+        == review["metrics"]["alignment_deviations"]
+    )
+    assert (
+        plan["predicted_review"]["alignment_violations"]
+        == review["metrics"]["alignment_violations"]
+    )
+    assert (
+        plan["predicted_review"]["alignment_max_deviation_mm"]
+        == review["metrics"]["alignment_max_deviation_mm"]
+    )
+
+
+def test_predicted_review_normalizes_sheet_deviation_identity(tmp_path):
+    fx = build_hierarchy_fixture(
+        tmp_path,
+        sheet1_group="root_sheets",
+        sheet2_group="root_sheets",
+    )
+    pages, error = hierarchy_mod._collect_pages(fx["root_path"], fx["root_uuid"])
+    assert error is None and pages
+    units = sorted(
+        placement_mod._collect_sheet_units(pages[0]),
+        key=lambda unit: str(unit.sheet_uuid),
+    )
+    assert len(units) == 2
+    first, second = units
+    positions = {
+        first.key: (100.0, 50.8, 0),
+        second.key: (160.0, 52.07, 0),
+    }
+    bboxes = {unit.key: placement_mod._world_bbox_at(unit, *positions[unit.key]) for unit in units}
+
+    predicted = placement_mod._predicted_alignment_review(units, bboxes, positions)
+
+    first_ref = f"#SHEET_{first.sheet_uuid}"
+    assert predicted["clean"] is False
+    assert predicted["alignment_violations"] == 1
+    assert predicted["alignment_max_deviation_mm"] == 1.27
+    assert predicted["alignment_deviations"] == [
+        {
+            "rule": "alignment_violation",
+            "type": "alignment_violation",
+            "group": "root_sheets",
+            "axis": "row",
+            "ref": first_ref,
+            "unit": 1,
+            "baseline_mm": 50.8,
+            "reference_mm": 52.07,
+            "deviation_mm": 1.27,
+            "x_mm": 100.0,
+            "y_mm": 50.8,
+            "message": f"{first_ref} unit 1 breaks root_sheets row baseline by 1.2700 mm",
+            "kind": "sheet_symbol",
+        }
+    ]
+    assert predicted["alignment_baselines"] == [
+        {
+            "axis": "row",
+            "group": "root_sheets",
+            "coordinate_mm": 52.07,
+            "refs": sorted([first_ref, f"#SHEET_{second.sheet_uuid}"]),
+            "kind": "sheet_symbol",
+        }
+    ]
 
 
 def test_multipage_placement_grandchild_project_uuid_and_errors(tmp_path):

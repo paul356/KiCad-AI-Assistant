@@ -361,6 +361,10 @@ class _SymUnit:
     sheet_uuid: str | None = None
     sheet_name: str | None = None
     target_sheet_file: str | None = None
+    # Raw placement_group on a sheet symbol (None when unset), so predicted
+    # review alignment can use the reviewer's resolved group instead of the
+    # planner's implicit "sheets" fallback group.
+    sheet_group: str | None = None
 
     @property
     def key(self) -> tuple[str, int]:
@@ -650,6 +654,7 @@ def _collect_sheet_units(page: Any) -> list[_SymUnit]:
                 sheet_uuid=sheet.uuid,
                 sheet_name=sheet.sheet_name,
                 target_sheet_file=sheet.target_sheet_file,
+                sheet_group=sheet.group,
             )
         )
     return units
@@ -2011,7 +2016,7 @@ def _plan_page_core(
     )
 
     planned_units = [unit for unit in units if unit.key in all_layout_placements]
-    planned_positions = {
+    prediction_positions = {
         unit.key: (
             all_layout_placements[unit.key][0],
             all_layout_placements[unit.key][1],
@@ -2019,25 +2024,12 @@ def _plan_page_core(
         )
         for unit in planned_units
     }
-    planned_bboxes = {
-        unit.key: _world_bbox_at(
-            unit,
-            planned_positions[unit.key][0],
-            planned_positions[unit.key][1],
-            planned_positions[unit.key][2],
-        )
-        for unit in planned_units
+    prediction_bboxes = {
+        unit.key: _world_bbox_at(unit, *prediction_positions[unit.key]) for unit in planned_units
     }
-    predicted_deviations, predicted_baselines, predicted_max = _alignment_review_geometry(
-        planned_units, planned_bboxes, positions=planned_positions
+    predicted_review = _predicted_alignment_review(
+        planned_units, prediction_bboxes, prediction_positions
     )
-    predicted_review = {
-        "clean": not predicted_deviations,
-        "alignment_violations": len(predicted_deviations),
-        "alignment_deviations": predicted_deviations,
-        "alignment_baselines": predicted_baselines,
-        "alignment_max_deviation_mm": predicted_max,
-    }
     alignment_violations = predicted_review["alignment_violations"]
     orientation_inconsistency = sum(
         1
@@ -2114,6 +2106,24 @@ def _decorate_page_items(
     items: list[dict[str, Any]], sheet_path: str, sheet_file: str
 ) -> list[dict[str, Any]]:
     return [{**item, "sheet_path": sheet_path, "sheet_file": sheet_file} for item in items]
+
+
+def _decorate_predicted_review(
+    predicted_review: dict[str, Any], sheet_path: str, sheet_file: str
+) -> dict[str, Any]:
+    return {
+        **predicted_review,
+        "alignment_deviations": _decorate_page_items(
+            list(predicted_review.get("alignment_deviations", [])),
+            sheet_path,
+            sheet_file,
+        ),
+        "alignment_baselines": _decorate_page_items(
+            list(predicted_review.get("alignment_baselines", [])),
+            sheet_path,
+            sheet_file,
+        ),
+    }
 
 
 def _build_multipage_plan_payload(
@@ -2258,19 +2268,9 @@ def _build_multipage_plan_payload(
         ungrouped_page = _decorate_page_items(core["ungrouped"], page.sheet_path, page.sheet_file)
         page_metrics = core["metrics"]
         core_predicted = core.get("predicted_review") or _empty_predicted_review()
-        page_predicted = {
-            **core_predicted,
-            "alignment_deviations": _decorate_page_items(
-                list(core_predicted.get("alignment_deviations", [])),
-                page.sheet_path,
-                page.sheet_file,
-            ),
-            "alignment_baselines": _decorate_page_items(
-                list(core_predicted.get("alignment_baselines", [])),
-                page.sheet_path,
-                page.sheet_file,
-            ),
-        }
+        page_predicted = _decorate_predicted_review(
+            core_predicted, page.sheet_path, page.sheet_file
+        )
         page_payload = {
             "sheet_path": page.sheet_path,
             "sheet_file": page.sheet_file,
@@ -2609,7 +2609,11 @@ def _build_plan_payload(
         _SCHEMATIC_PLANS[plan_id] = record
         _prune_schematic_plans(created_at)
 
-    predicted_review = core.get("predicted_review") or _empty_predicted_review()
+    root_page = model.pages[0]
+    raw_predicted = core.get("predicted_review") or _empty_predicted_review()
+    predicted_review = _decorate_predicted_review(
+        raw_predicted, root_page.sheet_path, root_page.sheet_file
+    )
     return {
         "success": True,
         "plan_id": plan_id,
@@ -2645,6 +2649,25 @@ def _planned_pin_baseline(unit: _SymUnit, x: float, y: float, rotation: int) -> 
     return ((box.min_x + box.max_x) / 2.0, (box.min_y + box.max_y) / 2.0)
 
 
+def _alignment_review_identity(unit: Any) -> tuple[str, str | None, str | None]:
+    """Map planner/review units to the public review alignment identity.
+
+    Review sheet symbols use ``#SHEET_<uuid>`` refs, their resolved
+    ``placement_group`` (or ungrouped) and ``kind="sheet_symbol"``; planner
+    sheet units use the internal ``SHEET:<uuid>`` key and an implicit
+    ``"sheets"`` layout group.  Normalizing here keeps plan predictions and
+    actual review output identical without changing public plan moves.
+    """
+    if getattr(unit, "is_sheet", False):
+        uuid = getattr(unit, "sheet_uuid", None)
+        group = getattr(unit, "sheet_group", getattr(unit, "group", None))
+        return f"#SHEET_{uuid}", group, "sheet_symbol"
+    extra = getattr(unit, "extra", None)
+    if isinstance(extra, dict) and extra.get("is_sheet_symbol"):
+        return unit.ref, unit.group, "sheet_symbol"
+    return unit.ref, unit.group, None
+
+
 def _alignment_baseline(unit: _SymUnit, x: float, y: float, rotation: int) -> tuple[float, float]:
     """Placement alignment baseline shared by plan prediction and review.
 
@@ -2673,9 +2696,11 @@ def _alignment_review_geometry(
     Shared by the read-only placement review and the planner's predicted review
     report so both use one alignment convention and grouping rule.
     """
+    identities = {unit.key: _alignment_review_identity(unit) for unit in units}
     buckets: dict[str, list[Any]] = {}
     for unit in units:
-        buckets.setdefault(unit.group or "__ungrouped__", []).append(unit)
+        _ref, group, _kind = identities[unit.key]
+        buckets.setdefault(group or "__ungrouped__", []).append(unit)
 
     deviations: list[dict[str, Any]] = []
     baselines: list[dict[str, Any]] = []
@@ -2727,42 +2752,77 @@ def _alignment_review_geometry(
                     values.append((unit, ux, uy, by if axis == "row" else bx))
                 ordered_vals = sorted(v for _unit, _ux, _uy, v in values)
                 reference = ordered_vals[len(ordered_vals) // 2]
-                baselines.append(
-                    {
-                        "axis": axis,
-                        "group": group,
-                        "coordinate_mm": _round4(reference),
-                        "refs": [
-                            u.ref
-                            for u, _ux, _uy, _v in sorted(values, key=lambda item: item[0].key)
-                        ],
-                    }
+                ordered_items = sorted(
+                    values,
+                    key=lambda item: (identities[item[0].key][0], item[0].unit),
                 )
-                for unit, ux, uy, value in sorted(values, key=lambda item: item[0].key):
+                baseline_kind = identities[ordered_items[0][0].key][2]
+                baseline_entry: dict[str, Any] = {
+                    "axis": axis,
+                    "group": group,
+                    "coordinate_mm": _round4(reference),
+                    "refs": [identities[u.key][0] for u, _ux, _uy, _v in ordered_items],
+                }
+                if baseline_kind is not None:
+                    baseline_entry["kind"] = baseline_kind
+                baselines.append(baseline_entry)
+                for unit, ux, uy, value in ordered_items:
+                    ref, _unit_group, kind = identities[unit.key]
                     deviation = abs(value - reference)
                     if deviation > ALIGNMENT_TOLERANCE_MM:
                         max_dev = max(max_dev, deviation)
-                        deviations.append(
-                            {
-                                "rule": "alignment_violation",
-                                "type": "alignment_violation",
-                                "group": group,
-                                "axis": "row" if axis == "row" else "column",
-                                "ref": unit.ref,
-                                "unit": unit.unit,
-                                "baseline_mm": _round4(value),
-                                "reference_mm": _round4(reference),
-                                "deviation_mm": _round4(deviation),
-                                "x_mm": _round4(ux),
-                                "y_mm": _round4(uy),
-                                "message": (
-                                    f"{unit.ref} unit {unit.unit} breaks {group} "
-                                    f"{'row' if axis == 'row' else 'column'} baseline by "
-                                    f"{deviation:.4f} mm"
-                                ),
-                            }
-                        )
+                        entry: dict[str, Any] = {
+                            "rule": "alignment_violation",
+                            "type": "alignment_violation",
+                            "group": group,
+                            "axis": "row" if axis == "row" else "column",
+                            "ref": ref,
+                            "unit": unit.unit,
+                            "baseline_mm": _round4(value),
+                            "reference_mm": _round4(reference),
+                            "deviation_mm": _round4(deviation),
+                            "x_mm": _round4(ux),
+                            "y_mm": _round4(uy),
+                            "message": (
+                                f"{ref} unit {unit.unit} breaks {group} "
+                                f"{'row' if axis == 'row' else 'column'} baseline by "
+                                f"{deviation:.4f} mm"
+                            ),
+                        }
+                        if kind is not None:
+                            entry["kind"] = kind
+                        deviations.append(entry)
     return deviations, baselines, _round4(max_dev)
+
+
+def _predicted_alignment_review(
+    units: list[_SymUnit],
+    bboxes: dict[tuple[str, int], BBox],
+    positions: dict[tuple[str, int], tuple[float, float, int]],
+) -> dict[str, Any]:
+    """Predict ``schematic_review_placement`` alignment for planned geometry.
+
+    Ordinary symbols and sheet symbols are grouped separately, matching review;
+    shared normalization maps planner sheet units onto review's public
+    ``#SHEET_<uuid>``/resolved-group/``kind`` identifiers.
+    """
+    symbol_units = [unit for unit in units if not unit.is_sheet]
+    sheet_units = [unit for unit in units if unit.is_sheet]
+    symbol_devs, symbol_baselines, symbol_max = _alignment_review_geometry(
+        symbol_units, bboxes, positions=positions
+    )
+    sheet_devs, sheet_baselines, sheet_max = _alignment_review_geometry(
+        sheet_units, bboxes, positions=positions
+    )
+    deviations = symbol_devs + sheet_devs
+    baselines = symbol_baselines + sheet_baselines
+    return {
+        "clean": not deviations,
+        "alignment_violations": len(deviations),
+        "alignment_deviations": deviations,
+        "alignment_baselines": baselines,
+        "alignment_max_deviation_mm": max(symbol_max, sheet_max),
+    }
 
 
 def _alignment_violations(
@@ -4638,10 +4698,12 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
           * Same-row members share anchor Y and same-column members share
             anchor X.  Reference/Value fields follow the shared autoplace
             rule when a move is applied (above the body, centred).
-          * ``metrics.alignment_violations`` and
-            ``metrics.orientation_inconsistency_count`` are computed against
-            independent layout row/column origin anchors/baselines and the
-            published role-orientation rule table (not copied from the move
+          * ``predicted_review`` / ``metrics.alignment_violations`` use the
+            shared bbox-overlap placement-origin alignment geometry (same rule
+            as ``schematic_review_placement``); apply-time metrics verify
+            selected moves against independent layout row/column anchors and
+            the same origin baseline, and orientation metrics against the
+            published role-orientation rule table (not copied from move
             values).  Alignment shares the review's placement-origin
             convention, so mixed-shape pin/body offsets in a planned row or
             column are not misalignment while real origin drift is reported.
@@ -4650,9 +4712,12 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
             planned movers at their planned geometry (same nested alignment
             fields as review: ``clean``, ``alignment_violations``,
             ``alignment_deviations``, ``alignment_baselines`` and
-            ``alignment_max_deviation_mm``); it matches the actual review
-            alignment after apply.  ``metrics.alignment_violations`` equals
-            the predicted count.
+            ``alignment_max_deviation_mm``); entries carry
+            ``sheet_path``/``sheet_file`` and sheet blocks use review
+            identifiers (``#SHEET_<uuid>``, resolved ``placement_group`` or
+            ``__ungrouped__``, ``kind: "sheet_symbol"``).  It matches the
+            actual review alignment after apply.
+            ``metrics.alignment_violations`` equals the predicted count.
           * Same inputs always produce the same plan (including ``plan_id``);
             the plan is bound to the file fingerprint and request options.
 
@@ -4667,10 +4732,12 @@ def register_schematic_placement_plan_tools(mcp: FastMCP) -> None:
                 bboxes in mm (default 2.54, must be >= 1.27 and finite).
 
         Returns:
-            Single-page payloads keep the original keys exactly:
+            Single-page payloads keep the existing keys plus
+            ``predicted_review``/``predicted_review_clean``:
             ``{"success": True, "plan_id", "schematic_path", "fingerprint",
-            "parameters", "groups", "moves", "metrics", "violations",
-            "ungrouped", "warnings"}``.  Each ``groups[]`` entry has
+            "parameters", "groups", "moves", "metrics", "predicted_review",
+            "predicted_review_clean", "violations", "ungrouped",
+            "warnings"}``.  Each ``groups[]`` entry has
             ``group``, ``bbox``, ``rows`` (``row``, ``y_mm``, ``members``),
             ``cols`` and ``members``.  Each ``moves[]`` entry has ``ref``,
             ``unit``, ``from``/``to`` objects with ``x_mm``/``y_mm``/
