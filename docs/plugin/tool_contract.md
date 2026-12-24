@@ -663,7 +663,9 @@ their own paper/title block. Every item/entry carries `sheet_path` and
 `ungrouped`, `unplaced` and `metrics` (single-sheet reports keep the existing
 top-level fields directly). Hard violations cover out-of-page, title-block
 intrusion, symbol/sheet-symbol overlap, off-grid 1.27 mm, illegal rotation,
-clearance and pin-on-other-net collisions; `metrics` includes alignment
+clearance and pin-on-other-net wire/label or non-own no-connect collisions
+(a no-connect flag on its own uniquely placed pin is intentional and
+exempt); `metrics` includes alignment
 violations/deviations/baselines, orientation inconsistency, same-kind
 alignment, group bbox/density/blank ratio, spacing distribution, isolated
 symbols, estimated crossings/wirelength and `sheet_symbols`. `clean` is true
@@ -725,11 +727,15 @@ overrides without writing. Re-checks the file fingerprint (`stale_plan`),
 refuses movers whose current pins touch a wire/junction/label
 (`wired_symbols`), and re-validates the final merged layout for usable-page
 bounds, title-block intrusion, symbol/multi-unit bbox overlap, and selected
-destination pins landing within 0.01 mm of existing wires, junctions, labels
-or no-connect flags belonging to another net or with an unresolved net
-(`pin_wire_collision` / `pin_label_collision` /
-`pin_no_connect_collision`; any violation returns `legality_failed` and
-writes nothing). Multi-page plans accept `sheet_paths` page filters and
+destination pins landing within 0.01 mm of existing wires, junctions or
+labels belonging to another net or with an unresolved net, or of a
+no-connect flag not intentionally owned by that same pin (`pin_wire_collision`
+/ `pin_label_collision` / `pin_no_connect_collision`; any violation returns
+`legality_failed` and writes nothing). A no-connect flag is owned only when
+the destination pin already sat on it at its current position and remains the
+sole pin endpoint there, so unchanged own flags pass while a pin moved onto
+another pin's flag or a destination-only flag is refused. Multi-page plans
+accept `sheet_paths` page filters and
 `sheet_blocks` (`SHEET:<uuid>` or bare uuid) sheet-symbol selectors, plus
 `{"SHEET:<uuid>": {"x_mm": ..., "y_mm": ...}}` translation overrides (rotation
 is rejected). Explicit empty/unknown/duplicate selectors, ambiguous

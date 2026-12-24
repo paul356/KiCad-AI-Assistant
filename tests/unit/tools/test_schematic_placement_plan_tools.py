@@ -1136,6 +1136,58 @@ class TestDestinationCollisions:
         assert Path(path).read_bytes() == before
         assert not os.path.exists(path + ".bak")
 
+    def test_own_no_connect_at_unchanged_destination_pin_is_allowed(self, tmp_path):
+        path = _make_fixture(tmp_path, name="own_no_connect.kicad_sch")
+        order = ["power", "input", "processing", "output"]
+        u1 = next(u for u in _collect_units(safe_schematic(path)) if u.ref == "U1" and u.unit == 1)
+        _number, _name, px, py = _pin_positions_at(u1, u1.x, u1.y, u1.rot_int)[0]
+        _append_drawing_nodes(path, [_no_connect_node(px, py)])
+        plan = _plan(schematic_path=path, group_order=order)
+        assert plan.get("success") is True, plan
+
+        result = _apply(
+            plan_id=plan["plan_id"],
+            refs=["U1"],
+            overrides={
+                "U1": {
+                    "x_mm": u1.x,
+                    "y_mm": u1.y,
+                    "rotation_deg": u1.rot_int,
+                }
+            },
+        )
+        assert result.get("success") is True, result
+        assert not any(
+            v.get("type") == "pin_no_connect_collision" for v in result.get("violations", [])
+        )
+        assert _positions(path)[("U1", 1)] == pytest.approx((u1.x, u1.y, float(u1.rot_int)))
+        assert os.path.exists(path + ".bak")
+
+    def test_moving_pin_onto_another_pins_no_connect_is_still_refused(self, tmp_path):
+        path = _make_fixture(tmp_path, name="foreign_no_connect.kicad_sch")
+        order = ["power", "input", "processing", "output"]
+        u1 = next(u for u in _collect_units(safe_schematic(path)) if u.ref == "U1" and u.unit == 1)
+        _number, _name, px, py = _pin_positions_at(u1, u1.x, u1.y, u1.rot_int)[0]
+        _append_drawing_nodes(path, [_no_connect_node(px, py)])
+        before = Path(path).read_bytes()
+        plan = _plan(schematic_path=path, group_order=order)
+        assert plan.get("success") is True, plan
+
+        result = _apply(
+            plan_id=plan["plan_id"],
+            refs=["#PWR01"],
+            overrides={"#PWR01": {"x_mm": px, "y_mm": py}},
+        )
+        assert result.get("reason") == "legality_failed", result
+        collisions = [
+            v for v in result["violations"] if v.get("type") == "pin_no_connect_collision"
+        ]
+        assert [(v["ref"], v["pin"], v["connection"]) for v in collisions] == [
+            ("#PWR01", "1", "no_connect")
+        ]
+        assert Path(path).read_bytes() == before
+        assert not os.path.exists(path + ".bak")
+
 
 class TestPlanMetrics:
     def test_alignment_metric_uses_canonical_anchors_and_geometry(self, tmp_path):

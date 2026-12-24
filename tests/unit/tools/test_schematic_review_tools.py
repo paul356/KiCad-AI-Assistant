@@ -115,6 +115,21 @@ def _junction_node(x: float, y: float) -> list:
     ]
 
 
+def _no_connect_node(x: float, y: float) -> list:
+    return [
+        sexpdata.Symbol("no_connect"),
+        [sexpdata.Symbol("at"), x, y],
+        [sexpdata.Symbol("uuid"), str(uuid.uuid4())],
+    ]
+
+
+def _append_no_connect(path: str, x: float, y: float) -> None:
+    sch = safe_schematic(path)
+    sch.new_from_list(_no_connect_node(x, y))
+    save_schematic(path, sch)
+    _remove_backup(path)
+
+
 def _remove_backup(path: str) -> None:
     bak = Path(str(path) + ".bak")
     if bak.exists():
@@ -130,6 +145,7 @@ def _make_schematic(
     wires: list[tuple[float, float, float, float]] | None = None,
     labels: list[tuple] | None = None,
     junctions: list[tuple[float, float]] | None = None,
+    no_connects: list[tuple[float, float]] | None = None,
 ) -> str:
     path = tmp_path / name
     shutil.copy(TOOLS_FIXTURE, path)
@@ -167,6 +183,8 @@ def _make_schematic(
         sch.new_from_list(_label_node(text, x, y, angle, kind))
     for x, y in junctions or []:
         sch.new_from_list(_junction_node(x, y))
+    for x, y in no_connects or []:
+        sch.new_from_list(_no_connect_node(x, y))
     save_schematic(str(path), sch)
     _remove_backup(str(path))
 
@@ -610,6 +628,43 @@ def test_clean_placement_report_is_clean_and_read_only(tmp_path):
     assert not Path(path + ".bak").exists()
     assert not out_dir.exists()
     assert _run(_tools()["schematic_review_placement"](schematic_path=path)) == result
+
+
+def test_own_no_connect_on_intentional_pin_is_clean(tmp_path):
+    path = _make_schematic(
+        tmp_path,
+        name="clean_no_connect.kicad_sch",
+        placements=[("RA", 50.8, 50.8, 90), ("RB", 76.2, 50.8, 90)],
+        groups={"RA": "g1", "RB": "g1"},
+        wires=[(53.34, 50.8, 73.66, 50.8)],
+        no_connects=[(48.26, 50.8), (78.74, 50.8)],
+    )
+    before = _snapshot(path)
+    result = _run(_tools()["schematic_review_placement"](schematic_path=path))
+
+    assert result["success"] is True, result
+    assert result["clean"] is True, result
+    assert result["summary"]["violation_count"] == 0
+    assert result["summary"]["blocking_violation_count"] == 0
+    assert not any(v["rule"] == "pin_no_connect_collision" for v in result["violations"])
+    assert _snapshot(path) == before
+
+
+def test_no_connect_shared_by_two_pins_is_still_reported(tmp_path):
+    path = _make_schematic(
+        tmp_path,
+        name="no_connect_collision.kicad_sch",
+        placements=[("RA", 50.8, 50.8, 0), ("RB", 50.8, 55.88, 0)],
+        no_connects=[(50.8, 53.34)],
+    )
+    result = _run(_tools()["schematic_review_placement"](schematic_path=path))
+
+    assert result["success"] is True, result
+    assert result["clean"] is False
+    collisions = [v for v in result["violations"] if v["rule"] == "pin_no_connect_collision"]
+    assert {v["ref"] for v in collisions} == {"RA", "RB"}
+    assert all(v["connection"] == "no_connect" for v in collisions)
+    assert all(v["x_mm"] == 50.8 and v["y_mm"] == 53.34 for v in collisions)
 
 
 def test_bad_placement_report_locates_hard_and_readability_issues(tmp_path):
@@ -1110,6 +1165,20 @@ def test_repeated_local_labels_at_distinct_positions_remain_clean(tmp_path, monk
 # ---------------------------------------------------------------------------
 # Multi-page / hierarchy coverage
 # ---------------------------------------------------------------------------
+
+
+def test_hierarchy_placement_review_own_no_connect_on_child_sheet(tmp_path):
+    fx = _make_hierarchy_fixture(tmp_path)
+    before = _run(_tools()["schematic_review_placement"](schematic_path=fx["root"]))
+    child_before = before["sheets"][1]
+    _append_no_connect(fx["child1"], 48.26, 50.8)
+    after = _run(_tools()["schematic_review_placement"](schematic_path=fx["root"]))
+    child_after = after["sheets"][1]
+
+    assert after["success"] is True, after
+    assert not any(v["rule"] == "pin_no_connect_collision" for v in child_after["violations"])
+    assert child_after["clean"] == child_before["clean"]
+    assert child_after["summary"] == child_before["summary"]
 
 
 @_REQUIRES_KICAD_CLI

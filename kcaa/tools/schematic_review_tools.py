@@ -4295,10 +4295,15 @@ def register_schematic_review_tools(mcp: FastMCP, *, include_wiring: bool = True
         overlap (``symbol_overlap`` / ``multi_unit_overlap``), off-grid
         anchors (1.27 mm ``off_grid``), illegal rotations
         (``illegal_rotation``), clearance below ``min_clearance_mm``
-        (``clearance_violation``) and pins landing on another net's wire,
-        label or no-connect flag (``pin_wire_collision`` /
-        ``pin_label_collision`` / ``pin_no_connect_collision``); each item
-        carries ``rule``/``type``, ref/refs, coordinates or bbox.  ``ungrouped``
+        (``clearance_violation``) and pins landing on another net's wire or
+        label, or on a no-connect flag that is not the pin's own intentional
+        flag (``pin_wire_collision`` / ``pin_label_collision`` /
+        ``pin_no_connect_collision``).  A no-connect flag at the checked pin's
+        endpoint is exempt only when that pin already owned it and is the sole
+        pin endpoint at that coordinate; a flag shared by multiple pins or
+        colliding with a different pin is still reported.  Each item carries
+        ``rule``/``type``, ref/refs,
+        coordinates or bbox.  ``ungrouped``
         lists symbols without a ``placement_group`` property and ``unplaced``
         lists symbols outside the usable area or overlapping the title block.
         ``metrics`` carries plan-compatible ``alignment_violations`` (with
