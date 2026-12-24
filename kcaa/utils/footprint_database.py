@@ -66,6 +66,7 @@ class FpLibraryRecord:
     footprint_count: int
     last_indexed: float
     project: str = ""  # "" = global library; otherwise project identifier
+    origin: str = "table"  # "table" = from fp-lib-table sync; "export" = index-only export
 
 
 @dataclass
@@ -109,6 +110,7 @@ class _FpLibraryRow(_Base):
     checksum = Column(String, nullable=False, default="")
     footprint_count = Column(Integer, nullable=False, default=0)
     last_indexed = Column(Float, nullable=False, default=0.0)
+    origin = Column(String, nullable=False, default="table", server_default="'table'")
 
 
 class _FootprintRow(_Base):
@@ -223,6 +225,18 @@ class FootprintDatabase:
                     text("ALTER TABLE fp_libraries ADD COLUMN project VARCHAR NOT NULL DEFAULT ''")
                 )
                 conn.commit()
+            # Schema v3: remember whether a row came from an fp-lib-table sync
+            # (must be removed from lookups when its table entry disappears)
+            # or from an explicit export-only index update.  Old rows default
+            # to table-backed so stale removed nicknames are not served.
+            if "origin" not in col_names and columns:
+                log.info("footprint DB schema v2 → v3: adding fp_libraries.origin column")
+                conn.execute(
+                    text(
+                        "ALTER TABLE fp_libraries ADD COLUMN origin VARCHAR NOT NULL DEFAULT 'table'"
+                    )
+                )
+                conn.commit()
             try:
                 for statement in _DDL_FTS.split(";\n\n"):
                     stmt = statement.strip()
@@ -271,6 +285,7 @@ class FootprintDatabase:
         checksum: str,
         footprints: list["FootprintRecord"],
         project: str = "",
+        origin: str = "table",
     ) -> int:
         """Insert or fully replace a library and its footprints.
         Returns the number of footprints stored.
@@ -290,6 +305,7 @@ class FootprintDatabase:
                 checksum=checksum,
                 footprint_count=len(footprints),
                 last_indexed=now,
+                origin=origin,
             )
             session.add(lib_row)
             session.flush()
@@ -603,6 +619,7 @@ class FootprintDatabase:
             checksum=row.checksum,
             footprint_count=row.footprint_count,
             last_indexed=row.last_indexed,
+            origin=row.origin,
         )
 
     @staticmethod
