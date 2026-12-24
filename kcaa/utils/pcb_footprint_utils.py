@@ -7,7 +7,9 @@ flip_footprint also lives here.
 
 Also includes the PCB → library export helpers: iterating board-embedded
 footprint nodes, normalizing them into library-ready `.kicad_mod` nodes,
-and serializing/writing them without overwriting existing files.
+and serializing/writing them without overwriting existing files, plus the
+KiCad ≤5 → KiCad 10 legacy footprint upgrade used when loading library
+footprints and boards.
 """
 
 from collections.abc import Iterator
@@ -72,6 +74,148 @@ LAYER_FLIP_MAP: dict[str, str] = {
     "F_Adhes": "B_Adhes",
     "B_Adhes": "F_Adhes",
 }
+
+
+# ---------------------------------------------------------------------------
+# Legacy (KiCad ≤5) footprint upgrade
+# ---------------------------------------------------------------------------
+
+_LEGACY_ARC_TAGS = frozenset({"fp_arc", "gr_arc", "arc"})
+_LEGACY_TEXT_PROPERTIES = {"reference": "Reference", "value": "Value"}
+
+
+def _arc_xy(node: list[Any]) -> tuple[float, float] | None:
+    """Return the first two numeric coordinates of *node*, or None."""
+    if len(node) < 3:
+        return None
+    try:
+        return float(node[1]), float(node[2])
+    except (TypeError, ValueError):
+        return None
+
+
+def upgrade_legacy_arc(node: list[Any]) -> bool:
+    """Rewrite a legacy ``(start/end/angle)`` arc to KiCad 10 ``(start/mid/end)``.
+
+    KiCad ≤5 stored a footprint/board arc as centre (``start``), arc start
+    point (``end``) and a signed sweep ``angle`` in degrees.  KiCad 10 stores
+    three points ``start``/``mid``/``end``; leaving the legacy form in a
+    board makes KiCad 10 refuse to load it (``Expecting 'mid'``).  Modern
+    arcs (already carrying ``mid``) and non-arc nodes are left untouched.
+
+    The sweep-dependent point order matches KiCad's own legacy loader: a
+    positive angle keeps ``start`` at the legacy end point, a negative angle
+    swaps the endpoints so the stored start→mid→end sweep is positive.
+
+    :returns: True when *node* was rewritten in place.
+    """
+    if not (isinstance(node, list) and node and _sym(node[0]) in _LEGACY_ARC_TAGS):
+        return False
+    children = [sub for sub in node[1:] if isinstance(sub, list) and sub]
+    start_node = next((s for s in children if _sym(s[0]) == "start"), None)
+    end_node = next((s for s in children if _sym(s[0]) == "end"), None)
+    angle_node = next((s for s in children if _sym(s[0]) == "angle"), None)
+    if start_node is None or end_node is None or angle_node is None:
+        return False
+    if any(_sym(s[0]) == "mid" for s in children):
+        return False
+    center = _arc_xy(start_node)
+    start_point = _arc_xy(end_node)
+    if center is None or start_point is None or len(angle_node) < 2:
+        return False
+    try:
+        sweep = float(angle_node[1])
+    except (TypeError, ValueError):
+        return False
+
+    cx, cy = center
+    dx, dy = start_point[0] - cx, start_point[1] - cy
+
+    def _rotated(degrees: float) -> tuple[float, float]:
+        rad = math.radians(degrees)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+        return cx + dx * cos_a - dy * sin_a, cy + dx * sin_a + dy * cos_a
+
+    end_point = _rotated(sweep)
+    mid_point = _rotated(sweep / 2.0)
+    if sweep < 0:
+        start_point, end_point = end_point, start_point
+
+    def _point(name: str, xy: tuple[float, float]) -> list[Any]:
+        return [
+            sexpdata.Symbol(name),
+            normalize_number(round(xy[0], 6)),
+            normalize_number(round(xy[1], 6)),
+        ]
+
+    rebuilt: list[Any] = [
+        node[0],
+        _point("start", start_point),
+        _point("mid", mid_point),
+        _point("end", end_point),
+    ]
+    for sub in node[1:]:
+        if isinstance(sub, list) and sub and _sym(sub[0]) in ("start", "mid", "end", "angle"):
+            continue
+        rebuilt.append(sub)
+    node[:] = rebuilt
+    return True
+
+
+def _upgrade_legacy_fp_text(node: list[Any]) -> bool:
+    """Convert a legacy ``fp_text reference/value`` to a board ``property``.
+
+    Legacy modules carry the designator/value as library ``fp_text`` nodes;
+    KiCad 10 board footprints expose them as ``property`` children, which is
+    also what every kcaa board reader looks up.  A bare legacy ``hide`` token
+    becomes the ``(hide yes)`` node KiCad 10 writes.
+    """
+    if not (isinstance(node, list) and len(node) >= 3 and _sym(node[0]) == "fp_text"):
+        return False
+    prop_name = _LEGACY_TEXT_PROPERTIES.get(_sym(node[1]))
+    if prop_name is None:
+        return False
+    node[0] = sexpdata.Symbol("property")
+    node[1] = prop_name
+    node[2] = str(node[2])
+    for index, sub in enumerate(node):
+        if isinstance(sub, sexpdata.Symbol) and str(sub) == "hide":
+            node[index] = [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")]
+    return True
+
+
+def upgrade_legacy_footprint_node(node: list[Any]) -> list[Any]:
+    """Upgrade a parsed legacy footprint node to KiCad 10 board form in place.
+
+    Accepts a parsed ``.kicad_mod`` or board footprint node.  A legacy
+    ``(module ...)`` head becomes ``(footprint ...)`` (and its unquoted name
+    is normalized to a string); legacy ``fp_text reference``/``value``
+    children become board ``property`` nodes; legacy
+    ``(start/end/angle)`` arcs become KiCad 10 ``(start/mid/end)`` arcs.
+    Modern ``(footprint ...)`` nodes keep their ``fp_text`` children as-is
+    but still get legacy arcs repaired.  Returns *node*.
+    """
+    if not (
+        isinstance(node, list)
+        and len(node) >= 2
+        and isinstance(node[0], sexpdata.Symbol)
+        and _sym(node[0]) in ("footprint", "module")
+    ):
+        return node
+    legacy_module = _sym(node[0]) == "module"
+    if legacy_module:
+        node[0] = sexpdata.Symbol("footprint")
+    if isinstance(node[1], sexpdata.Symbol):
+        node[1] = str(node[1])
+    for child in node[2:]:
+        if not (isinstance(child, list) and child):
+            continue
+        head = _sym(child[0])
+        if head in _LEGACY_ARC_TAGS:
+            upgrade_legacy_arc(child)
+        elif legacy_module and head == "fp_text":
+            _upgrade_legacy_fp_text(child)
+    return node
 
 
 def find_footprint(data: list[Any], reference: str) -> list[Any]:

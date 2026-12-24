@@ -5,6 +5,7 @@ Unit tests for kcaa/tools/pcb_placement_tools.py
 import asyncio
 import math
 import os
+from pathlib import Path
 import shutil
 
 import pytest
@@ -62,6 +63,10 @@ def _get_tools() -> dict:
     mock = _MockMCP()
     register_pcb_placement_tools(mock)
     return mock.tools
+
+
+def _board_bytes(path: str) -> bytes:
+    return Path(path).read_bytes()
 
 
 def _get_query_tools() -> dict:
@@ -189,6 +194,67 @@ class TestSetFootprintPosition:
         fp = find_footprint(data, "R1")
         _, _, rot = get_fp_at(fp)
         assert rot == pytest.approx(45.0)
+
+    def test_batch_moves_all_items(self, tools, board_copy):
+        moves = [
+            {"reference": "R1", "x": 100.0, "y": 100.0, "rotation": 0.0},
+            {"reference": "C1", "x": 120.0, "y": 100.0, "rotation": 0.0},
+        ]
+        result = _run(tools["set_footprint_position"](pcb_path=board_copy, items=moves, ctx=None))
+        assert result["success"] is True, result
+        assert result["applied_count"] == 2
+        assert result["failure_count"] == 0
+        assert os.path.isfile(result["backup_path"])
+        data = load_pcb(board_copy)
+        for item in moves:
+            x, y, rotation = get_fp_at(find_footprint(data, item["reference"]))
+            assert (x, y, rotation) == pytest.approx((item["x"], item["y"], item["rotation"]))
+
+    def test_batch_missing_reference_rejects_all_without_moving(self, tools, board_copy):
+        before = _board_bytes(board_copy)
+        data = load_pcb(board_copy)
+        orig_x, orig_y, orig_rot = get_fp_at(find_footprint(data, "R1"))
+        result = _run(
+            tools["set_footprint_position"](
+                pcb_path=board_copy,
+                items=[
+                    {"reference": "R1", "x": 1.0, "y": 2.0, "rotation": None},
+                    {"reference": "U99", "x": 3.0, "y": 4.0, "rotation": None},
+                ],
+                ctx=None,
+            )
+        )
+        assert result["success"] is False
+        assert result["applied_count"] == 0
+        assert result["failure_count"] == 2
+        assert result["backup_path"] is None
+        assert _board_bytes(board_copy) == before
+        data = load_pcb(board_copy)
+        assert get_fp_at(find_footprint(data, "R1")) == pytest.approx((orig_x, orig_y, orig_rot))
+
+    def test_batch_write_failure_leaves_board_untouched(self, tools, board_copy, monkeypatch):
+        from kcaa.utils import atomic_io
+
+        before = _board_bytes(board_copy)
+
+        def _fail_replace(source, target):
+            raise OSError("rename refused")
+
+        monkeypatch.setattr(atomic_io.os, "replace", _fail_replace)
+        result = _run(
+            tools["set_footprint_position"](
+                pcb_path=board_copy,
+                items=[
+                    {"reference": "R1", "x": 90.0, "y": 90.0, "rotation": None},
+                    {"reference": "C1", "x": 110.0, "y": 90.0, "rotation": None},
+                ],
+                ctx=None,
+            )
+        )
+        assert result["success"] is False
+        assert "Failed to write PCB file" in result["error"]
+        assert result["backup_path"] is None
+        assert _board_bytes(board_copy) == before
 
     def test_partial_update_preserves_unchanged(self, tools, board_copy):
         original_data = load_pcb(board_copy)

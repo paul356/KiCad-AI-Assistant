@@ -1404,6 +1404,51 @@ class TestRoutingAndPlacementErrors:
             assert non_board_result["success"] is False
             assert "Not a KiCad PCB file" in non_board_result["error"]
 
+    def test_merged_footprint_board_errors_instead_of_clean(self, tools, query_tools, tmp_path):
+        merged = tmp_path / "merged.kicad_pcb"
+        merged.write_text(
+            "(kicad_pcb\n"
+            "\t(version 20260206)\n"
+            '\t(footprint "parts:A"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 0 0)\n"
+            '\t\t(property "Reference" "A" (at 0 0) (layer "F.SilkS"))\n'
+            '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu"))\n'
+            '\t\t(footprint "parts:B"\n'
+            '\t\t\t(layer "F.Cu")\n'
+            "\t\t\t(at 10 10)\n"
+            '\t\t\t(property "Reference" "B" (at 0 0) (layer "F.SilkS"))\n'
+            '\t\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu"))\n'
+            "\t\t)\n"
+            "\t)\n"
+            ")\n",
+            encoding="utf-8",
+        )
+
+        for tool_name in ("pcb_review_routing", "pcb_review_placement"):
+            result = _run(tools[tool_name](pcb_path=str(merged)))
+            assert result["success"] is False, result
+            assert "error" in result
+            assert "nested" in result["error"]
+
+        for tool_name, kwargs in (
+            ("get_board_info", {}),
+            ("list_footprints", {}),
+            ("get_ratsnest", {}),
+        ):
+            with pytest.raises(ValueError, match="nested"):
+                _run(query_tools[tool_name](pcb_path=str(merged), ctx=None, **kwargs))
+
+        truncated = tmp_path / "truncated.kicad_pcb"
+        truncated.write_text(
+            '(kicad_pcb (version 20260206) (footprint "parts:A" (layer "F.Cu")',
+            encoding="utf-8",
+        )
+        for tool_name in ("pcb_review_routing", "pcb_review_placement"):
+            result = _run(tools[tool_name](pcb_path=str(truncated)))
+            assert result["success"] is False, result
+            assert "error" in result
+
 
 class TestReviewRegistration:
     def test_tools_registered_with_query_policies_and_skill_mapping(self, tools):

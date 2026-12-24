@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import subprocess
 
 import pytest
 import sexpdata
 
 from kcaa.utils import atomic_io, pcb_sexp_utils
+from kcaa.utils.pcb_footprint_utils import iter_footprint_nodes
 from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
 
 PCB_TEXT = '(kicad_pcb (version 20240108) (generator "kcaa") (layers))\n'
@@ -210,3 +212,237 @@ def test_save_pcb_round_trips_escaped_quote_in_bare_atom(tmp_path: Path) -> None
     save_pcb(str(path), data)
 
     assert load_pcb(str(path))[2][1] == "keep (net 3) literal"
+
+
+_TRICKY_FOOTPRINT_TEXT = (
+    'quote " and backslash \\ and (mid 1 2) (net 3) (footprint "fake") '
+    "(gr_line (start 0 0) (end 1 1))\n"
+    "unicode ü 中文 — long value " + "x" * 400
+)
+
+
+def _tricky_footprint_node() -> list:
+    return [
+        sexpdata.Symbol("footprint"),
+        "parts:tricky",
+        [sexpdata.Symbol("version"), 20260206],
+        [sexpdata.Symbol("generator"), "pcbnew"],
+        [sexpdata.Symbol("layer"), "F.Cu"],
+        [sexpdata.Symbol("uuid"), "11111111-1111-1111-1111-111111111111"],
+        [sexpdata.Symbol("at"), 10.0, 20.0, 0.0],
+        [
+            sexpdata.Symbol("property"),
+            "Reference",
+            "J2",
+            [sexpdata.Symbol("at"), 0.0, -3.0, 0.0],
+            [sexpdata.Symbol("layer"), "F.SilkS"],
+        ],
+        [
+            sexpdata.Symbol("property"),
+            "Description",
+            _TRICKY_FOOTPRINT_TEXT,
+            [sexpdata.Symbol("at"), 0.0, 3.0, 0.0],
+            [sexpdata.Symbol("layer"), "F.Fab"],
+        ],
+        [
+            sexpdata.Symbol("fp_arc"),
+            [sexpdata.Symbol("start"), 1.0, 0.0],
+            [sexpdata.Symbol("mid"), 0.707107, 0.707107],
+            [sexpdata.Symbol("end"), 0.0, 1.0],
+            [sexpdata.Symbol("layer"), "F.SilkS"],
+            [
+                sexpdata.Symbol("stroke"),
+                [sexpdata.Symbol("width"), 0.12],
+                [sexpdata.Symbol("type"), sexpdata.Symbol("solid")],
+            ],
+        ],
+        [
+            sexpdata.Symbol("pad"),
+            "1",
+            sexpdata.Symbol("smd"),
+            sexpdata.Symbol("rect"),
+            [sexpdata.Symbol("at"), 0.0, 0.0],
+            [sexpdata.Symbol("size"), 0.5, 0.5],
+            [sexpdata.Symbol("layers"), "F.Cu", "F.Mask"],
+            [sexpdata.Symbol("net"), "/J2_1"],
+        ],
+    ]
+
+
+def _assert_kicad_cli_loads_board(board: Path) -> None:
+    from kcaa.utils.kicad_cli import find_kicad_cli
+
+    cli = find_kicad_cli()
+    if not cli:
+        pytest.skip("kicad-cli not available")
+    proc = subprocess.run(
+        [
+            cli,
+            "pcb",
+            "drc",
+            "--output",
+            str(board.with_name(f"{board.stem}-drc.rpt")),
+            str(board),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = proc.stdout + proc.stderr
+    assert "Failed to load board" not in combined, combined
+    assert proc.returncode != 3, combined
+
+
+def test_serialize_round_trips_local_footprint_tricky_text(tmp_path: Path) -> None:
+    board = tmp_path / "tricky.kicad_pcb"
+    data = load_pcb(str(_BOARD_WITH_TEXT))
+    data.append(_tricky_footprint_node())
+
+    save_pcb(str(board), data)
+
+    raw = board.read_text(encoding="utf-8")
+    assert raw.count('\n(footprint "') == 4
+    loaded = load_pcb(str(board))
+    fps = list(iter_footprint_nodes(loaded))
+    assert len(fps) == 4
+    props = {
+        str(sub[1]): sub[2]
+        for sub in fps[-1]
+        if isinstance(sub, list) and len(sub) >= 3 and str(sub[0]) == "property"
+    }
+    assert props["Reference"] == "J2"
+    assert props["Description"] == _TRICKY_FOOTPRINT_TEXT
+    _assert_kicad_cli_loads_board(board)
+
+
+def test_load_pcb_upgrades_legacy_module_and_arcs(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.kicad_pcb"
+    path.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(module "parts:old"\n'
+        "\t\t(layer F.Cu)\n"
+        "\t\t(at 0 10)\n"
+        "\t\t(fp_text reference REF** (at 0 -3) (layer F.SilkS) hide)\n"
+        "\t\t(fp_text value Old (at 0 3) (layer F.Fab))\n"
+        "\t\t(fp_arc (start 0 0) (end 1 0) (angle 90) (layer F.SilkS) (width 0.12))\n"
+        "\t\t(fp_arc (start 5 5) (end 6 5) (angle -90) (layer F.Fab) (width 0.12))\n"
+        "\t\t(pad 1 thru_hole circle (at 0 0) (size 1 1) (layers *.Cu *.Mask))\n"
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    data = load_pcb(str(path))
+
+    fps = list(iter_footprint_nodes(data))
+    assert len(fps) == 1
+    fp = fps[0]
+    assert str(fp[0]) == "footprint"
+    assert fp[1] == "parts:old"
+    props = {
+        str(sub[1]): sub[2]
+        for sub in fp
+        if isinstance(sub, list) and len(sub) >= 3 and str(sub[0]) == "property"
+    }
+    assert props["Reference"] == "REF**"
+    assert props["Value"] == "Old"
+    arcs = [sub for sub in fp if isinstance(sub, list) and str(sub[0]) == "fp_arc"]
+    assert len(arcs) == 2
+
+    def _points(arc: list) -> dict[str, tuple[float, float]]:
+        return {
+            str(sub[0]): (float(sub[1]), float(sub[2]))
+            for sub in arc
+            if isinstance(sub, list) and len(sub) >= 3 and str(sub[0]) in ("start", "mid", "end")
+        }
+
+    first = _points(arcs[0])
+    assert first["start"] == pytest.approx((1.0, 0.0))
+    assert first["mid"] == pytest.approx((0.707107, 0.707107), abs=1e-6)
+    assert first["end"] == pytest.approx((0.0, 1.0))
+    second = _points(arcs[1])
+    assert second["start"] == pytest.approx((5.0, 4.0))
+    assert second["mid"] == pytest.approx((5.707107, 4.292893), abs=1e-6)
+    assert second["end"] == pytest.approx((6.0, 5.0))
+
+    saved = tmp_path / "legacy_saved.kicad_pcb"
+    save_pcb(str(saved), data)
+    _assert_kicad_cli_loads_board(saved)
+
+
+def test_load_pcb_rejects_nested_merged_footprints(tmp_path: Path) -> None:
+    path = tmp_path / "merged.kicad_pcb"
+    path.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(footprint "parts:A"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(property "Reference" "A" (at 0 0) (layer "F.SilkS"))\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))\n'
+        '\t\t(footprint "parts:B"\n'
+        '\t\t\t(layer "F.Cu")\n'
+        "\t\t\t(at 10 10)\n"
+        '\t\t\t(property "Reference" "B" (at 0 0) (layer "F.SilkS"))\n'
+        '\t\t\t(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))\n'
+        "\t\t)\n"
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="nested"):
+        load_pcb(str(path))
+
+
+def test_load_pcb_upgrades_modern_footprint_and_board_legacy_arcs(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "legacy_arcs.kicad_pcb"
+    path.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        "\t(gr_arc (start 0 0) (end 2 0) (angle 90) (layer Edge.Cuts) (width 0.1))\n"
+        "\t(footprint parts:UnquotedName\n"
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 5 5)\n"
+        '\t\t(property "Reference" "U5" (at 0 0) (layer "F.SilkS"))\n'
+        "\t\t(fp_arc (start 0 0) (end 1 0) (angle 180) "
+        '(layer "F.SilkS") (width 0.12))\n'
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    data = load_pcb(str(path))
+
+    assert str(data[2][0]) == "gr_arc"
+    gr_arc = {
+        str(sub[0]): (float(sub[1]), float(sub[2]))
+        for sub in data[2]
+        if isinstance(sub, list) and str(sub[0]) in ("start", "mid", "end")
+    }
+    assert gr_arc["start"] == pytest.approx((2.0, 0.0))
+    assert gr_arc["mid"] == pytest.approx((1.414214, 1.414214), abs=1e-6)
+    assert gr_arc["end"] == pytest.approx((0.0, 2.0))
+
+    fp = data[3]
+    assert str(fp[0]) == "footprint"
+    assert fp[1] == "parts:UnquotedName"
+    fp_arc = next(sub for sub in fp if isinstance(sub, list) and str(sub[0]) == "fp_arc")
+    heads = {str(sub[0]) for sub in fp_arc if isinstance(sub, list)}
+    assert {"start", "mid", "end"} <= heads
+    assert "angle" not in heads
+
+    saved = tmp_path / "legacy_arcs_saved.kicad_pcb"
+    save_pcb(str(saved), data)
+    _assert_kicad_cli_loads_board(saved)
+
+
+def test_load_pcb_rejects_non_pcb_root(tmp_path: Path) -> None:
+    path = tmp_path / "not_a_pcb.kicad_pcb"
+    path.write_text("(foo bar)\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Not a KiCad PCB file"):
+        load_pcb(str(path))

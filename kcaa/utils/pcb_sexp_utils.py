@@ -1,8 +1,9 @@
 """
 Low-level S-expression I/O for KiCad PCB files (.kicad_pcb).
 
-Only concerns: load, save, and backup.  No domain knowledge about
-footprints, nets, or layers lives here.
+Concerns: load/validate, save, and backup, plus the structural checks and
+KiCad ≤5 → KiCad 10 footprint/arc syntax upgrades that keep every board
+reader from silently accepting a partial board.
 """
 
 import re
@@ -11,6 +12,10 @@ from typing import Any
 import sexpdata
 
 from kcaa.utils.atomic_io import atomic_write_text, read_text_utf8
+from kcaa.utils.pcb_footprint_utils import (
+    upgrade_legacy_arc,
+    upgrade_legacy_footprint_node,
+)
 
 # Top-level PCB elements that should start on their own line for readability.
 _NEWLINE_ELEMENTS = [
@@ -44,18 +49,86 @@ _REFLOW_RE = re.compile(
 
 
 def load_pcb(path: str) -> list[Any]:
-    """Parse a .kicad_pcb file and return its S-expression tree.
+    """Parse and validate a .kicad_pcb file and return its S-expression tree.
+
+    Beyond the S-expression syntax ``sexpdata`` parses, the tree is checked
+    for the board structure readers rely on: a ``(kicad_pcb ...)`` root whose
+    direct children are ``(element ...)`` lists, and no footprint/module
+    nested below the top level.  A missing closing parenthesis (for example
+    two merged footprints) is accepted silently by ``sexpdata`` but hides the
+    nested footprint from every top-level reader, so it is rejected here.
+
+    Legacy ``(module ...)`` footprints and legacy ``(start/end/angle)`` arcs
+    are upgraded to KiCad 10 form in memory (see
+    :func:`~kcaa.utils.pcb_footprint_utils.upgrade_legacy_footprint_node`).
 
     :param path: Absolute path to the .kicad_pcb file.
     :returns: A list representing the parsed S-expression tree.
     :raises FileNotFoundError: If path does not exist.
-    :raises ValueError: If the file is not valid UTF-8 or cannot be parsed.
+    :raises ValueError: If the file is not valid UTF-8, cannot be parsed, or
+        is not a structurally valid KiCad PCB tree.
     """
     raw = read_text_utf8(path)
     try:
-        return sexpdata.loads(raw)
+        data = sexpdata.loads(raw)
     except Exception as exc:
         raise ValueError(f"Failed to parse PCB file '{path}': {exc}") from exc
+    return _validate_and_upgrade_board(data, path)
+
+
+def _reject_nested_footprints(node: list[Any], path: str) -> None:
+    """Raise when any descendant of *node* is a footprint/module node.
+
+    Footprints are top-level board elements.  A nested footprint means the
+    file was truncated or two footprints were merged (missing closing
+    parenthesis), which ``sexpdata`` parses into a tree that top-level
+    readers silently treat as a smaller, partial board.
+    """
+    stack = [sub for sub in node[1:] if isinstance(sub, list)]
+    while stack:
+        child = stack.pop()
+        if not child:
+            continue
+        first = child[0]
+        if isinstance(first, sexpdata.Symbol) and str(first) in ("footprint", "module"):
+            raise ValueError(
+                f"Failed to parse PCB file '{path}': footprint node nested inside "
+                "another element (missing closing parenthesis or merged footprints)"
+            )
+        stack.extend(sub for sub in child[1:] if isinstance(sub, list))
+
+
+def _validate_and_upgrade_board(data: Any, path: str) -> list[Any]:
+    """Validate the board tree shape and upgrade legacy footprint/arc nodes."""
+    if (
+        not isinstance(data, list)
+        or not data
+        or not isinstance(data[0], sexpdata.Symbol)
+        or str(data[0]) != "kicad_pcb"
+    ):
+        raise ValueError(f"Not a KiCad PCB file '{path}': expected a (kicad_pcb ...) root")
+    for child in data[1:]:
+        if not isinstance(child, list) or not child or not isinstance(child[0], sexpdata.Symbol):
+            rendered = repr(child)
+            if len(rendered) > 80:
+                rendered = rendered[:77] + "..."
+            raise ValueError(
+                f"Failed to parse PCB file '{path}': expected a top-level "
+                f"(element ...) list, got {rendered}"
+            )
+        head = str(child[0])
+        if head in ("footprint", "module"):
+            if len(child) < 2 or not isinstance(child[1], (str, sexpdata.Symbol)):
+                raise ValueError(
+                    f"Failed to parse PCB file '{path}': {head} node has no footprint name"
+                )
+            _reject_nested_footprints(child, path)
+            upgrade_legacy_footprint_node(child)
+        else:
+            _reject_nested_footprints(child, path)
+            if head in ("gr_arc", "arc"):
+                upgrade_legacy_arc(child)
+    return data
 
 
 def save_pcb(path: str, data: list[Any]) -> str | None:
