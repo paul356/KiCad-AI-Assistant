@@ -104,6 +104,7 @@ from kcaa.router.router import (
     RouteFailure,
     RouteRequest,
     _find_pad_center,
+    _resolve_layers,
     auto_route_pair,
     connect_with_via,
 )
@@ -894,6 +895,7 @@ def _run_global_route_job(job: _GlobalRouteJob) -> None:
             cancel=cancel,
             congestion_map=map_payload,
             progress=_progress,
+            avoid_region_conflicts=True,
             **job.options,
         )
 
@@ -954,8 +956,9 @@ async def run_pcb_route_batch(
     ``iteration``, ``total_overflow``, ``subnets_done`` /
     ``subnets_total``, ``per_subnet``, ``result`` / ``error``) so the
     placement-truth record pipeline keeps its routing fields unchanged.
-    ``timeout_s`` cancels the worker and returns ``state="timeout"`` with
-    the progress snapshot.
+    Stage B uses the same region-conflict negotiation as
+    ``pcb_route_plan``.  ``timeout_s`` cancels the worker and returns
+    ``state="timeout"`` with the progress snapshot.
     """
     try:
         validated = _validate_route_options(options)
@@ -1278,6 +1281,7 @@ def _build_route_plan_sync(
             cancel=cancel,
             congestion_map=map_payload,
             progress=None,
+            avoid_region_conflicts=True,
             **options,
         )
         check_cancel(cancel, "route-plan")
@@ -1859,8 +1863,12 @@ def _execute_route_plan_sync(
             start_xy = tuple(route_result.start) if route_result.start is not None else None
             end_xy = tuple(route_result.end) if route_result.end is not None else None
             layers_used = list(route_result.layers_used) or [request.layer_hint or "F.Cu"]
-            start_layer = layers_used[0]
-            end_layer = layers_used[-1]
+            # ``layers_used`` is deduplicated, so a route that returns to
+            # its start layer (e.g. F.Cu -> B.Cu -> F.Cu) cannot use its
+            # last entry as the endpoint layer; resolve the terminal pad
+            # layers directly (virtual endpoints carry their explicit
+            # start_layer/end_layer).
+            start_layer, end_layer = _resolve_layers(current_data, request)
 
             def _validate(
                 islands_before=islands_before,

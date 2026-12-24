@@ -94,7 +94,7 @@ hard-code LLM output or random choices.
 | Checkpoint | `save_schematic_checkpoint`, `list_schematic_checkpoints` | checkpoint snapshot contains the 3 hierarchical `.kicad_sch` files and lists it |
 | PCB sync | `sync_pcb_from_schematic` dry-run then apply | dry-run `added=14`; apply `added=14`, `updated=0`, `unmatched=0`, `errors=[]`; 32 board pads match schematic pin nets with 0 mismatches |
 | PCB placement | `set_board_outline_rect`, `set_footprint_position`, `pcb_plan_placement`, `pcb_apply_placement_plan`, `pcb_review_placement` | 14 anchors placed inside 80×60 mm outline; plan legality clean (11 moves); apply succeeds; placement review clean (0 violations) |
-| Routing + DRC | `pcb_route_plan`, `pcb_route_execute`, `pcb_route_pad_to_pad`, `run_drc_check`, `pcb_review_routing` | EN plan assigned=1/unassigned=0; execute written=1/failed=0; 22 remaining MST links routed (21 PNS + 1 A*), 0 failed; DRC 0 errors / 0 warnings; routing review clean with 0 unconnected pads |
+| Routing + DRC | `pcb_route_plan`, `pcb_route_execute`, `pcb_route_pad_to_pad`, `run_drc_check`, `pcb_review_routing` | EN plan assigned=1/unassigned=0; execute written=1/failed=0; 22 remaining MST links routed (21 PNS + 1 A*), 0 failed; full multi-net batch assigned=23/written=23/failed=0 across both copper layers; DRC 0 errors / 0 warnings; routing review clean with 0 unconnected pads |
 
 **Stop criteria for this loop:** schematic ERC 0 errors/0 warnings,
 `schematic_review_placement` and `schematic_review_wiring` clean on every
@@ -138,12 +138,14 @@ unrelaxed.  Each gap is tracked separately:
 - #508 — `schematic_apply_placement_plan` cannot locate a lone child sheet
   symbol; the fixture uses two child sheets (also required by the hierarchy
   reference design).
-- #509 — multi-net `pcb_route_plan` / `pcb_route_execute` returns failed
-  subnets on this deterministic board (`route-failure`,
-  `waypoint-violation`, `unrouted`); the fixture keeps real plan/execute
-  evidence for a reviewed EN selection and repairs the remaining explicit
-  netlist/MST links with real `pcb_route_pad_to_pad` calls (PNS then A*),
-  verifying the final board with real DRC and routing review.
+- #509 (fixed) — multi-net `pcb_route_plan` / `pcb_route_execute` now
+  negotiates different nets out of shared interior same-layer region cells
+  (endpoint-only coexistence does not block convergence, while endpoints still
+  block other nets' interior traversals), so the full 23-subnet reference
+  batch executes cleanly (PNS guided routing with vias where needed); the
+  fixture also keeps the reviewed EN selection plus explicit
+  `pcb_route_pad_to_pad` repair path (PNS then A*) verified with real DRC and
+  routing review.
 
 ## Affected-net copper cleanup (`pcb_clear_affected_nets`)
 

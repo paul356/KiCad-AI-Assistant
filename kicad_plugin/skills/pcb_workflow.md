@@ -63,11 +63,12 @@ yet legally placed.  Continue with the placement/outline steps below.
 3. Execute the reviewed selection with **pcb_route_execute**.  Failed
    subnets return structured evidence (`status`, `reason`, violated
    waypoints, corridor exits, via violations) and write no copper.  Read the
-   evidence before deciding the next call.  If subnets fail (the deterministic
-   reference board exposes multi-net batch failures, **gap #509**), keep the
-   real result and repair explicit pad pairs with **pcb_route_pad_to_pad**
-   (PNS first, A* fallback when a path fails); pass
-   `allow_same_net_contact=True` only for intentional same-net
+   evidence before deciding the next call.  The deterministic reference board
+   now runs its full multi-net batch cleanly (different nets are negotiated
+   out of shared same-layer region cells, with vias/B.Cu where needed); if a
+   subnet still fails, keep the real result and repair explicit pad pairs
+   with **pcb_route_pad_to_pad** (PNS first, A* fallback when a path fails);
+   pass `allow_same_net_contact=True` only for intentional same-net
    branches/merges.  Re-run DRC/review after repairs; do not hide failed
    subnets.
 
