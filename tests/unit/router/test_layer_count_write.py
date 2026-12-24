@@ -10,6 +10,8 @@ from kcaa.router.layer_count_write import (
     set_board_layer_count,
 )
 from kcaa.router.length import parse_stackup, read_stackup
+from kcaa.utils.pcb_footprint_utils import iter_footprint_nodes
+from kcaa.utils.pcb_sexp_utils import load_pcb
 
 _PRESETS = {
     2: [(0, "F.Cu", "signal"), (2, "B.Cu", "signal")],
@@ -715,6 +717,56 @@ def test_missing_file_returns_structured_error(tmp_path):
     assert result["errors"][0]["type"] == "file_not_found"
     assert not path.exists()
     assert not Path(str(path) + ".bak").exists()
+
+
+def _nest_footprint_inside_existing(path):
+    text = Path(path).read_text(encoding="utf-8")
+    tail = "\t)\n)\n"
+    assert text.endswith(tail)
+    nested = (
+        '\t\t(footprint "Test:NESTED"\n'
+        '\t\t\t(layer "F.Cu")\n'
+        "\t\t\t(at 20 20)\n"
+        '\t\t\t(pad "1" smd rect (at 20 20) (size 0.5 0.5) (layers "F.Cu"))\n'
+        "\t\t)\n"
+    )
+    Path(path).write_text(text[: -len(tail)] + nested + tail, encoding="utf-8")
+    return path
+
+
+def test_nested_footprint_board_is_rejected_before_write(tmp_path):
+    path = _nest_footprint_inside_existing(_write_board(tmp_path, 2, name="nested"))
+    before = _read_bytes(path)
+
+    result = set_board_layer_count(path, 4, dry_run=False)
+
+    assert result["success"] is False
+    assert result["errors"][0]["type"] == "parse_error"
+    assert "nested" in result["errors"][0]["message"]
+    assert result["changed"] is False
+    assert result["backup"] is None
+    assert result["backup_path"] is None
+    assert _read_bytes(path) == before
+    assert not Path(path + ".bak").exists()
+
+
+def test_legacy_module_board_is_accepted_and_upgraded(tmp_path):
+    path = _write_board(tmp_path, 2, name="legacy_module")
+    text = Path(path).read_text(encoding="utf-8")
+    legacy = text.replace('\t(footprint "Test:PAD"\n', '\t(module "Test:PAD"\n', 1)
+    assert legacy != text
+    Path(path).write_text(legacy, encoding="utf-8")
+
+    result = set_board_layer_count(path, 4, dry_run=False)
+
+    assert result["success"] is True, result
+    after = Path(path).read_text(encoding="utf-8")
+    assert '(module "Test:PAD"' in after
+    assert '\t\t(4 "In1.Cu" power)\n' in after
+    fps = list(iter_footprint_nodes(load_pcb(path)))
+    assert len(fps) == 1
+    assert str(fps[0][0]) == "footprint"
+    assert fps[0][1] == "Test:PAD"
 
 
 def test_malformed_sexp_returns_structured_error(tmp_path):

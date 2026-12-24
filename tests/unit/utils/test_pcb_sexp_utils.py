@@ -396,6 +396,28 @@ def test_load_pcb_rejects_nested_merged_footprints(tmp_path: Path) -> None:
         load_pcb(str(path))
 
 
+def test_load_pcb_ignores_top_level_hash_comment_tokens(tmp_path: Path) -> None:
+    path = tmp_path / "commented.kicad_pcb"
+    path.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        "\t# X1: edge connector pads; keep out comment tokens\n"
+        '\t(footprint "parts:A"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(property "Reference" "A" (at 0 0) (layer "F.SilkS"))\n'
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    data = load_pcb(str(path))
+
+    fps = list(iter_footprint_nodes(data))
+    assert len(fps) == 1
+    assert get_fp_property(fps[0], "Reference") == "A"
+
+
 def test_load_pcb_upgrades_modern_footprint_and_board_legacy_arcs(
     tmp_path: Path,
 ) -> None:

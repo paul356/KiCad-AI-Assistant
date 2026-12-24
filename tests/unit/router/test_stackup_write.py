@@ -6,6 +6,8 @@ import pytest
 
 from kcaa.router.length import parse_stackup, read_stackup
 from kcaa.router.stackup_write import _parse_document, set_stackup_layer
+from kcaa.utils.pcb_footprint_utils import get_fp_property, iter_footprint_nodes
+from kcaa.utils.pcb_sexp_utils import load_pcb
 from tests.unit.router.test_length import _STACKUP, _write_board
 
 _PAD = ("A", "1", 0.0, 0.0, "N1", "F.Cu")
@@ -185,6 +187,53 @@ def test_only_the_named_dielectric_record_changes(tmp_path):
     after = _read_bytes(path)
     assert after == before.replace(b"(epsilon_r 4.6)", b"(epsilon_r 4.9)")
     assert read_stackup(path)["layers"][1]["epsilon_r"] == pytest.approx(4.3)
+
+
+def _nest_footprint_inside_existing(path):
+    """Make a balanced tree where the second footprint is nested in the first."""
+    text = Path(path).read_text(encoding="utf-8")
+    tail = "\t)\n)\n"
+    assert text.endswith(tail)
+    nested = (
+        '\t\t(footprint "Test:NESTED"\n'
+        '\t\t\t(layer "F.Cu")\n'
+        "\t\t\t(at 20 20)\n"
+        '\t\t\t(pad "1" smd rect (at 20 20) (size 0.5 0.5) (layers "F.Cu"))\n'
+        "\t\t)\n"
+    )
+    Path(path).write_text(text[: -len(tail)] + nested + tail, encoding="utf-8")
+    return path
+
+
+def test_nested_footprint_board_is_rejected_before_edit(tmp_path):
+    path = _nest_footprint_inside_existing(_board(tmp_path, name="nested"))
+    before = _read_bytes(path)
+
+    result = set_stackup_layer(path, _DIELECTRIC, thickness_mm=1.2)
+
+    assert "error" in result
+    assert "nested" in result["error"]
+    assert _read_bytes(path) == before
+    assert not Path(path + ".bak").exists()
+
+
+def test_legacy_module_board_is_accepted_and_preserved(tmp_path):
+    path = _board(tmp_path, name="legacy_module")
+    text = Path(path).read_text(encoding="utf-8")
+    legacy = text.replace('\t(footprint "Test:PAD"\n', '\t(module "Test:PAD"\n', 1)
+    assert legacy != text
+    Path(path).write_text(legacy, encoding="utf-8")
+    before = _read_bytes(path)
+
+    result = set_stackup_layer(path, _DIELECTRIC, thickness_mm=1.2)
+
+    assert "error" not in result, result
+    after = _read_bytes(path)
+    assert after == before.replace(b"(thickness 1.53)", b"(thickness 1.2)")
+    assert b'(module "Test:PAD"' in after
+    fps = list(iter_footprint_nodes(load_pcb(path)))
+    assert len(fps) == 1
+    assert get_fp_property(fps[0], "Reference") == "A"
 
 
 def test_malformed_bracket_atom_returns_a_structured_error(tmp_path):

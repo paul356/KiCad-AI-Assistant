@@ -73,7 +73,7 @@ def load_pcb(path: str) -> list[Any]:
         data = sexpdata.loads(raw)
     except Exception as exc:
         raise ValueError(f"Failed to parse PCB file '{path}': {exc}") from exc
-    return _validate_and_upgrade_board(data, path)
+    return validate_and_upgrade_board(data, path)
 
 
 def _reject_nested_footprints(node: list[Any], path: str) -> None:
@@ -98,8 +98,21 @@ def _reject_nested_footprints(node: list[Any], path: str) -> None:
         stack.extend(sub for sub in child[1:] if isinstance(sub, list))
 
 
-def _validate_and_upgrade_board(data: Any, path: str) -> list[Any]:
-    """Validate the board tree shape and upgrade legacy footprint/arc nodes."""
+def validate_and_upgrade_board(data: Any, path: str) -> list[Any]:
+    """Validate a parsed board tree and upgrade legacy footprint/arc nodes.
+
+    Shared by :func:`load_pcb` and format-preserving editors that parse the
+    full board tree themselves, so every production board parser rejects
+    nested/merged footprints before editing.  Mutates *data* in place to
+    upgrade legacy nodes in memory; callers that edit original text preserve
+    their own formatting.
+
+    :param data: Parsed S-expression tree for the board at *path*.
+    :param path: Path used in error messages.
+    :returns: The validated (and legacy-upgraded) tree.
+    :raises ValueError: If the tree is not a structurally valid PCB board or
+        contains a nested footprint/module node.
+    """
     if (
         not isinstance(data, list)
         or not data
@@ -108,7 +121,11 @@ def _validate_and_upgrade_board(data: Any, path: str) -> list[Any]:
     ):
         raise ValueError(f"Not a KiCad PCB file '{path}': expected a (kicad_pcb ...) root")
     for child in data[1:]:
-        if not isinstance(child, list) or not child or not isinstance(child[0], sexpdata.Symbol):
+        if not isinstance(child, list):
+            # KiCad ``#`` comment lines are tokenized by sexpdata into stray
+            # top-level atoms; readers ignore them, so validation does too.
+            continue
+        if not child or not isinstance(child[0], sexpdata.Symbol):
             rendered = repr(child)
             if len(rendered) > 80:
                 rendered = rendered[:77] + "..."
