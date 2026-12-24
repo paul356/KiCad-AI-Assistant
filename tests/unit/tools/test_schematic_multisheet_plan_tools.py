@@ -1784,3 +1784,123 @@ def test_multipage_absolute_sheet_pin_move_cli_netlist_bridge(tmp_path):
         after_wiring,
         allowed_merged_pins={("R2", "1"), ("R11", "1")},
     )
+
+
+# ---------------------------------------------------------------------------
+# Opt-in wiring of label-defined nets (issue #520)
+# ---------------------------------------------------------------------------
+
+
+def _add_label_defined_child2_net(fx: dict, *, prefix: str) -> None:
+    child2 = safe_schematic(fx["child2_path"])
+    _append_label(child2, "LMULTI", 40.64, 78.74, f"{prefix}-lbl-1")
+    _append_label(child2, "LMULTI", 40.64, 109.22, f"{prefix}-lbl-2")
+    save_schematic(fx["child2_path"], child2)
+    bak = Path(fx["child2_path"] + ".bak")
+    if bak.exists():
+        bak.unlink()
+
+
+def _child2_label_snapshot(path: str) -> list[tuple[str, float, float, str]]:
+    sch = safe_schematic(path)
+    return sorted(
+        (str(lbl.value), float(lbl.at.value[0]), float(lbl.at.value[1]), str(lbl.at.value[2]))
+        for lbl in sch.label
+        if str(lbl.value) == "LMULTI"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _reset_multipage_plan_stores():
+    with wiring_mod._WIRING_PLANS_LOCK:
+        wiring_mod._WIRING_PLANS.clear()
+    yield
+    with wiring_mod._WIRING_PLANS_LOCK:
+        wiring_mod._WIRING_PLANS.clear()
+
+
+def test_multipage_wiring_wire_labeled_nets_routes_applies_and_replays_overrides(tmp_path):
+    fx = build_hierarchy_fixture(tmp_path / "multi", wiring=False)
+    _add_label_defined_child2_net(fx, prefix="lm")
+
+    default = _plan_wiring(schematic_path=fx["root_path"], use_power_symbols=False)
+    assert default.get("success") is True, default
+    assert default["parameters"]["wire_labeled_nets"] is False
+    default_net = next(
+        net for net in default["nets"] if {p["ref"] for p in net["pins"]} >= {"R20", "R22"}
+    )
+    assert "LMULTI" in default_net["net"]
+    assert default_net["segments"] == []
+    assert default_net["labels"] == []
+
+    plan = _plan_wiring(
+        schematic_path=fx["root_path"],
+        cross_group="wire",
+        use_power_symbols=False,
+        wire_labeled_nets=True,
+    )
+    assert plan.get("success") is True, plan
+    assert plan["parameters"]["wire_labeled_nets"] is True
+    assert plan["plan_id"] != default["plan_id"]
+    net = next(net for net in plan["nets"] if {p["ref"] for p in net["pins"]} >= {"R20", "R22"})
+    assert net["net"] == default_net["net"]
+    assert net["segments"] and net["spans"]
+    assert not any(s["reason"] == "existing_label" for s in net["skipped"])
+    assert not net["conflicts"]
+    assert all(seg["sheet_path"] == fx["child2_sheet_path"] for seg in net["segments"])
+
+    labels_before = _child2_label_snapshot(fx["child2_path"])
+    assert len(labels_before) == 2
+    applied = _apply_wiring(
+        plan_id=plan["plan_id"],
+        schematic_path=fx["root_path"],
+        nets=[net["net"]],
+        sheet_paths=[fx["child2_sheet_path"]],
+    )
+    assert applied.get("success") is True, applied
+    assert applied["applied"]["segments"] == len(net["segments"]) > 0
+    assert applied["applied"]["labels"] == 0
+    assert set(applied["backup_paths"]) == {fx["child2_sheet_path"]}
+    assert Path(applied["backup_paths"][fx["child2_sheet_path"]]).exists()
+    assert _child2_label_snapshot(fx["child2_path"]) == labels_before
+
+    replan = _plan_wiring(
+        schematic_path=fx["root_path"],
+        nets=[net["net"]],
+        cross_group="wire",
+        use_power_symbols=False,
+        wire_labeled_nets=True,
+    )
+    assert replan.get("success") is True, replan
+    renet = replan["nets"][0]
+    assert renet["segments"] == []
+    assert renet["labels"] == []
+    assert any(s["reason"] == "already_connected" for s in renet["skipped"])
+
+    fx2 = build_hierarchy_fixture(tmp_path / "multi_override", wiring=False)
+    _add_label_defined_child2_net(fx2, prefix="lm2")
+    plan2 = _plan_wiring(
+        schematic_path=fx2["root_path"],
+        cross_group="label",
+        use_power_symbols=False,
+        wire_labeled_nets=True,
+    )
+    assert plan2.get("success") is True, plan2
+    net2 = next(net for net in plan2["nets"] if {p["ref"] for p in net["pins"]} >= {"R20", "R22"})
+    assert net2["segments"] == []
+    assert [(e["kind"], e["status"], e["reason"]) for e in net2["edges"]] == [
+        ("label", "skipped", "existing_label")
+    ]
+
+    applied2 = _apply_wiring(
+        plan_id=plan2["plan_id"],
+        schematic_path=fx2["root_path"],
+        nets=[net2["net"]],
+        sheet_paths=[fx2["child2_sheet_path"]],
+        net_strategies={net2["net"]: "wire"},
+    )
+    assert applied2.get("success") is True, applied2
+    assert applied2["applied"]["segments"] > 0
+    assert applied2["applied"]["labels"] == 0
+    assert applied2["applied"]["per_net"][0]["cross_group"] == "wire"
+    assert len(_child2_label_snapshot(fx2["child2_path"])) == 2

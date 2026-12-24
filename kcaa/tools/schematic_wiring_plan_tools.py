@@ -597,6 +597,8 @@ class _GridRouter:
         for anchor in (
             self.obstacles.junctions + self.obstacles.label_points + self.obstacles.no_connects
         ):
+            if _point_eq(point, start) or _point_eq(point, end):
+                continue
             if _point_eq(point, anchor, 0.3):
                 return True
         for bbox in self.obstacles.label_boxes:
@@ -1048,7 +1050,7 @@ def _is_same_group(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 
 def _build_wiring_connectivity(
-    units: list[Any], drawing: dict[str, Any]
+    units: list[Any], drawing: dict[str, Any], *, wire_labeled_nets: bool = False
 ) -> tuple[
     Any,
     dict[tuple[str, int, str], str],
@@ -1064,10 +1066,20 @@ def _build_wiring_connectivity(
     unioned globally: they declare a net name, and ``power_nets`` records nets
     that actually contain a power-symbol pin so callers can skip only real
     power nets (never name-substring matches).
+
+    With ``wire_labeled_nets=True`` the returned ``uf`` is the wire-only
+    geometric union-find: same-name labels still determine net names and
+    membership (``pin_to_net``/``net_pins``), but they no longer collapse
+    distinct geometric clusters for routing.
     """
-    uf, pin_points, _wires, _label_points, _junction_points = _build_geometry_union_find(
+    geom_uf, pin_points, _wires, _label_points, _junction_points = _build_geometry_union_find(
         units, drawing
     )
+    if wire_labeled_nets:
+        uf = type(geom_uf)()
+        uf.parent = dict(geom_uf.parent)
+    else:
+        uf = geom_uf
 
     label_roots: dict[str, tuple[float, float]] = {}
     for x, y, text, _kind in drawing.get("labels", []):
@@ -1129,7 +1141,7 @@ def _build_wiring_connectivity(
         if not unit.current_pins and unit.value in net_pins:
             power_nets.add(str(unit.value))
     named_nets = {root_names[root] for root in named_roots}
-    return uf, pin_to_net, net_pins, power_nets, named_nets
+    return (geom_uf if wire_labeled_nets else uf), pin_to_net, net_pins, power_nets, named_nets
 
 
 def _pin_snapshot(units: list[Any]) -> dict[tuple[str, int, str], dict[str, Any]]:
@@ -1792,6 +1804,7 @@ def _compute_wiring_core(
     cross_group: str,
     use_power_symbols: bool,
     use_global_labels: bool,
+    wire_labeled_nets: bool = False,
     net_strategy_overrides: dict[str, str] | None = None,
     label_name_overrides: dict[str, str] | None = None,
     page_sheets: list[Any] | None = None,
@@ -1826,7 +1839,7 @@ def _compute_wiring_core(
         net_pins_raw,
         power_nets,
         _named_nets,
-    ) = _build_wiring_connectivity(units, drawing)
+    ) = _build_wiring_connectivity(units, drawing, wire_labeled_nets=wire_labeled_nets)
     records = _build_pin_records(units, drawing)
     pin_lookup = {rec["key"]: rec for rec in records}
 
@@ -2015,14 +2028,17 @@ def _compute_wiring_core(
             cluster["pins"].sort(key=lambda p: (p["ref"], p["unit"], p["pin"]))
             cluster["anchor"] = _choose_cluster_anchor(cluster["pins"], existing_wire_segments)
 
-        # Record pins already connected within a cluster.
+        # Record pins already connected within a cluster.  With
+        # wire_labeled_nets the cluster is wire-only, so multi-pin clusters are
+        # always existing wire geometry (labels no longer merge clusters).
         for cluster in clusters:
             if len(cluster["pins"]) >= 2:
-                has_cluster_wire = False
-                for wire in existing_wire_segments:
-                    if uf.find(_pt(wire[0], wire[1])) == cluster["root"]:
-                        has_cluster_wire = True
-                        break
+                has_cluster_wire = wire_labeled_nets
+                if not has_cluster_wire:
+                    for wire in existing_wire_segments:
+                        if uf.find(_pt(wire[0], wire[1])) == cluster["root"]:
+                            has_cluster_wire = True
+                            break
                 reason = "already_connected" if has_cluster_wire else "existing_label"
                 skipped.append(
                     {
@@ -2514,6 +2530,7 @@ def _compute_wiring_core(
             "cross_group": cross_group,
             "use_power_symbols": use_power_symbols,
             "use_global_labels": use_global_labels,
+            "wire_labeled_nets": wire_labeled_nets,
             "grid_mm": GRID_MM,
         },
         "nets": net_payloads,
@@ -2810,6 +2827,7 @@ def _merge_multipage_wiring(
     cross_group: str,
     use_power_symbols: bool,
     use_global_labels: bool,
+    wire_labeled_nets: bool = False,
     net_strategy_overrides: dict[str, str] | None = None,
     label_name_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -3206,6 +3224,7 @@ def _merge_multipage_wiring(
             "cross_group": cross_group,
             "use_power_symbols": use_power_symbols,
             "use_global_labels": use_global_labels,
+            "wire_labeled_nets": wire_labeled_nets,
             "grid_mm": GRID_MM,
             "sheet_paths": model.page_paths(),
         },
@@ -3235,6 +3254,7 @@ def _compute_wiring_multipage_core(
     cross_group: str,
     use_power_symbols: bool,
     use_global_labels: bool,
+    wire_labeled_nets: bool = False,
     net_strategy_overrides: dict[str, str] | None = None,
     label_name_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -3247,6 +3267,7 @@ def _compute_wiring_multipage_core(
             cross_group=cross_group,
             use_power_symbols=use_power_symbols,
             use_global_labels=use_global_labels,
+            wire_labeled_nets=wire_labeled_nets,
             net_strategy_overrides=None,
             label_name_overrides=None,
             page_sheets=page.sheets,
@@ -3263,6 +3284,7 @@ def _compute_wiring_multipage_core(
         cross_group=cross_group,
         use_power_symbols=use_power_symbols,
         use_global_labels=use_global_labels,
+        wire_labeled_nets=wire_labeled_nets,
         net_strategy_overrides=net_strategy_overrides,
         label_name_overrides=label_name_overrides,
     )
@@ -3301,6 +3323,7 @@ def _compute_wiring_multipage_core(
                     cross_group=cross_group,
                     use_power_symbols=use_power_symbols,
                     use_global_labels=use_global_labels,
+                    wire_labeled_nets=wire_labeled_nets,
                     net_strategy_overrides=page_strategy,
                     label_name_overrides=page_label,
                     page_sheets=page.sheets,
@@ -3317,6 +3340,7 @@ def _compute_wiring_multipage_core(
                 cross_group=cross_group,
                 use_power_symbols=use_power_symbols,
                 use_global_labels=use_global_labels,
+                wire_labeled_nets=wire_labeled_nets,
                 net_strategy_overrides=net_strategy_overrides,
                 label_name_overrides=label_name_overrides,
             )
@@ -3489,6 +3513,7 @@ def _build_wiring_plan_payload(
     cross_group: str,
     use_power_symbols: bool,
     use_global_labels: bool,
+    wire_labeled_nets: bool = False,
 ) -> dict[str, Any]:
     if not isinstance(schematic_path, str) or not schematic_path.endswith(".kicad_sch"):
         return {
@@ -3515,6 +3540,11 @@ def _build_wiring_plan_payload(
             "error": f"use_global_labels must be a bool (got {use_global_labels!r})",
             "reason": "invalid_argument",
         }
+    if not isinstance(wire_labeled_nets, bool):
+        return {
+            "error": f"wire_labeled_nets must be a bool (got {wire_labeled_nets!r})",
+            "reason": "invalid_argument",
+        }
     if nets is not None:
         if not isinstance(nets, list) or not all(isinstance(n, str) and n for n in nets):
             return {
@@ -3536,6 +3566,7 @@ def _build_wiring_plan_payload(
             cross_group=cross_group,
             use_power_symbols=use_power_symbols,
             use_global_labels=use_global_labels,
+            wire_labeled_nets=wire_labeled_nets,
         )
         if core.get("error"):
             return core
@@ -3547,6 +3578,7 @@ def _build_wiring_plan_payload(
             "cross_group": cross_group,
             "use_power_symbols": use_power_symbols,
             "use_global_labels": use_global_labels,
+            "wire_labeled_nets": wire_labeled_nets,
             "grid_mm": GRID_MM,
             "sheet_paths": core["parameters"].get("sheet_paths", []),
         }
@@ -3600,6 +3632,7 @@ def _build_wiring_plan_payload(
         cross_group=cross_group,
         use_power_symbols=use_power_symbols,
         use_global_labels=use_global_labels,
+        wire_labeled_nets=wire_labeled_nets,
     )
     if core.get("error"):
         return core
@@ -3612,6 +3645,7 @@ def _build_wiring_plan_payload(
         "cross_group": cross_group,
         "use_power_symbols": use_power_symbols,
         "use_global_labels": use_global_labels,
+        "wire_labeled_nets": wire_labeled_nets,
         "grid_mm": GRID_MM,
     }
     digest = hashlib.sha256(
@@ -4528,6 +4562,7 @@ def _apply_wiring_plan_multipage(
             cross_group=str(record_copy.parameters.get("cross_group", "label")),
             use_power_symbols=bool(record_copy.parameters.get("use_power_symbols", True)),
             use_global_labels=bool(record_copy.parameters.get("use_global_labels", False)),
+            wire_labeled_nets=bool(record_copy.parameters.get("wire_labeled_nets", False)),
             net_strategy_overrides=parsed["strategies"],
             label_name_overrides=parsed["label_names"],
         )
@@ -5011,6 +5046,7 @@ def _apply_wiring_plan(
             cross_group=str(record_copy.parameters.get("cross_group", "label")),
             use_power_symbols=bool(record_copy.parameters.get("use_power_symbols", True)),
             use_global_labels=bool(record_copy.parameters.get("use_global_labels", False)),
+            wire_labeled_nets=bool(record_copy.parameters.get("wire_labeled_nets", False)),
             net_strategy_overrides=parsed["strategies"],
             label_name_overrides=parsed["label_names"],
         )
@@ -5207,14 +5243,19 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         cross_group: str = "label",
         use_power_symbols: bool = True,
         use_global_labels: bool = False,
+        wire_labeled_nets: bool = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Plan net-based schematic wiring without writing the schematic.
 
         Read-only: the ``.kicad_sch`` bytes, mtime and backups are untouched
-        and no ``.bak`` is created.  Flat (non-hierarchical) input keeps the
-        original single-page payload exactly; a root or child ``.kicad_sch`` in a
-        hierarchical design resolves all reachable pages through the project
+        and no ``.bak`` is created.  Flat (non-hierarchical) input preserves
+        the existing single-page payload fields and behavior; #520 adds
+        ``parameters.wire_labeled_nets`` to both single-page and multi-page
+        payloads and includes it in the plan-id hash, so deterministic/cached
+        plan IDs are recomputed versus pre-#520 (clients must not compare old
+        cached plan IDs).  A root or child ``.kicad_sch`` in a hierarchical
+        design resolves all reachable pages through the project
         root and plans every page independently.  Every page carries its
         ``sheet_path``/``sheet_file``; geometry (wires/junctions) is only
         generated within a page.  Cross-page connectivity follows KiCad
@@ -5236,7 +5277,23 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
         wires, junctions, same-name local/global labels and power symbols);
         same-name labels connect pins electrically and are not duplicated.
         Existing connections are skipped (``already_connected`` /
-        ``existing_label`` / ``power_symbol`` / ``no_connect``).  Power nets
+        ``existing_label`` / ``power_symbol`` / ``no_connect``).  By default
+        same-name labels also merge pin clusters, so a label-defined net is
+        skipped as ``existing_label``.  With ``wire_labeled_nets=True``
+        existing labels are treated as net intent rather than pre-existing
+        geometry: wire-only clusters are routed and same-name labels no longer
+        collapse distinct pin clusters or skip the net as ``existing_label``.
+        Existing labels are never modified or deleted.  Recommended ordering:
+        place labels as net intent first, then call this tool with
+        ``wire_labeled_nets=True`` and ``cross_group="wire"`` to add real
+        wires while keeping the labels; default ``False`` leaves
+        label-defined nets as ``existing_label`` skips.  With
+        ``cross_group="label"`` cross-group edges whose labels already exist
+        still report ``skipped``/``existing_label`` because labels are the
+        requested connection mechanism, while within-group edges route wires.
+        ``schematic_apply_wiring_plan`` replays the recorded
+        ``wire_labeled_nets`` value when re-planning in memory (including
+        override re-plans).  Power nets
         are skipped only when the net contains a power-symbol pin, never by
         name substrings.  Multi-pin nets are decomposed into a deterministic
         Manhattan minimum spanning tree, favouring pins in the same non-empty
@@ -5276,6 +5333,7 @@ def register_schematic_wiring_plan_tools(mcp: FastMCP) -> None:
             cross_group,
             use_power_symbols,
             use_global_labels,
+            wire_labeled_nets,
         )
 
     @mcp.tool()
