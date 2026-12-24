@@ -1287,12 +1287,12 @@ def _minimal_mod(name: str) -> str:
     )
 
 
-def _isolate_fake_kicad_env(monkeypatch, app, xdg):
+def _isolate_fake_kicad_env(monkeypatch, app, xdg, path_dir=None):
     for key in list(os.environ):
         if key.startswith("KICAD"):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("KICAD_VERSION", "10")
-    monkeypatch.setenv("PATH", str(app / "bin"))
+    monkeypatch.setenv("PATH", str(path_dir or app / "bin"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
 
 
@@ -1348,7 +1348,20 @@ def test_fresh_project_resolves_global_libraries_end_to_end(tmp_path, monkeypatc
     board = proj / "fresh.kicad_pcb"
     board.write_text(_PCB_SKELETON)
 
-    _isolate_fake_kicad_env(monkeypatch, app, xdg)
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    (local_bin / "kicad-cli").symlink_to(cli)
+    stale_footprints = fake_home / ".local" / "share" / "kicad" / "footprints"
+    _isolate_fake_kicad_env(monkeypatch, app, xdg, path_dir=local_bin)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(stale_footprints))
+    from kcaa.utils.config import ServerConfig
+
+    cfg = ServerConfig()
+    assert cfg.kicad_app_path == str(app)
+    assert cfg.kicad_footprint_dir == str(fp_root)
+    assert not stale_footprints.exists()
     monkeypatch.setattr(fim, "_DEFAULT_DB_PATH", tmp_path / "fp_index.db")
     monkeypatch.setattr(fim, "_singleton", None)
 

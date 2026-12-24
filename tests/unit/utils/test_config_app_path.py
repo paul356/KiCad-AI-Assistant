@@ -238,3 +238,80 @@ def test_valid_footprint_dir_override_is_honored(tmp_path, monkeypatch):
 
     assert cfg.kicad_footprint_dir == str(custom)
     assert cfg.get_env_vars()["KICAD10_FOOTPRINT_DIR"] == str(custom)
+
+
+def test_stale_home_library_dir_does_not_shadow_cli_appdir(tmp_path, monkeypatch):
+    """A stale ~/.local/share/kicad/footprints env must not fake an install."""
+    app = tmp_path / "AppDir"
+    cli = _make_executable_cli(app / "bin" / "kicad-cli")
+    footprints = app / "share" / "kicad" / "footprints"
+    footprints.mkdir(parents=True)
+    fake_home = tmp_path / "home"
+    stale = fake_home / ".local" / "share" / "kicad" / "footprints"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    (local_bin / "kicad-cli").symlink_to(cli)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PATH", str(local_bin))
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(stale))
+
+    assert _derive_app_path_from_library_dirs("10") is None
+    cfg = ServerConfig()
+
+    assert cfg.kicad_app_path == str(app)
+    assert cfg.kicad_footprint_dir == str(footprints)
+    assert cfg.get_env_vars()["KICAD10_FOOTPRINT_DIR"] == str(footprints)
+
+
+def test_template_only_env_resolves_installed_footprints(tmp_path, monkeypatch):
+    """KICAD10_TEMPLATE_DIR under share/kicad/template derives the root once."""
+    app = tmp_path / "AppDir"
+    template = app / "share" / "kicad" / "template"
+    template.mkdir(parents=True)
+    footprints = app / "share" / "kicad" / "footprints"
+    footprints.mkdir(parents=True)
+    monkeypatch.setenv("KICAD10_TEMPLATE_DIR", str(template))
+
+    cfg = ServerConfig()
+
+    assert cfg.kicad_footprint_dir == str(footprints)
+
+
+def test_stale_versioned_footprint_env_defers_to_valid_generic(tmp_path, monkeypatch):
+    nested = tmp_path / "generic" / "footprints"
+    nested.mkdir(parents=True)
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path / "stale-versioned"))
+    monkeypatch.setenv("KICAD_FOOTPRINT_DIR", str(nested))
+
+    cfg = ServerConfig()
+
+    assert cfg.kicad_footprint_dir == str(nested)
+    assert cfg.get_env_vars()["KICAD10_FOOTPRINT_DIR"] == str(nested)
+
+
+def test_valid_versioned_footprint_env_beats_generic(tmp_path, monkeypatch):
+    versioned = tmp_path / "versioned-footprints"
+    versioned.mkdir()
+    generic = tmp_path / "generic-footprints"
+    generic.mkdir()
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(versioned))
+    monkeypatch.setenv("KICAD_FOOTPRINT_DIR", str(generic))
+
+    cfg = ServerConfig()
+
+    assert cfg.kicad_footprint_dir == str(versioned)
+
+
+def test_both_stale_footprint_envs_autodetect_installed_tree(tmp_path, monkeypatch):
+    app = tmp_path / "AppDir"
+    _make_executable_cli(app / "bin" / "kicad-cli")
+    footprints = app / "share" / "kicad" / "footprints"
+    footprints.mkdir(parents=True)
+    monkeypatch.setenv("PATH", str(app / "bin"))
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(tmp_path / "stale-versioned"))
+    monkeypatch.setenv("KICAD_FOOTPRINT_DIR", str(tmp_path / "stale-generic"))
+
+    cfg = ServerConfig()
+
+    assert cfg.kicad_footprint_dir == str(footprints)
+    assert cfg.get_env_vars()["KICAD10_FOOTPRINT_DIR"] == str(footprints)

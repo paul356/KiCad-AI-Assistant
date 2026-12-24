@@ -437,6 +437,7 @@ class TestSchemaV2ProjectColumn:
         libs = db.get_all_libraries()
         assert [lib.library_name for lib in libs] == ["OldLib"]
         assert libs[0].project == ""
+        assert libs[0].origin == "table"
 
         # v2 rows can be stored and project-scoped queries work.
         db.save_library(
@@ -1703,3 +1704,99 @@ class TestFootprintResolutionConsistency:
         table.write_text("(fp_lib_table\n\t(version 7)\n)\n")
 
         assert find_fp_lib_tables() == [str(table)]
+
+
+class TestLookupIndexFallbackPolicy:
+    """Lookup tools only fall back to index-only export rows; a nickname
+    removed from fp-lib-table must not be resurrected from a stale index."""
+
+    @staticmethod
+    def _register():
+        import asyncio
+
+        from fastmcp import FastMCP
+
+        import kcaa.tools.pcb_library_tools as mod
+
+        mcp = FastMCP("lookup-index-policy")
+        mod.register_pcb_library_tools(mcp)
+
+        async def _call(name, **kwargs):
+            tool = await mcp.get_tool(name)
+            return await tool.fn(**kwargs)
+
+        return lambda name, **kwargs: asyncio.run(_call(name, **kwargs))
+
+    def test_removed_table_nickname_not_served_by_lookup_tools(self, tmp_path, monkeypatch):
+        import kcaa.utils.footprint_index_manager as fim
+
+        app, xdg = _configure_temp_kicad(monkeypatch, tmp_path)
+        fp_root = app / "share" / "kicad" / "footprints"
+        lib_dir = fp_root / "Removed.pretty"
+        lib_dir.mkdir(parents=True)
+        (lib_dir / "RemovedFp.kicad_mod").write_text('(footprint "RemovedFp")')
+        cfg_dir = xdg / "kicad" / "10.0"
+        cfg_dir.mkdir(parents=True)
+        table = cfg_dir / "fp-lib-table"
+        _make_fp_lib_table(str(table), [("Removed", "${KICAD10_FOOTPRINT_DIR}/Removed.pretty")])
+        monkeypatch.setattr(fim, "_DEFAULT_DB_PATH", tmp_path / "fp.db")
+        monkeypatch.setattr(fim, "_singleton", None)
+        mgr = fim.get_footprint_index_manager()
+        stats = mgr.sync()
+        assert stats.added == 1
+        assert mgr.get_all_libraries()[0].origin == "table"
+
+        _make_fp_lib_table(str(table), [])
+        table_before = table.read_text(encoding="utf-8")
+        db_count = mgr.get_stats().footprint_count
+        call = self._register()
+
+        listed = call("list_library_footprints", library_name="Removed")
+        assert "error" in listed
+        assert "not found" in listed["error"]
+        got = call(
+            "get_library_footprint",
+            library_name="Removed",
+            footprint_name="RemovedFp",
+        )
+        assert "error" in got
+        assert "not found" in got["error"]
+        assert table.read_text(encoding="utf-8") == table_before
+        assert mgr.get_stats().footprint_count == db_count
+
+    def test_export_only_index_entry_remains_lookup_able_and_read_only(self, tmp_path, monkeypatch):
+        import kcaa.utils.footprint_index_manager as fim
+
+        _app, xdg = _configure_temp_kicad(monkeypatch, tmp_path)
+        cfg_dir = xdg / "kicad" / "10.0"
+        cfg_dir.mkdir(parents=True)
+        table = cfg_dir / "fp-lib-table"
+        _make_fp_lib_table(str(table), [])
+        lib_dir = tmp_path / "ExportOnly.pretty"
+        lib_dir.mkdir()
+        (lib_dir / "ExportFp.kicad_mod").write_text('(footprint "ExportFp")')
+        monkeypatch.setattr(fim, "_DEFAULT_DB_PATH", tmp_path / "fp.db")
+        monkeypatch.setattr(fim, "_singleton", None)
+        mgr = fim.get_footprint_index_manager()
+        assert mgr.index_library("ExportOnly", str(lib_dir)) == 1
+        assert mgr.get_all_libraries()[0].origin == "export"
+
+        table_before = table.read_text(encoding="utf-8")
+        stats_before = mgr.get_stats()
+        call = self._register()
+
+        listed = call("list_library_footprints", library_name="ExportOnly")
+        assert listed["source"] == "index"
+        assert listed["library_resolution"] == "export_index"
+        assert [fp["name"] for fp in listed["footprints"]] == ["ExportFp"]
+        got = call(
+            "get_library_footprint",
+            library_name="ExportOnly",
+            footprint_name="ExportFp",
+        )
+        assert got["name"] == "ExportFp"
+        assert got["library_resolution"] == "export_index"
+        assert table.read_text(encoding="utf-8") == table_before
+        stats_after = mgr.get_stats()
+        assert stats_after.library_count == stats_before.library_count
+        assert stats_after.footprint_count == stats_before.footprint_count
