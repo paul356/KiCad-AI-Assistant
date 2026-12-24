@@ -437,6 +437,7 @@ class TestSchemaV2ProjectColumn:
         libs = db.get_all_libraries()
         assert [lib.library_name for lib in libs] == ["OldLib"]
         assert libs[0].project == ""
+        assert libs[0].origin == "table"
 
         # v2 rows can be stored and project-scoped queries work.
         db.save_library(
@@ -1177,10 +1178,16 @@ class TestFootprintScopeMessaging:
             0
         ].project == os.path.realpath(str(project_dir))
 
-        # The tools' live-scan fallback must not read the host's fp-lib-tables.
-        monkeypatch.setattr(
-            _tool_module, "build_effective_library_list", lambda project_path=None: []
-        )
+        # The tools' live resolution must not read the host's fp-lib-tables:
+        # return the seeded project entry only for this project's scope.
+        proj_real = os.path.realpath(str(project_dir))
+
+        def _live_effective(project_path=None):
+            if project_path and fim.normalize_project_id(project_path) == proj_real:
+                return [entry]
+            return []
+
+        monkeypatch.setattr(_tool_module, "build_effective_library_list", _live_effective)
         monkeypatch.setattr(_tool_module, "find_fp_lib_tables", lambda project_path=None: [])
         return project_dir, project_file
 
@@ -1515,3 +1522,281 @@ class TestBareSymbolAtoms:
         result = _parse_pad(node, str)
         assert result["layer"] == "F.Cu"
         assert type(result["layer"]) is str
+
+
+def _configure_temp_kicad(monkeypatch, tmp_path):
+    """Isolate KICAD* env and provide a fake AppDir (CLI + data root)."""
+    for key in list(os.environ):
+        if key.startswith("KICAD"):
+            monkeypatch.delenv(key, raising=False)
+    app = tmp_path / "AppDir"
+    cli = app / "bin" / "kicad-cli"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("#!/bin/sh\necho 10.0.6\n")
+    cli.chmod(0o755)
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("KICAD_VERSION", "10")
+    monkeypatch.setenv("PATH", str(app / "bin"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    return app, xdg
+
+
+class TestFootprintResolutionConsistency:
+    """Issue #519: listing, indexing and sync resolution share one live
+    effective fp-lib-table resolution source."""
+
+    def test_list_and_resolver_use_live_uri_not_stale_index(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from fastmcp import FastMCP
+
+        import kcaa.utils.footprint_index_manager as fim
+
+        app, xdg = _configure_temp_kicad(monkeypatch, tmp_path)
+        fp_root = app / "share" / "kicad" / "footprints"
+        new_dir = fp_root / "Shared.pretty"
+        new_dir.mkdir(parents=True)
+        (new_dir / "NewOnly.kicad_mod").write_text('(footprint "NewOnly")')
+        old_dir = tmp_path / "stale" / "Shared.pretty"
+        old_dir.mkdir(parents=True)
+        (old_dir / "OldOnly.kicad_mod").write_text('(footprint "OldOnly")')
+
+        cfg_dir = xdg / "kicad" / "10.0"
+        cfg_dir.mkdir(parents=True)
+        _make_fp_lib_table(
+            str(cfg_dir / "fp-lib-table"),
+            [("Shared", "${KICAD10_FOOTPRINT_DIR}/Shared.pretty")],
+        )
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        board = proj / "board.kicad_pcb"
+        board.write_text("(kicad_pcb)\n")
+
+        db_path = tmp_path / "fp.db"
+        monkeypatch.setattr(fim, "_DEFAULT_DB_PATH", db_path)
+        monkeypatch.setattr(fim, "_singleton", None)
+        seed = FootprintIndexManager(db_path=str(db_path))
+        seed._db.save_library(
+            "Shared",
+            "${KICAD10_FOOTPRINT_DIR}/Shared.pretty",
+            str(old_dir),
+            "",
+            "stale-checksum",
+            [_make_record("Shared", "OldOnly")],
+        )
+
+        mcp = FastMCP("test")
+        _tool_module.register_pcb_library_tools(mcp)
+
+        async def _list():
+            tool = await mcp.get_tool("list_footprint_libraries")
+            return await tool.fn(project_path=str(proj))
+
+        listed = asyncio.run(_list())
+        assert listed["source"] == "live_scan"
+        entry = next(lib for lib in listed["libraries"] if lib["nickname"] == "Shared")
+        assert entry["uri"] == str(new_dir)
+        assert entry["exists"] is True
+        assert entry["footprint_count"] == 1
+        assert entry["indexed"] is False
+
+        _header, mod_path, _scanned = _tool_module._find_footprint_mod_path(
+            "Shared:NewOnly", None, str(board)
+        )
+        assert mod_path == str(new_dir / "NewOnly.kicad_mod")
+        try:
+            _tool_module._find_footprint_mod_path("Shared:OldOnly", None, str(board))
+            raise AssertionError("stale index footprint must not resolve")
+        except ValueError as exc:
+            assert str(new_dir) in str(exc)
+
+        (new_dir / "NewOnly.kicad_mod").unlink()
+        new_dir.rmdir()
+        listed_missing = asyncio.run(_list())
+        missing = next(lib for lib in listed_missing["libraries"] if lib["nickname"] == "Shared")
+        assert missing["uri"] == str(new_dir)
+        assert missing["exists"] is False
+        assert missing["footprint_count"] == 0
+        try:
+            _tool_module._find_footprint_mod_path("Shared:NewOnly", None, str(board))
+            raise AssertionError("missing live directory must not resolve")
+        except ValueError as exc:
+            assert str(new_dir) in str(exc)
+
+    def test_project_local_overrides_global_and_other_projects_isolated(
+        self, tmp_path, monkeypatch
+    ):
+        import asyncio
+
+        from fastmcp import FastMCP
+
+        import kcaa.utils.footprint_index_manager as fim
+
+        _app, xdg = _configure_temp_kicad(monkeypatch, tmp_path)
+        global_dir = tmp_path / "global" / "Shared.pretty"
+        global_dir.mkdir(parents=True)
+        (global_dir / "GlobalOnly.kicad_mod").write_text('(footprint "GlobalOnly")')
+        cfg_dir = xdg / "kicad" / "10.0"
+        cfg_dir.mkdir(parents=True)
+        _make_fp_lib_table(
+            str(cfg_dir / "fp-lib-table"),
+            [("Shared", str(global_dir))],
+        )
+
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        proj_lib = proj / "Shared.pretty"
+        proj_lib.mkdir()
+        (proj_lib / "LocalOnly.kicad_mod").write_text('(footprint "LocalOnly")')
+        _make_fp_lib_table(
+            str(proj / "fp-lib-table"),
+            [("Shared", "${KIPRJMOD}/Shared.pretty")],
+        )
+        other = tmp_path / "other"
+        other.mkdir()
+        other_lib = other / "Other.pretty"
+        other_lib.mkdir()
+        (other_lib / "OtherFoot.kicad_mod").write_text('(footprint "OtherFoot")')
+        _make_fp_lib_table(
+            str(other / "fp-lib-table"),
+            [("Other", "${KIPRJMOD}/Other.pretty")],
+        )
+        board = proj / "board.kicad_pcb"
+        board.write_text("(kicad_pcb)\n")
+
+        live = build_effective_library_list(str(proj))
+        by_nick = {lib["nickname"]: lib for lib in live}
+        assert by_nick["Shared"]["uri"] == str(proj_lib)
+        assert "Other" not in by_nick
+
+        _header, mod_path, _scanned = _tool_module._find_footprint_mod_path(
+            "Shared:LocalOnly", None, str(board)
+        )
+        assert mod_path == str(proj_lib / "LocalOnly.kicad_mod")
+        for footprint in ("Shared:GlobalOnly", "Other:OtherFoot"):
+            try:
+                _tool_module._find_footprint_mod_path(footprint, None, str(board))
+                raise AssertionError(f"{footprint} must not resolve")
+            except ValueError:
+                pass
+
+        monkeypatch.setattr(fim, "_DEFAULT_DB_PATH", tmp_path / "fp.db")
+        monkeypatch.setattr(fim, "_singleton", None)
+        mcp = FastMCP("test")
+        _tool_module.register_pcb_library_tools(mcp)
+
+        async def _list():
+            tool = await mcp.get_tool("list_footprint_libraries")
+            return await tool.fn(project_path=str(proj))
+
+        listed = asyncio.run(_list())
+        listed_nicks = {lib["nickname"]: lib for lib in listed["libraries"]}
+        assert listed_nicks["Shared"]["uri"] == str(proj_lib)
+        assert "Other" not in listed_nicks
+
+    def test_find_fp_lib_tables_falls_back_to_template_table(self, tmp_path, monkeypatch):
+        from kcaa.utils.pcb_library_utils import find_fp_lib_tables
+
+        app, _xdg = _configure_temp_kicad(monkeypatch, tmp_path)
+        template = app / "share" / "kicad" / "template"
+        template.mkdir(parents=True)
+        table = template / "fp-lib-table"
+        table.write_text("(fp_lib_table\n\t(version 7)\n)\n")
+
+        assert find_fp_lib_tables() == [str(table)]
+
+
+class TestLookupIndexFallbackPolicy:
+    """Lookup tools only fall back to index-only export rows; a nickname
+    removed from fp-lib-table must not be resurrected from a stale index."""
+
+    @staticmethod
+    def _register():
+        import asyncio
+
+        from fastmcp import FastMCP
+
+        import kcaa.tools.pcb_library_tools as mod
+
+        mcp = FastMCP("lookup-index-policy")
+        mod.register_pcb_library_tools(mcp)
+
+        async def _call(name, **kwargs):
+            tool = await mcp.get_tool(name)
+            return await tool.fn(**kwargs)
+
+        return lambda name, **kwargs: asyncio.run(_call(name, **kwargs))
+
+    def test_removed_table_nickname_not_served_by_lookup_tools(self, tmp_path, monkeypatch):
+        import kcaa.utils.footprint_index_manager as fim
+
+        app, xdg = _configure_temp_kicad(monkeypatch, tmp_path)
+        fp_root = app / "share" / "kicad" / "footprints"
+        lib_dir = fp_root / "Removed.pretty"
+        lib_dir.mkdir(parents=True)
+        (lib_dir / "RemovedFp.kicad_mod").write_text('(footprint "RemovedFp")')
+        cfg_dir = xdg / "kicad" / "10.0"
+        cfg_dir.mkdir(parents=True)
+        table = cfg_dir / "fp-lib-table"
+        _make_fp_lib_table(str(table), [("Removed", "${KICAD10_FOOTPRINT_DIR}/Removed.pretty")])
+        monkeypatch.setattr(fim, "_DEFAULT_DB_PATH", tmp_path / "fp.db")
+        monkeypatch.setattr(fim, "_singleton", None)
+        mgr = fim.get_footprint_index_manager()
+        stats = mgr.sync()
+        assert stats.added == 1
+        assert mgr.get_all_libraries()[0].origin == "table"
+
+        _make_fp_lib_table(str(table), [])
+        table_before = table.read_text(encoding="utf-8")
+        db_count = mgr.get_stats().footprint_count
+        call = self._register()
+
+        listed = call("list_library_footprints", library_name="Removed")
+        assert "error" in listed
+        assert "not found" in listed["error"]
+        got = call(
+            "get_library_footprint",
+            library_name="Removed",
+            footprint_name="RemovedFp",
+        )
+        assert "error" in got
+        assert "not found" in got["error"]
+        assert table.read_text(encoding="utf-8") == table_before
+        assert mgr.get_stats().footprint_count == db_count
+
+    def test_export_only_index_entry_remains_lookup_able_and_read_only(self, tmp_path, monkeypatch):
+        import kcaa.utils.footprint_index_manager as fim
+
+        _app, xdg = _configure_temp_kicad(monkeypatch, tmp_path)
+        cfg_dir = xdg / "kicad" / "10.0"
+        cfg_dir.mkdir(parents=True)
+        table = cfg_dir / "fp-lib-table"
+        _make_fp_lib_table(str(table), [])
+        lib_dir = tmp_path / "ExportOnly.pretty"
+        lib_dir.mkdir()
+        (lib_dir / "ExportFp.kicad_mod").write_text('(footprint "ExportFp")')
+        monkeypatch.setattr(fim, "_DEFAULT_DB_PATH", tmp_path / "fp.db")
+        monkeypatch.setattr(fim, "_singleton", None)
+        mgr = fim.get_footprint_index_manager()
+        assert mgr.index_library("ExportOnly", str(lib_dir)) == 1
+        assert mgr.get_all_libraries()[0].origin == "export"
+
+        table_before = table.read_text(encoding="utf-8")
+        stats_before = mgr.get_stats()
+        call = self._register()
+
+        listed = call("list_library_footprints", library_name="ExportOnly")
+        assert listed["source"] == "index"
+        assert listed["library_resolution"] == "export_index"
+        assert [fp["name"] for fp in listed["footprints"]] == ["ExportFp"]
+        got = call(
+            "get_library_footprint",
+            library_name="ExportOnly",
+            footprint_name="ExportFp",
+        )
+        assert got["name"] == "ExportFp"
+        assert got["library_resolution"] == "export_index"
+        assert table.read_text(encoding="utf-8") == table_before
+        stats_after = mgr.get_stats()
+        assert stats_after.library_count == stats_before.library_count
+        assert stats_after.footprint_count == stats_before.footprint_count

@@ -249,6 +249,7 @@ class FootprintIndexManager:
         description: str = "",
         raw_uri: str = "",
         project: str = "",
+        origin: str | None = None,
     ) -> int:
         """Index exactly one ``.pretty`` directory into the database.
 
@@ -259,8 +260,21 @@ class FootprintIndexManager:
         :param project: Project identifier for the row ("" = global 3rdparty
             library).  Project-local fp-lib-table libraries are never pulled
             into the database by this path.
+        :param origin: ``"table"`` (registered in an fp-lib-table) or
+            ``"export"`` (index-only).  When omitted, a nickname currently
+            present in the effective tables is recorded as table-backed;
+            otherwise it is an export-only row.
         :returns: Number of footprints stored, or -1 on failure.
         """
+        if origin is None:
+            try:
+                effective_names = {
+                    lib["nickname"]
+                    for lib in build_effective_library_list(project or self._project_path)
+                }
+            except Exception:
+                effective_names = set()
+            origin = "table" if library_name in effective_names else "export"
         if not os.path.isdir(dir_path):
             log.warning("index_library: not a directory: %s", dir_path)
             return -1
@@ -276,6 +290,7 @@ class FootprintIndexManager:
             description,
             new_checksum,
             project,
+            origin=origin,
         )
 
     # ------------------------------------------------------------------
@@ -396,6 +411,7 @@ class FootprintIndexManager:
         description: str,
         checksum: str,
         project: str = "",
+        origin: str = "table",
     ) -> int:
         """Parse all .kicad_mod files in dir_path and persist to the database.
         Returns the number of footprints stored, or -1 on error.
@@ -413,6 +429,7 @@ class FootprintIndexManager:
                 checksum="",
                 footprints=[],
                 project=project,
+                origin=origin,
             )
             return -1
 
@@ -424,6 +441,7 @@ class FootprintIndexManager:
             checksum=checksum,
             footprints=footprints,
             project=project,
+            origin=origin,
         )
         log.debug(f"  Indexed {n} footprints from {os.path.basename(dir_path)}")
         return n
