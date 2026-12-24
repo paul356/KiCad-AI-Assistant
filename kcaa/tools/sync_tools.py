@@ -148,10 +148,18 @@ def _set_pad_nets(fp_node: list[Any], pad_net_map: dict[str, str]) -> None:
                 _set_pad_net(child, pad_net_map[pad_no])
 
 
-def _footprint_pad_numbers(mod_path: str) -> list[str]:
-    """Return the pad numbers declared by the ``.kicad_mod`` at *mod_path*."""
+def _footprint_pad_numbers(mod_path: str, *, include_unnumbered: bool = False) -> list[str]:
+    """Return the pad numbers declared by the ``.kicad_mod`` at *mod_path*.
+
+    Unnumbered pads (KiCad mechanical/non-plated pads such as mounting holes,
+    whose pad number is ``""``) are not schematic pins and are omitted unless
+    *include_unnumbered* is True.
+    """
     info = parse_kicad_mod(mod_path)
-    return [pad["number"] for pad in info.get("pads") or []]
+    numbers = [pad["number"] for pad in info.get("pads") or []]
+    if include_unnumbered:
+        return numbers
+    return [number for number in numbers if number]
 
 
 def _sheet_link_values(schematic_path: str) -> dict[str, str]:
@@ -873,6 +881,7 @@ def register_sync_tools(mcp: FastMCP) -> None:
         unmatched: list[dict[str, Any]] = []
         missing_nets: list[dict[str, Any]] = []
         sheet_links: dict[str, dict[str, str]] = {}
+        placement_nets: dict[str, dict[str, str]] = {}
 
         for ref in sorted(components):
             comp = components[ref]
@@ -965,8 +974,9 @@ def register_sync_tools(mcp: FastMCP) -> None:
                     item.update(sheet_fields or {})
                 unmatched.append(item)
                 continue
+            pad_numbers = _footprint_pad_numbers(mod_path, include_unnumbered=True)
             missing = sorted(
-                (pad for pad in _footprint_pad_numbers(mod_path) if pad not in pad_net),
+                (pad for pad in pad_numbers if pad and pad not in pad_net),
                 key=_pad_sort_key,
             )
             if missing:
@@ -986,6 +996,14 @@ def register_sync_tools(mcp: FastMCP) -> None:
             if hierarchical:
                 item.update(sheet_fields or {})
             added.append(item)
+            # Unnumbered mechanical pads (mounting holes) stay unconnected;
+            # add_footprints_to_pcb requires every pad number to be covered,
+            # so plan ``"" -> ""`` only for the placement call, not in the
+            # public ``added`` pads map.
+            placement_nets[ref] = {
+                **pad_net,
+                **{pad: "" for pad in pad_numbers if not pad},
+            }
             if hierarchical and link_values is not None:
                 sheet_links[ref] = link_values
 
@@ -1013,7 +1031,7 @@ def register_sync_tools(mcp: FastMCP) -> None:
                     "reference": item["ref"],
                     "x": item["position"][0],
                     "y": item["position"][1],
-                    "nets": item["pads"],
+                    "nets": placement_nets[item["ref"]],
                 }
                 for item in added
             ]

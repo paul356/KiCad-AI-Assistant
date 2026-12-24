@@ -50,6 +50,28 @@ FOOTPRINT_MOD = """(footprint "R_0402_1005Metric"
 )
 """
 
+# Mounting hole with a single unnumbered non-plated through-hole pad.
+MOUNTING_HOLE_MOD = """(footprint "MountingHole_3.1mm"
+\t(layer "F.Cu")
+\t(property "Reference" "REF**" (at 0 -4.2 0) (layer "F.SilkS"))
+\t(property "Value" "MountingHole_3.1mm" (at 0 4.2 0) (layer "F.Fab"))
+\t(attr exclude_from_pos_files exclude_from_bom)
+\t(fp_circle (center 0 0) (end 3.1 0) (stroke (width 0.15) (type solid)) (fill no) (layer "Cmts.User"))
+\t(pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))
+)
+"""
+
+# Mixed footprint: one numbered through-hole pad plus an unnumbered hole.
+MIXED_PAD_MOD = """(footprint "Mixed_1_Plus_Hole"
+\t(layer "F.Cu")
+\t(property "Reference" "REF**" (at 0 -4.2 0) (layer "F.SilkS"))
+\t(property "Value" "Mixed_1_Plus_Hole" (at 0 4.2 0) (layer "F.Fab"))
+\t(attr through_hole)
+\t(pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))
+\t(pad "1" thru_hole circle (at 2.54 0) (size 1.7 1.7) (drill 1.0) (layers "*.Cu" "*.Mask"))
+)
+"""
+
 FP_TABLE = """(fp_lib_table
 \t(lib (name "TestLib") (type "KiCad") (uri "${KIPRJMOD}/TestLib.pretty") (options "") (descr ""))
 )
@@ -541,6 +563,100 @@ class TestErrors:
         assert result["missing_nets"] == [
             {"ref": "R2", "footprint": "TestLib:R_0402_1005Metric", "pad": "2"}
         ]
+
+    def test_mixed_pad_footprint_reports_only_missing_numbered_pad(
+        self, tools, board_with_table, lib_dir, schematic, monkeypatch
+    ):
+        (lib_dir / "Mixed_1_Plus_Hole.kicad_mod").write_text(MIXED_PAD_MOD)
+        _patch_netlist(
+            monkeypatch,
+            components={
+                "H2": {
+                    "footprint": "TestLib:Mixed_1_Plus_Hole",
+                    "value": "Mixed",
+                    "lib_id": "Mechanical:MountingHole_Pad",
+                }
+            },
+            nets={},
+        )
+        result = _sync(tools, schematic, board_with_table)
+        assert result["success"] is True
+        assert result["added"] == []
+        assert result["missing_nets"] == [
+            {"ref": "H2", "footprint": "TestLib:Mixed_1_Plus_Hole", "pad": "1"}
+        ]
+
+    def test_mixed_pad_footprint_with_mapped_numbered_pad_is_added(
+        self, tools, board_with_table, lib_dir, schematic, monkeypatch
+    ):
+        (lib_dir / "Mixed_1_Plus_Hole.kicad_mod").write_text(MIXED_PAD_MOD)
+        _patch_netlist(
+            monkeypatch,
+            components={
+                "H2": {
+                    "footprint": "TestLib:Mixed_1_Plus_Hole",
+                    "value": "Mixed",
+                    "lib_id": "Mechanical:MountingHole_Pad",
+                }
+            },
+            nets={"NET_A": [{"component": "H2", "pin": "1"}]},
+        )
+        plan = _sync(tools, schematic, board_with_table)
+        assert plan["success"] is True
+        assert [a["ref"] for a in plan["added"]] == ["H2"]
+        assert plan["added"][0]["pads"] == {"1": "NET_A"}
+        assert plan["missing_nets"] == []
+        assert plan["unmatched"] == []
+
+        write = _sync(tools, schematic, board_with_table, dry_run=False)
+        assert write["success"] is True
+        assert write["missing_nets"] == []
+        assert _pad_nets(_refs(board_with_table)["H2"]) == {"": "", "1": "NET_A"}
+        load_pcb(board_with_table)
+
+    def test_mounting_hole_unnumbered_pad_is_added_unconnected(
+        self, tools, board_with_table, lib_dir, schematic, monkeypatch
+    ):
+        from kcaa.tools.sync_tools import _footprint_pad_numbers
+
+        hole_mod = lib_dir / "MountingHole_3.1mm.kicad_mod"
+        hole_mod.write_text(MOUNTING_HOLE_MOD)
+        assert _footprint_pad_numbers(str(hole_mod)) == []
+        _patch_netlist(
+            monkeypatch,
+            components={
+                "H1": {
+                    "footprint": "TestLib:MountingHole_3.1mm",
+                    "value": "MountingHole",
+                    "lib_id": "Mechanical:MountingHole",
+                }
+            },
+            nets={},
+        )
+
+        before = _board_bytes(board_with_table)
+        plan = _sync(tools, schematic, board_with_table)
+        assert plan["success"] is True
+        assert plan["dry_run"] is True
+        assert [a["ref"] for a in plan["added"]] == ["H1"]
+        assert plan["added"][0]["position"] == [0.0, 0.0]
+        assert plan["added"][0]["pads"] == {}
+        assert plan["missing_nets"] == []
+        assert plan["unmatched"] == []
+        assert plan["errors"] == []
+        assert _board_bytes(board_with_table) == before
+
+        write = _sync(tools, schematic, board_with_table, dry_run=False)
+        assert write["success"] is True
+        assert write["missing_nets"] == []
+        assert write["errors"] == []
+        refs = _refs(board_with_table)
+        assert _fp_name(refs["H1"]) == "TestLib:MountingHole_3.1mm"
+        assert _fp_at(refs["H1"])[:2] == (0.0, 0.0)
+        assert _pad_nets(refs["H1"]) == {"": ""}
+        assert _net_names(board_with_table) == []
+        _assert_name_only_net_refs(board_with_table)
+        load_pcb(board_with_table)
 
 
 # ---------------------------------------------------------------------------
