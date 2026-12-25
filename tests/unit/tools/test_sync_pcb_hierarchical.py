@@ -27,6 +27,8 @@ from kcaa.utils.pcb_footprint_utils import (
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 from tests.unit.sync_hierarchy_fixture import (
+    FP_TABLE,
+    R_0402_MOD,
     build_subdir_sync_hierarchy_fixture,
     build_sync_hierarchy_fixture,
     fake_export_payload,
@@ -435,6 +437,92 @@ class TestFakeSyncApply:
             assert get_fp_property(node, "Sheetname") is None
             assert get_fp_property(node, "path") is None
         assert result["sheet_links"]["R10"] == fx["expected_sheet_links"]["R10"]
+
+
+class TestRepeatedSheetInstancesSync:
+    def test_dry_run_plans_distinct_instance_refs_and_sheet_links(self, tmp_path, monkeypatch):
+        fixture_dir = Path(__file__).parent.parent / "utils" / "fixtures" / "hierarchical"
+        lib_dir = tmp_path / "TestLib.pretty"
+        lib_dir.mkdir()
+        (lib_dir / "R_0402_1005Metric.kicad_mod").write_text(R_0402_MOD, encoding="utf-8")
+        (tmp_path / "fp-lib-table").write_text(FP_TABLE, encoding="utf-8")
+        board = tmp_path / "board.kicad_pcb"
+        shutil.copy2(BOARD_FIXTURE, board)
+
+        branch_a = "30000000-0000-4000-8000-000000000001"
+        branch_b = "30000000-0000-4000-8000-000000000002"
+        nested = "50000000-0000-4000-8000-000000000001"
+        links = {
+            "R1": ("Root", "repeated_root.kicad_sch", "/"),
+            "R101": ("BranchA", "repeated_sub.kicad_sch", f"/{branch_a}/"),
+            "R201": ("BranchB", "repeated_sub.kicad_sch", f"/{branch_b}/"),
+            "R301": ("Leaf", "repeated_leaf.kicad_sch", f"/{branch_a}/{nested}/"),
+            "R401": ("Leaf", "repeated_leaf.kicad_sch", f"/{branch_b}/{nested}/"),
+        }
+        payload = {
+            "components": list(links),
+            "nets": [
+                {"name": "/ROOT", "nodes": [{"ref": "R1", "pin": "1"}]},
+                {
+                    "name": "/BranchA/LOCAL",
+                    "nodes": [{"ref": "R101", "pin": "1"}],
+                },
+                {
+                    "name": "/BranchB/LOCAL",
+                    "nodes": [{"ref": "R201", "pin": "1"}],
+                },
+                {
+                    "name": "/BranchA/Leaf",
+                    "nodes": [{"ref": "R301", "pin": "1"}],
+                },
+                {
+                    "name": "/BranchB/Leaf",
+                    "nodes": [{"ref": "R401", "pin": "1"}],
+                },
+                {
+                    "name": "GND",
+                    "nodes": [
+                        {"ref": ref, "pin": "2"} for ref in ("R1", "R101", "R201", "R301", "R401")
+                    ],
+                },
+            ],
+            "component_info": {
+                ref: {
+                    "value": "10k",
+                    "footprint": "TestLib:R_0402_1005Metric",
+                    "sheet_name": name,
+                    "sheet_file": sheet_file,
+                    "sheet_path": path,
+                    "sheet_name_path": "/",
+                }
+                for ref, (name, sheet_file, path) in links.items()
+            },
+            "sheets": [],
+        }
+        monkeypatch.setattr(netlist_parser, "export_kicad_netlist", lambda _path: payload)
+        clear_netlist_cache()
+
+        result = _sync(str(fixture_dir / "repeated_root.kicad_sch"), str(board))
+
+        assert result["success"] is True, result
+        assert result["errors"] == []
+        assert [item["ref"] for item in result["added"]] == ["R101", "R201", "R301", "R401"]
+        for ref in ("R101", "R201", "R301", "R401"):
+            name, sheet_file, path = links[ref]
+            assert result["sheet_links"][ref] == {
+                "Sheetfile": sheet_file,
+                "Sheetname": name,
+                "path": path,
+            }
+            item = next(item for item in result["added"] if item["ref"] == ref)
+            assert item["sheet_path"] == path
+            assert item["sheet_file"] == sheet_file
+            assert item["sheet_name"] == name
+        assert result["sheet_links"]["R1"] == {
+            "Sheetfile": "repeated_root.kicad_sch",
+            "Sheetname": "Root",
+            "path": "/",
+        }
 
 
 class TestFakeSyncErrorsAndPaths:
