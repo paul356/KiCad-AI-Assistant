@@ -19,6 +19,10 @@ from kcaa.utils.netlist_parser import (
     extract_netlist,
     parse_kicadsexpr_netlist,
 )
+from tests.unit.repeated_sheet_fixture import (
+    build_repeated_sheet_fixture,
+    fake_repeated_export_payload,
+)
 from tests.unit.sync_hierarchy_fixture import (
     build_sync_hierarchy_fixture,
     fake_export_payload,
@@ -476,6 +480,80 @@ class TestExtractHierarchyFakeExport:
             assert expected in result["error"], result
             assert result["components"] == {}
             assert result["nets"] == {}
+
+    def test_repeated_sibling_sheet_instances_each_become_a_page(self, tmp_path, monkeypatch):
+        fx = build_repeated_sheet_fixture(tmp_path)
+        payload = fake_repeated_export_payload(fx)
+        monkeypatch.setattr(netlist_parser, "export_kicad_netlist", lambda _path: payload)
+        clear_netlist_cache()
+
+        pages, errors = _collect_hierarchy_pages(fx["root_path"])
+
+        assert errors == []
+        assert [page["sheet_path"] for page in pages] == [
+            "/",
+            fx["expected_sheet_links"]["R101"]["path"],
+            fx["expected_sheet_links"]["R201"]["path"],
+        ]
+        assert [page["sheet_name"] for page in pages] == ["Root", "BankA", "BankB"]
+        assert pages[1]["file"] == pages[2]["file"] == fx["shared_path"]
+        assert pages[1]["sheet_path"] != pages[2]["sheet_path"]
+
+        result = extract_hierarchy_netlist(fx["root_path"])
+
+        assert "error" not in result, result
+        assert result["sheets"] == [
+            {"sheet_path": "/", "sheet_file": "root.kicad_sch", "sheet_name": "Root"},
+            {
+                "sheet_path": fx["expected_sheet_links"]["R101"]["path"],
+                "sheet_file": "shared.kicad_sch",
+                "sheet_name": "BankA",
+            },
+            {
+                "sheet_path": fx["expected_sheet_links"]["R201"]["path"],
+                "sheet_file": "shared.kicad_sch",
+                "sheet_name": "BankB",
+            },
+        ]
+        for ref in ("R101", "R201"):
+            comp = result["components"][ref]
+            link = fx["expected_sheet_links"][ref]
+            assert comp["sheet_path"] == link["path"]
+            assert comp["sheet_name"] == link["Sheetname"]
+            assert comp["sheet_file"] == link["Sheetfile"]
+            assert comp["footprint"] == fx["footprints"][ref]
+            assert comp["units"]["1"]["sheet_path"] == link["path"]
+            assert comp["units"]["1"]["sheet_name"] == link["Sheetname"]
+            assert comp["units"]["1"]["sheet_file"] == link["Sheetfile"]
+        # Both instances come from the same child file, so their symbol geometry
+        # matches while their references and sheet metadata are per instance.
+        assert (
+            result["components"]["R101"]["units"]["1"]["position"]
+            == result["components"]["R201"]["units"]["1"]["position"]
+        )
+        net_map = _net_map(result)
+        assert net_map[("R101", "1")] == "/BankA/LOCAL"
+        assert net_map[("R201", "1")] == "/BankB/LOCAL"
+        assert net_map[("R101", "2")] == net_map[("R201", "2")] == "GND"
+
+    def test_ancestor_cycle_still_rejected(self, tmp_path, monkeypatch):
+        fx = build_repeated_sheet_fixture(tmp_path, cycle=True)
+        payload = fake_repeated_export_payload(fx)
+        monkeypatch.setattr(netlist_parser, "export_kicad_netlist", lambda _path: payload)
+        clear_netlist_cache()
+
+        pages, errors = _collect_hierarchy_pages(fx["root_path"])
+
+        assert any(
+            "cyclic or repeated sheet reference: root.kicad_sch" in error for error in errors
+        ), errors
+        assert [page["sheet_name"] for page in pages] == ["Root", "BankA", "BankB"]
+
+        result = extract_hierarchy_netlist(fx["root_path"])
+
+        assert "cyclic or repeated sheet reference: root.kicad_sch" in result["error"]
+        assert result["components"] == {}
+        assert result["nets"] == {}
 
 
 class TestRepeatedSheetInstances:
