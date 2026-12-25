@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from kcaa.utils import netlist_parser
 from kcaa.utils.kicad_cli import find_kicad_cli
 from kcaa.utils.netlist_parser import (
+    _collect_hierarchy_pages,
     clear_netlist_cache,
     extract_hierarchy_netlist,
     extract_netlist,
@@ -25,6 +27,80 @@ from tests.unit.sync_hierarchy_fixture import (
 pytestmark = pytest.mark.real_netlist_export
 
 CLI = find_kicad_cli()
+FIXTURES = Path(__file__).parent / "fixtures" / "hierarchical"
+
+REPEATED_BRANCH_A = "30000000-0000-4000-8000-000000000001"
+REPEATED_BRANCH_B = "30000000-0000-4000-8000-000000000002"
+REPEATED_NESTED = "50000000-0000-4000-8000-000000000001"
+REPEATED_LINKS = {
+    "R1": {"Sheetname": "Root", "Sheetfile": "repeated_root.kicad_sch", "path": "/"},
+    "R101": {
+        "Sheetname": "BranchA",
+        "Sheetfile": "repeated_sub.kicad_sch",
+        "path": f"/{REPEATED_BRANCH_A}/",
+    },
+    "R201": {
+        "Sheetname": "BranchB",
+        "Sheetfile": "repeated_sub.kicad_sch",
+        "path": f"/{REPEATED_BRANCH_B}/",
+    },
+    "R301": {
+        "Sheetname": "Leaf",
+        "Sheetfile": "repeated_leaf.kicad_sch",
+        "path": f"/{REPEATED_BRANCH_A}/{REPEATED_NESTED}/",
+    },
+    "R401": {
+        "Sheetname": "Leaf",
+        "Sheetfile": "repeated_leaf.kicad_sch",
+        "path": f"/{REPEATED_BRANCH_B}/{REPEATED_NESTED}/",
+    },
+}
+
+
+def _repeated_export_payload() -> dict:
+    return {
+        "components": list(REPEATED_LINKS),
+        "nets": [
+            {
+                "name": "/BranchA/LOCAL",
+                "nodes": [{"ref": "R101", "pin": "1"}],
+            },
+            {
+                "name": "/BranchB/LOCAL",
+                "nodes": [{"ref": "R201", "pin": "1"}],
+            },
+            {
+                "name": "/BranchA/Leaf",
+                "nodes": [{"ref": "R301", "pin": "1"}],
+            },
+            {
+                "name": "/BranchB/Leaf",
+                "nodes": [{"ref": "R401", "pin": "1"}],
+            },
+            {
+                "name": "GND",
+                "nodes": [
+                    {"ref": "R1", "pin": "2"},
+                    {"ref": "R101", "pin": "2"},
+                    {"ref": "R201", "pin": "2"},
+                    {"ref": "R301", "pin": "2"},
+                    {"ref": "R401", "pin": "2"},
+                ],
+            },
+        ],
+        "component_info": {
+            ref: {
+                "value": "10k",
+                "footprint": "",
+                "sheet_name": link["Sheetname"],
+                "sheet_file": link["Sheetfile"],
+                "sheet_path": link["path"],
+                "sheet_name_path": "/",
+            }
+            for ref, link in REPEATED_LINKS.items()
+        },
+        "sheets": [],
+    }
 
 
 METADATA_PAYLOAD = """
@@ -402,6 +478,142 @@ class TestExtractHierarchyFakeExport:
             assert result["nets"] == {}
 
 
+class TestRepeatedSheetInstances:
+    def test_walker_collects_one_page_per_sheet_instance(self):
+        pages, errors = _collect_hierarchy_pages(str(FIXTURES / "repeated_root.kicad_sch"))
+
+        assert errors == []
+        assert [(page["sheet_path"], page["sheet_name"], page["sheet_file"]) for page in pages] == [
+            ("/", "Root", "repeated_root.kicad_sch"),
+            (f"/{REPEATED_BRANCH_A}/", "BranchA", "repeated_sub.kicad_sch"),
+            (
+                f"/{REPEATED_BRANCH_A}/{REPEATED_NESTED}/",
+                "Leaf",
+                "repeated_leaf.kicad_sch",
+            ),
+            (f"/{REPEATED_BRANCH_B}/", "BranchB", "repeated_sub.kicad_sch"),
+            (
+                f"/{REPEATED_BRANCH_B}/{REPEATED_NESTED}/",
+                "Leaf",
+                "repeated_leaf.kicad_sch",
+            ),
+        ]
+        sub_pages = [page for page in pages if page["sheet_file"] == "repeated_sub.kicad_sch"]
+        assert len(sub_pages) == 2
+        assert len({page["sheet_path"] for page in sub_pages}) == 2
+        assert len({page["file"] for page in sub_pages}) == 1
+        leaf_pages = [page for page in pages if page["sheet_file"] == "repeated_leaf.kicad_sch"]
+        assert len(leaf_pages) == 2
+        assert len({page["sheet_path"] for page in leaf_pages}) == 2
+
+    def test_extract_resolves_per_instance_references_and_nets(self, monkeypatch):
+        payload = _repeated_export_payload()
+        monkeypatch.setattr(netlist_parser, "export_kicad_netlist", lambda _path: payload)
+
+        result = extract_hierarchy_netlist(str(FIXTURES / "repeated_root.kicad_sch"))
+
+        assert "error" not in result, result
+        assert result["component_count"] == len(result["components"])
+        assert result["net_count"] == len(result["nets"])
+        for ref, link in REPEATED_LINKS.items():
+            comp = result["components"][ref]
+            assert comp["sheet_name"] == link["Sheetname"]
+            assert comp["sheet_file"] == link["Sheetfile"]
+            assert comp["sheet_path"] == link["path"]
+            for unit in comp["units"].values():
+                assert unit["sheet_path"] == link["path"]
+                assert unit["sheet_file"] == link["Sheetfile"]
+                assert unit["sheet_name"] == link["Sheetname"]
+        real_refs = {
+            ref for ref, comp in result["components"].items() if comp.get("type") != "sheet"
+        }
+        assert real_refs == set(REPEATED_LINKS)
+        assert set(result["nets"]) == {
+            "/BranchA/Leaf",
+            "/BranchA/LOCAL",
+            "/BranchB/Leaf",
+            "/BranchB/LOCAL",
+            "GND",
+        }
+        net_map = _net_map(result)
+        assert net_map[("R101", "1")] == "/BranchA/LOCAL"
+        assert net_map[("R201", "1")] == "/BranchB/LOCAL"
+        assert net_map[("R301", "1")] == "/BranchA/Leaf"
+        assert net_map[("R401", "1")] == "/BranchB/Leaf"
+        assert len(result["nets"]["GND"]) == 5
+        assert result["sheets"] == [
+            {"sheet_path": "/", "sheet_file": "repeated_root.kicad_sch", "sheet_name": "Root"},
+            {
+                "sheet_path": f"/{REPEATED_BRANCH_A}/",
+                "sheet_file": "repeated_sub.kicad_sch",
+                "sheet_name": "BranchA",
+            },
+            {
+                "sheet_path": f"/{REPEATED_BRANCH_A}/{REPEATED_NESTED}/",
+                "sheet_file": "repeated_leaf.kicad_sch",
+                "sheet_name": "Leaf",
+            },
+            {
+                "sheet_path": f"/{REPEATED_BRANCH_B}/",
+                "sheet_file": "repeated_sub.kicad_sch",
+                "sheet_name": "BranchB",
+            },
+            {
+                "sheet_path": f"/{REPEATED_BRANCH_B}/{REPEATED_NESTED}/",
+                "sheet_file": "repeated_leaf.kicad_sch",
+                "sheet_name": "Leaf",
+            },
+        ]
+
+    def test_ancestor_cycle_is_still_rejected(self, tmp_path):
+        for name in (
+            "repeated_root.kicad_sch",
+            "repeated_sub.kicad_sch",
+            "repeated_leaf.kicad_sch",
+        ):
+            shutil.copy2(FIXTURES / name, tmp_path / name)
+        sub = tmp_path / "repeated_sub.kicad_sch"
+        text = sub.read_text(encoding="utf-8")
+        assert '"repeated_leaf.kicad_sch"' in text
+        sub.write_text(
+            text.replace('"repeated_leaf.kicad_sch"', '"repeated_root.kicad_sch"', 1),
+            encoding="utf-8",
+        )
+        root = tmp_path / "repeated_root.kicad_sch"
+
+        pages, errors = _collect_hierarchy_pages(str(root))
+
+        assert len(pages) == 3
+        assert len(errors) == 2
+        assert all("cyclic" in error for error in errors)
+        assert all("repeated_root.kicad_sch" in error for error in errors)
+        result = extract_hierarchy_netlist(str(root))
+        assert "cyclic or repeated sheet reference: repeated_root.kicad_sch" in result["error"]
+        assert result["components"] == {}
+        assert result["nets"] == {}
+
+    def test_sheet_symbol_without_uuid_is_still_rejected(self, tmp_path):
+        for name in (
+            "repeated_root.kicad_sch",
+            "repeated_sub.kicad_sch",
+            "repeated_leaf.kicad_sch",
+        ):
+            shutil.copy2(FIXTURES / name, tmp_path / name)
+        root = tmp_path / "repeated_root.kicad_sch"
+        text = root.read_text(encoding="utf-8")
+        sheet_uuid = "30000000-0000-4000-8000-000000000001"
+        assert f'(uuid "{sheet_uuid}")' in text
+        root.write_text(
+            text.replace(f'(uuid "{sheet_uuid}")', '(uuid "")', 1),
+            encoding="utf-8",
+        )
+
+        result = extract_hierarchy_netlist(str(root))
+
+        assert "has no uuid" in result["error"]
+        assert result["components"] == {}
+
+
 @pytest.mark.requires_kicad
 @pytest.mark.skipif(CLI is None, reason="kicad-cli not installed")
 class TestExtractHierarchyRealCli:
@@ -459,3 +671,52 @@ class TestExtractHierarchyRealCli:
         assert _net_map(result)[("U10", "2")] == "/U10_A"
         assert _net_map(result)[("U10", "3")] == "CROSS"
         assert _net_map(result)[("U10", "4")] == "/U10_B"
+
+    def test_repeated_sheet_instances_match_raw_cli_export(self, tmp_path):
+        root_path = FIXTURES / "repeated_root.kicad_sch"
+        clear_netlist_cache()
+
+        result = extract_hierarchy_netlist(str(root_path))
+
+        assert "error" not in result, result
+        raw_path = tmp_path / "repeated_raw.net"
+        proc = subprocess.run(  # nosec B603 -- fixed argv built in the test
+            [
+                CLI,
+                "sch",
+                "export",
+                "netlist",
+                "--format",
+                "kicadsexpr",
+                "-o",
+                str(raw_path),
+                str(root_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        raw = parse_kicadsexpr_netlist(raw_path.read_text(encoding="utf-8"))
+        assert set(raw["components"]) == set(REPEATED_LINKS)
+        for ref in raw["components"]:
+            comp = result["components"][ref]
+            raw_meta = raw["component_info"][ref]
+            assert comp["sheet_path"] == raw_meta["sheet_path"]
+            assert comp["sheet_file"] == raw_meta["sheet_file"]
+            assert comp["sheet_name"] == raw_meta["sheet_name"]
+        raw_map = {
+            (node["ref"], node["pin"]): net["name"] for net in raw["nets"] for node in net["nodes"]
+        }
+        assert _net_map(result) == raw_map
+        assert sorted(sheet["sheet_path"] for sheet in result["sheets"]) == sorted(
+            sheet["sheet_path"] for sheet in raw["sheets"]
+        )
+        assert result["components"]["R101"]["sheet_path"] == f"/{REPEATED_BRANCH_A}/"
+        assert result["components"]["R201"]["sheet_path"] == f"/{REPEATED_BRANCH_B}/"
+        assert result["components"]["R301"]["sheet_path"] == (
+            f"/{REPEATED_BRANCH_A}/{REPEATED_NESTED}/"
+        )
+        assert result["components"]["R401"]["sheet_path"] == (
+            f"/{REPEATED_BRANCH_B}/{REPEATED_NESTED}/"
+        )

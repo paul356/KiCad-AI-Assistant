@@ -534,10 +534,54 @@ def schematic_has_child_sheets(schematic_path: str) -> bool:
         return False
 
 
+def _read_symbol_instances(sym: Any) -> list[tuple[str, str, int | None]]:
+    """Return ``(path, reference, unit)`` entries from a placed symbol.
+
+    KiCad stores each placed symbol's per-sheet-instance reference/unit in
+    its ``(instances (project … (path "/<root-uuid>/<sheet-uuid>"
+    (reference …) (unit …))))`` block.  Missing or malformed entries are
+    skipped; callers fall back to the symbol's ``Reference`` property and
+    ``(unit …)`` field when no entry matches the current page.
+    """
+    try:
+        raw_instances = sym.instances
+    except AttributeError:
+        return []
+    projects = getattr(raw_instances, "value", raw_instances)
+    if not isinstance(projects, list):
+        projects = [projects]
+    entries: list[tuple[str, str, int | None]] = []
+    for project in projects:
+        paths = getattr(project, "path", None)
+        if paths is None:
+            continue
+        path_entries = paths if isinstance(paths, list) else [paths]
+        for path_entry in path_entries:
+            try:
+                raw_path = str(path_entry.value)
+            except (AttributeError, TypeError):
+                continue
+            if not raw_path:
+                continue
+            normalized_path = raw_path.rstrip("/") or "/"
+            reference = ""
+            try:
+                reference = str(path_entry.reference.value)
+            except (AttributeError, TypeError):
+                reference = ""
+            unit: int | None = None
+            try:
+                unit = int(path_entry.unit.value)
+            except (AttributeError, TypeError, ValueError):
+                unit = None
+            entries.append((normalized_path, reference, unit))
+    return entries
+
+
 def _collect_hierarchy_pages(
     root_path: str,
 ) -> tuple[list[dict[str, str]], list[str]]:
-    """Walk *root_path* and collect every reachable schematic page.
+    """Walk *root_path* and collect every reachable schematic page instance.
 
     Returns ``(pages, errors)``.  A page is
     ``{"file", "sheet_path", "sheet_name", "sheet_file"}`` where ``file`` is
@@ -545,8 +589,13 @@ def _collect_hierarchy_pages(
     path (``"/"``, ``"/<sheet-uuid>/"``, ``"/<parent>/<child>/"``),
     ``sheet_name`` is the owning sheet's ``Sheetname`` (root ``"Root"``),
     and ``sheet_file`` is the POSIX path relative to the root schematic's
-    directory.  Missing files, unreadable pages, cycles, references leaving
-    the root directory and malformed sheet symbols are reported in *errors*.
+    directory.  Repeated references to the same ``Sheetfile`` by sibling or
+    otherwise non-ancestor sheet symbols are legal KiCad complex hierarchy:
+    each sheet instance produces its own page with its own ``sheet_path``.
+    A reference back to a file already on the current ancestor branch is a
+    cycle and is reported in *errors*, as are missing files, unreadable
+    pages, references leaving the root directory and malformed sheet
+    symbols.
     """
     root_abs = os.path.abspath(root_path)
     root_dir = os.path.dirname(root_abs)
@@ -563,10 +612,9 @@ def _collect_hierarchy_pages(
         }
     ]
     errors: list[str] = []
-    visited: set[str] = {root_real}
     max_depth = 32
 
-    def walk(parent: dict[str, str], depth: int) -> None:
+    def walk(parent: dict[str, str], depth: int, ancestor_reals: frozenset[str]) -> None:
         if depth > max_depth:
             errors.append(f"sheet hierarchy exceeds maximum depth at {parent['sheet_file']}")
             return
@@ -600,7 +648,7 @@ def _collect_hierarchy_pages(
                 real = os.path.realpath(candidate)
             except OSError:
                 real = candidate
-            if real in visited:
+            if real in ancestor_reals:
                 errors.append(f"cyclic or repeated sheet reference: {rel}")
                 continue
             sheet_uuid = child["uuid"].strip()
@@ -613,7 +661,6 @@ def _collect_hierarchy_pages(
                     f"sheet symbol for {rel} in {parent['sheet_file']} has no Sheetname property"
                 )
                 continue
-            visited.add(real)
             page = {
                 "file": candidate,
                 "sheet_path": f"{parent['sheet_path']}{sheet_uuid}/",
@@ -621,10 +668,35 @@ def _collect_hierarchy_pages(
                 "sheet_file": rel,
             }
             pages.append(page)
-            walk(page, depth + 1)
+            walk(page, depth + 1, ancestor_reals | {real})
 
-    walk(pages[0], 0)
+    walk(pages[0], 0, frozenset({root_real}))
     return pages, errors
+
+
+def _schematic_file_uuid(schematic_path: str) -> str:
+    """Return the root schematic's ``(uuid …)`` value, or ``""``."""
+    try:
+        sch = safe_schematic(schematic_path)
+        value = getattr(getattr(sch, "uuid", None), "value", "")
+    except Exception:
+        return ""
+    return str(value or "").strip()
+
+
+def _instances_path_for_page(root_file_uuid: str, sheet_path: str) -> str | None:
+    """Return the KiCad symbol-instances path for an API page path.
+
+    Symbol ``(instances …)`` paths start with the root schematic's file UUID
+    (``/<root-uuid>/<sheet-uuid>/…``), while the parser's public
+    ``sheet_path`` is root-relative (``/<sheet-uuid>/…``).  Returns ``None``
+    when the root has no UUID so callers keep the legacy property fallback.
+    """
+    root = root_file_uuid.strip().strip("/")
+    if not root:
+        return None
+    relative = sheet_path.strip("/")
+    return f"/{root}/{relative}" if relative else f"/{root}"
 
 
 def _attach_page_metadata(
@@ -741,9 +813,14 @@ def extract_hierarchy_netlist(schematic_path: str) -> dict[str, Any]:
     Unlike :func:`extract_netlist` (which stays a root-page local view), this
     entry walks the complete sheet hierarchy from *schematic_path*:
 
-    - the root plus every recursively referenced ``Sheetfile`` page is parsed
-      with :class:`SchematicParser`; all components/units are merged under
-      their reference and annotated with ``sheet_path`` (the KiCad 10
+    - the root plus every reachable sheet *instance* (a ``Sheetfile``
+      referenced by multiple sheet symbols yields one page per instance with
+      its own ``sheet_path``/``sheet_name``) is parsed with
+      :class:`SchematicParser`; matching symbols resolve their per-instance
+      reference/unit from KiCad's ``(instances …)`` block for that page's
+      path, falling back to the ``Reference`` property for legacy files.
+      All components/units are merged under their reference and annotated
+      with ``sheet_path`` (the KiCad 10
       ``tstamps`` path: ``"/"``, ``"/<sheet-uuid>/"``,
       ``"/<parent-uuid>/<child-uuid>/"``), ``sheet_file`` (the ``Sheetfile``
       value) and ``sheet_name`` (the owning sheet's name; root components
@@ -808,6 +885,7 @@ def extract_hierarchy_netlist(schematic_path: str) -> dict[str, Any]:
         return fail(str(exc))
 
     root_dir = os.path.dirname(os.path.abspath(schematic_path))
+    root_file_uuid = _schematic_file_uuid(schematic_path)
     export_info = exported.get("component_info") or {}
     merged: dict[str, dict[str, Any]] = {}
     sheet_records: list[dict[str, str]] = []
@@ -820,7 +898,10 @@ def extract_hierarchy_netlist(schematic_path: str) -> dict[str, Any]:
             }
         )
         try:
-            parser = SchematicParser(page["file"])
+            parser = SchematicParser(
+                page["file"],
+                instance_path=_instances_path_for_page(root_file_uuid, page["sheet_path"]),
+            )
             parser._extract_geometry()
         except Exception as exc:
             return fail(f"failed to parse sheet {page['sheet_file']}: {type(exc).__name__}")
@@ -951,13 +1032,22 @@ def component_body_bbox(comp: dict[str, Any]) -> dict[str, float] | None:
 class SchematicParser:
     """Parser for KiCad schematic files to extract netlist information."""
 
-    def __init__(self, schematic_path: str):
+    def __init__(self, schematic_path: str, *, instance_path: str | None = None):
         """Initialize the schematic parser.
 
         Args:
             schematic_path: Path to the KiCad schematic file (.kicad_sch)
+            instance_path: Optional KiCad symbol ``(instances …)`` path for
+                the sheet instance being parsed (for example
+                ``"/<root-uuid>/<sheet-uuid>"``).  When given, matching
+                symbols resolve their reference/unit from that instance
+                entry; unmatched or legacy symbols fall back to their
+                ``Reference`` property and placed ``unit`` field.
         """
         self.schematic_path = schematic_path
+        self._instance_path = instance_path.rstrip("/") if instance_path else None
+        if self._instance_path == "":
+            self._instance_path = "/"
         self._sch = None
         self.components: list[dict[str, Any]] = []
         self.labels: list[dict[str, Any]] = []
@@ -1111,11 +1201,32 @@ class SchematicParser:
         for sym in symbols:
             comp: dict[str, Any] = {}
 
-            # Reference is required; skip entries that don't have one
+            # Reference/unit come from the per-page ``instances`` entry when
+            # this page's path matches; legacy files without instances (or
+            # without a matching path) fall back to the symbol property and
+            # placed-unit fields.
             try:
-                ref = sym.property.Reference.value
+                ref = str(sym.property.Reference.value)
             except AttributeError:
-                continue
+                ref = ""
+
+            # Unit number of this placed instance; symbols without an
+            # explicit `unit` field are unit 1.
+            unit_no = 1
+            with contextlib.suppress(AttributeError, ValueError, TypeError):
+                unit_no = int(sym.unit.value)
+
+            if self._instance_path:
+                for path, instance_ref, instance_unit in _read_symbol_instances(sym):
+                    if path != self._instance_path:
+                        continue
+                    if instance_ref:
+                        ref = instance_ref
+                    if instance_unit is not None:
+                        unit_no = instance_unit
+                    break
+
+            # Reference is required; skip entries that don't have one
             if not ref:
                 continue
             comp["reference"] = ref
@@ -1138,12 +1249,6 @@ class SchematicParser:
                 sym_rot = float(at_val[2]) if len(at_val) > 2 else 0.0
             except (AttributeError, IndexError, TypeError):
                 pass
-
-            # Unit number of this placed instance; symbols without an
-            # explicit `unit` field are unit 1.
-            unit_no = 1
-            with contextlib.suppress(AttributeError, ValueError, TypeError):
-                unit_no = int(sym.unit.value)
 
             # Mirror flag (rare; "x" or "y") so the world bbox is correct
             # even when the user has flipped a placed instance in KiCad.
