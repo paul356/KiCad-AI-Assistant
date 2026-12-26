@@ -19,7 +19,7 @@ test_shape_arc.cpp`` golden data):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 import math
 
 _TAU = 2.0 * math.pi
@@ -28,7 +28,7 @@ _ANGLE_45 = 45 * _DEG
 _MIN_PRECISION = 1e-6
 
 
-class CornerMode(str, Enum):
+class CornerMode(StrEnum):
     """Corner style for the skeleton trace (KiCad DIRECTION_45::CORNER_MODE)."""
 
     MITERED_45 = "mitered45"

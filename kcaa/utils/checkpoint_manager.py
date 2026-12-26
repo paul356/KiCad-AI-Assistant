@@ -38,7 +38,7 @@ Record formats share one storage/lock/atomic-write system:
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import hashlib
 import json
 import logging
@@ -286,7 +286,7 @@ def _save_pcb_record(
         raise CheckpointError(
             f"Cannot create checkpoint directory: {exc}", "storage_error"
         ) from exc
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     stamp = now.strftime("%Y%m%dT%H%M%S%fZ")
     checkpoint_id = f"{stamp}-{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
     while os.path.exists(os.path.join(bdir, f"{checkpoint_id}.json")):
@@ -408,7 +408,7 @@ def _save_schematic_record(
         raise CheckpointError(
             f"Cannot create checkpoint directory: {exc}", "storage_error"
         ) from exc
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     stamp = now.strftime("%Y%m%dT%H%M%S%fZ")
     checkpoint_id = f"{stamp}-{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
     while os.path.exists(os.path.join(bdir, f"{checkpoint_id}.json")):
@@ -920,9 +920,7 @@ def _restore_checkpoint(
     root_backup, backup_paths = _restore_targets_transactionally(
         targets, binding_path, initial_identities
     )
-    restored_at = (
-        datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
-    )
+    restored_at = datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
     field = _PATH_ARG_BY_KIND[kind]
     result: dict[str, Any] = {
         "checkpoint_id": checkpoint_id,
