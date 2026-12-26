@@ -32,7 +32,6 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -40,7 +39,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed"
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "mcp[cli]>=1.0.0",
     "fastmcp>=2.0.0",
@@ -248,3 +247,13 @@ exclude = ["**/*.db", "**/*.db-shm", "**/*.db-wal"]
 [tool.hatch.build.targets.sdist]
 include = ["kcaa/", "LICENSE", "README.md", "README_CN.md", "pyproject.toml"]
 exclude = ["**/*.db", "**/*.db-shm", "**/*.db-wal"]
+
+[tool.uv]
+# Python 3.11 is required by the fixed releases of Pillow, dnspython and
+# filelock. Sphinx on Python < 3.13 caps docutils < 0.23 and Safety 3.7 caps
+# filelock < 4, but both work with the fixed releases, so override those caps
+# instead of keeping vulnerable versions or downgrading Safety.
+override-dependencies = [
+    "docutils==0.23.1",
+    "filelock==4.3.0",
+]
