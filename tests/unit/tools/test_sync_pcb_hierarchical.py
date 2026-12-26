@@ -26,6 +26,10 @@ from kcaa.utils.pcb_footprint_utils import (
 )
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
+from tests.unit.repeated_sheet_fixture import (
+    build_repeated_sheet_fixture,
+    fake_repeated_export_payload,
+)
 from tests.unit.sync_hierarchy_fixture import (
     FP_TABLE,
     R_0402_MOD,
@@ -907,6 +911,48 @@ class TestRedactLocalPaths:
         assert str(tmp_path) not in redacted
         home = os.path.expanduser("~")
         assert home not in _redact_local_paths(f"bad {home}/proj", schematic, board)
+
+
+class TestFakeSyncRepeatedSheet:
+    def test_dry_run_reports_both_instances_with_distinct_sheet_links(self, tmp_path, monkeypatch):
+        fx = build_repeated_sheet_fixture(tmp_path)
+        payload = fake_repeated_export_payload(fx)
+        monkeypatch.setattr(netlist_parser, "export_kicad_netlist", lambda _path: payload)
+        clear_netlist_cache()
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        result = _sync(fx["root_path"], board)
+
+        assert result["success"] is True
+        assert result["dry_run"] is True
+        assert result["errors"] == []
+        assert _board_bytes(board) == before
+        assert [item["ref"] for item in result["added"]] == ["R101", "R201"]
+        assert result["sheet_links"] == fx["expected_sheet_links"]
+        for item in result["added"]:
+            link = fx["expected_sheet_links"][item["ref"]]
+            assert item["sheet_file"] == link["Sheetfile"] == "shared.kicad_sch"
+            assert item["sheet_name"] == link["Sheetname"]
+            assert item["sheet_path"] == link["path"]
+        links = [item["sheet_path"] for item in result["added"]]
+        assert links[0] != links[1]
+        assert {item["sheet_name"] for item in result["added"]} == {"BankA", "BankB"}
+        _assert_no_host_paths(result, [str(tmp_path), os.path.expanduser("~")])
+
+    def test_repeated_sheet_ancestor_cycle_is_a_hard_error(self, tmp_path, monkeypatch):
+        fx = build_repeated_sheet_fixture(tmp_path, cycle=True)
+        payload = fake_repeated_export_payload(fx)
+        monkeypatch.setattr(netlist_parser, "export_kicad_netlist", lambda _path: payload)
+        clear_netlist_cache()
+        board = fx["board_path"]
+        before = _board_bytes(board)
+
+        result = _sync(fx["root_path"], board)
+
+        assert result["success"] is False
+        assert any("cyclic or repeated sheet reference" in error for error in result["errors"])
+        assert _board_bytes(board) == before
 
 
 class TestSinglePageRegression:
