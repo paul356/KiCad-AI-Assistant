@@ -8230,7 +8230,7 @@ def _make_bedrock_client(**overrides):
 
 
 class TestAwsSigV4Headers:
-    _NOW = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    _NOW = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
 
     def _sign(self, payload=b'{"a":1}', token="", now=None):
         return llm_client._aws_sigv4_headers(

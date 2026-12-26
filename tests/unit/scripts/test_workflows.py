@@ -1,4 +1,4 @@
-"""Shell syntax checks for GitHub workflow ``run:`` blocks.
+"""Static checks for GitHub workflows: shell syntax and injection hardening.
 
 PyYAML is a runtime dependency but not a declared dev dependency, and this
 repository does not want to add one just for a test. The workflows are
@@ -22,6 +22,8 @@ _WORKFLOW_SUFFIXES = ("*.yml", "*.yaml")
 _RUN_KEY = r"^(?P<indent>\s*)(?:-\s+)?run:"
 _BLOCK_START = re.compile(_RUN_KEY + r"\s*[|>](?:[+-]?\d*|\d*[+-]?)?\s*(?:#.*)?$")
 _INLINE_RUN = re.compile(_RUN_KEY + r"\s+(?P<command>\S.*)$")
+_USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<action>\S+)(?:\s+#.*)?$")
+_PINNED_ACTION = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
 
 def _discover_workflows(directory: Path) -> list[Path]:
@@ -66,6 +68,16 @@ def _extract_run_blocks(workflow: Path) -> list[str]:
         index += 1
 
     return blocks
+
+
+def _extract_actions(workflow: Path) -> list[str]:
+    """Return every action reference declared by a ``uses:`` key in *workflow*."""
+    actions: list[str] = []
+    for line in workflow.read_text(encoding="utf-8").splitlines():
+        match = _USES_LINE.match(line)
+        if match:
+            actions.append(match.group("action"))
+    return actions
 
 
 def test_workflow_discovery_covers_every_workflow_file() -> None:
@@ -135,4 +147,21 @@ def test_workflow_run_blocks_parse_with_bash(workflow: Path) -> None:
         )
         assert result.returncode == 0, (
             f"{workflow.name} run block {index} failed bash -n:\n{result.stderr}\n{body}"
+        )
+
+
+@pytest.mark.parametrize("workflow", _WORKFLOWS, ids=lambda path: path.name)
+def test_workflow_actions_are_pinned_to_commit_shas(workflow: Path) -> None:
+    for action in _extract_actions(workflow):
+        assert _PINNED_ACTION.match(action), (
+            f"{workflow.name}: action {action!r} must be pinned to a full 40-char commit SHA"
+        )
+
+
+@pytest.mark.parametrize("workflow", _WORKFLOWS, ids=lambda path: path.name)
+def test_workflow_run_blocks_do_not_interpolate_expressions(workflow: Path) -> None:
+    for index, body in enumerate(_extract_run_blocks(workflow)):
+        assert "${{" not in body, (
+            f"{workflow.name} run block {index} interpolates a GitHub expression; "
+            "pass it through env: and quote the shell variable instead"
         )

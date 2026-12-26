@@ -41,7 +41,7 @@ This guide helps you troubleshoot common issues with the KiCad MCP Server.
 
 2. **Python Version**
    - **Error:** Syntax errors or unsupported features
-   - **Solution:** Verify you're using Python 3.10 or higher
+   - **Solution:** Verify you're using Python 3.11 or higher
      ```bash
      python --version
      ```

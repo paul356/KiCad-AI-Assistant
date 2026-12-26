@@ -992,7 +992,7 @@ async def run_pcb_route_batch(
             await asyncio.shield(future)
         else:
             await asyncio.wait_for(asyncio.shield(future), timeout=timeout_s)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         job.cancel_requested = True
         job.cancel.cancel()
         try:

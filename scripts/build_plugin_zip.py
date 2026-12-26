@@ -58,13 +58,13 @@ _EXCLUDED_DIRS = {".backup", ".venv", "__pycache__"}
 def load_project(pyproject: Path = PYPROJECT) -> dict[str, Any]:
     """Return the ``[project]`` table from *pyproject*.
 
-    Python 3.11+ uses :mod:`tomllib`. The repository still supports Python
-    3.10, so a small subset parser covers the fields this builder needs there.
+    The repository requires Python 3.11+, which ships :mod:`tomllib`; a small
+    subset parser remains as a fallback if ``tomllib`` is unavailable.
     """
     text = pyproject.read_text(encoding="utf-8")
     try:
         import tomllib
-    except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10
+    except ModuleNotFoundError:  # pragma: no cover - fallback without tomllib
         return _parse_project_subset(text)
     return tomllib.loads(text)["project"]
 

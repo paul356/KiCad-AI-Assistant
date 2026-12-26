@@ -1372,7 +1372,7 @@ def _aws_sigv4_headers(
     canonical_uri = urllib.parse.quote(parsed.path or "/", safe="/~")
     canonical_querystring = parsed.query  # empty for the Bedrock invoke endpoint
 
-    now = now or datetime.datetime.now(datetime.timezone.utc)
+    now = now or datetime.datetime.now(datetime.UTC)
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now.strftime("%Y%m%d")
 
