@@ -509,7 +509,7 @@ tracked pilot gaps).
 |------|-------------|
 | `check_kicad_ipc_connection` | Check if the KiCad IPC socket is responsive |
 | `save_document` | Save the active document in KiCad |
-| `reload_kicad` | Reload documents in the running KiCad editor |
+| `reload_kicad` | Reload KiCad documents in the running GUI (PCB via IPC; schematic is manual File → Revert; framework auto-refreshes PCBs at end of turn; do not retry failures) |
 
 ## Project Structure
 
@@ -554,7 +554,10 @@ kcaa/
 - Windows: Check the plugin log in `%APPDATA%/kicad/` for Python tracebacks.
 
 **Schematic editor does not refresh after edits:**
-- This is a current KiCad IPC limitation. Use **File → Reload** or press **Ctrl+Z / Ctrl+Y** to trigger a refresh in the schematic editor.
+- This is a current KiCad 10 IPC limitation. Your edits are already saved on disk; use **File → Revert** in the Schematic Editor to load them. Do not call or retry `reload_kicad` for schematics — the framework leaves schematic reloads to this manual step.
+
+**Maximum tool-call iterations reached:**
+- The assistant allows at most 60 tool-call rounds per turn. This is a per-turn work cap, not a `reload_kicad` retry count (and the framework stops a turn early when the same failed tool call is repeated consecutively). For complex boards, split the work into stages — for example finish and review the schematic first, then placement, then routing — instead of asking for the whole board in one turn.
 
 **LLM API errors:**
 - Confirm the API key is correct in **Server → Settings**.

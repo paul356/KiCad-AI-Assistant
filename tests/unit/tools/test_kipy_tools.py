@@ -378,6 +378,14 @@ class TestReloadKicad:
         self.tools = _get_tools()
         self.fn = self.tools["reload_kicad"]
 
+    def test_docstring_guides_manual_revert_and_no_retry(self):
+        doc = self.fn.__doc__ or ""
+        first_line = next(line.strip() for line in doc.splitlines() if line.strip())
+        assert "explicitly asks" in first_line
+        assert "framework automatically" in doc
+        assert "File → Revert" in doc
+        assert "never retry" in doc
+
     @patch("kcaa.utils.kipy_reload.try_reload_schematic_in_kicad", return_value=True)
     def test_reload_schematic_success(self, mock_reload):
         """When schematic reload succeeds."""
@@ -395,16 +403,22 @@ class TestReloadKicad:
         assert result["success"] is True
         assert "/path/to/board.kicad_pcb" in result["reloaded"]
         assert result["failed"] == []
+        assert "manual_revert_required" not in result
 
     @patch("kcaa.utils.kipy_reload.try_reload_schematic_in_kicad", return_value=False)
     def test_reload_schematic_failure(self, mock_reload):
-        """When schematic reload fails (returns False)."""
+        """When schematic reload fails, it is marked as manual-only."""
         result = _run(self.fn(["/path/to/design.kicad_sch"], ctx=None))
 
         assert result["success"] is False
         assert "/path/to/design.kicad_sch" in result["failed"]
+        assert result["manual_revert_required"] is True
+        assert result["manual_revert_paths"] == ["/path/to/design.kicad_sch"]
         assert "errors" in result
-        assert "not yet supported in KiCad 10" in result["errors"]["/path/to/design.kicad_sch"]
+        error = result["errors"]["/path/to/design.kicad_sch"]
+        assert "not yet supported in KiCad 10" in error
+        assert "Do not retry" in error
+        assert "File → Revert" in error
 
     @patch("kcaa.utils.kipy_reload.try_reload_pcb_in_kicad", side_effect=RuntimeError("IPC error"))
     def test_reload_pcb_failure(self, mock_reload):

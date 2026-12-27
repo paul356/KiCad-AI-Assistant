@@ -251,31 +251,40 @@ def register_kipy_tools(mcp: FastMCP) -> None:
         paths: list[str],
         ctx: Context | None = None,
     ) -> dict:
-        """Reload one or more KiCad documents in the running KiCad GUI.
+        """Reload KiCad GUI documents; call only when the user explicitly asks.
 
-        Call this tool once after all edits are complete to reload the
-        modified files in KiCad.  Pass every file that was modified during
-        the current editing session; the tool dispatches to the appropriate
-        revert call based on file extension.
+        Do not call this proactively after edits: the framework automatically
+        reloads modified PCBs at the end of each turn.  Call it only when the
+        user explicitly asks to reload, and never retry a failed call with the
+        same arguments.
+
+        KiCad 10 has no schematic reload IPC API: ``.kicad_sch`` paths return
+        ``success: false`` with ``manual_revert_required: true``.  Ask the user
+        to use File → Revert in the KiCad Schematic Editor instead of retrying.
 
         Supported extensions:
             .kicad_pcb  — reverts the board via the IPC API
-            .kicad_sch  — not supported in KiCad 10; a manual-revert hint is returned
+            .kicad_sch  — not supported in KiCad 10; returns a manual-revert hint
 
         Project files (.kicad_pro) do not need separate reloading — KiCad
         manages them automatically when you reload the board.
 
         Args:
             paths: List of absolute file paths to reload (e.g.
-                   ["/path/to/design.kicad_sch", "/path/to/design.kicad_pcb"]).
+                   ["/path/to/design.kicad_pcb"]).
 
         Returns:
             dict with keys:
                 success (bool): True if all requested reloads succeeded.
                 reloaded (list[str]): Paths that were successfully reloaded.
                 failed (list[str]): Paths that could not be reloaded (KiCad
-                    not running, IPC unavailable, or path mismatch).
+                    not running, IPC unavailable, unsupported, or path mismatch).
                 errors (dict[str, str]): Per-path error messages for failures.
+                manual_revert_required (bool): Present and True when at least
+                    one .kicad_sch path requires a manual File → Revert in the
+                    Schematic Editor; do not retry those paths.
+                manual_revert_paths (list[str]): Present with the affected
+                    .kicad_sch paths when manual_revert_required is True.
         """
         from kcaa.utils.kipy_reload import (  # noqa: PLC0415
             try_reload_pcb_in_kicad,
@@ -285,6 +294,7 @@ def register_kipy_tools(mcp: FastMCP) -> None:
         reloaded: list[str] = []
         failed: list[str] = []
         errors: dict[str, str] = {}
+        manual_revert_paths: list[str] = []
 
         for path in paths:
             if path.endswith(".kicad_sch"):
@@ -293,9 +303,11 @@ def register_kipy_tools(mcp: FastMCP) -> None:
                     reloaded.append(path)
                 else:
                     failed.append(path)
+                    manual_revert_paths.append(path)
                     errors[path] = (
-                        "Schematic reload is not yet supported in KiCad 10 due to breaking "
-                        "API changes. Use File → Revert in the KiCad Schematic Editor instead."
+                        "Schematic reload is not yet supported in KiCad 10. "
+                        "Do not retry: use File → Revert in the KiCad Schematic Editor "
+                        "to load the saved changes."
                     )
             elif path.endswith(".kicad_pcb"):
                 try:
@@ -317,9 +329,13 @@ def register_kipy_tools(mcp: FastMCP) -> None:
                     "Only .kicad_pcb and .kicad_sch files can be reloaded."
                 )
 
-        return {
+        result = {
             "success": len(failed) == 0,
             "reloaded": reloaded,
             "failed": failed,
             **({"errors": errors} if errors else {}),
         }
+        if manual_revert_paths:
+            result["manual_revert_required"] = True
+            result["manual_revert_paths"] = manual_revert_paths
+        return result
