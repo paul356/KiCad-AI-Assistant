@@ -88,12 +88,16 @@ def test_readme_documents_amazon_bedrock(readme: Path):
 def test_readmes_qualify_schematic_reload_support():
     en = README.read_text(encoding="utf-8")
     cn = README_CN.read_text(encoding="utf-8")
-    assert "schematic reload where the IPC API supports it" in en
+    assert "Explicit tool to reload KiCad documents" in en
     assert "on KiCad 10 use manual File → Revert" in en
-    assert "Newer KiCad versions with IPC schematic revert support" in en
-    assert "原理图在 IPC 接口支持时自动重载" in cn
+    assert "automatic end-of-turn refresh is PCB-only" in en
+    assert "explicit `reload_kicad` tool can reload schematics when requested" in en
+    assert "automatic end-of-turn refresh remains PCB-only" in en
+    assert "显式重新加载文档的专用工具" in cn
     assert "KiCad 10 需手动 File → Revert" in cn
-    assert "支持原理图 IPC 重载的新版 KiCad" in cn
+    assert "回合结束后的自动刷新仅限 PCB" in cn
+    assert "显式调用 `reload_kicad` 工具可按请求重载原理图" in cn
+    assert "回合结束后的自动刷新仍仅限 PCB" in cn
 
 
 def test_plugin_development_snippet_is_checkout_scoped():
