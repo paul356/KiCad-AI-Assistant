@@ -1426,6 +1426,64 @@ class TestRunIntegration:
         assert mock_call.call_args.args[2] == {"paths": [pcb]}
         assert state.dirty_paths == {pcb}
 
+    def test_project_only_dirty_path_skips_reload_and_clears(self, tmp_path):
+        pro = str(tmp_path / "board.kicad_pro")
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={pro})
+        on_tool_call = MagicMock()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            warning = client._auto_reload_modified_files(state, on_tool_call)
+
+        assert warning is None
+        mock_call.assert_not_called()
+        on_tool_call.assert_not_called()
+        assert state.dirty_paths == set()
+
+    def test_unknown_dirty_extension_skips_reload_and_clears(self, tmp_path):
+        notes = str(tmp_path / "notes.txt")
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={notes})
+        on_tool_call = MagicMock()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            warning = client._auto_reload_modified_files(state, on_tool_call)
+
+        assert warning is None
+        mock_call.assert_not_called()
+        on_tool_call.assert_not_called()
+        assert state.dirty_paths == set()
+
+    def test_mixed_project_and_pcb_reloads_only_pcb(self, tmp_path):
+        pro = str(tmp_path / "board.kicad_pro")
+        pcb = str(tmp_path / "board.kicad_pcb")
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={pro, pcb})
+        on_tool_call = MagicMock()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "reloaded": [pcb], "failed": []}
+            warning = client._auto_reload_modified_files(state, on_tool_call)
+
+        assert warning is None
+        mock_call.assert_called_once()
+        assert mock_call.call_args.args[2] == {"paths": [pcb]}
+        assert on_tool_call.call_args.args[:2] == ("reload_kicad", {"paths": [pcb]})
+        assert state.dirty_paths == set()
+
+    def test_pcb_extension_match_is_case_insensitive(self, tmp_path):
+        pcb = str(tmp_path / "board.KICAD_PCB")
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={pcb})
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "reloaded": [pcb], "failed": []}
+            warning = client._auto_reload_modified_files(state, MagicMock())
+
+        assert warning is None
+        assert mock_call.call_args.args[2] == {"paths": [pcb]}
+        assert state.dirty_paths == set()
+
     @staticmethod
     def _failing_response(call_id="tc1", name="get_board_info", args=None):
         return {
@@ -1469,6 +1527,7 @@ class TestRunIntegration:
         assert [m["tool_call_id"] for m in tool_results] == ["tc1", "tc2", "tc3"]
         skipped = json.loads(tool_results[2]["content"])
         assert skipped["success"] is False
+        assert skipped["skipped"] is True
         assert "not executed" in skipped["error"]
         assistant_ids = {
             tc["id"]
@@ -2315,7 +2374,9 @@ class TestMCPToolTimeoutAndInterrupt:
         mock_call_tool.assert_not_called()
         tool_results = [m for m in client._history if m["role"] == "tool"]
         assert len(tool_results) == 1
-        assert json.loads(tool_results[0]["content"])["interrupted"] is True
+        recorded = json.loads(tool_results[0]["content"])
+        assert recorded["interrupted"] is True
+        assert recorded["skipped"] is True
 
     def test_failed_call_result_written_into_session_payload(self, board_project):
         """A failed tool call must write a result entry carrying the
@@ -2407,6 +2468,7 @@ class TestMCPToolTimeoutAndInterrupt:
             recorded = json.loads(m["content"])
             assert recorded["success"] is False
             assert recorded["interrupted"] is True
+            assert recorded["skipped"] is True
         client._call_llm.assert_called_once()
 
     def test_timeout_batch_records_skip_results_for_remaining_calls(self):
@@ -2433,6 +2495,7 @@ class TestMCPToolTimeoutAndInterrupt:
         assert timed_out["timed_out"] is True
         skipped = json.loads(tool_results[1]["content"])
         assert skipped["success"] is False
+        assert skipped["skipped"] is True
         assert "not executed" in skipped["error"]
         assert "interrupted" not in skipped
 
@@ -2507,6 +2570,7 @@ class TestMCPToolTimeoutAndInterrupt:
         assert json.loads(tool_results[1]["content"])["timed_out"] is True
         skipped = json.loads(tool_results[2]["content"])
         assert skipped["success"] is False
+        assert skipped["skipped"] is True
         assert "not executed" in skipped["error"]
 
     def test_image_result_relayed_when_aborting_call_times_out(self):

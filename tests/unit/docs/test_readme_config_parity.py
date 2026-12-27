@@ -85,6 +85,17 @@ def test_readme_documents_amazon_bedrock(readme: Path):
     assert "### Amazon Bedrock" in lines
 
 
+def test_readmes_qualify_schematic_reload_support():
+    en = README.read_text(encoding="utf-8")
+    cn = README_CN.read_text(encoding="utf-8")
+    assert "schematic reload where the IPC API supports it" in en
+    assert "on KiCad 10 use manual File → Revert" in en
+    assert "Newer KiCad versions with IPC schematic revert support" in en
+    assert "原理图在 IPC 接口支持时自动重载" in cn
+    assert "KiCad 10 需手动 File → Revert" in cn
+    assert "支持原理图 IPC 重载的新版 KiCad" in cn
+
+
 def test_plugin_development_snippet_is_checkout_scoped():
     section = _section(
         PLUGIN_README.read_text(encoding="utf-8"),

@@ -258,13 +258,17 @@ def register_kipy_tools(mcp: FastMCP) -> None:
         user explicitly asks to reload, and never retry a failed call with the
         same arguments.
 
-        KiCad 10 has no schematic reload IPC API: ``.kicad_sch`` paths return
-        ``success: false`` with ``manual_revert_required: true``.  Ask the user
-        to use File → Revert in the KiCad Schematic Editor instead of retrying.
+        Schematic reload depends on the KiCad IPC API: on KiCad 10 it is
+        unsupported, so ``.kicad_sch`` paths return ``success: false`` with
+        ``manual_revert_required: true``.  Newer KiCad versions with IPC
+        schematic revert support reload schematics normally.  When unsupported,
+        ask the user to use File → Revert in the KiCad Schematic Editor instead
+        of retrying.
 
         Supported extensions:
             .kicad_pcb  — reverts the board via the IPC API
-            .kicad_sch  — not supported in KiCad 10; returns a manual-revert hint
+            .kicad_sch  — reloads where the IPC API supports schematic revert
+                           (e.g. newer KiCad); on KiCad 10 returns a manual-revert hint
 
         Project files (.kicad_pro) do not need separate reloading — KiCad
         manages them automatically when you reload the board.
@@ -297,7 +301,8 @@ def register_kipy_tools(mcp: FastMCP) -> None:
         manual_revert_paths: list[str] = []
 
         for path in paths:
-            if path.endswith(".kicad_sch"):
+            lower_path = path.lower()
+            if lower_path.endswith(".kicad_sch"):
                 ok = try_reload_schematic_in_kicad(path)
                 if ok:
                     reloaded.append(path)
@@ -309,14 +314,14 @@ def register_kipy_tools(mcp: FastMCP) -> None:
                         "Do not retry: use File → Revert in the KiCad Schematic Editor "
                         "to load the saved changes."
                     )
-            elif path.endswith(".kicad_pcb"):
+            elif lower_path.endswith(".kicad_pcb"):
                 try:
                     try_reload_pcb_in_kicad(path)
                     reloaded.append(path)
                 except Exception as exc:
                     failed.append(path)
                     errors[path] = str(exc)
-            elif path.endswith(".kicad_pro"):
+            elif lower_path.endswith(".kicad_pro"):
                 failed.append(path)
                 errors[path] = (
                     "Project files (.kicad_pro) are managed automatically by KiCad when you "

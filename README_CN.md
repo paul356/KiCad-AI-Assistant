@@ -498,7 +498,7 @@ kcaa
 |------|------|
 | `check_kicad_ipc_connection` | 检查 KiCad IPC 套接字是否响应 |
 | `save_document` | 保存 KiCad 中的活动文档 |
-| `reload_kicad` | 在 KiCad 编辑器中重新加载文档（仅 PCB 通过 IPC；原理图需手动 File → Revert；框架在回合结束时自动刷新 PCB；失败后不要重试） |
+| `reload_kicad` | 在 KiCad 编辑器中重新加载文档（PCB 通过 IPC；原理图在 IPC 接口支持时自动重载，KiCad 10 需手动 File → Revert；框架在回合结束时自动刷新 PCB；失败后不要重试） |
 
 ## 项目结构
 
@@ -542,8 +542,8 @@ kcaa/
 - Linux：查看 `~/.config/kicad/` 目录下的插件日志，排查 Python 报错信息。
 - Windows：查看 `%APPDATA%/kicad/` 目录下的插件日志，排查 Python 报错信息。
 
-**原理图编辑器编辑后未刷新：**
-- 这是 KiCad 10 IPC 接口的当前限制。修改已经保存到磁盘，请在原理图编辑器中使用 **File → Revert（文件 → 还原）** 加载更改。不要为原理图调用或重试 `reload_kicad`；框架会把原理图刷新留给这一步手动操作。
+**原理图编辑器编辑后未刷新（KiCad 10）：**
+- 在 KiCad 10 中，IPC 接口不支持自动重载原理图。修改已经保存到磁盘，请在原理图编辑器中使用 **File → Revert（文件 → 还原）** 加载更改。不要为原理图调用或重试 `reload_kicad`；框架会把原理图刷新留给这一步手动操作。支持原理图 IPC 重载的新版 KiCad 会正常自动重载。
 
 **达到工具调用最大迭代次数（Maximum tool-call iterations reached）：**
 - 每个回合最多允许 60 轮工具调用。这是单回合的工作量上限，不是 `reload_kicad` 的重试次数（同一失败调用连续重复时，框架也会提前停止该回合）。复杂板级任务请分阶段完成——例如先完成并检查原理图，再进行摆放，最后布线——不要在单次请求中处理整块板。

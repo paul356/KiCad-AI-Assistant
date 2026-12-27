@@ -385,6 +385,9 @@ class TestReloadKicad:
         assert "framework automatically" in doc
         assert "File → Revert" in doc
         assert "never retry" in doc
+        assert "on KiCad 10 it is" in doc
+        assert "Newer KiCad versions with IPC" in doc
+        assert "reload schematics normally" in doc
 
     @patch("kcaa.utils.kipy_reload.try_reload_schematic_in_kicad", return_value=True)
     def test_reload_schematic_success(self, mock_reload):
@@ -404,6 +407,14 @@ class TestReloadKicad:
         assert "/path/to/board.kicad_pcb" in result["reloaded"]
         assert result["failed"] == []
         assert "manual_revert_required" not in result
+
+    @patch("kcaa.utils.kipy_reload.try_reload_pcb_in_kicad", return_value=None)
+    def test_reload_pcb_extension_is_case_insensitive(self, mock_reload):
+        result = _run(self.fn(["/path/to/BOARD.KICAD_PCB"], ctx=None))
+
+        assert result["success"] is True
+        assert "/path/to/BOARD.KICAD_PCB" in result["reloaded"]
+        assert result["failed"] == []
 
     @patch("kcaa.utils.kipy_reload.try_reload_schematic_in_kicad", return_value=False)
     def test_reload_schematic_failure(self, mock_reload):

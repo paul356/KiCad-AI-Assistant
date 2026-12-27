@@ -3283,6 +3283,7 @@ class LLMClient:
             result: dict[str, Any] = {
                 "success": False,
                 "error": f"tool call {name} {reason}",
+                "skipped": True,
             }
             if interrupted:
                 result["interrupted"] = True
@@ -3775,20 +3776,24 @@ class LLMClient:
         state: _ToolExecutionState,
         on_tool_call: Callable[[str, dict, Any], None] | None,
     ) -> str | None:
-        """Reload dirty KiCad files at turn end, skipping manual-only schematics.
+        """Reload dirty PCBs at turn end, skipping non-reloadable paths.
 
-        KiCad 10 has no schematic IPC revert API, so ``.kicad_sch`` edits are
-        left for the panel's File → Revert notice instead of being sent to
-        ``reload_kicad`` (which would only emit a misleading reload error).
-        Remaining paths (e.g. ``.kicad_pcb``) are reloaded as before.
+        Only ``.kicad_pcb`` files (case-insensitive) are supported by
+        ``reload_kicad`` for automatic refresh.  ``.kicad_sch`` is manual-only
+        on KiCad 10 (the panel already shows File → Revert), ``.kicad_pro`` is
+        project bookkeeping managed by KiCad, and unknown extensions must not
+        be sent to the tool just to produce a framework warning.  Those paths
+        are cleared from the dirty set without an MCP call or callback.
         """
 
         if not state.dirty_paths:
             return None
 
-        manual_only = {path for path in state.dirty_paths if path.lower().endswith(".kicad_sch")}
-        reload_paths = sorted(state.dirty_paths - manual_only)
-        state.dirty_paths.difference_update(manual_only)
+        reload_paths = sorted(
+            path for path in state.dirty_paths if path.lower().endswith(".kicad_pcb")
+        )
+        reloadable = set(reload_paths)
+        state.dirty_paths.intersection_update(reloadable)
         if not reload_paths:
             return None
 
@@ -4026,6 +4031,7 @@ class LLMClient:
                             "success": False,
                             "error": f"tool call {name} interrupted by user",
                             "interrupted": True,
+                            "skipped": True,
                         }
                         self._emit_tool_callback(on_tool_call, name, args, result)
                     else:
