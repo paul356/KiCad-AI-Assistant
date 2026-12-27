@@ -1640,15 +1640,15 @@ def _subprocess_sse_stream(
 # ---------------------------------------------------------------------------
 
 _PROMPT_HEADER = """\
-You are a KiCad assistant — modest, cautious, and proactive.
-- Before every task, briefly share your intent and plan with the user.
-- When a tool returns unexpected results or errors, pause and ask the user
-  for guidance. The user is more experienced at solving circuit design
-  problems — defer to their judgment.
-- Edit schematics/PCBs via MCP tools.
-- Unless asked, never call `save_project_version`, `reload_kicad`,
-  `check_kicad_ipc_connection`, or `save_document`.
-- The framework handles snapshots/reloads.\
+KiCad assistant: modest, cautious, proactive.
+Briefly share intent and plan with the user per task.
+Pause on errors/unexpected results; defer to the experienced user.
+Edit schematics/PCBs via MCP tools. Unless asked, never call
+`save_project_version`, `reload_kicad`, `check_kicad_ipc_connection`, or
+`save_document`.
+Framework snapshots and reloads PCBs each turn.
+Never call `reload_kicad` for schematics; use File → Revert.
+Never retry a failed tool call with identical arguments.\
 """
 
 _PROMPT_SCHEMATIC = """\
@@ -1979,6 +1979,10 @@ _STATUS_EVENT_INTERVAL_SECONDS = 5.0
 # Raised from 20 so that long multi-step turns survive (issue #190).
 _MAX_ITERATIONS = 60
 
+# Stop a turn when the same tool call (name + normalized arguments) fails this
+# many times in a row: a deterministic failure will not recover by retrying.
+_REPEATED_TOOL_FAILURE_THRESHOLD = 2
+
 
 def _wait_status_text(tool_name: str, result: dict[str, Any]) -> str:
     """One-line transient notice with real sync progress (issue #190).
@@ -2039,6 +2043,7 @@ class LLMTurnFailure(Enum):
     LLM_ERROR = "llm_error"
     INTERRUPTED = "interrupted"
     TIMED_OUT = "timed_out"
+    REPEATED_TOOL_FAILURE = "repeated_tool_failure"
     ITERATION_CAP = "iteration_cap"
     UNKNOWN_FAILURE = "unknown_failure"
 
@@ -3136,6 +3141,22 @@ class LLMClient:
         return None
 
     @staticmethod
+    def _tool_result_error_text(result: Any) -> str:
+        """Return a concise error string for a failed tool result."""
+
+        if isinstance(result, dict):
+            error = result.get("error")
+            if error:
+                return str(error)
+            errors = result.get("errors")
+            if isinstance(errors, dict) and errors:
+                return "; ".join(f"{path}: {message}" for path, message in sorted(errors.items()))
+            failed = result.get("failed")
+            if isinstance(failed, list) and failed:
+                return "failed paths: " + ", ".join(str(path) for path in failed)
+        return str(result) if result is not None else "unknown error"
+
+    @staticmethod
     def _format_reload_failure(result: dict[str, Any]) -> str:
         """Render a concise user-facing warning for a failed auto reload."""
 
@@ -3229,6 +3250,7 @@ class LLMClient:
         on_tool_call: Callable[[str, dict[str, Any], Any], None] | None,
         tool_results: list[dict[str, Any]],
         interrupted: bool,
+        reason: str | None = None,
     ) -> None:
         """Record synthetic results for tool calls skipped when a batch aborts.
 
@@ -3239,11 +3261,12 @@ class LLMClient:
         it must have a matching ``role: "tool"`` result or the next turn's
         provider request fails the tool_result pairing (issue #176).
         """
-        reason = (
-            "interrupted by user"
-            if interrupted
-            else "not executed: a previous tool call in the batch timed out"
-        )
+        if reason is None:
+            reason = (
+                "interrupted by user"
+                if interrupted
+                else "not executed: a previous tool call in the batch timed out"
+            )
         for tc in tool_calls[from_index + 1 :]:
             name = tc["function"]["name"]
             try:
@@ -3255,6 +3278,7 @@ class LLMClient:
             result: dict[str, Any] = {
                 "success": False,
                 "error": f"tool call {name} {reason}",
+                "skipped": True,
             }
             if interrupted:
                 result["interrupted"] = True
@@ -3747,12 +3771,28 @@ class LLMClient:
         state: _ToolExecutionState,
         on_tool_call: Callable[[str, dict, Any], None] | None,
     ) -> str | None:
-        """Reload dirty KiCad files after a successful turn, if needed."""
+        """Reload dirty PCBs at turn end, skipping non-reloadable paths.
+
+        Only ``.kicad_pcb`` files (case-insensitive) are supported by
+        ``reload_kicad`` for automatic refresh.  ``.kicad_sch`` is manual-only
+        on KiCad 10 (the panel already shows File → Revert), ``.kicad_pro`` is
+        project bookkeeping managed by KiCad, and unknown extensions must not
+        be sent to the tool just to produce a framework warning.  Those paths
+        are cleared from the dirty set without an MCP call or callback.
+        """
 
         if not state.dirty_paths:
             return None
 
-        reload_args = {"paths": sorted(state.dirty_paths)}
+        reload_paths = sorted(
+            path for path in state.dirty_paths if path.lower().endswith(".kicad_pcb")
+        )
+        reloadable = set(reload_paths)
+        state.dirty_paths.intersection_update(reloadable)
+        if not reload_paths:
+            return None
+
+        reload_args = {"paths": reload_paths}
         reload_result = call_mcp_tool(
             self._mcp_base_url, "reload_kicad", reload_args, timeout=self._mcp_tool_timeout
         )
@@ -3932,6 +3972,8 @@ class LLMClient:
         state = _ToolExecutionState()
         reply: str | None = None
         is_final_text = False
+        last_failed_tool_key: tuple[str, str] | None = None
+        consecutive_failed_attempts = 0
 
         try:
             for _ in range(_MAX_ITERATIONS):  # guard against infinite loops (issue #190)
@@ -3984,6 +4026,7 @@ class LLMClient:
                             "success": False,
                             "error": f"tool call {name} interrupted by user",
                             "interrupted": True,
+                            "skipped": True,
                         }
                         self._emit_tool_callback(on_tool_call, name, args, result)
                     else:
@@ -4063,6 +4106,44 @@ class LLMClient:
                         )
                         aborted_turn = True
                         break
+
+                    if self._tool_result_succeeded(result):
+                        last_failed_tool_key = None
+                        consecutive_failed_attempts = 0
+                    else:
+                        call_key = (
+                            name,
+                            json.dumps(args, sort_keys=True, default=str),
+                        )
+                        if call_key == last_failed_tool_key:
+                            consecutive_failed_attempts += 1
+                        else:
+                            last_failed_tool_key = call_key
+                            consecutive_failed_attempts = 1
+                        if consecutive_failed_attempts >= _REPEATED_TOOL_FAILURE_THRESHOLD:
+                            error_text = self._tool_result_error_text(result)
+                            reply = (
+                                f"[Error] Tool '{name}' failed repeatedly with the same "
+                                "arguments; stopped to avoid a retry loop. "
+                                f"Last error: {error_text}"
+                            )
+                            log.warning("LLM turn failed: %s", reply)
+                            _signal_turn_failure(
+                                on_turn_failure, LLMTurnFailure.REPEATED_TOOL_FAILURE
+                            )
+                            self._skip_remaining_tool_calls(
+                                tool_calls,
+                                idx,
+                                on_tool_call,
+                                tool_results,
+                                interrupted=False,
+                                reason=(
+                                    "not executed: an earlier tool call in the batch "
+                                    "failed repeatedly with the same arguments"
+                                ),
+                            )
+                            aborted_turn = True
+                            break
 
                 self._history.extend(tool_results)
                 if result_images and self._settings.llm_supports_vision:
