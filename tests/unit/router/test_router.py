@@ -5039,7 +5039,8 @@ def test_public_router_signatures_unchanged() -> None:
     optional diagnostics only).  #414 adds four optional, default-None
     virtual endpoints (``start_xy``/``end_xy`` and their layers), which is
     the authorized Stage-C extension; every real-pad request leaves them
-    unset and takes the historical path."""
+    unset and takes the historical path.  #540 adds the optional
+    ``soft_corridor`` request field for coarse Stage-C guidance."""
     import dataclasses
     import inspect
 
@@ -5078,6 +5079,7 @@ def test_public_router_signatures_unchanged() -> None:
         "start_layer",
         "end_layer",
         "pad_b_override",
+        "soft_corridor",
     ]
     assert [f.name for f in dataclasses.fields(EngineResult)] == [
         "path",
