@@ -271,12 +271,18 @@ class FootprintIndexManager:
                 except Exception as exc:
                     log.warning("progress_callback raised: %s", exc)
 
+            # Record the table name before directory validation: a broken or
+            # missing project entry still shadows a same-nickname global table
+            # entry (project-over-global precedence), so it must protect the
+            # shared live global row from cleanup.  Effective lookups only see
+            # indexed rows — if the project shadow cannot be indexed, the DB
+            # continues to resolve the live global row until it is repaired.
+            current_names.add(lib_name)
             if not os.path.isdir(dir_path):
                 log.debug(f"[{i + 1}/{total}] Missing or not a dir: {lib_name} → {dir_path}")
                 stats.failed += 1
                 continue
 
-            current_names.add(lib_name)
             current_owned.add((entry_project, lib_name))
 
             try:
@@ -337,9 +343,10 @@ class FootprintIndexManager:
                 log.warning("progress_callback raised on completion: %s", exc)
 
         # Remove rows no longer represented by an effective table entry.
-        # Scope is global + current project; a global row shadowed by a
-        # same-nickname project entry is kept (it is shared state), while
-        # other projects' rows never enter this scope.
+        # Scope is global + current project; a same-nickname entry in the
+        # current table (including a broken/missing project shadow) keeps
+        # any shadowed global row (it is shared state), while other projects'
+        # rows never enter this scope.
         post_states, _, _ = _load_states()
         for (row_project, name), (lib_id, _checksum, _dir_path) in post_states.items():
             if (row_project, name) in current_owned:

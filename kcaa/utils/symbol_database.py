@@ -323,20 +323,19 @@ class SymbolDatabase:
         ``""`` = global rows only, a project id = global + that project.
         Returns True when any row was removed or path updated.
         """
-        params: dict[str, object] = {}
-        where = ""
+        q = select(
+            _LibraryRow.id,
+            _LibraryRow.library_name,
+            _LibraryRow.file_path,
+            _LibraryRow.project,
+            _LibraryRow.symbol_count,
+            _LibraryRow.last_indexed,
+        )
         if project == "":
-            where = " WHERE project = ''"
+            q = q.where(_LibraryRow.project == "")
         elif project:
-            where = " WHERE (project = '' OR project = :proj)"
-            params["proj"] = project
-        rows = conn.execute(
-            text(
-                "SELECT id, library_name, file_path, project, symbol_count, last_indexed "
-                f"FROM libraries{where}"
-            ),
-            params,
-        ).all()
+            q = q.where(or_(_LibraryRow.project == "", _LibraryRow.project == project))
+        rows = conn.execute(q).all()
         if not rows:
             return False
 
@@ -386,12 +385,8 @@ class SymbolDatabase:
         changed = bool(delete_ids)
         if delete_ids:
             ids = sorted(delete_ids)
-            placeholders = ",".join(f":id{i}" for i in range(len(ids)))
-            id_params = {f"id{i}": value for i, value in enumerate(ids)}
-            conn.execute(
-                text(f"DELETE FROM symbols WHERE library_id IN ({placeholders})"), id_params
-            )
-            conn.execute(text(f"DELETE FROM libraries WHERE id IN ({placeholders})"), id_params)
+            conn.execute(delete(_SymbolRow).where(_SymbolRow.library_id.in_(ids)))
+            conn.execute(delete(_LibraryRow).where(_LibraryRow.id.in_(ids)))
 
         for item in items:
             if item["file_path"] != item["canonical"]:

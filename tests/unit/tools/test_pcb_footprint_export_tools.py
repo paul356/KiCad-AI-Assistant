@@ -133,6 +133,19 @@ def _make_fp_lib_table(tmp_path, entries: list[tuple[str, str]]) -> str:
     return str(path)
 
 
+def _make_symlinked_project_table(tmp_path, proj_name="projA", nickname="parts"):
+    """Create a project whose fp-lib-table is a symlink to a table elsewhere."""
+    proj_dir = tmp_path / proj_name
+    proj_dir.mkdir()
+    table_store = tmp_path / f"{proj_name}_tables"
+    table_store.mkdir()
+    _make_fp_lib_table(table_store, [(nickname, f"${{KIPRJMOD}}/{nickname}.pretty")])
+    os.symlink(table_store / "fp-lib-table", proj_dir / "fp-lib-table")
+    lib_dir = proj_dir / f"{nickname}.pretty"
+    lib_dir.mkdir()
+    return proj_dir, lib_dir
+
+
 class _MockMCP:
     def __init__(self):
         self.tools: dict = {}
@@ -1270,6 +1283,33 @@ class TestAddFootprints:
         libs = project["index_mgr"]._db.get_all_libraries(project=os.path.realpath(str(tmp_path)))
         assert [lib.library_name for lib in libs] == ["TestSys"]
 
+    def test_add_into_symlinked_project_table_keeps_project_ownership(
+        self, tools, tmp_path, project
+    ):
+        """A symlinked project fp-lib-table must still classify add exports
+        as project-local, not global."""
+        proj_dir, lib_dir = _make_symlinked_project_table(tmp_path)
+        board = _make_board(proj_dir, name="board.kicad_pcb")
+        result = _run(
+            tools["add_footprints_to_library"](
+                pcb_path=board, footprints=["Connector_Odd"], library="parts", ctx=None
+            )
+        )
+        assert "error" not in result, result
+        assert result["exported_count"] == 1
+        real_proj = os.path.realpath(str(proj_dir))
+        rows = [
+            r for r in project["index_mgr"]._db.get_all_libraries(None) if r.library_name == "parts"
+        ]
+        assert [(r.project, r.dir_path) for r in rows] == [
+            (real_proj, os.path.realpath(str(lib_dir)))
+        ]
+        assert (
+            project["index_mgr"]._db.get_footprint("parts", "Connector_Odd", project=real_proj)
+            is not None
+        )
+        assert project["index_mgr"]._db.get_footprint("parts", "Connector_Odd", project="") is None
+
     def test_global_target_library_keeps_global_ownership(self, tools, tmp_path, project):
         """A library registered in the global user table stays globally owned.
 
@@ -1489,6 +1529,35 @@ class TestRemoveFootprintsFromLibrary:
         )
         assert "error" in result
 
+    def test_remove_from_symlinked_project_table_keeps_project_ownership(
+        self, tools, tmp_path, project
+    ):
+        """Removing footprints reindexes under the project scope even when the
+        project fp-lib-table is a symlink."""
+        proj_dir, lib_dir = _make_symlinked_project_table(tmp_path)
+        (lib_dir / "Connector_Odd.kicad_mod").write_text(
+            '(footprint "Connector_Odd" (layer "F.Cu"))', encoding="utf-8"
+        )
+        real_proj = os.path.realpath(str(proj_dir))
+        assert project["index_mgr"].index_library("parts", str(lib_dir), project=real_proj) == 1
+
+        result = _run(
+            tools["remove_footprints_from_library"](
+                library="parts",
+                footprints=["Connector_Odd"],
+                project_dir=str(proj_dir),
+                ctx=None,
+            )
+        )
+        assert "error" not in result, result
+        assert result["removed_count"] == 1
+        rows = [
+            r for r in project["index_mgr"]._db.get_all_libraries(None) if r.library_name == "parts"
+        ]
+        assert [(r.project, r.dir_path) for r in rows] == [
+            (real_proj, os.path.realpath(str(lib_dir)))
+        ]
+
     def test_refuses_system_footprint_library(self, tools, project, monkeypatch, tmp_path):
         """remove_footprints_from_library must refuse a library that
         resolves inside the KiCad system footprints dir."""
@@ -1611,6 +1680,22 @@ class TestDeleteFootprintLibrary:
         assert "user library location" in result["error"]
         assert "success" not in result
         assert os.path.isdir(lib_dir)  # directory survives
+
+    def test_delete_in_symlinked_project_table_removes_project_row(self, tools, tmp_path, project):
+        """Deleting a library in a symlinked project fp-lib-table removes the
+        exact project-owned index row, not a global row."""
+        proj_dir, lib_dir = _make_symlinked_project_table(tmp_path)
+        real_proj = os.path.realpath(str(proj_dir))
+        assert project["index_mgr"].index_library("parts", str(lib_dir), project=real_proj) == 0
+
+        result = _run(
+            tools["delete_footprint_library"](library="parts", project_dir=str(proj_dir), ctx=None)
+        )
+        assert "error" not in result, result
+        assert result["deleted"] is True
+        assert result["index_removed"] is True
+        assert project["index_mgr"]._db.get_library_by_name_exact("parts", real_proj) is None
+        assert project["index_mgr"]._db.get_all_libraries(None) == []
 
     def test_delete_accepts_mcp_created_library(self, tools, project):
         """delete_footprint_library succeeds on a library created by

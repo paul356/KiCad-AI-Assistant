@@ -189,7 +189,9 @@ class SymbolIndexManager:
         lm = self._library_manager
         entries = lm.get_libraries()
         scope_id = self._project_id
-        project_table = os.path.join(scope_id, "sym-lib-table") if scope_id else None
+        project_table = (
+            canonical_path(os.path.join(scope_id, "sym-lib-table")) if scope_id else None
+        )
 
         # Expand entries into (library_name, canonical_path, raw_path, project)
         # tuples.  KiCad 10 sym-lib-table entries may point to a directory

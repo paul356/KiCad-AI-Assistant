@@ -16,6 +16,7 @@ import uuid
 from fastmcp import Context, FastMCP
 import sexpdata
 
+from kcaa.utils.cache_paths import canonical_path
 from kcaa.utils.config import config
 from kcaa.utils.footprint_index_manager import get_footprint_index_manager, normalize_project_id
 from kcaa.utils.fp_lib_table_utils import (
@@ -1275,7 +1276,7 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
                 project_scope: str = project_id
                 library_dir = os.path.join(project_dir, f"{nickname}.pretty")
                 uri = f"${{KIPRJMOD}}/{nickname}.pretty"
-                table_path = os.path.join(project_dir, "fp-lib-table")
+                table_path = canonical_path(os.path.join(project_dir, "fp-lib-table"))
                 effective_names = {
                     lib["nickname"] for lib in build_effective_library_list(project_dir)
                 }
@@ -1384,8 +1385,12 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
             # project-local fp-lib-table library is indexed under the project,
             # a global one under "".
             project_id = normalize_project_id(pcb_path)
-            project_table = os.path.join(project_id, "fp-lib-table")
-            target_project = project_id if os.path.realpath(target_table) == project_table else ""
+            project_table = canonical_path(os.path.join(project_id, "fp-lib-table"))
+            target_project = (
+                project_id
+                if project_id and target_table and canonical_path(target_table) == project_table
+                else ""
+            )
             # Same source of truth as find_footprints_not_in_libraries: the
             # (library, name) pairs in the index DB (project-scoped), with a
             # live scan only when the index is empty.  A *name* is skipped
@@ -1557,9 +1562,9 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
             # project, a global one under "".
             target_project = ""
             if project_dir:
-                project_id = os.path.realpath(project_dir)
-                project_table = os.path.join(project_id, "fp-lib-table")
-                if os.path.realpath(target_table) == project_table:
+                project_id = canonical_path(project_dir)
+                project_table = canonical_path(os.path.join(project_id, "fp-lib-table"))
+                if target_table and canonical_path(target_table) == project_table:
                     target_project = project_id
             indexed = _index_library_entry(library, library_dir, project_id=target_project)
             return {
@@ -1640,9 +1645,9 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
                 try:
                     target_project = ""
                     if project_dir:
-                        project_id = os.path.realpath(project_dir)
-                        project_table = os.path.join(project_id, "fp-lib-table")
-                        if target_table and os.path.realpath(target_table) == project_table:
+                        project_id = canonical_path(project_dir)
+                        project_table = canonical_path(os.path.join(project_id, "fp-lib-table"))
+                        if target_table and canonical_path(target_table) == project_table:
                             target_project = project_id
                     return get_footprint_index_manager(project_dir).remove_library(
                         library, project=target_project

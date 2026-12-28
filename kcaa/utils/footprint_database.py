@@ -43,6 +43,7 @@ from sqlalchemy import (
     event,
     func,
     insert,
+    inspect,
     or_,
     select,
     text,
@@ -220,11 +221,12 @@ class FootprintDatabase:
     @staticmethod
     def _has_single_column_unique(conn, table: str, column: str) -> bool:
         """True when *table* has a UNIQUE index/constraint on *column* alone."""
-        for index in conn.execute(text(f"PRAGMA index_list({table})")).all():
-            if index[2] != 1:  # index[2] = unique flag
-                continue
-            info = conn.execute(text(f"PRAGMA index_info({index[1]})")).all()
-            if [row[2] for row in info] == [column]:
+        inspector = inspect(conn)
+        for index in inspector.get_indexes(table):
+            if index.get("unique") and index.get("column_names") == [column]:
+                return True
+        for constraint in inspector.get_unique_constraints(table):
+            if constraint.get("column_names") == [column]:
                 return True
         return False
 
@@ -383,7 +385,7 @@ class FootprintDatabase:
                     f"FTS5 not available in this SQLite build — full-text search disabled. ({exc})"
                 )
 
-            if migrated:
+            if migrated or healed:
                 try:
                     conn.execute(
                         text("INSERT INTO footprints_fts(footprints_fts) VALUES ('rebuild')")
@@ -412,23 +414,24 @@ class FootprintDatabase:
         """Canonicalize dir paths and collapse duplicate library rows in scope.
 
         Scope: ``None`` = every row, ``""`` = global rows only, a project id =
-        global + that project.  Duplicates are keyed by ``(project,
-        library_name)``; canonical paths are stored in place.
+        global + that project.  Duplicates are keyed first by canonical
+        ``(project, dir_path)`` aliases (even under different nicknames),
+        then by ``(project, library_name)``; canonical paths are stored in
+        place and winners keep their footprints.
         """
-        params: dict[str, object] = {}
-        where = ""
+        q = select(
+            _FpLibraryRow.id,
+            _FpLibraryRow.library_name,
+            _FpLibraryRow.project,
+            _FpLibraryRow.dir_path,
+            _FpLibraryRow.footprint_count,
+            _FpLibraryRow.last_indexed,
+        )
         if project == "":
-            where = " WHERE project = ''"
+            q = q.where(_FpLibraryRow.project == "")
         elif project:
-            where = " WHERE (project = '' OR project = :proj)"
-            params["proj"] = project
-        rows = conn.execute(
-            text(
-                "SELECT id, library_name, project, dir_path, footprint_count, last_indexed "
-                f"FROM fp_libraries{where}"
-            ),
-            params,
-        ).all()
+            q = q.where(or_(_FpLibraryRow.project == "", _FpLibraryRow.project == project))
+        rows = conn.execute(q).all()
         if not rows:
             return False
 
@@ -453,30 +456,34 @@ class FootprintDatabase:
                 -item["id"],
             )
 
-        groups: dict[tuple[str, str], list[dict]] = {}
-        for item in items:
-            groups.setdefault((item["project"], item["library_name"]), []).append(item)
         delete_ids: set[int] = set()
-        kept: list[dict] = []
-        for group in groups.values():
-            if len(group) > 1:
-                group.sort(key=_rank, reverse=True)
-                for loser in group[1:]:
-                    delete_ids.add(loser["id"])
-                kept.append(group[0])
-            else:
-                kept.append(group[0])
+
+        def _collapse(key_fn) -> list[dict]:
+            groups: dict[object, list[dict]] = {}
+            for item in items:
+                if item["id"] in delete_ids:
+                    continue
+                groups.setdefault(key_fn(item), []).append(item)
+            kept: list[dict] = []
+            for group in groups.values():
+                if len(group) > 1:
+                    group.sort(key=_rank, reverse=True)
+                    for loser in group[1:]:
+                        delete_ids.add(loser["id"])
+                    kept.append(group[0])
+                else:
+                    kept.append(group[0])
+            return kept
+
+        items = _collapse(lambda item: (item["project"], canonical_path_key(item["canonical"])))
+        items = _collapse(lambda item: (item["project"], item["library_name"]))
 
         changed = bool(delete_ids)
         if delete_ids:
             ids = sorted(delete_ids)
-            placeholders = ",".join(f":id{i}" for i in range(len(ids)))
-            id_params = {f"id{i}": value for i, value in enumerate(ids)}
-            conn.execute(
-                text(f"DELETE FROM footprints WHERE library_id IN ({placeholders})"), id_params
-            )
-            conn.execute(text(f"DELETE FROM fp_libraries WHERE id IN ({placeholders})"), id_params)
-        for item in kept:
+            conn.execute(delete(_FootprintRow).where(_FootprintRow.library_id.in_(ids)))
+            conn.execute(delete(_FpLibraryRow).where(_FpLibraryRow.id.in_(ids)))
+        for item in items:
             if item["dir_path"] != item["canonical"]:
                 conn.execute(
                     text("UPDATE fp_libraries SET dir_path = :path WHERE id = :id"),

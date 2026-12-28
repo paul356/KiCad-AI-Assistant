@@ -1952,6 +1952,83 @@ class TestFootprintCanonicalSync:
         assert mgr_a.get_footprint("parts", "A_FP") is not None
         assert mgr_a.get_footprint("parts", "B_FP") is None
 
+    def test_missing_project_shadow_does_not_evict_live_global_row(self, tmp_path, monkeypatch):
+        """A broken/missing project shadow entry must not delete the live
+        global row it shadows; restoring the directory lets the project row
+        be indexed and shadow it normally."""
+        proj_dir = tmp_path / "proj"
+        proj_dir.mkdir()
+        proj_real = os.path.realpath(str(proj_dir))
+        project_table = os.path.realpath(str(proj_dir / "fp-lib-table"))
+        global_dir = _make_pretty(tmp_path, "GlobalLib", ["G_FP"])
+        missing_dir = proj_dir / "Missing.pretty"
+
+        entries: list[dict] = [
+            {
+                "nickname": "Shared",
+                "uri": global_dir,
+                "raw_uri": "${FP}/GlobalLib.pretty",
+                "description": "",
+                "table_path": "",
+            }
+        ]
+
+        def _effective(project_path=None):
+            return list(entries)
+
+        monkeypatch.setattr(
+            "kcaa.utils.footprint_index_manager.build_effective_library_list", _effective
+        )
+        db_path = tmp_path / "shared_fp.db"
+        global_mgr = FootprintIndexManager(db_path=str(db_path))
+        assert global_mgr.sync().added == 1
+
+        # Project table now shadows the nickname with a missing directory; the
+        # effective list contains only that project entry.
+        entries[:] = [
+            {
+                "nickname": "Shared",
+                "uri": str(missing_dir),
+                "raw_uri": "${KIPRJMOD}/Missing.pretty",
+                "description": "",
+                "table_path": project_table,
+            }
+        ]
+        proj_mgr = FootprintIndexManager(db_path=str(db_path), project_path=str(proj_dir))
+        stats = proj_mgr.sync()
+        assert stats.failed == 1
+        assert stats.removed == 0
+
+        rows = [r for r in proj_mgr._db.get_all_libraries(None) if r.library_name == "Shared"]
+        assert [(r.project, r.dir_path) for r in rows] == [("", os.path.realpath(global_dir))]
+        # With no indexed project shadow yet, the live global row is still
+        # the effective DB resolution in project scope.
+        assert proj_mgr.get_footprint("Shared", "G_FP") is not None
+
+        # Restoring the project shadow directory lets it be indexed; the
+        # project row then shadows the global row for project lookups.
+        missing_dir.mkdir()
+        (missing_dir / "P_FP.kicad_mod").write_text(
+            '(footprint "P_FP" (layer "F.Cu") (descr "project shadow"))', encoding="utf-8"
+        )
+        entries[:] = [
+            {
+                "nickname": "Shared",
+                "uri": str(missing_dir),
+                "raw_uri": "${KIPRJMOD}/Missing.pretty",
+                "description": "",
+                "table_path": project_table,
+            }
+        ]
+        stats2 = proj_mgr.sync()
+        assert stats2.failed == 0
+        assert stats2.added == 1
+        rows2 = [r for r in proj_mgr._db.get_all_libraries(None) if r.library_name == "Shared"]
+        assert {r.project for r in rows2} == {"", proj_real}
+        assert proj_mgr.get_footprint("Shared", "P_FP") is not None
+        assert proj_mgr.get_footprint("Shared", "G_FP") is None
+        assert proj_mgr._db.get_footprint("Shared", "G_FP", project="") is not None
+
 
 class TestFootprintRemoveLibraryOwnership:
     def test_remove_library_scopes_to_exact_project(self, tmp_path):

@@ -264,6 +264,102 @@ class TestLegacyMigrationV4:
         finally:
             db.close()
 
+    def test_v3_migration_collapses_same_project_canonical_alias_nicknames(self, tmp_path):
+        """Different nicknames in one project pointing through symlink aliases
+        at the same .pretty collapse during migration, preserving the winner
+        and its FTS row while global/sibling rows for the same path survive."""
+        real_dir = tmp_path / "real" / "Parts.pretty"
+        real_dir.mkdir(parents=True)
+        alias_dir = tmp_path / "alias.pretty"
+        os.symlink(real_dir, alias_dir)
+        db_path = tmp_path / "legacy_v3_alias_nicknames.db"
+        _create_legacy_fp_db(
+            db_path,
+            3,
+            [
+                {
+                    "library_name": "GlobalParts",
+                    "dir_path": str(real_dir),
+                    "project": "",
+                    "footprint_count": 1,
+                },
+                {
+                    "library_name": "AliasOne",
+                    "dir_path": str(alias_dir),
+                    "project": "/proj",
+                    "footprint_count": 1,
+                    "last_indexed": 5.0,
+                },
+                {
+                    "library_name": "SiblingParts",
+                    "dir_path": str(real_dir),
+                    "project": "/sibling",
+                    "footprint_count": 1,
+                },
+                {
+                    "library_name": "CanonicalParts",
+                    "dir_path": str(real_dir),
+                    "project": "/proj",
+                    "footprint_count": 1,
+                    "last_indexed": 1.0,
+                },
+            ],
+            [
+                {
+                    "library_name": "GlobalParts",
+                    "footprint_name": "GLOBAL_FP",
+                    "library_id": 1,
+                    "description": "global token",
+                },
+                {
+                    "library_name": "AliasOne",
+                    "footprint_name": "ALIAS_FP",
+                    "library_id": 2,
+                    "description": "alias token",
+                },
+                {
+                    "library_name": "SiblingParts",
+                    "footprint_name": "SIBLING_FP",
+                    "library_id": 3,
+                    "description": "sibling token",
+                },
+                {
+                    "library_name": "CanonicalParts",
+                    "footprint_name": "WIN_FP",
+                    "library_id": 4,
+                    "description": "canonical token",
+                },
+            ],
+        )
+        db = FootprintDatabase(str(db_path))
+        try:
+            rows = db.get_all_libraries(None)
+            assert sorted((r.project, r.library_name) for r in rows) == [
+                ("", "GlobalParts"),
+                ("/proj", "CanonicalParts"),
+                ("/sibling", "SiblingParts"),
+            ]
+            assert db.get_footprint("CanonicalParts", "WIN_FP", project="/proj") is not None
+            assert db.get_footprint("AliasOne", "ALIAS_FP", project="/proj") is None
+            assert [r.footprint_name for r in db.search("canonical", project="/proj")] == ["WIN_FP"]
+            assert db.search("alias") == []
+            assert [r.footprint_name for r in db.search("global", project="")] == ["GLOBAL_FP"]
+            assert [r.footprint_name for r in db.search("sibling", project="/sibling")] == [
+                "SIBLING_FP"
+            ]
+        finally:
+            db.close()
+
+        # Reopening is idempotent and FTS remains consistent.
+        db2 = FootprintDatabase(str(db_path))
+        try:
+            assert len(db2.get_all_libraries(None)) == 3
+            assert [r.footprint_name for r in db2.search("canonical", project="/proj")] == [
+                "WIN_FP"
+            ]
+        finally:
+            db2.close()
+
 
 class TestFootprintScopeAndShadow:
     def test_project_local_shadows_global_same_nickname(self, tmp_path):
@@ -416,5 +512,66 @@ class TestFootprintScopeAndShadow:
             assert rows[0].dir_path == "/p3/Dup.pretty"
             assert db.get_footprint("Dup", "F3", project="/p") is not None
             assert db.get_footprint("Dup", "F1", project="/p") is None
+        finally:
+            db.close()
+
+    def test_save_replaces_same_project_alias_nickname_and_preserves_other_scopes(self, tmp_path):
+        """save_library deletes same-project canonical alias rows even under a
+        different nickname, while preserving global/sibling rows that share
+        the same canonical directory path."""
+        real_dir = tmp_path / "real" / "parts.pretty"
+        real_dir.mkdir(parents=True)
+        alias_dir = tmp_path / "alias.pretty"
+        os.symlink(real_dir, alias_dir)
+        db = FootprintDatabase(str(tmp_path / "fp.db"))
+        try:
+            db.save_library(
+                "GlobalParts",
+                "u",
+                str(real_dir),
+                "global",
+                "g",
+                [_make_record("GlobalParts", "G_FP")],
+                project="",
+            )
+            db.save_library(
+                "SiblingParts",
+                "u",
+                str(real_dir),
+                "sibling",
+                "s",
+                [_make_record("SiblingParts", "S_FP")],
+                project="/sibling",
+            )
+            db.save_library(
+                "AliasParts",
+                "u",
+                str(alias_dir),
+                "alias",
+                "a",
+                [_make_record("AliasParts", "A_FP")],
+                project="/p",
+            )
+
+            db.save_library(
+                "CanonicalParts",
+                "u",
+                str(real_dir),
+                "canonical",
+                "c",
+                [_make_record("CanonicalParts", "C_FP")],
+                project="/p",
+            )
+
+            rows = {(r.project, r.library_name): r.dir_path for r in db.get_all_libraries(None)}
+            assert rows == {
+                ("", "GlobalParts"): os.path.realpath(str(real_dir)),
+                ("/sibling", "SiblingParts"): os.path.realpath(str(real_dir)),
+                ("/p", "CanonicalParts"): os.path.realpath(str(real_dir)),
+            }
+            assert db.get_footprint("AliasParts", "A_FP", project="/p") is None
+            assert db.get_footprint("CanonicalParts", "C_FP", project="/p") is not None
+            assert db.get_footprint("GlobalParts", "G_FP", project="") is not None
+            assert db.get_footprint("SiblingParts", "S_FP", project="/sibling") is not None
         finally:
             db.close()

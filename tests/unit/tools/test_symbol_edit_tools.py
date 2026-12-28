@@ -762,6 +762,67 @@ class TestAddSymbolToSchematic:
         finally:
             mgr.close()
 
+    def test_add_works_after_old_to_new_library_path_relocation(self, tools, tmp_sch, tmp_path):
+        """A library indexed at old path A, then moved to new path B, is
+        relocated by sync to one canonical row and stays usable for add."""
+        from kcaa.utils.symbol_index_manager import SymbolIndexManager
+        from kcaa.utils.symbol_index_reader import LibraryTableEntry
+
+        old_dir = tmp_path / "old_lib"
+        new_dir = tmp_path / "new_lib"
+        old_dir.mkdir()
+        new_dir.mkdir()
+        old_lib = old_dir / "Device.kicad_sym"
+        old_lib.write_text(Path(TEST_SYM_PATH).read_text(encoding="utf-8"), encoding="utf-8")
+        new_lib = new_dir / "Device.kicad_sym"
+
+        class _MutableReader:
+            def __init__(self, uri: Path):
+                self.uri = uri
+
+            def get_libraries(self):
+                return [
+                    LibraryTableEntry(
+                        name="Device",
+                        lib_type="KiCad",
+                        uri=str(self.uri),
+                        options="",
+                        descr="",
+                        table_path="",
+                    )
+                ]
+
+        reader = _MutableReader(old_lib)
+        mgr = SymbolIndexManager(reader, db_path=str(tmp_path / "symbols.db"))
+        try:
+            assert mgr.sync().failed == 0
+            assert len(mgr.get_all_libraries()) == 1
+            assert mgr.get_library_by_name("Device").file_path == os.path.realpath(str(old_lib))
+
+            shutil.move(str(old_lib), str(new_lib))
+            reader.uri = new_lib
+            stats = mgr.sync()
+            assert stats.failed == 0
+            libs = mgr.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(new_lib))
+            assert not os.path.exists(old_lib)
+
+            with patch("kcaa.tools.symbol_edit_tools._get_index_manager", return_value=mgr):
+                result = asyncio.run(
+                    tools["add_symbol_to_schematic"](
+                        schematic_path=tmp_sch,
+                        library_name="Device",
+                        symbol_name="R_Small",
+                        x=50.0,
+                        y=50.0,
+                    )
+                )
+            assert result.get("success") is True, result
+            assert result["reference_assigned"].startswith("R")
+        finally:
+            mgr.close()
+
     def test_creates_backup(self, tools, tmp_sch):
         """A .bak file should appear next to the schematic after adding."""
         mgr = _make_mock_manager()
