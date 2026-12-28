@@ -64,9 +64,18 @@ available, ERC zero counted findings for wiring), and `blocking_count == 0`.
   `severity: "blocking"` and preserve the original value as
   `source_severity`.
 
-Aggregate reports sum per-sheet counts and concatenate findings; a hierarchy
-with only advisory findings stays `clean: true`, while any blocking finding on
-any selected sheet keeps aggregate `clean: false`.
+Placement aggregates sum per-sheet counts and concatenate findings. Wiring
+aggregates keep per-sheet counts local and deduplicate identical full-field
+findings across sheets into the top-level arrays/counts; distinct findings,
+including synthetic preconditions with different fields or `sheet_path`
+attribution, are retained. Normalized wiring lists do not double-count
+hierarchy-issue mirrors that legacy `cross_sheet_unconnected` also exposes:
+the original `hierarchy_issues` entry remains blocking, while genuine
+cross-sheet faults (`logical_net_not_realized`) and
+`cross_sheet_extra_connection` remain blocking. Legacy detailed arrays retain
+their mirrors and touched-sheet views. A hierarchy with only advisory findings
+stays `clean: true`, while any blocking finding on any selected sheet keeps
+aggregate `clean: false`.
 
 ## Files
 

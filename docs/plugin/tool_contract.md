@@ -752,10 +752,11 @@ additive `blocking_findings`/`advisory_findings` arrays (existing
 `label_issues`, connectivity arrays, metrics and counts remain unchanged).
 **Blocking**: `unconnected_pins`, `unconnected_nets`,
 `multi_connections`/shorts, `dangling_wire_ends`, `missing_junctions`,
-`extra_junctions`, cross-sheet unconnected/extra connections, hierarchy
-structural issues (`hierarchical_label_missing_sheet_pin`,
-`hierarchical_label_shape_mismatch`, `sheet_pin_missing_hierarchical_label`
-and their cross-sheet mirrors), `label_unattached`, `stacked_label`,
+`extra_junctions`, cross-sheet unconnected (`logical_net_not_realized`)/extra
+connections, hierarchy structural issues (`hierarchical_label_missing_sheet_pin`,
+`hierarchical_label_shape_mismatch`, `sheet_pin_missing_hierarchical_label`;
+their legacy `cross_sheet_unconnected` mirrors are not repeated in
+`blocking_findings`), `label_unattached`, `stacked_label`,
 `conflicting_label_names`, `invalid_label_name`, `label_overlap_wire`, ERC
 unavailable or non-zero counted errors/warnings, baseline unavailable and
 filter mismatch/no match. **Advisory**: `label_overlap_symbol`,
@@ -771,8 +772,13 @@ advisory-only findings keep `clean: true`, while unavailable ERC keeps the
 report usable with `clean: false`. A non-empty `nets` or `sheet_paths` filter
 matching nothing returns `filter_matched: false` and `clean: false`.
 Aggregate `clean` stays true when every selected sheet has only advisory
-findings; aggregate counts sum per-sheet counts and arrays concatenate
-per-sheet findings, including hierarchy/cross-sheet entries. Overlay convention matches
+findings. Top-level normalized arrays deduplicate identical canonical findings
+across sheets using full-field JSON identity (distinct findings and synthetic
+preconditions with different fields or `sheet_path` are retained), and
+top-level counts match those arrays; per-sheet counts remain local. Legacy
+detailed arrays (`hierarchy_issues`, `cross_sheet_unconnected`,
+`cross_sheet_extra_connections`, `label_issues`) keep mirrors and
+touched-sheet views. Overlay convention matches
 placement review (`review_wiring_<sheet_token>_<stem>.png`; single-sheet
 keeps `review_wiring_<stem>.png`). Review only reports — never fixes or
 rolls back. Registered in the full profile only (kicad-cli netlist/ERC

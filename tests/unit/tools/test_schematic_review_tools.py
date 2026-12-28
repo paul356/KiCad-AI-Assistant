@@ -1913,20 +1913,36 @@ def test_hierarchy_wiring_review_attribution_scope_and_missing_pin(tmp_path, mon
     assert all(item.get("sheet_path") in result["sheet_paths"] for item in cross)
     assert result["hierarchy"]["cross_sheet_extra_connections"] == []
     assert all(item.get("sheet_path") in result["sheet_paths"] for item in result["label_issues"])
-    assert result["summary"]["blocking_count"] == len(result["blocking_findings"]) > 0
+    assert len(result["hierarchy_issues"]) == 2
+    assert len(result["cross_sheet_unconnected"]) == 2
+    assert root_sheet["summary"]["blocking_count"] == 1
+    assert child1["summary"]["blocking_count"] == 0
+    assert child2["summary"]["blocking_count"] == 1
+    assert [item["rule"] for item in root_sheet["blocking_findings"]] == [
+        "sheet_pin_missing_hierarchical_label"
+    ]
+    assert [item["rule"] for item in child2["blocking_findings"]] == [
+        "hierarchical_label_missing_sheet_pin"
+    ]
+    assert any(
+        item["rule"] == "cross_sheet_unconnected"
+        and item["kind"] == "hierarchical_label_missing_sheet_pin"
+        for item in child2["cross_sheet_unconnected"]
+    )
+    assert result["summary"]["blocking_count"] == len(result["blocking_findings"]) == 2
     assert result["summary"]["blocking_count"] == sum(
         sheet["summary"]["blocking_count"] for sheet in result["sheets"]
     )
     assert all(item["severity"] == "blocking" for item in result["blocking_findings"])
-    assert any(
-        item["rule"] == "hierarchical_label_missing_sheet_pin"
-        for item in result["blocking_findings"]
+    assert {item["rule"] for item in result["blocking_findings"]} == {
+        "hierarchical_label_missing_sheet_pin",
+        "sheet_pin_missing_hierarchical_label",
+    }
+    # Hierarchy mirrors remain in the legacy detailed list but are not
+    # double-counted alongside their original blocking hierarchy issue.
+    assert not any(
+        item["rule"] == "cross_sheet_unconnected" for item in result["blocking_findings"]
     )
-    assert any(
-        item["rule"] == "sheet_pin_missing_hierarchical_label"
-        for item in result["blocking_findings"]
-    )
-    assert any(item["rule"] == "cross_sheet_unconnected" for item in result["blocking_findings"])
     for sheet in result["sheets"]:
         assert sheet["erc"]["available"] is True
         assert "sheet_path" in sheet and "sheet_file" in sheet
@@ -2121,6 +2137,63 @@ def test_multisheet_wiring_aggregate_advisory_vs_blocking(tmp_path, monkeypatch)
 
 @_REQUIRES_KICAD_CLI
 @pytest.mark.real_netlist_export
+def test_multisheet_wiring_synthetic_precondition_findings_survive(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    fx = _make_hierarchy_fixture(tmp_path)
+    wiring = _tools()["schematic_review_wiring"]
+    original_extract = review_tools.extract_netlist
+    original_export = review_tools.export_kicad_netlist
+
+    def _broken_baseline(_path):
+        raise RuntimeError("netlist export unavailable")
+
+    def _broken_export(_path):
+        raise RuntimeError("hierarchical netlist export unavailable")
+
+    monkeypatch.setattr(review_tools, "extract_netlist", _broken_baseline)
+    monkeypatch.setattr(review_tools, "export_kicad_netlist", _broken_export)
+    baseline = _run(wiring(schematic_path=fx["root"]))
+    assert baseline["success"] is True
+    assert baseline["clean"] is False
+    assert baseline["summary"]["baseline_available"] is False
+    baseline_findings = [
+        item for item in baseline["blocking_findings"] if item["rule"] == "baseline_unavailable"
+    ]
+    assert len(baseline_findings) == len(baseline["sheets"]) == 3
+    assert {item["sheet_path"] for item in baseline_findings} == set(baseline["sheet_paths"])
+    assert all(item["severity"] == "blocking" for item in baseline_findings)
+    assert baseline["summary"]["blocking_count"] == len(baseline["blocking_findings"]) == 3
+
+    monkeypatch.setattr(review_tools, "extract_netlist", original_extract)
+    monkeypatch.setattr(review_tools, "export_kicad_netlist", original_export)
+
+    async def _unavailable(schematic_path, severity="default", ctx=None):
+        return {"success": False, "error": "kicad-cli not found"}
+
+    monkeypatch.setattr(erc_tools, "run_erc_impl", _unavailable)
+    erc_none = _run(wiring(schematic_path=fx["root"]))
+    assert erc_none["success"] is True
+    assert erc_none["clean"] is False
+    assert erc_none["summary"]["erc_available"] is False
+    erc_findings = [
+        item for item in erc_none["blocking_findings"] if item["rule"] == "erc_unavailable"
+    ]
+    assert len(erc_findings) == len(erc_none["sheets"]) == 3
+    assert {item["sheet_path"] for item in erc_findings} == set(erc_none["sheet_paths"])
+    assert all(item["severity"] == "blocking" for item in erc_findings)
+    assert erc_none["summary"]["blocking_count"] == len(erc_none["blocking_findings"]) == 3
+
+    none = _run(wiring(schematic_path=fx["root"], sheet_paths=["/missing-sheet"]))
+    assert none["success"] is True
+    assert none["filter_matched"] is False
+    assert none["clean"] is False
+    assert [item["rule"] for item in none["blocking_findings"]] == ["filter_mismatch"]
+    assert none["summary"]["blocking_count"] == len(none["blocking_findings"]) == 1
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
 def test_hierarchy_global_nets_and_groups_filters(tmp_path, monkeypatch):
     fake_erc, _calls = _fake_erc_ok()
     monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
@@ -2258,7 +2331,30 @@ def test_hierarchy_cross_sheet_logical_net_and_extra_connection(tmp_path, monkey
     assert {pin["ref"] for pin in item["pins"]} == {"R2", "R4"}
     assert extra["clean"] is False
     assert extra["summary"]["cross_sheet_extra_connection_count"] == 1
+    extra_blockers = [
+        item
+        for item in extra["blocking_findings"]
+        if item["rule"] == "cross_sheet_extra_connection"
+    ]
+    assert len(extra_blockers) == 1
+    assert extra_blockers[0]["severity"] == "blocking"
+    assert extra_blockers[0]["category"] == "cross_sheet_extra_connection"
+    assert not any(
+        item["rule"] == "cross_sheet_extra_connection" for item in extra["advisory_findings"]
+    )
+    assert extra["summary"]["blocking_count"] == len(extra["blocking_findings"])
     assert all(sheet["clean"] is False for sheet in extra["sheets"][1:])
+    # The same spanning connection stays visible locally on both child sheets,
+    # while the top-level normalized list lists it once.
+    for sheet in extra["sheets"][1:]:
+        sheet_extra = [
+            item
+            for item in sheet["blocking_findings"]
+            if item["rule"] == "cross_sheet_extra_connection"
+        ]
+        assert len(sheet_extra) == 1
+        assert sheet_extra[0]["severity"] == "blocking"
+        assert sheet["summary"]["blocking_count"] == len(sheet["blocking_findings"])
 
     # Break the actual parent link while the logical baseline still says the
     # two child pins share one net.
@@ -2319,6 +2415,26 @@ def test_hierarchy_cross_sheet_logical_net_and_extra_connection(tmp_path, monkey
     }
     assert {pin["ref"] for pin in logical[0]["pins"]} == {"R1", "R3"}
     assert broken["clean"] is False
+    logical_blockers = [
+        item
+        for item in broken["blocking_findings"]
+        if item["rule"] == "cross_sheet_unconnected"
+        and item.get("kind") == "logical_net_not_realized"
+    ]
+    assert len(logical_blockers) == 1
+    assert logical_blockers[0]["severity"] == "blocking"
+    assert logical_blockers[0]["category"] == "cross_sheet_unconnected"
+    assert not any(
+        item.get("kind") == "logical_net_not_realized" for item in broken["advisory_findings"]
+    )
+    assert broken["summary"]["blocking_count"] == len(broken["blocking_findings"])
+    for sheet in broken["sheets"][1:]:
+        assert any(
+            item["rule"] == "cross_sheet_unconnected"
+            and item.get("kind") == "logical_net_not_realized"
+            and item["severity"] == "blocking"
+            for item in sheet["blocking_findings"]
+        )
 
 
 @_REQUIRES_KICAD_CLI

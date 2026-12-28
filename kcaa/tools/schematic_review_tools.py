@@ -127,26 +127,7 @@ _GROUP_PALETTE = (
 #: advisory cosmetic/annotation findings stay visible but do not.
 SEVERITY_BLOCKING = "blocking"
 SEVERITY_ADVISORY = "advisory"
-_PLACEMENT_ADVISORY_RULES = frozenset(
-    {
-        "isolated_symbol",
-        "orientation_inconsistency",
-        "alignment_violation",
-        "same_kind_misaligned",
-    }
-)
 _WIRING_ADVISORY_LABEL_RULES = frozenset({"label_overlap_symbol", "label_overlap_text"})
-_WIRING_ADVISORY_RULES = frozenset(
-    {
-        "label_overlap_symbol",
-        "label_overlap_text",
-        "long_wire",
-        "wire_crossing",
-        "edge_hugging_wire",
-        "tight_channel_wire",
-        "unaligned_stub",
-    }
-)
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +197,68 @@ def _collect_tiered_findings(
             seen.add(oid)
             target.append(item)
     return blocking, advisory
+
+
+def _dedupe_findings(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep one listing entry per canonical finding JSON object."""
+    unique: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        key = json.dumps(item, sort_keys=True, default=str)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
+
+
+def _hierarchy_issue_identity(issue: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        str(issue.get("rule") or issue.get("type") or ""),
+        str(issue.get("sheet_path") or ""),
+        str(issue.get("sheet_file") or ""),
+        issue.get("x_mm"),
+        issue.get("y_mm"),
+        str(issue.get("text") or ""),
+        str(issue.get("message") or ""),
+    )
+
+
+def _hierarchy_mirror_identity(item: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        str(item.get("kind") or ""),
+        str(item.get("sheet_path") or ""),
+        str(item.get("sheet_file") or ""),
+        item.get("x_mm"),
+        item.get("y_mm"),
+        str(item.get("text") or ""),
+        str(item.get("message") or ""),
+    )
+
+
+def _non_mirror_cross_sheet_unconnected(
+    report: dict[str, Any], hierarchy_issues: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Exclude cross-sheet unconnected copies that mirror hierarchy issues.
+
+    ``cross_sheet_unconnected`` keeps those mirrors for backward-compatible
+    detailed views, but normalized ``blocking_findings`` already lists the
+    original ``hierarchy_issues`` entry. Genuine cross-sheet faults such as
+    ``logical_net_not_realized`` do not match a hierarchy issue and remain.
+    """
+    known = {
+        _hierarchy_issue_identity(issue) for issue in hierarchy_issues if isinstance(issue, dict)
+    }
+    out: list[dict[str, Any]] = []
+    for item in report.get("cross_sheet_unconnected") or []:
+        if not isinstance(item, dict):
+            continue
+        if _hierarchy_mirror_identity(item) in known:
+            continue
+        out.append(item)
+    return out
 
 
 def _failure(message: str, reason: str | None = None) -> dict[str, Any]:
@@ -1763,6 +1806,9 @@ def _finalize_wiring_report(report: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(metrics, dict):
         metrics = {}
     label_issues = [item for item in (report.get("label_issues") or []) if isinstance(item, dict)]
+    hierarchy_issues = [
+        item for item in (report.get("hierarchy_issues") or []) if isinstance(item, dict)
+    ]
     blocking_labels = [
         item for item in label_issues if _finding_rule(item) not in _WIRING_ADVISORY_LABEL_RULES
     ]
@@ -1778,11 +1824,11 @@ def _finalize_wiring_report(report: dict[str, Any]) -> dict[str, Any]:
         ("connectivity", SEVERITY_BLOCKING, connectivity.get("extra_junctions") or []),
         ("label_issue", SEVERITY_BLOCKING, blocking_labels),
         ("label_issue", SEVERITY_ADVISORY, advisory_labels),
-        ("hierarchy_issue", SEVERITY_BLOCKING, report.get("hierarchy_issues") or []),
+        ("hierarchy_issue", SEVERITY_BLOCKING, hierarchy_issues),
         (
             "cross_sheet_unconnected",
             SEVERITY_BLOCKING,
-            report.get("cross_sheet_unconnected") or [],
+            _non_mirror_cross_sheet_unconnected(report, hierarchy_issues),
         ),
         (
             "cross_sheet_extra_connection",
@@ -1917,6 +1963,8 @@ def _finalize_wiring_aggregate(
             continue
         blocking.extend(sheet.get("blocking_findings") or [])
         advisory.extend(sheet.get("advisory_findings") or [])
+    blocking = _dedupe_findings(blocking)
+    advisory = _dedupe_findings(advisory)
     if not report.get("filter_matched", True) and not any(
         _finding_rule(item) == "filter_mismatch" for item in blocking
     ):
@@ -4742,7 +4790,14 @@ def register_schematic_review_tools(mcp: FastMCP, *, include_wiring: bool = True
             ``erc.violations`` keeps KiCad's original ``severity``
             (``error``/``warning``); normalized blocking copies use
             ``severity: "blocking"`` with the original in ``source_severity``.
-            ``clean`` is true only when the filter matched (if given), the
+            Top-level normalized arrays deduplicate identical full-field
+            findings across sheets (distinct findings/synthetic preconditions
+            are retained) and omit legacy ``cross_sheet_unconnected`` mirrors
+            of ``hierarchy_issues`` while keeping genuine
+            ``logical_net_not_realized`` and ``cross_sheet_extra_connection``
+            blockers; per-sheet counts stay local and legacy detailed arrays
+            keep mirrors/touched-sheet views. ``clean`` is true only when the
+            filter matched (if given), the
             baseline netlist and ERC were available with zero counted
             non-excluded ERC findings, and there are no blocking findings.
             ``nets`` limits

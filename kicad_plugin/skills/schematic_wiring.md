@@ -139,7 +139,13 @@ label placement and junctions.
    hierarchy issues, `label_unattached`, `stacked_label`,
    `conflicting_label_names`, `invalid_label_name`, `label_overlap_wire`,
    ERC unavailable/non-zero counted errors or warnings, baseline unavailable,
-   and filter mismatch/no match. **Advisory**: `label_overlap_symbol`,
+   and filter mismatch/no match. Top-level normalized arrays/counts deduplicate
+   identical full-field findings across sheets and omit legacy
+   `cross_sheet_unconnected` mirrors of `hierarchy_issues` (the original entry
+   remains blocking; genuine `logical_net_not_realized` cross-sheet issues
+   remain blocking); distinct findings and synthetic precondition entries are
+   retained, per-sheet counts stay local, and legacy detailed arrays keep
+   mirrors/touched-sheet views. **Advisory**: `label_overlap_symbol`,
    `label_overlap_text`, `long_wire`, `wire_crossing`, `edge_hugging_wire`,
    `tight_channel_wire` and `unaligned_stub` remain fully visible and tagged
    advisory but do not fail `clean`. `erc` keeps KiCad's original violation
