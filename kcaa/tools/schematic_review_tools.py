@@ -123,14 +123,119 @@ _GROUP_PALETTE = (
     "#C62828",
 )
 
+#: Severity tiers for review findings.  Blocking findings fail ``clean``;
+#: advisory cosmetic/annotation findings stay visible but do not.
+SEVERITY_BLOCKING = "blocking"
+SEVERITY_ADVISORY = "advisory"
+_PLACEMENT_ADVISORY_RULES = frozenset(
+    {
+        "isolated_symbol",
+        "orientation_inconsistency",
+        "alignment_violation",
+        "same_kind_misaligned",
+    }
+)
+_WIRING_ADVISORY_LABEL_RULES = frozenset({"label_overlap_symbol", "label_overlap_text"})
+_WIRING_ADVISORY_RULES = frozenset(
+    {
+        "label_overlap_symbol",
+        "label_overlap_text",
+        "long_wire",
+        "wire_crossing",
+        "edge_hugging_wire",
+        "tight_channel_wire",
+        "unaligned_stub",
+    }
+)
+
 
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
 
 
+def _finding_rule(item: dict[str, Any]) -> str:
+    return str(item.get("rule") or item.get("type") or "")
+
+
+def _make_finding(
+    rule: str,
+    message: str,
+    *,
+    severity: str = SEVERITY_BLOCKING,
+    category: str = "precondition",
+    **extra: Any,
+) -> dict[str, Any]:
+    finding: dict[str, Any] = {
+        "rule": rule,
+        "type": rule,
+        "severity": severity,
+        "category": category,
+        "message": message,
+    }
+    finding.update({key: value for key, value in extra.items() if value is not None})
+    return finding
+
+
+def _set_finding_severity(
+    items: list[dict[str, Any]], severity: str, category: str | None = None
+) -> list[dict[str, Any]]:
+    """Tag finding dicts with the review tier, preserving any legacy severity.
+
+    ``run_erc`` findings use ``severity`` for KiCad's ``error``/``warning``
+    classification; those items keep their original field and use
+    ``source_severity`` on the normalized review copy so no evidence is lost.
+    """
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        existing = item.get("severity")
+        if existing is not None and existing not in (SEVERITY_BLOCKING, SEVERITY_ADVISORY):
+            item.setdefault("source_severity", existing)
+        item["severity"] = severity
+        if category:
+            item.setdefault("category", category)
+    return items
+
+
+def _collect_tiered_findings(
+    entries: list[tuple[str, str, list[dict[str, Any]]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    blocking: list[dict[str, Any]] = []
+    advisory: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for category, severity, items in entries:
+        _set_finding_severity(items, severity, category)
+        target = blocking if severity == SEVERITY_BLOCKING else advisory
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            oid = id(item)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            target.append(item)
+    return blocking, advisory
+
+
 def _failure(message: str, reason: str | None = None) -> dict[str, Any]:
-    result: dict[str, Any] = {"success": False, "error": message}
+    finding = _make_finding("review_failed", message)
+    if reason:
+        finding["reason"] = reason
+    result: dict[str, Any] = {
+        "success": False,
+        "error": message,
+        "clean": False,
+        "filter_matched": False,
+        "summary": {
+            "clean": False,
+            "filter_matched": False,
+            "blocking_count": 1,
+            "advisory_count": 0,
+        },
+        "blocking_findings": [finding],
+        "advisory_findings": [],
+    }
     if reason:
         result["reason"] = reason
     return result
@@ -635,6 +740,11 @@ def _tag_sheet_items(report: dict[str, Any], sheet_path: str, sheet_file: str) -
         "edge_hugging_wires",
         "tight_channel_wires",
         "unaligned_stubs",
+        "blocking_findings",
+        "advisory_findings",
+        "hierarchy_issues",
+        "cross_sheet_unconnected",
+        "cross_sheet_extra_connections",
     ):
         if key in report and isinstance(report[key], list):
             for item in report[key]:
@@ -1092,19 +1202,40 @@ def _placement_review_sheet(
         ],
     }
 
-    clean = bool(
-        filter_matched
-        and not violations
-        and not alignment_deviations
-        and not orientation_items
-        and same_kind_counts["same_kind_misaligned_count"] == 0
-        and not ungrouped
-        and not unplaced
-        and not isolated
+    for entry in unplaced:
+        entry.setdefault("rule", "unplaced")
+        entry.setdefault("type", "unplaced")
+    for entry in ungrouped:
+        entry.setdefault("rule", "ungrouped")
+        entry.setdefault("type", "ungrouped")
+    blocking_findings, advisory_findings = _collect_tiered_findings(
+        [
+            ("violation", SEVERITY_BLOCKING, violations),
+            ("unplaced", SEVERITY_BLOCKING, unplaced),
+            ("ungrouped", SEVERITY_BLOCKING, ungrouped),
+            ("isolated_symbol", SEVERITY_ADVISORY, isolated),
+            ("orientation_inconsistency", SEVERITY_ADVISORY, orientation_items),
+            ("alignment_violation", SEVERITY_ADVISORY, alignment_deviations),
+            ("same_kind_misaligned", SEVERITY_ADVISORY, same_kind_misaligned),
+        ]
     )
+    if not filter_matched:
+        blocking_findings.append(
+            _make_finding(
+                "filter_mismatch",
+                "groups filter matched no symbols in this review",
+                severity=SEVERITY_BLOCKING,
+                category="precondition",
+            )
+        )
+    blocking_count = len(blocking_findings)
+    advisory_count = len(advisory_findings)
+    clean = bool(filter_matched and blocking_count == 0)
     summary = {
         "clean": clean,
         "filter_matched": filter_matched,
+        "blocking_count": blocking_count,
+        "advisory_count": advisory_count,
         "symbol_count": len(selected),
         "violation_count": len(violations),
         "blocking_violation_count": len(violations),
@@ -1134,12 +1265,75 @@ def _placement_review_sheet(
         },
         "clean": clean,
         "summary": summary,
+        "blocking_findings": blocking_findings,
+        "advisory_findings": advisory_findings,
         "violations": violations,
         "ungrouped": ungrouped,
         "unplaced": unplaced,
         "metrics": metrics,
         "render": {"rendered": False, "output_path": None, "reason": None},
     }
+    return report
+
+
+def _finalize_placement_report(
+    report: dict[str, Any], sheets: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Aggregate separated placement findings and enforce the clean contract."""
+    blocking_findings: list[dict[str, Any]] = []
+    advisory_findings: list[dict[str, Any]] = []
+    for sheet in sheets:
+        if not sheet.get("success"):
+            blocking_findings.append(
+                _make_finding(
+                    "sheet_failed",
+                    str(sheet.get("error") or "sheet review failed"),
+                    severity=SEVERITY_BLOCKING,
+                    category="precondition",
+                    sheet_path=sheet.get("sheet_path"),
+                    sheet_file=sheet.get("sheet_file"),
+                )
+            )
+            continue
+        blocking_findings.extend(sheet.get("blocking_findings") or [])
+        advisory_findings.extend(sheet.get("advisory_findings") or [])
+    if not report.get("filter_matched", True) and not any(
+        _finding_rule(item) == "filter_mismatch" for item in blocking_findings
+    ):
+        blocking_findings.append(
+            _make_finding(
+                "filter_mismatch",
+                "review filter matched no symbols/sheets",
+                severity=SEVERITY_BLOCKING,
+                category="precondition",
+            )
+        )
+    report["blocking_findings"] = blocking_findings
+    report["advisory_findings"] = advisory_findings
+    summary = report.get("summary")
+    if not isinstance(summary, dict):
+        summary = {}
+        report["summary"] = summary
+    summary["blocking_count"] = len(blocking_findings)
+    summary["advisory_count"] = len(advisory_findings)
+    summary["filter_matched"] = bool(report.get("filter_matched", True))
+    clean = bool(
+        report.get("filter_matched", True)
+        and bool(sheets)
+        and all(sheet.get("success") for sheet in sheets)
+        and len(blocking_findings) == 0
+    )
+    summary["clean"] = clean
+    report["clean"] = clean
+    if len(sheets) == 1 and sheets[0].get("success"):
+        sheet = sheets[0]
+        sheet["blocking_findings"] = blocking_findings
+        sheet["advisory_findings"] = advisory_findings
+        if isinstance(sheet.get("summary"), dict):
+            sheet["summary"]["blocking_count"] = len(blocking_findings)
+            sheet["summary"]["advisory_count"] = len(advisory_findings)
+            sheet["summary"]["clean"] = clean
+        sheet["clean"] = clean
     return report
 
 
@@ -1414,6 +1608,9 @@ def _placement_review(
     report["sheet_files"] = [entry.sheet_file for entry in hierarchy.sheets]
     report["hierarchy_sheet_count"] = len(hierarchy.sheets)
     report["hierarchy_cycles"] = hierarchy.cycles
+    _finalize_placement_report(report, sheets)
+    if len(sheets) == 1 and sheets[0].get("success"):
+        report["sheets"] = [dict(sheets[0])]
     return report
 
 
@@ -1553,6 +1750,225 @@ def _baseline_logical_maps(
         if keys:
             logical_nets[canon] = sorted(keys)
     return pin_to_logical, logical_nets
+
+
+def _finalize_wiring_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild separated wiring findings, counts and the clean verdict."""
+    if not report.get("success"):
+        return report
+    connectivity = report.get("connectivity")
+    if not isinstance(connectivity, dict):
+        connectivity = {}
+    metrics = report.get("metrics")
+    if not isinstance(metrics, dict):
+        metrics = {}
+    label_issues = [item for item in (report.get("label_issues") or []) if isinstance(item, dict)]
+    blocking_labels = [
+        item for item in label_issues if _finding_rule(item) not in _WIRING_ADVISORY_LABEL_RULES
+    ]
+    advisory_labels = [
+        item for item in label_issues if _finding_rule(item) in _WIRING_ADVISORY_LABEL_RULES
+    ]
+    entries: list[tuple[str, str, list[dict[str, Any]]]] = [
+        ("connectivity", SEVERITY_BLOCKING, connectivity.get("unconnected_pins") or []),
+        ("connectivity", SEVERITY_BLOCKING, connectivity.get("unconnected_nets") or []),
+        ("connectivity", SEVERITY_BLOCKING, connectivity.get("multi_connections") or []),
+        ("connectivity", SEVERITY_BLOCKING, connectivity.get("dangling_wire_ends") or []),
+        ("connectivity", SEVERITY_BLOCKING, connectivity.get("missing_junctions") or []),
+        ("connectivity", SEVERITY_BLOCKING, connectivity.get("extra_junctions") or []),
+        ("label_issue", SEVERITY_BLOCKING, blocking_labels),
+        ("label_issue", SEVERITY_ADVISORY, advisory_labels),
+        ("hierarchy_issue", SEVERITY_BLOCKING, report.get("hierarchy_issues") or []),
+        (
+            "cross_sheet_unconnected",
+            SEVERITY_BLOCKING,
+            report.get("cross_sheet_unconnected") or [],
+        ),
+        (
+            "cross_sheet_extra_connection",
+            SEVERITY_BLOCKING,
+            report.get("cross_sheet_extra_connections") or [],
+        ),
+        ("aesthetic", SEVERITY_ADVISORY, metrics.get("long_wires") or []),
+        ("aesthetic", SEVERITY_ADVISORY, metrics.get("wire_crossing_items") or []),
+        ("aesthetic", SEVERITY_ADVISORY, metrics.get("edge_hugging_wires") or []),
+        ("aesthetic", SEVERITY_ADVISORY, metrics.get("tight_channel_wires") or []),
+        ("aesthetic", SEVERITY_ADVISORY, metrics.get("unaligned_stubs") or []),
+    ]
+    blocking, advisory = _collect_tiered_findings(entries)
+
+    summary = report.get("summary")
+    if not isinstance(summary, dict):
+        summary = {}
+        report["summary"] = summary
+
+    if not report.get("filter_matched", True):
+        blocking.append(
+            _make_finding(
+                "filter_mismatch",
+                "nets/sheet filter matched no symbols in this report",
+                severity=SEVERITY_BLOCKING,
+                category="precondition",
+            )
+        )
+
+    baseline = connectivity.get("baseline")
+    if not isinstance(baseline, dict):
+        baseline = {}
+    baseline_available = bool(summary.get("baseline_available", baseline.get("available", True)))
+    if not baseline_available:
+        blocking.append(
+            _make_finding(
+                "baseline_unavailable",
+                str(baseline.get("error") or "logical netlist baseline unavailable"),
+                severity=SEVERITY_BLOCKING,
+                category="precondition",
+            )
+        )
+
+    erc = report.get("erc")
+    if not isinstance(erc, dict):
+        erc = {}
+    erc_available = bool(erc.get("available", False))
+    erc_error_count = int(erc.get("error_count", 0) or 0)
+    erc_warning_count = int(erc.get("warning_count", 0) or 0)
+    if not erc_available:
+        blocking.append(
+            _make_finding(
+                "erc_unavailable",
+                str(erc.get("error") or "ERC unavailable"),
+                severity=SEVERITY_BLOCKING,
+                category="erc",
+            )
+        )
+    included_error = 0
+    included_warning = 0
+    for violation in erc.get("violations") or []:
+        if not isinstance(violation, dict) or violation.get("excluded"):
+            continue
+        source_severity = violation.get("severity")
+        if source_severity not in ("error", "warning"):
+            continue
+        if source_severity == "error":
+            included_error += 1
+        else:
+            included_warning += 1
+        normalized = dict(violation)
+        normalized["source_severity"] = source_severity
+        normalized["severity"] = SEVERITY_BLOCKING
+        normalized["category"] = "erc"
+        normalized.setdefault("rule", str(normalized.get("type") or "erc_violation"))
+        blocking.append(normalized)
+    if erc_available and erc_error_count > included_error:
+        blocking.append(
+            _make_finding(
+                "erc_error",
+                f"ERC reported {erc_error_count} non-excluded error(s)",
+                severity=SEVERITY_BLOCKING,
+                category="erc",
+            )
+        )
+    if erc_available and erc_warning_count > included_warning:
+        blocking.append(
+            _make_finding(
+                "erc_warning",
+                f"ERC reported {erc_warning_count} non-excluded warning(s)",
+                severity=SEVERITY_BLOCKING,
+                category="erc",
+            )
+        )
+
+    report["blocking_findings"] = blocking
+    report["advisory_findings"] = advisory
+    summary["blocking_count"] = len(blocking)
+    summary["advisory_count"] = len(advisory)
+    summary["filter_matched"] = bool(report.get("filter_matched", True))
+    clean = bool(
+        report.get("filter_matched", True)
+        and baseline_available
+        and erc_available
+        and erc_error_count == 0
+        and erc_warning_count == 0
+        and len(blocking) == 0
+    )
+    summary["clean"] = clean
+    report["clean"] = clean
+    return report
+
+
+def _finalize_wiring_aggregate(
+    report: dict[str, Any], sheets: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Aggregate separated wiring findings, counts and the clean verdict."""
+    blocking: list[dict[str, Any]] = []
+    advisory: list[dict[str, Any]] = []
+    for sheet in sheets:
+        if not sheet.get("success"):
+            blocking.append(
+                _make_finding(
+                    "sheet_failed",
+                    str(sheet.get("error") or "sheet review failed"),
+                    severity=SEVERITY_BLOCKING,
+                    category="precondition",
+                    sheet_path=sheet.get("sheet_path"),
+                    sheet_file=sheet.get("sheet_file"),
+                )
+            )
+            continue
+        blocking.extend(sheet.get("blocking_findings") or [])
+        advisory.extend(sheet.get("advisory_findings") or [])
+    if not report.get("filter_matched", True) and not any(
+        _finding_rule(item) == "filter_mismatch" for item in blocking
+    ):
+        blocking.append(
+            _make_finding(
+                "filter_mismatch",
+                "nets/sheet filter matched no symbols in this hierarchy scope",
+                severity=SEVERITY_BLOCKING,
+                category="precondition",
+            )
+        )
+    report["blocking_findings"] = blocking
+    report["advisory_findings"] = advisory
+    summary = report.get("summary")
+    if not isinstance(summary, dict):
+        summary = {}
+        report["summary"] = summary
+    summary["blocking_count"] = len(blocking)
+    summary["advisory_count"] = len(advisory)
+    summary["filter_matched"] = bool(report.get("filter_matched", True))
+    baseline_available = summary.get("baseline_available")
+    if baseline_available is None:
+        baseline = (report.get("connectivity") or {}).get("baseline") or {}
+        baseline_available = bool(baseline.get("available", True))
+    erc_available = summary.get("erc_available")
+    if erc_available is None:
+        erc_available = bool((report.get("erc") or {}).get("available", False))
+    erc_error_count = int(summary.get("erc_error_count", 0) or 0)
+    erc_warning_count = int(summary.get("erc_warning_count", 0) or 0)
+    clean = bool(
+        report.get("filter_matched", True)
+        and bool(sheets)
+        and all(sheet.get("success") for sheet in sheets)
+        and baseline_available
+        and erc_available
+        and erc_error_count == 0
+        and erc_warning_count == 0
+        and len(blocking) == 0
+    )
+    summary["clean"] = clean
+    report["clean"] = clean
+    if len(sheets) == 1 and sheets[0].get("success"):
+        sheet = sheets[0]
+        sheet["blocking_findings"] = blocking
+        sheet["advisory_findings"] = advisory
+        if isinstance(sheet.get("summary"), dict):
+            sheet["summary"]["blocking_count"] = len(blocking)
+            sheet["summary"]["advisory_count"] = len(advisory)
+            sheet["summary"]["filter_matched"] = summary["filter_matched"]
+            sheet["summary"]["clean"] = clean
+        sheet["clean"] = clean
+    return report
 
 
 async def _wiring_review_sheet(
@@ -2638,33 +3054,6 @@ async def _wiring_review_sheet(
     # ------------------------------------------------------------------
     # Clean criteria and report
     # ------------------------------------------------------------------
-    connectivity_problem = bool(
-        unconnected_pins
-        or unconnected_nets
-        or multi_connections
-        or dangling_wire_ends
-        or missing_junctions
-        or extra_junctions
-    )
-    label_problem = bool(label_issues)
-    aesthetic_problem = bool(
-        long_wires
-        or wire_crossings_items
-        or edge_hugging_wires
-        or tight_channel_wires
-        or unaligned_stubs
-    )
-    clean = bool(
-        filter_matched
-        and baseline_available
-        and not connectivity_problem
-        and not label_problem
-        and not aesthetic_problem
-        and erc_block["available"]
-        and erc_block["error_count"] == 0
-        and erc_block["warning_count"] == 0
-    )
-
     affected_nets: set[str] = set()
     for item in unconnected_pins:
         if item.get("net"):
@@ -2684,8 +3073,10 @@ async def _wiring_review_sheet(
     affected_nets.discard("")
 
     summary = {
-        "clean": clean,
+        "clean": False,
         "filter_matched": filter_matched,
+        "blocking_count": 0,
+        "advisory_count": 0,
         "baseline_available": baseline_available,
         "unconnected_pin_count": len(unconnected_pins),
         "unconnected_net_count": len(unconnected_nets),
@@ -2712,7 +3103,7 @@ async def _wiring_review_sheet(
         "nets_filter": nets_filter,
         "unmatched_nets": unmatched_nets,
         "filter_matched": filter_matched,
-        "clean": clean,
+        "clean": False,
         "summary": summary,
         "connectivity": {
             "baseline": {
@@ -2739,7 +3130,7 @@ async def _wiring_review_sheet(
         "erc": erc_block,
         "render": {"rendered": False, "output_path": None, "reason": None},
     }
-    return report
+    return _finalize_wiring_report(report)
 
 
 def _full_export_to_raw(exported: dict[str, Any]) -> dict[str, Any]:
@@ -3300,6 +3691,7 @@ def _hierarchy_review_metadata(
     )
     for _sheet_path, report in reports_by_path.items():
         sheet_path = report.get("sheet_path")
+        sheet_file = report.get("sheet_file")
         touched_unconnected = [
             item
             for item in cross_unconnected
@@ -3315,14 +3707,6 @@ def _hierarchy_review_metadata(
         report["summary"]["cross_sheet_unconnected_count"] = len(touched_unconnected)
         report["summary"]["cross_sheet_extra_connection_count"] = len(touched_extra)
         report.setdefault("hierarchy_issues", [])
-        if touched_unconnected or touched_extra:
-            report["clean"] = False
-            report["summary"]["clean"] = False
-            _tag_sheet_items(report, report["sheet_path"], report["sheet_file"])
-
-    # Refresh label counts and clean flags after adding hierarchy issues.
-    for sheet_path, report in reports_by_path.items():
-        report.setdefault("hierarchy_issues", [])
         if report["hierarchy_issues"]:
             report["label_issues"] = sorted(
                 report.get("label_issues", []),
@@ -3335,9 +3719,11 @@ def _hierarchy_review_metadata(
             )
             report["summary"]["label_issue_count"] = len(report["label_issues"])
             report["metrics"]["label_issue_count"] = len(report["label_issues"])
-            report["clean"] = False
-            report["summary"]["clean"] = False
-            _tag_sheet_items(report, report["sheet_path"], report["sheet_file"])
+        if report.get("success"):
+            _finalize_wiring_report(report)
+            _tag_sheet_items(report, sheet_path, sheet_file)
+        else:
+            _tag_sheet_items(report, sheet_path, sheet_file)
 
     metadata = {
         "sheet_paths": hierarchy.sheet_paths(),
@@ -3629,7 +4015,7 @@ def _wiring_aggregate_report(
     report["sheets"] = sheets
     report["sheet_path"] = hierarchy.sheets[0].sheet_path
     report["sheet_file"] = hierarchy.sheets[0].sheet_file
-    return report
+    return _finalize_wiring_aggregate(report, sheets)
 
 
 async def _wiring_review(
@@ -4234,11 +4620,18 @@ def register_schematic_review_tools(mcp: FastMCP, *, include_wiring: bool = True
         same-kind alignment, group bbox/density/blank ratio, page fill/blank
         ratio, 4x4 coverage uniformity, pairwise symbol spacing distribution
         (min/median/p90/max), isolated symbols, and estimated crossings and
-        wirelength.  Blocking readability problems are non-zero
-        ``alignment_violations``, ``orientation_inconsistency_count``,
-        same-kind misalignment, ungrouped symbols or isolated symbols;
-        ``clean`` is true only when the filter matched (if given), there are
-        no hard violations and no blocking readability problems.  ``groups``
+        wirelength.  Findings are tiered: each keeps its existing fields and
+        gains ``severity: "blocking" | "advisory"``; report and per-sheet
+        summaries add ``blocking_count``/``advisory_count`` and
+        ``blocking_findings``/``advisory_findings`` arrays alongside the
+        existing ``violations``/``ungrouped``/``unplaced``/metrics fields.
+        Blocking findings are any hard ``violations`` entry, ``unplaced``,
+        ``ungrouped``, filter mismatch and ``success: false``.  Isolated
+        symbols (power symbols exempt), orientation inconsistencies,
+        alignment deviations and same-kind misalignment are advisory: they
+        remain visible with severity/counts but do not fail ``clean``.
+        ``clean`` is true only when the filter matched (if given) and there
+        are no blocking findings.  ``groups``
         limits the report to matching group names; unmatched names are
         listed in ``unmatched_groups`` and a non-empty filter matching
         nothing sets ``filter_matched``/``clean`` false with empty sections.
@@ -4268,9 +4661,10 @@ def register_schematic_review_tools(mcp: FastMCP, *, include_wiring: bool = True
         Returns:
             ``{success, schematic_path, sheet_paths, sheet_files,
             hierarchy_sheet_count, sheets, groups_filter, unmatched_groups,
-            unmatched_sheet_paths, filter_matched, clean, summary, violations,
-            ungrouped, unplaced, metrics, render, parameters}`` (single-sheet
-            also exposes those fields at top level).
+            unmatched_sheet_paths, filter_matched, clean, summary,
+            blocking_findings, advisory_findings, violations, ungrouped,
+            unplaced, metrics, render, parameters}`` (single-sheet also
+            exposes those fields at top level).
         """
         del ctx
         report = _placement_review(
@@ -4331,10 +4725,27 @@ def register_schematic_review_tools(mcp: FastMCP, *, include_wiring: bool = True
             overlap counts.  ``erc`` wraps existing ``run_erc`` (severity "all",
             classification unchanged) with ``available`` / ``success`` / counts /
             ``error`` and groups by type, net and ref; ERC unavailability keeps
-            the report usable with ``clean`` false.  ``clean`` is true only when
-            the filter matched (if given), the baseline netlist and ERC were
-            available with zero counted non-excluded ERC findings, and there are
-            no connectivity, label or aesthetic blocking items.  ``nets`` limits
+            the report usable with ``clean`` false.  Findings are tiered: each
+            keeps existing fields and gains ``severity: "blocking" |
+            "advisory"``; report and per-sheet summaries add
+            ``blocking_count``/``advisory_count`` and
+            ``blocking_findings``/``advisory_findings`` arrays alongside the
+            existing arrays/counts.  Blocking findings cover connectivity
+            issues, cross-sheet/hierarchy issues, ``label_unattached``,
+            ``stacked_label``, ``conflicting_label_names``,
+            ``invalid_label_name``, ``label_overlap_wire``, ERC
+            unavailable/non-zero counted findings, unavailable baseline and
+            filter mismatch.  ``label_overlap_symbol``, ``label_overlap_text``,
+            ``long_wire``, ``wire_crossing``, ``edge_hugging_wire``,
+            ``tight_channel_wire`` and ``unaligned_stub`` are advisory: they
+            remain visible with severity/counts but do not fail ``clean``.
+            ``erc.violations`` keeps KiCad's original ``severity``
+            (``error``/``warning``); normalized blocking copies use
+            ``severity: "blocking"`` with the original in ``source_severity``.
+            ``clean`` is true only when the filter matched (if given), the
+            baseline netlist and ERC were available with zero counted
+            non-excluded ERC findings, and there are no blocking findings.
+            ``nets`` limits
             connectivity, label items, metrics, ERC groups and summary to matching
             nets; unmatched names are listed in ``unmatched_nets`` and a non-empty
             filter matching nothing sets ``filter_matched``/``clean`` false with
@@ -4364,7 +4775,8 @@ def register_schematic_review_tools(mcp: FastMCP, *, include_wiring: bool = True
                 ``{success, schematic_path, sheet_paths, sheet_files,
                 hierarchy_sheet_count, sheets, hierarchy, nets_filter,
                 unmatched_nets, unmatched_sheet_paths, filter_matched, clean,
-                summary, connectivity, label_issues, metrics, erc, render}``.
+                summary, blocking_findings, advisory_findings, connectivity,
+                label_issues, metrics, erc, render}``.
             """
             del ctx
             report = await _wiring_review(schematic_path, nets, sheet_paths, sheet_path)

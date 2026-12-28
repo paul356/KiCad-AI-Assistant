@@ -97,10 +97,20 @@ The LLM owns groups and exceptions; the planner owns geometry.
    are not flagged while genuine origin drift still is), orientation
    inconsistency, same-kind alignment, group bbox/density/blank ratio,
    spacing distribution, isolated symbols, estimated crossings and
-   wirelength. `clean` is true only when hard violations and blocking
-   readability problems (ungrouped/unplaced/isolated symbols, alignment/
-   orientation/same-kind deviations) are zero on a matched filter (empty
-   filter result is not clean). A groups filter is resolved across the
+   wirelength. Findings are tiered: every finding keeps its existing fields
+   and carries `severity: "blocking" | "advisory"`, and each summary/report
+   adds `blocking_count`/`advisory_count` plus separated
+   `blocking_findings`/`advisory_findings` arrays while existing
+   `violations`/`ungrouped`/`unplaced`/metrics stay intact. **Blocking**:
+   non-empty `violations` (all hard placement rules including clearance,
+   off-grid, illegal rotation, overlap and pin collisions), `unplaced`,
+   `ungrouped`, filter mismatch and `success: false`. **Advisory**:
+   `isolated_symbol` (power symbols and intentionally isolated pins are not
+   hidden), `orientation_inconsistency`, alignment deviations and
+   `same_kind_misaligned`; they stay visible with severity/counts but do not
+   make `clean` false. `clean` is true only when the filter matched and there
+   are no blocking findings (empty filter result is not clean). A groups
+   filter is resolved across the
    selected hierarchy scope (a group on one sheet does not become unmatched on
    another); `sheet_paths` selects pages, and `unmatched_groups`/
    `unmatched_sheet_paths` list names absent from every selected sheet. Render

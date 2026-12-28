@@ -130,11 +130,26 @@ label placement and junctions.
    wirelength, detour ratio, crossings, edge-hugging/tight-channel wires,
    unaligned stubs and label overlaps. `erc` reuses the existing `run_erc`
    classification unchanged, summarized per sheet and aggregated by net/ref.
-   `clean` requires matched filters (when `nets`/`sheet_paths` are non-empty),
-   no connectivity/label/hierarchy/aesthetic blocking issue, baseline netlist
-   available, and ERC available with zero counted findings; unavailable ERC
-   keeps the report usable but `clean` false. A non-empty filter matching
-   nothing is `filter_matched: false` and `clean: false`. Render per-sheet
+   Review findings are tiered: every finding keeps its existing fields and
+   carries `severity: "blocking" | "advisory"`; `summary.blocking_count` /
+   `summary.advisory_count` and separated `blocking_findings` /
+   `advisory_findings` arrays are additive (existing arrays/counts remain).
+   **Blocking**: unconnected pins/nets, shorts/multi-connections, dangling wire
+   ends, missing/extra junctions, cross-sheet unconnected/extra connections,
+   hierarchy issues, `label_unattached`, `stacked_label`,
+   `conflicting_label_names`, `invalid_label_name`, `label_overlap_wire`,
+   ERC unavailable/non-zero counted errors or warnings, baseline unavailable,
+   and filter mismatch/no match. **Advisory**: `label_overlap_symbol`,
+   `label_overlap_text`, `long_wire`, `wire_crossing`, `edge_hugging_wire`,
+   `tight_channel_wire` and `unaligned_stub` remain fully visible and tagged
+   advisory but do not fail `clean`. `erc` keeps KiCad's original violation
+   `severity` (`error`/`warning`); normalized ERC entries in
+   `blocking_findings` use `severity: "blocking"` and preserve the original as
+   `source_severity`. `clean` requires matched filters (when `nets`/`sheet_paths`
+   are non-empty), no blocking findings, baseline netlist available, and ERC
+   available with zero counted findings; advisory-only findings keep `clean`
+   true. Unavailable ERC keeps the report usable but `clean` false. A non-empty
+   filter matching nothing is `filter_matched: false` and `clean: false`. Render per-sheet
    overlays with `include_image=True` / `output_dir`
    (`review_wiring_<sheet_token>_<stem>.png`; single sheet keeps
    `review_wiring_<stem>.png`); per-sheet render failure preserves the

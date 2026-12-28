@@ -627,6 +627,91 @@ def _move_symbol(path: str, ref: str, x: float, y: float) -> None:
     _remove_backup(path)
 
 
+def _add_resistor(
+    path: str, ref: str, x: float, y: float, rot: int = 0, group: str | None = None
+) -> None:
+    sch = safe_schematic(path)
+    raw = _cached_lib_symbol_raw(sch, "Device:R_Small")
+    sch.new_from_list(
+        _build_placed_symbol(
+            "Device:R_Small",
+            x,
+            y,
+            rot,
+            1,
+            ref,
+            "10k",
+            _ROOT_UUID,
+            "fixture",
+            raw,
+        )
+    )
+    save_schematic(path, sch)
+    _remove_backup(path)
+    if group:
+        sch = safe_schematic(path)
+        for sym in sch.symbol:
+            if sym.property.Reference.value == ref:
+                _set_sym_property(sym, _GROUP_PROPERTY, group)
+        save_schematic(path, sch)
+        _remove_backup(path)
+
+
+def _add_label(
+    path: str, text: str, x: float, y: float, angle: float = 0, kind: str = "label"
+) -> None:
+    sch = safe_schematic(path)
+    sch.new_from_list(_label_node(text, x, y, angle, kind))
+    save_schematic(path, sch)
+    _remove_backup(path)
+
+
+def _make_advisory_wiring(tmp_path: Path, name: str = "advisory_wiring.kicad_sch") -> str:
+    """Clean connectivity with only advisory label-overlap/edge diagnostics."""
+    return _make_schematic(
+        tmp_path,
+        name=name,
+        placements=[
+            ("RA", 50.8, 50.8, 0),
+            ("RB", 40.64, 50.8, 0),
+            ("RC", 56.0, 50.8, 0),
+            ("RD", 66.04, 50.8, 0),
+            ("RE", 100.0, 13.97, 0),
+            ("RF", 115.0, 13.97, 0),
+        ],
+        wires=[
+            (40.64, 48.26, 50.8, 48.26),
+            (40.64, 53.34, 50.8, 53.34),
+            (56.0, 48.26, 66.04, 48.26),
+            (56.0, 53.34, 66.04, 53.34),
+            (100.0, 11.43, 115.0, 11.43),
+            (100.0, 16.51, 115.0, 16.51),
+        ],
+        labels=[
+            ("AAAA", 50.8, 48.26, 0),
+            ("BBBB", 56.0, 48.26, 180),
+        ],
+    )
+
+
+def _make_advisory_placement(tmp_path: Path, name: str = "advisory_placement.kicad_sch") -> str:
+    """Valid grouped placement with only advisory readability diagnostics."""
+    return _make_schematic(
+        tmp_path,
+        name=name,
+        placements=[
+            ("RA", 50.8, 50.8, 0),
+            ("RB", 76.2, 50.8, 180),
+            ("RC", 127.0, 52.07, 0),
+        ],
+        groups={"RA": "g1", "RB": "g1", "RC": "g1"},
+        wires=[
+            (50.8, 48.26, 76.2, 48.26),
+            (50.8, 53.34, 76.2, 53.34),
+        ],
+    )
+
+
 def _apply_mixed_shape_plan(path: str, *, min_clearance_mm: float = 2.54) -> dict:
     order = ["connectors", "power", "sensing", "series", "mech"]
     plan = _run(
@@ -662,6 +747,9 @@ def test_clean_placement_report_is_clean_and_read_only(tmp_path):
     assert result["success"] is True
     assert result["clean"] is True
     assert result["summary"]["violation_count"] == 0
+    assert result["summary"]["blocking_count"] == 0
+    assert result["summary"]["advisory_count"] == len(result["advisory_findings"])
+    assert result["blocking_findings"] == []
     assert result["violations"] == []
     assert result["ungrouped"] == []
     assert result["unplaced"] == []
@@ -703,8 +791,54 @@ def test_own_no_connect_on_intentional_pin_is_clean(tmp_path):
     assert result["clean"] is True, result
     assert result["summary"]["violation_count"] == 0
     assert result["summary"]["blocking_violation_count"] == 0
+    assert result["summary"]["blocking_count"] == 0
+    assert result["blocking_findings"] == []
     assert not any(v["rule"] == "pin_no_connect_collision" for v in result["violations"])
     assert _snapshot(path) == before
+
+
+def test_placement_advisory_only_findings_keep_clean_true(tmp_path):
+    path = _make_advisory_placement(tmp_path)
+    result = _run(_tools()["schematic_review_placement"](schematic_path=path))
+
+    assert result["success"] is True, result
+    assert result["clean"] is True, result
+    assert result["summary"]["clean"] is True
+    assert result["filter_matched"] is True
+    assert result["violations"] == []
+    assert result["unplaced"] == []
+    assert result["ungrouped"] == []
+    assert result["blocking_findings"] == []
+    assert result["summary"]["blocking_count"] == 0
+    advisories = result["advisory_findings"]
+    assert advisories
+    assert result["summary"]["advisory_count"] == len(advisories)
+    rules = {item["rule"] for item in advisories}
+    assert {
+        "isolated_symbol",
+        "orientation_inconsistency",
+        "alignment_violation",
+        "same_kind_misaligned",
+    } <= rules
+    assert all(item["severity"] == "advisory" for item in advisories)
+    # Existing diagnostic arrays/counts stay visible and carry the same tier.
+    metrics = result["metrics"]
+    assert result["summary"]["isolated_count"] == len(metrics["isolated_symbols"]) >= 1
+    assert (
+        metrics["orientation_inconsistency_count"]
+        == len(metrics["orientation_inconsistencies"])
+        >= 1
+    )
+    assert metrics["alignment_violations"] == len(metrics["alignment_deviations"]) >= 1
+    assert metrics["same_kind_misaligned_count"] == len(metrics["same_kind_misaligned"]) >= 1
+    assert all(
+        item["severity"] == "advisory"
+        for item in metrics["isolated_symbols"]
+        + metrics["orientation_inconsistencies"]
+        + metrics["alignment_deviations"]
+        + metrics["same_kind_misaligned"]
+    )
+    assert set(result["summary"]) >= {"blocking_count", "advisory_count", "clean"}
 
 
 def test_no_connect_shared_by_two_pins_is_still_reported(tmp_path):
@@ -742,8 +876,22 @@ def test_bad_placement_report_locates_hard_and_readability_issues(tmp_path):
     off_grid = next(v for v in result["violations"] if v["rule"] == "off_grid" and v["ref"] == "RD")
     assert off_grid["x_mm"] == 100.0 and off_grid["y_mm"] == 100.0
 
+    assert result["summary"]["blocking_count"] == len(result["blocking_findings"]) >= 2
     assert [entry["ref"] for entry in result["ungrouped"]] == ["RD"]
     assert [entry["ref"] for entry in result["unplaced"]] == ["RE"]
+    blocking_rules = {item["rule"] for item in result["blocking_findings"]}
+    assert {"symbol_overlap", "off_grid", "unplaced", "ungrouped"} <= blocking_rules
+    assert all(item["severity"] == "blocking" for item in result["blocking_findings"])
+    assert all(v["severity"] == "blocking" for v in result["violations"])
+    advisory_rules = {item["rule"] for item in result["advisory_findings"]}
+    assert {
+        "isolated_symbol",
+        "orientation_inconsistency",
+        "alignment_violation",
+        "same_kind_misaligned",
+    } <= advisory_rules
+    assert all(item["severity"] == "advisory" for item in result["advisory_findings"])
+    assert result["summary"]["advisory_count"] == len(result["advisory_findings"])
     metrics = result["metrics"]
     assert metrics["alignment_violations"] >= 1
     assert any(d["ref"] == "RC" and d["axis"] == "row" for d in metrics["alignment_deviations"])
@@ -772,6 +920,7 @@ def test_placement_groups_filter_and_unmatched(tmp_path):
     assert all(v.get("ref") != "RD" for v in filtered["violations"])
     assert filtered["ungrouped"] == []
     assert filtered["clean"] is False
+    assert filtered["summary"]["blocking_count"] == len(filtered["blocking_findings"]) > 0
 
     none = _run(tools(schematic_path=path, groups=["NOPE"]))
     assert none["success"] is True
@@ -783,14 +932,22 @@ def test_placement_groups_filter_and_unmatched(tmp_path):
     assert none["unplaced"] == []
     assert none["summary"]["symbol_count"] == 0
     assert none["metrics"]["alignment_violations"] == 0
+    assert none["blocking_findings"] == [
+        item for item in none["blocking_findings"] if item["rule"] == "filter_mismatch"
+    ]
+    assert none["summary"]["blocking_count"] == len(none["blocking_findings"]) == 1
 
 
 def test_placement_validation_and_unsupported(tmp_path):
     tools = _tools()["schematic_review_placement"]
     missing = _run(tools(schematic_path=str(tmp_path / "missing.kicad_sch")))
     assert missing["success"] is False and "error" in missing
+    assert missing["clean"] is False
+    assert missing["summary"]["blocking_count"] == 1
+    assert missing["blocking_findings"][0]["severity"] == "blocking"
     bad_ext = _run(tools(schematic_path=str(tmp_path / "x.txt")))
     assert bad_ext["success"] is False and "error" in bad_ext
+    assert bad_ext["clean"] is False
     bad_groups = _run(tools(schematic_path=_make_clean(tmp_path), groups=[""]))
     assert bad_groups["success"] is False and "groups" in bad_groups["error"]
     bad_clearance = _run(tools(schematic_path=_make_clean(tmp_path), min_clearance_mm=0.5))
@@ -841,10 +998,20 @@ def test_misaligned_row_is_still_flagged(tmp_path):
 
     review = _run(_tools()["schematic_review_placement"](schematic_path=path))
     assert review["success"] is True, review
-    assert review["clean"] is False
+    # Alignment drift is advisory under the severity contract: still fully
+    # reported with severity, but it no longer fails clean by itself.
+    assert review["clean"] is True
+    assert review["summary"]["blocking_count"] == 0
+    assert review["summary"]["advisory_count"] == len(review["advisory_findings"])
+    assert review["blocking_findings"] == []
     assert review["metrics"]["alignment_violations"] >= 1
     row_devs = [d for d in review["metrics"]["alignment_deviations"] if d["axis"] == "row"]
     assert any(d["ref"] == "J2" and d["deviation_mm"] == pytest.approx(1.27) for d in row_devs)
+    assert all(d["severity"] == "advisory" for d in review["metrics"]["alignment_deviations"])
+    assert any(
+        item["rule"] == "alignment_violation" and item.get("ref") == "J2"
+        for item in review["advisory_findings"]
+    )
 
 
 def test_misaligned_column_is_still_flagged(tmp_path):
@@ -861,10 +1028,15 @@ def test_misaligned_column_is_still_flagged(tmp_path):
     _move_symbol(path, "MH1", ux + 1.27, uy + 20.32)
     misaligned = _run(_tools()["schematic_review_placement"](schematic_path=path))
     assert misaligned["success"] is True, misaligned
-    assert misaligned["clean"] is False
+    # Alignment drift remains visible as advisory, not a clean=false blocker.
+    assert misaligned["clean"] is True
+    assert misaligned["summary"]["blocking_count"] == 0
+    assert misaligned["blocking_findings"] == []
     col_devs = [d for d in misaligned["metrics"]["alignment_deviations"] if d["axis"] == "column"]
     assert col_devs
     assert any(d["deviation_mm"] == pytest.approx(1.27) for d in col_devs)
+    assert all(d["severity"] == "advisory" for d in col_devs)
+    assert any(item["rule"] == "alignment_violation" for item in misaligned["advisory_findings"])
 
 
 # ---------------------------------------------------------------------------
@@ -907,8 +1079,12 @@ def test_clean_wiring_report_is_clean_and_read_only(tmp_path, monkeypatch):
         "tight_channel_wire_count",
         "unaligned_stub_count",
         "erc_counted_count",
+        "blocking_count",
+        "advisory_count",
     ):
         assert summary[key] == 0, key
+    assert result["blocking_findings"] == []
+    assert result["advisory_findings"] == []
     connectivity = result["connectivity"]
     assert connectivity["baseline"]["available"] is True
     for key in (
@@ -941,6 +1117,67 @@ def test_clean_wiring_report_is_clean_and_read_only(tmp_path, monkeypatch):
     assert _snapshot(path) == before
     assert not Path(path + ".bak").exists()
     assert not out_dir.exists()
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_wiring_advisory_only_findings_keep_clean_true(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    path = _make_advisory_wiring(tmp_path)
+    result = _run(_tools()["schematic_review_wiring"](schematic_path=path))
+
+    assert result["success"] is True, result
+    assert result["clean"] is True, result
+    assert result["summary"]["clean"] is True
+    assert result["filter_matched"] is True
+    assert result["erc"]["available"] is True
+    assert result["erc"]["error_count"] == 0
+    assert result["erc"]["warning_count"] == 0
+    conn = result["connectivity"]
+    for key in (
+        "unconnected_pins",
+        "unconnected_nets",
+        "multi_connections",
+        "shorts",
+        "dangling_wire_ends",
+        "missing_junctions",
+        "extra_junctions",
+    ):
+        assert conn[key] == [], key
+    assert result["blocking_findings"] == []
+    assert result["summary"]["blocking_count"] == 0
+    advisories = result["advisory_findings"]
+    assert advisories
+    assert result["summary"]["advisory_count"] == len(advisories)
+    assert all(item["severity"] == "advisory" for item in advisories)
+    rules = {item["rule"] for item in advisories}
+    assert {"label_overlap_symbol", "label_overlap_text", "edge_hugging_wire"} <= rules
+
+    label_issues = result["label_issues"]
+    assert result["summary"]["label_issue_count"] == len(label_issues)
+    assert result["metrics"]["label_issue_count"] == len(label_issues)
+    assert any(
+        issue["rule"] == "label_overlap_symbol"
+        and issue["ref"] in {"RA", "RC"}
+        and issue["severity"] == "advisory"
+        for issue in label_issues
+    )
+    assert any(
+        issue["rule"] == "label_overlap_text"
+        and {issue["text"], issue["other_text"]} == {"AAAA", "BBBB"}
+        and issue["severity"] == "advisory"
+        for issue in label_issues
+    )
+    assert all(issue["severity"] == "advisory" for issue in label_issues)
+    assert result["metrics"]["label_overlap_count"] >= 3
+    edge_items = result["metrics"]["edge_hugging_wires"]
+    assert edge_items
+    assert result["summary"]["edge_hugging_wire_count"] == len(edge_items) >= 1
+    assert all(item["severity"] == "advisory" for item in edge_items)
+    assert result["summary"]["unconnected_pin_count"] == 0
+    assert result["summary"]["missing_junction_count"] == 0
+    assert result["erc"]["counted_count"] == 0
 
 
 @_REQUIRES_KICAD_CLI
@@ -1011,6 +1248,56 @@ def test_bad_wiring_report_locates_all_problem_classes(tmp_path, monkeypatch):
     assert metrics["label_overlap_count"] >= 1
     assert metrics["label_issue_count"] >= 5
 
+    # Severity tiers: blocking classes stay in blocking_findings/count while
+    # cosmetic label overlaps and wire readability stay advisory.
+    assert result["summary"]["blocking_count"] == len(result["blocking_findings"]) > 0
+    assert result["summary"]["advisory_count"] == len(result["advisory_findings"]) > 0
+    assert all(item["severity"] == "blocking" for item in result["blocking_findings"])
+    assert all(item["severity"] == "advisory" for item in result["advisory_findings"])
+    blocking_rules = {item["rule"] for item in result["blocking_findings"]}
+    assert {
+        "unconnected_pin",
+        "dangling_wire_end",
+        "missing_junction",
+        "extra_junction",
+        "stacked_label",
+        "label_unattached",
+        "label_overlap_wire",
+    } <= blocking_rules
+    advisory_rules = {item["rule"] for item in result["advisory_findings"]}
+    assert {
+        "label_overlap_symbol",
+        "long_wire",
+        "wire_crossing",
+        "edge_hugging_wire",
+        "tight_channel_wire",
+        "unaligned_stub",
+    } <= advisory_rules
+    for key in (
+        "unconnected_pins",
+        "unconnected_nets",
+        "multi_connections",
+        "dangling_wire_ends",
+        "missing_junctions",
+        "extra_junctions",
+    ):
+        assert all(item["severity"] == "blocking" for item in conn[key]), key
+    for issue in result["label_issues"]:
+        expected = (
+            "advisory"
+            if issue["rule"] in {"label_overlap_symbol", "label_overlap_text"}
+            else "blocking"
+        )
+        assert issue["severity"] == expected, issue
+    for key in (
+        "long_wires",
+        "wire_crossing_items",
+        "edge_hugging_wires",
+        "tight_channel_wires",
+        "unaligned_stubs",
+    ):
+        assert all(item["severity"] == "advisory" for item in metrics[key]), key
+
     # ERC aggregation reflects the existing run_erc output unchanged.
     erc = result["erc"]
     assert erc["available"] is True and erc["success"] is True
@@ -1027,6 +1314,21 @@ def test_bad_wiring_report_locates_all_problem_classes(tmp_path, monkeypatch):
     assert "RA" in erc["by_ref"]
     assert "pin_not_connected" in {item["type"] for item in erc["by_ref"]["RA"]}
     assert "N$" in json.dumps(erc["by_net"]) or "OVL" in erc["by_net"]
+    # ERC severity collision is explicit: erc.violations keeps KiCad's
+    # error/warning values while normalized blocking copies carry blocking
+    # and preserve the original in source_severity.
+    erc_by_type = {item["type"]: item for item in erc["violations"]}
+    assert erc_by_type["pin_not_connected"]["severity"] == "error"
+    assert erc_by_type["lib_symbol_issues"]["severity"] == "warning"
+    assert erc_by_type["excluded_marker"]["excluded"] is True
+    normalized_erc = [item for item in result["blocking_findings"] if item.get("category") == "erc"]
+    assert {item["rule"] for item in normalized_erc} == {
+        "pin_not_connected",
+        "lib_symbol_issues",
+    }
+    assert all(item["severity"] == "blocking" for item in normalized_erc)
+    assert {item["source_severity"] for item in normalized_erc} == {"error", "warning"}
+    assert not any(item.get("type") == "excluded_marker" for item in normalized_erc)
 
     assert _snapshot(path) == before
     assert not Path(path + ".bak").exists()
@@ -1072,6 +1374,11 @@ def test_wiring_nets_filter_matched_unmatched_and_empty(tmp_path, monkeypatch):
     assert none["metrics"]["estimated_wirelength_mm"] == 0.0
     assert none["summary"]["unconnected_pin_count"] == 0
     assert none["summary"]["label_issue_count"] == 0
+    assert none["blocking_findings"] == [
+        item for item in none["blocking_findings"] if item["rule"] == "filter_mismatch"
+    ]
+    assert none["summary"]["blocking_count"] == len(none["blocking_findings"]) == 1
+    assert none["blocking_findings"][0]["severity"] == "blocking"
 
     # Empty list means whole sheet (no filter), matching PCB review conventions.
     whole = _run(tools(schematic_path=path, nets=[]))
@@ -1131,6 +1438,13 @@ def test_wiring_connectivity_baseline_comparison_unconnected_net_and_short(tmp_p
     assert net_item["cluster_count"] == 2
     assert any(pin["ref"] == "RX" for pin in net_item["missing_pins"])
     assert split["clean"] is False
+    assert split["summary"]["blocking_count"] == len(split["blocking_findings"]) > 0
+    assert any(
+        item["rule"] == "unconnected_net" and item["severity"] == "blocking"
+        for item in split["blocking_findings"]
+    )
+    assert net_item["severity"] == "blocking"
+    assert all(item["severity"] == "blocking" for item in split["blocking_findings"])
 
     monkeypatch.setattr(
         review_tools,
@@ -1151,6 +1465,11 @@ def test_wiring_connectivity_baseline_comparison_unconnected_net_and_short(tmp_p
     assert {pin["ref"] for pin in shorts[0]["pins"]} == {"RA", "RB"}
     assert short["summary"]["short_count"] == 1
     assert short["clean"] is False
+    assert short["summary"]["blocking_count"] == len(short["blocking_findings"]) > 0
+    assert any(
+        item["rule"] == "short" and item["severity"] == "blocking"
+        for item in short["blocking_findings"]
+    )
 
 
 def test_wiring_erc_unavailable_keeps_report_usable(tmp_path, monkeypatch):
@@ -1168,6 +1487,86 @@ def test_wiring_erc_unavailable_keeps_report_usable(tmp_path, monkeypatch):
     assert result["erc"]["counted_count"] == 0
     assert result["connectivity"]["baseline"]["available"] is True
     assert result["summary"]["clean"] is False
+    assert result["summary"]["blocking_count"] == len(result["blocking_findings"]) >= 1
+    assert any(
+        item["rule"] == "erc_unavailable" and item["severity"] == "blocking"
+        for item in result["blocking_findings"]
+    )
+
+
+def test_wiring_baseline_unavailable_is_blocking(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+
+    def _broken_baseline(_path):
+        raise RuntimeError("netlist export unavailable")
+
+    monkeypatch.setattr(review_tools, "extract_netlist", _broken_baseline)
+    path = _make_clean(tmp_path)
+    result = _run(_tools()["schematic_review_wiring"](schematic_path=path))
+    assert result["success"] is True
+    assert result["connectivity"]["baseline"]["available"] is False
+    assert result["erc"]["available"] is True
+    assert result["clean"] is False
+    assert result["summary"]["blocking_count"] == len(result["blocking_findings"]) >= 1
+    assert any(
+        item["rule"] == "baseline_unavailable" and item["severity"] == "blocking"
+        for item in result["blocking_findings"]
+    )
+
+
+def _fake_clean_netlist(_path):
+    return {
+        "nets": {
+            "N1": [
+                {"component": "RA", "pin": "1"},
+                {"component": "RB", "pin": "1"},
+            ],
+            "N2": [
+                {"component": "RA", "pin": "2"},
+                {"component": "RB", "pin": "2"},
+            ],
+        }
+    }
+
+
+def test_wiring_conflicting_and_invalid_labels_are_blocking(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    monkeypatch.setattr(review_tools, "extract_netlist", _fake_clean_netlist)
+    tools = _tools()["schematic_review_wiring"]
+
+    conflict_path = _make_schematic(
+        tmp_path,
+        name="conflicting_labels.kicad_sch",
+        placements=[("RA", 50.8, 50.8, 0), ("RB", 76.2, 50.8, 0)],
+        wires=[(50.8, 48.26, 76.2, 48.26), (50.8, 53.34, 76.2, 53.34)],
+        labels=[("NETA", 50.8, 48.26, 180), ("NETB", 76.2, 48.26, 0)],
+    )
+    conflict = _run(tools(schematic_path=conflict_path))
+    assert conflict["success"] is True, conflict
+    assert conflict["clean"] is False
+    assert any(
+        item["rule"] == "conflicting_label_names" and item["severity"] == "blocking"
+        for item in conflict["blocking_findings"]
+    )
+    assert conflict["summary"]["blocking_count"] == len(conflict["blocking_findings"]) >= 1
+
+    invalid_path = _make_schematic(
+        tmp_path,
+        name="invalid_labels.kicad_sch",
+        placements=[("RA", 50.8, 50.8, 0), ("RB", 76.2, 50.8, 0)],
+        wires=[(50.8, 48.26, 76.2, 48.26), (50.8, 53.34, 76.2, 53.34)],
+        labels=[("", 50.8, 48.26, 180)],
+    )
+    invalid = _run(tools(schematic_path=invalid_path))
+    assert invalid["success"] is True, invalid
+    assert invalid["clean"] is False
+    assert any(
+        item["rule"] == "invalid_label_name" and item["severity"] == "blocking"
+        for item in invalid["blocking_findings"]
+    )
+    assert invalid["summary"]["blocking_count"] == len(invalid["blocking_findings"]) >= 1
 
 
 def test_wiring_validation_and_unsupported(tmp_path):
@@ -1514,9 +1913,25 @@ def test_hierarchy_wiring_review_attribution_scope_and_missing_pin(tmp_path, mon
     assert all(item.get("sheet_path") in result["sheet_paths"] for item in cross)
     assert result["hierarchy"]["cross_sheet_extra_connections"] == []
     assert all(item.get("sheet_path") in result["sheet_paths"] for item in result["label_issues"])
+    assert result["summary"]["blocking_count"] == len(result["blocking_findings"]) > 0
+    assert result["summary"]["blocking_count"] == sum(
+        sheet["summary"]["blocking_count"] for sheet in result["sheets"]
+    )
+    assert all(item["severity"] == "blocking" for item in result["blocking_findings"])
+    assert any(
+        item["rule"] == "hierarchical_label_missing_sheet_pin"
+        for item in result["blocking_findings"]
+    )
+    assert any(
+        item["rule"] == "sheet_pin_missing_hierarchical_label"
+        for item in result["blocking_findings"]
+    )
+    assert any(item["rule"] == "cross_sheet_unconnected" for item in result["blocking_findings"])
     for sheet in result["sheets"]:
         assert sheet["erc"]["available"] is True
         assert "sheet_path" in sheet and "sheet_file" in sheet
+        assert sheet["summary"]["blocking_count"] == len(sheet["blocking_findings"])
+        assert sheet["summary"]["advisory_count"] == len(sheet["advisory_findings"])
         for item in sheet["connectivity"]["unconnected_pins"]:
             assert item["sheet_path"] == sheet["sheet_path"]
 
@@ -1558,6 +1973,20 @@ def test_hierarchy_sheet_filter_and_per_sheet_overlay(tmp_path, monkeypatch):
     assert none["filter_matched"] is False
     assert none["clean"] is False
     assert none["sheets"] == []
+    assert [item["rule"] for item in none["blocking_findings"]] == ["filter_mismatch"]
+    assert none["summary"]["blocking_count"] == 1
+
+    placement_none = _run(
+        _tools()["schematic_review_placement"](
+            schematic_path=fx["root"], sheet_paths=["/missing-sheet"]
+        )
+    )
+    assert placement_none["success"] is True
+    assert placement_none["filter_matched"] is False
+    assert placement_none["clean"] is False
+    assert placement_none["sheets"] == []
+    assert [item["rule"] for item in placement_none["blocking_findings"]] == ["filter_mismatch"]
+    assert placement_none["summary"]["blocking_count"] == 1
 
     out_dir = tmp_path / "hier_renders"
     before = {p: _snapshot(str(p)) for p in (fx["root"], fx["child1"], fx["child2"])}
@@ -1580,6 +2009,114 @@ def test_hierarchy_sheet_filter_and_per_sheet_overlay(tmp_path, monkeypatch):
     for p, snap in before.items():
         assert _snapshot(str(p)) == snap
         assert not Path(p + ".bak").exists()
+
+
+def test_multisheet_placement_aggregate_advisory_vs_blocking(tmp_path):
+    fx = _make_hierarchy_fixture(
+        tmp_path,
+        child1_groups={"R1": "g1", "R2": "g1"},
+        child2_groups={"R3": "g2", "R4": "g2"},
+    )
+    _add_resistor(fx["child1"], "RXADV", 127.0, 52.07, 0, group="g1")
+    placement = _tools()["schematic_review_placement"]
+
+    advisory_run = _run(placement(schematic_path=fx["root"]))
+    assert advisory_run["success"] is True, advisory_run
+    assert advisory_run["clean"] is True, advisory_run
+    assert advisory_run["summary"]["blocking_count"] == 0
+    assert advisory_run["blocking_findings"] == []
+    assert all(sheet["clean"] for sheet in advisory_run["sheets"])
+    child1 = next(
+        sheet for sheet in advisory_run["sheets"] if sheet["sheet_file"] == "child1.kicad_sch"
+    )
+    assert child1["summary"]["blocking_count"] == 0
+    assert child1["summary"]["advisory_count"] == len(child1["advisory_findings"]) > 0
+    assert any(item["rule"] == "isolated_symbol" for item in child1["advisory_findings"])
+    assert advisory_run["summary"]["advisory_count"] == sum(
+        sheet["summary"]["advisory_count"] for sheet in advisory_run["sheets"]
+    )
+    assert len(advisory_run["advisory_findings"]) == advisory_run["summary"]["advisory_count"]
+    assert any(
+        item.get("sheet_path") == child1["sheet_path"]
+        and item["rule"] == "isolated_symbol"
+        and item["severity"] == "advisory"
+        for item in advisory_run["advisory_findings"]
+    )
+
+    _move_symbol(fx["child2"], "R3", 295.0, 205.0)
+    blocking_run = _run(placement(schematic_path=fx["root"]))
+    assert blocking_run["success"] is True, blocking_run
+    assert blocking_run["clean"] is False
+    assert blocking_run["summary"]["blocking_count"] == len(blocking_run["blocking_findings"]) > 0
+    assert blocking_run["summary"]["blocking_count"] == sum(
+        sheet["summary"]["blocking_count"] for sheet in blocking_run["sheets"]
+    )
+    child2 = next(
+        sheet for sheet in blocking_run["sheets"] if sheet["sheet_file"] == "child2.kicad_sch"
+    )
+    assert child2["clean"] is False
+    assert child2["summary"]["blocking_count"] > 0
+    assert any(
+        item.get("sheet_path") == child2["sheet_path"] and item["rule"] == "out_of_page"
+        for item in blocking_run["blocking_findings"]
+    )
+
+
+@_REQUIRES_KICAD_CLI
+@pytest.mark.real_netlist_export
+def test_multisheet_wiring_aggregate_advisory_vs_blocking(tmp_path, monkeypatch):
+    fake_erc, _calls = _fake_erc_ok()
+    monkeypatch.setattr(erc_tools, "run_erc_impl", fake_erc)
+    fx = _make_hierarchy_fixture(tmp_path)
+    _add_label(fx["child1"], "SIG", 53.34, 50.8, 180)
+    wiring = _tools()["schematic_review_wiring"]
+
+    advisory_run = _run(wiring(schematic_path=fx["root"]))
+    assert advisory_run["success"] is True, advisory_run
+    assert advisory_run["clean"] is True, advisory_run
+    assert advisory_run["summary"]["blocking_count"] == 0
+    assert advisory_run["blocking_findings"] == []
+    assert all(sheet["clean"] for sheet in advisory_run["sheets"])
+    child1 = next(
+        sheet for sheet in advisory_run["sheets"] if sheet["sheet_file"] == "child1.kicad_sch"
+    )
+    assert child1["summary"]["blocking_count"] == 0
+    assert child1["summary"]["advisory_count"] == len(child1["advisory_findings"]) > 0
+    assert any(
+        item["rule"] == "label_overlap_symbol" and item["severity"] == "advisory"
+        for item in child1["advisory_findings"]
+    )
+    assert advisory_run["summary"]["advisory_count"] == sum(
+        sheet["summary"]["advisory_count"] for sheet in advisory_run["sheets"]
+    )
+    assert len(advisory_run["advisory_findings"]) == advisory_run["summary"]["advisory_count"]
+    assert any(
+        item.get("sheet_path") == child1["sheet_path"]
+        and item["rule"] == "label_overlap_symbol"
+        and item["severity"] == "advisory"
+        for item in advisory_run["advisory_findings"]
+    )
+
+    sch = safe_schematic(fx["child2"])
+    sch.wire[0].delete()
+    save_schematic(fx["child2"], sch)
+    _remove_backup(fx["child2"])
+    blocking_run = _run(wiring(schematic_path=fx["root"]))
+    assert blocking_run["success"] is True, blocking_run
+    assert blocking_run["clean"] is False
+    assert blocking_run["summary"]["blocking_count"] == len(blocking_run["blocking_findings"]) > 0
+    assert blocking_run["summary"]["blocking_count"] == sum(
+        sheet["summary"]["blocking_count"] for sheet in blocking_run["sheets"]
+    )
+    assert all(item["severity"] == "blocking" for item in blocking_run["blocking_findings"])
+    child2 = next(
+        sheet for sheet in blocking_run["sheets"] if sheet["sheet_file"] == "child2.kicad_sch"
+    )
+    assert child2["clean"] is False
+    assert child2["summary"]["blocking_count"] > 0
+    assert any(
+        item.get("sheet_path") == child2["sheet_path"] for item in blocking_run["blocking_findings"]
+    )
 
 
 @_REQUIRES_KICAD_CLI
