@@ -22,6 +22,7 @@ import sexpdata
 
 from kcaa.tools.sheet_tools import _normalize_collection, _sheet_dict_from_wrapper
 from kcaa.tools.symbol_tools import _not_found_scope, _scope_text
+from kcaa.utils.cache_paths import canonical_path
 from kcaa.utils.config import (
     config,
 )
@@ -198,12 +199,10 @@ def _target_project_of(table_path: str, project_dir: str | None) -> str:
     the global scope (``""``).
     """
     proj_real = _project_dir_of(project_dir) if project_dir else None
-    if (
-        proj_real
-        and table_path
-        and os.path.realpath(table_path) == os.path.join(proj_real, "sym-lib-table")
-    ):
-        return proj_real
+    if proj_real and table_path:
+        project_table = canonical_path(os.path.join(proj_real, "sym-lib-table"))
+        if canonical_path(table_path) == project_table:
+            return proj_real
     return ""
 
 
@@ -263,7 +262,7 @@ def _do_create_symbol_library(
                 return {"error": f"Project directory not found: {project_dir}"}
             library_file = os.path.join(project_dir, f"{nickname}.kicad_sym")
             uri = f"${{KIPRJMOD}}/{nickname}.kicad_sym"
-            table_path = os.path.join(project_dir, "sym-lib-table")
+            table_path = canonical_path(os.path.join(project_dir, "sym-lib-table"))
         else:
             library_file = os.path.join(_3rd_party_symbols_dir(), f"{nickname}.kicad_sym")
             ver_tag = config.kicad_version.split(".")[0]

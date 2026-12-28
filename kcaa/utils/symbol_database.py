@@ -32,6 +32,7 @@ from sqlalchemy import (
     PrimaryKeyConstraint,
     String,
     create_engine,
+    delete,
     event,
     func,
     insert,
@@ -40,6 +41,8 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+
+from kcaa.utils.cache_paths import canonical_path, canonical_path_key
 
 log = logging.getLogger(__name__)
 
@@ -227,6 +230,7 @@ class SymbolDatabase:
             # (Fresh databases created by create_all above already use v3.)
             sym_columns = conn.execute(text("PRAGMA table_info(symbols)")).all()
             sym_pk = [row[1] for row in sym_columns if row[5] > 0]
+            pk_migrated = False
             if sym_pk == ["library_name", "symbol_name"]:
                 log.info(
                     "symbol DB schema v2 → v3: symbols PK "
@@ -262,10 +266,17 @@ class SymbolDatabase:
                 conn.execute(text("CREATE INDEX idx_sym_library_id ON symbols (library_id)"))
                 conn.execute(text("CREATE INDEX idx_sym_name ON symbols (symbol_name)"))
                 conn.execute(text("CREATE INDEX idx_sym_library_name ON symbols (library_name)"))
-                try:
-                    conn.execute(text("INSERT INTO symbols_fts(symbols_fts) VALUES ('rebuild')"))
-                except Exception as exc:
-                    log.warning(f"symbols_fts rebuild failed after PK migration: {exc}")
+                pk_migrated = True
+                conn.commit()
+
+            # Schema v4: canonicalize stored library paths and collapse
+            # duplicate rows for the same canonical path or the same
+            # (project, nickname) identity.  Old databases could contain two
+            # alias-path rows for the same physical library; updating both to
+            # the canonical path would otherwise collide with file_path's
+            # UNIQUE constraint.
+            healed = self._heal_duplicates_in_connection(conn)
+            if healed:
                 conn.commit()
 
             try:
@@ -278,6 +289,13 @@ class SymbolDatabase:
                 log.warning(
                     f"FTS5 not available in this SQLite build — full-text search disabled. ({exc})"
                 )
+
+            if pk_migrated or healed:
+                try:
+                    conn.execute(text("INSERT INTO symbols_fts(symbols_fts) VALUES ('rebuild')"))
+                    conn.commit()
+                except Exception as exc:
+                    log.warning(f"symbols_fts rebuild failed after migration: {exc}")
 
             try:
                 # Heal: a legacy DB written by an FTS5-less build has symbol
@@ -298,6 +316,99 @@ class SymbolDatabase:
             except Exception as exc:
                 log.warning(f"symbols_fts heal failed: {exc}")
 
+    def _heal_duplicates_in_connection(self, conn, project: str | None = None) -> bool:
+        """Canonicalize paths and collapse duplicate library rows in scope.
+
+        Scope follows the query scopes used elsewhere: ``None`` = every row,
+        ``""`` = global rows only, a project id = global + that project.
+        Returns True when any row was removed or path updated.
+        """
+        q = select(
+            _LibraryRow.id,
+            _LibraryRow.library_name,
+            _LibraryRow.file_path,
+            _LibraryRow.project,
+            _LibraryRow.symbol_count,
+            _LibraryRow.last_indexed,
+        )
+        if project == "":
+            q = q.where(_LibraryRow.project == "")
+        elif project:
+            q = q.where(or_(_LibraryRow.project == "", _LibraryRow.project == project))
+        rows = conn.execute(q).all()
+        if not rows:
+            return False
+
+        items = [
+            {
+                "id": row[0],
+                "library_name": row[1],
+                "file_path": row[2],
+                "project": row[3],
+                "symbol_count": row[4],
+                "last_indexed": row[5],
+                "canonical": canonical_path(row[2]),
+            }
+            for row in rows
+        ]
+
+        def _rank(item: dict) -> tuple:
+            return (
+                item["file_path"] == item["canonical"],
+                bool(item["symbol_count"]),
+                item["last_indexed"] or 0.0,
+                -item["id"],
+            )
+
+        delete_ids: set[int] = set()
+
+        def _collapse(key_fn) -> list[dict]:
+            groups: dict[object, list[dict]] = {}
+            for item in items:
+                if item["id"] in delete_ids:
+                    continue
+                groups.setdefault(key_fn(item), []).append(item)
+            kept: list[dict] = []
+            for group in groups.values():
+                if len(group) > 1:
+                    group.sort(key=_rank, reverse=True)
+                    for loser in group[1:]:
+                        delete_ids.add(loser["id"])
+                    kept.append(group[0])
+                else:
+                    kept.append(group[0])
+            return kept
+
+        items = _collapse(lambda item: item["canonical"])
+        items = _collapse(lambda item: (item["project"], item["library_name"]))
+
+        changed = bool(delete_ids)
+        if delete_ids:
+            ids = sorted(delete_ids)
+            conn.execute(delete(_SymbolRow).where(_SymbolRow.library_id.in_(ids)))
+            conn.execute(delete(_LibraryRow).where(_LibraryRow.id.in_(ids)))
+
+        for item in items:
+            if item["file_path"] != item["canonical"]:
+                conn.execute(
+                    text("UPDATE libraries SET file_path = :path WHERE id = :id"),
+                    {"path": item["canonical"], "id": item["id"]},
+                )
+                changed = True
+        return changed
+
+    def heal_duplicates(self, project: str | None = None) -> bool:
+        """Canonicalize paths and collapse duplicate library rows in *project* scope.
+
+        Called by ``SymbolIndexManager.sync`` before reconciling table entries
+        so a failed/restarted sync still cleans stale alias rows.
+        """
+        with self._engine.connect() as conn:
+            changed = self._heal_duplicates_in_connection(conn, project)
+            if changed:
+                conn.commit()
+        return changed
+
     # ------------------------------------------------------------------
     # Public API — state query (used by SymbolIndexManager for sync)
     # ------------------------------------------------------------------
@@ -308,12 +419,16 @@ class SymbolDatabase:
     ) -> dict[str, tuple[int, float, int, str, str]]:
         """
         Return a snapshot of indexed libraries visible in *project* scope as
-        ``{file_path: (id, mtime, file_size, checksum, project)}`` — the
-        last element is the row's OWNING scope (``''`` = global), which the
-        sync removal loop needs to avoid deleting rows it does not own.
+        ``{canonical_file_path: (id, mtime, file_size, checksum, project)}``
+        — the last element is the row's OWNING scope (``''`` = global),
+        which the sync removal loop needs to avoid deleting rows it does not
+        own.
 
         Scope = global libraries (``project=''``) plus the current project's
         libraries when *project* is given; ``None`` returns everything.
+        Paths are canonicalized so symlink/AppImage aliases collapse to one
+        identity; if legacy duplicate rows still share a canonical path the
+        deterministic winner is returned.
         """
         q = select(
             _LibraryRow.id,
@@ -322,16 +437,28 @@ class SymbolDatabase:
             _LibraryRow.file_size,
             _LibraryRow.checksum,
             _LibraryRow.project,
+            _LibraryRow.symbol_count,
+            _LibraryRow.last_indexed,
         )
         clause = self._project_scope_clause(project)
         if clause is not None:
             q = q.where(clause)
         with self._Session() as session:
             rows = session.execute(q).all()
-        return {
-            row.file_path: (row.id, row.mtime, row.file_size, row.checksum, row.project)
-            for row in rows
-        }
+        best: dict[str, tuple[tuple, tuple[int, float, int, str, str]]] = {}
+        for row in rows:
+            canonical = canonical_path(row.file_path)
+            rank = (
+                row.file_path == canonical,
+                bool(row.symbol_count),
+                row.last_indexed or 0.0,
+                -row.id,
+            )
+            value = (row.id, row.mtime, row.file_size, row.checksum, row.project)
+            current = best.get(canonical)
+            if current is None or rank > current[0]:
+                best[canonical] = (rank, value)
+        return {path: entry[1] for path, entry in best.items()}
 
     # ------------------------------------------------------------------
     # Public API — write (used by SymbolIndexManager)
@@ -351,19 +478,38 @@ class SymbolDatabase:
         """
         Insert or fully replace a library and its symbols in one transaction.
         Returns the number of symbols stored.
+
+        The path is stored canonicalized.  Existing rows are replaced by
+        canonical path identity (any alias of the same physical file) and by
+        the exact ``(project, library_name)`` identity (path relocation).
         """
         now = time.time()
+        canonical = canonical_path(file_path)
+        canonical_key = canonical_path_key(canonical)
         with self._Session() as session:
-            # Always delete any existing row for this path (symbols are removed
-            # via ON DELETE CASCADE) and insert a fresh record.  This avoids
-            # any risk of stale data from a partial or in-place update.
-            session.execute(
-                _LibraryRow.__table__.delete().where(_LibraryRow.file_path == file_path)
-            )
+            existing = session.execute(
+                select(
+                    _LibraryRow.id,
+                    _LibraryRow.file_path,
+                    _LibraryRow.project,
+                    _LibraryRow.library_name,
+                )
+            ).all()
+            delete_ids = {
+                row.id
+                for row in existing
+                if canonical_path_key(row.file_path) == canonical_key
+                or (row.project == project and row.library_name == library_name)
+            }
+            if delete_ids:
+                session.execute(delete(_SymbolRow).where(_SymbolRow.library_id.in_(delete_ids)))
+                session.execute(
+                    _LibraryRow.__table__.delete().where(_LibraryRow.id.in_(delete_ids))
+                )
 
             lib_row = _LibraryRow(
                 library_name=library_name,
-                file_path=file_path,
+                file_path=canonical,
                 file_size=file_size,
                 mtime=mtime,
                 checksum=checksum,
@@ -402,16 +548,23 @@ class SymbolDatabase:
         mtime: float,
         file_size: int,
         checksum: str,
+        file_path: str | None = None,
     ) -> None:
         """
         Update only the file metadata (mtime, size, checksum) for a library
-        whose content has not changed — avoids a full reparse.
+        whose content has not changed — avoids a full reparse.  When
+        *file_path* is given it is canonicalized and stored (path relocation).
         """
+        values: dict[str, object] = {
+            "mtime": mtime,
+            "file_size": file_size,
+            "checksum": checksum,
+        }
+        if file_path is not None:
+            values["file_path"] = canonical_path(file_path)
         with self._Session() as session:
             session.execute(
-                _LibraryRow.__table__.update()
-                .where(_LibraryRow.id == lib_id)
-                .values(mtime=mtime, file_size=file_size, checksum=checksum)
+                _LibraryRow.__table__.update().where(_LibraryRow.id == lib_id).values(**values)
             )
             session.commit()
 
@@ -553,10 +706,7 @@ class SymbolDatabase:
             rows = (
                 session.execute(
                     select(_SymbolRow)
-                    .where(
-                        _SymbolRow.library_name == library_name,
-                        _SymbolRow.library_id.in_(ids),
-                    )
+                    .where(_SymbolRow.library_id.in_(ids))
                     .order_by(_SymbolRow.file_index)
                 )
                 .scalars()
@@ -612,58 +762,73 @@ class SymbolDatabase:
             rows = session.execute(q.order_by(_LibraryRow.library_name)).scalars().all()
         return [self._orm_to_library(r) for r in rows]
 
+    @staticmethod
+    def _library_row_rank(row: _LibraryRow) -> tuple:
+        canonical = canonical_path(row.file_path)
+        return (
+            row.file_path == canonical,
+            bool(row.symbol_count),
+            row.last_indexed or 0.0,
+            -row.id,
+        )
+
+    def _select_library_row(
+        self,
+        session,
+        name: str,
+        project: str | None,
+        exact: bool = False,
+    ) -> _LibraryRow | None:
+        """Deterministically pick one library row for *name* in *project* scope.
+
+        Legacy databases may contain duplicate rows for the same nickname
+        (alias paths or repeated relocation).  Never uses ``scalar_one`` on a
+        potentially multi-row query: canonical alias rows and duplicate
+        identities are ranked deterministically (exact canonical path,
+        non-empty symbol set, newest index time, lowest id).
+        """
+        q = select(_LibraryRow).where(_LibraryRow.library_name == name)
+        if exact:
+            q = q.where(_LibraryRow.project == project)
+            rows = session.execute(q).scalars().all()
+            return max(rows, key=self._library_row_rank) if rows else None
+        if project == "":
+            q = q.where(_LibraryRow.project == "")
+        elif project is not None:
+            q = q.where(or_(_LibraryRow.project == "", _LibraryRow.project == project))
+        rows = session.execute(q).scalars().all()
+        if not rows:
+            return None
+        if project:
+            project_rows = [r for r in rows if r.project == project]
+            if project_rows:
+                rows = project_rows
+            else:
+                rows = [r for r in rows if r.project == ""]
+        return max(rows, key=self._library_row_rank) if rows else None
+
     def _effective_library_ids(self, library_name: str, project: str | None) -> list[int]:
-        """Ids of the *library_name* rows visible in *project* scope.
+        """Ids of the *library_name* row visible in *project* scope.
 
         Shadow semantics (mirror of the index reader): within a project
         scope the project's own row of a nickname shadows the global row —
         KiCad lets a project sym-lib-table override a global library of the
         same name, and the reader drops the shadowed global entry.  So a
-        project scope resolves to the project row(s) when any exist, else
-        the global row(s).  Global scope (``''``) → global rows only;
-        ``None`` → every matching row.
+        project scope resolves to one deterministic project row when any
+        exist, else one deterministic global row.  Global scope (``''``) →
+        one global row; ``None`` → one deterministic row across scopes.
         """
         with self._Session() as session:
-            q = select(_LibraryRow.id, _LibraryRow.project).where(
-                _LibraryRow.library_name == library_name
-            )
-            if project == "":
-                q = q.where(_LibraryRow.project == "")
-            elif project is not None:
-                q = q.where(or_(_LibraryRow.project == "", _LibraryRow.project == project))
-            pairs = session.execute(q).all()
-        if project is None:
-            return [p[0] for p in pairs]
-        if project:
-            proj_ids = [p[0] for p in pairs if p[1] == project]
-            if proj_ids:
-                return proj_ids
-        return [p[0] for p in pairs if p[1] == ""]
+            row = self._select_library_row(session, library_name, project)
+        return [row.id] if row is not None else []
 
     def get_library_by_name(self, name: str, project: str | None = None) -> LibraryRecord | None:
         """Look up a single library record by library_name, scoped to
         *project* when given.  In a project scope a project-owned row
         shadows a same-nickname global row (see ``_effective_library_ids``);
-        ``None`` returns the first matching row deterministically."""
+        ``None`` returns a deterministic row across scopes."""
         with self._Session() as session:
-            q = select(_LibraryRow).where(_LibraryRow.library_name == name)
-            if project is None:
-                # Un-scoped legacy lookup: same-nickname rows can exist across
-                # scopes — pick the first deterministically instead of raising.
-                q = q.order_by(_LibraryRow.id).limit(1)
-            elif project == "":
-                q = q.where(_LibraryRow.project == "")
-            else:
-                # Shadow semantics: the project's own row wins over the global
-                # row of the same nickname.
-                q = q.where(or_(_LibraryRow.project == "", _LibraryRow.project == project))
-                rows = session.execute(q).scalars().all()
-                if not rows:
-                    return None
-                proj_row = next((r for r in rows if r.project == project), None)
-                row = proj_row or rows[0]
-                return self._orm_to_library(row)
-            row = session.execute(q).scalar_one_or_none()
+            row = self._select_library_row(session, name, project)
         return self._orm_to_library(row) if row else None
 
     def get_library_by_name_exact(self, name: str, project: str) -> LibraryRecord | None:
@@ -676,12 +841,7 @@ class SymbolDatabase:
         deletes.
         """
         with self._Session() as session:
-            row = session.execute(
-                select(_LibraryRow).where(
-                    _LibraryRow.library_name == name,
-                    _LibraryRow.project == project,
-                )
-            ).scalar_one_or_none()
+            row = self._select_library_row(session, name, project, exact=True)
         return self._orm_to_library(row) if row else None
 
     def get_symbol_file_index(
