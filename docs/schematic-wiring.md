@@ -33,6 +33,50 @@ The full agent loop, evidence table, negative control and gap links are
 documented in `docs/pcb-workflow.md`; no legacy pair-wiring entry points are
 used.
 
+ ## Review severity tiers
+
+Read-only schematic reviews separate **blocking** from **advisory** findings.
+Every finding keeps its existing fields and gains
+`severity: "blocking" | "advisory"`; reports and per-sheet objects add
+`summary.blocking_count` / `summary.advisory_count` and normalized
+`blocking_findings` / `advisory_findings` arrays without changing or removing
+`violations`, `label_issues`, connectivity arrays, metrics or existing counts.
+`clean` is true only when filters match, preconditions hold (baseline and ERC
+available, ERC zero counted findings for wiring), and `blocking_count == 0`.
+
+- **Wiring blocking**: unconnected pins/nets, shorts/multi-connections,
+  dangling wire ends, missing/extra junctions, cross-sheet
+  unconnected/extra connections, hierarchy structural issues,
+  `label_unattached`, `stacked_label`, `conflicting_label_names`,
+  `invalid_label_name`, `label_overlap_wire`, ERC unavailable or non-zero
+  counted errors/warnings, unavailable baseline and filter mismatch/no match.
+- **Wiring advisory**: `label_overlap_symbol`, `label_overlap_text`,
+  `long_wire`, `wire_crossing`, `edge_hugging_wire`, `tight_channel_wire` and
+  `unaligned_stub` remain visible but do not fail `clean`.
+- **Placement blocking**: `violations` (all hard placement rules),
+  `unplaced`, `ungrouped`, filter mismatch and `success: false`.
+- **Placement advisory**: `isolated_symbol`, `orientation_inconsistency`,
+  alignment deviations and `same_kind_misaligned` remain visible but do not
+  fail `clean`.
+- **ERC severity collision**: the embedded `erc` block mirrors `run_erc`
+  unchanged, so ERC items keep KiCad's `severity` (`error`/`warning`).
+  Normalized ERC entries in `blocking_findings` carry
+  `severity: "blocking"` and preserve the original value as
+  `source_severity`.
+
+Placement aggregates sum per-sheet counts and concatenate findings. Wiring
+aggregates keep per-sheet counts local and deduplicate identical full-field
+findings across sheets into the top-level arrays/counts; distinct findings,
+including synthetic preconditions with different fields or `sheet_path`
+attribution, are retained. Normalized wiring lists do not double-count
+hierarchy-issue mirrors that legacy `cross_sheet_unconnected` also exposes:
+the original `hierarchy_issues` entry remains blocking, while genuine
+cross-sheet faults (`logical_net_not_realized`) and
+`cross_sheet_extra_connection` remain blocking. Legacy detailed arrays retain
+their mirrors and touched-sheet views. A hierarchy with only advisory findings
+stays `clean: true`, while any blocking finding on any selected sheet keeps
+aggregate `clean: false`.
+
 ## Files
 
 - `kcaa/tools/schematic_hierarchy_plan.py` — shared internal hierarchy model

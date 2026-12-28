@@ -689,10 +689,21 @@ violations/deviations/baselines/max deviation, orientation inconsistency,
 same-kind alignment, group bbox/density/blank ratio, spacing distribution,
 isolated symbols, estimated crossings/wirelength and `sheet_symbols`;
 multi-sheet aggregate `metrics` concatenates alignment deviations/baselines
-and takes the maximum deviation across sheets. `clean` is true
-only when the sheet/filter matched, hard violations are zero and blocking
-readability problems are zero (ungrouped, unplaced, isolated, alignment/
-orientation/same-kind deviations); empty filters are never clean. `groups`
+and takes the maximum deviation across sheets. Findings use a two-tier
+contract: every finding keeps its existing fields and gains `severity:
+"blocking" | "advisory"`; report top level and each sheet carry
+`summary.blocking_count`/`summary.advisory_count` and additive
+`blocking_findings`/`advisory_findings` arrays (existing `violations`,
+`ungrouped`, `unplaced` and metrics arrays remain unchanged). **Blocking**:
+any `violations` entry (all hard rules above), non-empty `unplaced`,
+non-empty `ungrouped`, filter mismatch/no match and `success: false`.
+**Advisory**: `isolated_symbol` (power symbols and valid isolated cases are
+not hidden), `orientation_inconsistency`, alignment deviations and
+`same_kind_misaligned`; they stay visible with severity/counts but do not
+fail `clean`. `clean` is true only when the filter matched and there are no
+blocking findings; empty filters are never clean. Aggregate `clean` is true
+when all selected sheets have only advisory findings, counts sum per sheet,
+and any blocking finding keeps it false. `groups`
 and `sheet_paths`/`sheet_path` filter the report; unmatched names are in
 `unmatched_groups`/`unmatched` and `unmatched_sheet_paths`.
 `alignment_violations`/`alignment_deviations` compare placement origins
@@ -734,11 +745,40 @@ with symbols/text/wires — distinct-position same-text labels are valid
 connectivity and are not flagged), aesthetic metrics (wirelength, detour,
 crossings, edge hugging, tight channels, unaligned stubs, label overlaps), and
 embeds existing `run_erc` output unchanged (aggregated per sheet/ref/net) in
-`erc`. `clean` requires matched filters (when supplied), no connectivity/label/
-hierarchy/aesthetic blocking issue, and ERC available with zero counted
-findings; unavailable ERC keeps the report usable but `clean: false`. A
-non-empty `nets` or `sheet_paths` filter matching nothing returns
-`filter_matched: false` and `clean: false`. Overlay convention matches
+`erc`. Findings use a two-tier contract: every finding keeps its existing
+fields and gains `severity: "blocking" | "advisory"`; report top level and
+each sheet carry `summary.blocking_count`/`summary.advisory_count` and
+additive `blocking_findings`/`advisory_findings` arrays (existing
+`label_issues`, connectivity arrays, metrics and counts remain unchanged).
+**Blocking**: `unconnected_pins`, `unconnected_nets`,
+`multi_connections`/shorts, `dangling_wire_ends`, `missing_junctions`,
+`extra_junctions`, cross-sheet unconnected (`logical_net_not_realized`)/extra
+connections, hierarchy structural issues (`hierarchical_label_missing_sheet_pin`,
+`hierarchical_label_shape_mismatch`, `sheet_pin_missing_hierarchical_label`;
+their legacy `cross_sheet_unconnected` mirrors are not repeated in
+`blocking_findings`), `label_unattached`, `stacked_label`,
+`conflicting_label_names`, `invalid_label_name`, `label_overlap_wire`, ERC
+unavailable or non-zero counted errors/warnings, baseline unavailable and
+filter mismatch/no match. **Advisory**: `label_overlap_symbol`,
+`label_overlap_text`, `long_wire`, `wire_crossing`, `edge_hugging_wire`,
+`tight_channel_wire` and `unaligned_stub` remain fully visible with severity
+`advisory` but do not fail `clean`. `erc` keeps KiCad's original violation
+`severity` (`error`/`warning`) unchanged; the normalized ERC entries added to
+`blocking_findings` carry `severity: "blocking"` and preserve the original in
+`source_severity` (the severity-field collision is explicit and tested).
+`clean` requires matched filters (when supplied), no blocking findings,
+baseline netlist available, and ERC available with zero counted findings;
+advisory-only findings keep `clean: true`, while unavailable ERC keeps the
+report usable with `clean: false`. A non-empty `nets` or `sheet_paths` filter
+matching nothing returns `filter_matched: false` and `clean: false`.
+Aggregate `clean` stays true when every selected sheet has only advisory
+findings. Top-level normalized arrays deduplicate identical canonical findings
+across sheets using full-field JSON identity (distinct findings and synthetic
+preconditions with different fields or `sheet_path` are retained), and
+top-level counts match those arrays; per-sheet counts remain local. Legacy
+detailed arrays (`hierarchy_issues`, `cross_sheet_unconnected`,
+`cross_sheet_extra_connections`, `label_issues`) keep mirrors and
+touched-sheet views. Overlay convention matches
 placement review (`review_wiring_<sheet_token>_<stem>.png`; single-sheet
 keeps `review_wiring_<stem>.png`). Review only reports — never fixes or
 rolls back. Registered in the full profile only (kicad-cli netlist/ERC
