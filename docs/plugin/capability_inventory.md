@@ -100,9 +100,10 @@ The route planning and detail execution tools — `pcb_route_plan` (read-only
 Stage A/B report) and `pcb_route_execute` (Stage C per-subnet execution) —
 are part of the PCB routing surface, not the schematic/symbol inventory
 counted above.  Their contract (plan handle, coarse soft-corridor
-intent report, opt-in detailed guide, selector/overrides, corridor/layer/
-via-budget checks, atomic writes, stale-plan refusal and independent DRC
-review) is documented in `README.md` and `docs/pcb-routing.md`.
+intent report, corridor layer coverage and planned transition/via budget,
+opt-in detailed guide, selector/overrides, corridor/layer/via-budget
+checks, atomic writes, stale-plan refusal and independent DRC review) is
+documented in `README.md` and `docs/pcb-routing.md`.
 
 ### 1.2 Defer — valid tools outside the plugin profile (1 tool)
 

@@ -12,6 +12,7 @@ import time
 
 import pytest
 import sexpdata
+from shapely.geometry import LineString, box
 
 from kcaa.router.global_route import guide_to_waypoints
 from kcaa.router.path_postprocess import OutputSegment, OutputVia
@@ -421,8 +422,9 @@ def test_plan_is_read_only_and_reports_soft_intent_and_hotspots(board_copy):
 
     net_intents = {entry["net"]: entry for entry in plan["nets"]}
     assert set(net_intents) == {"GND", "VCC"}
+    assert net_intents["GND"]["allowed_layers"] == ["F.Cu", "In1.Cu"]
+    assert net_intents["VCC"]["allowed_layers"] == ["F.Cu"]
     for intent in net_intents.values():
-        assert set(intent["allowed_layers"]) == {"F.Cu", "In1.Cu", "In2.Cu", "B.Cu"}
         assert intent["via_preference"] == "minimize"
         assert intent["subnets"]
         assert intent["topology"]["edges"]
@@ -459,10 +461,11 @@ def test_plan_is_read_only_and_reports_soft_intent_and_hotspots(board_copy):
     assert gnd["to"]["ref"] == "R1"
     assert gnd["preferred_layers"] == ["In1.Cu", "F.Cu"]
     assert gnd["via_budget"] == 1
-    assert gnd["allowed_layers"] == ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+    assert gnd["allowed_layers"] == ["F.Cu", "In1.Cu"]
     vcc = subnets["VCC"]
     assert vcc["preferred_layers"] == ["F.Cu"]
     assert vcc["via_budget"] == 0
+    assert vcc["allowed_layers"] == ["F.Cu"]
     priority_order = sorted(subnets.values(), key=lambda entry: entry["priority"])
     assert summary["routing_order"] == [entry["subnet_id"] for entry in priority_order]
 
@@ -585,6 +588,7 @@ def test_soft_corridor_executes_where_dense_anchor_guide_fails(tools, tmp_path):
     assert len(plan["subnets"]) == 1
     entry = plan["subnets"][0]
     assert entry["preferred_layers"] == ["F.Cu"]
+    assert entry["allowed_layers"] == ["F.Cu"]
     assert entry["via_budget"] == 0
     assert {"layer": "F.Cu", "col": 20, "row": 30} in entry["corridor"]["regions"]
     assert "anchors" not in entry
@@ -632,16 +636,31 @@ def test_soft_corridor_executes_where_dense_anchor_guide_fails(tools, tmp_path):
     max_x = ox + (max(cols) + 1) * pitch + margin + 1e-6
     min_y = oy + min(rows) * pitch - margin - 1e-6
     max_y = oy + (max(rows) + 1) * pitch + margin + 1e-6
-    y_points: list[float] = []
+    # The OBS pad is 0.4 mm square at (40.5, 50.5); with 0.25 mm track and
+    # 0.2 mm clearance the routed centreline must stay outside the pad's
+    # clearance box.  A straight corridor-centre line at y=50.5 intersects it.
+    obstacle_clearance_box = box(
+        40.5 - 0.2 - 0.125 - 0.2,
+        50.5 - 0.2 - 0.125 - 0.2,
+        40.5 + 0.2 + 0.125 + 0.2,
+        50.5 + 0.2 + 0.125 + 0.2,
+    )
     for segment in record["segments"]:
+        centerline = LineString(
+            [
+                (float(segment["x1"]), float(segment["y1"])),
+                (float(segment["x2"]), float(segment["y2"])),
+            ]
+        )
+        assert not centerline.intersects(obstacle_clearance_box), (
+            "PNS must detour locally around OBS instead of crossing its clearance box"
+        )
         for x, y in (
             (segment["x1"], segment["y1"]),
             (segment["x2"], segment["y2"]),
         ):
             assert min_x <= x <= max_x
             assert min_y <= y <= max_y
-            y_points.append(float(y))
-    assert any(abs(y - 50.0) > 0.15 for y in y_points), "PNS must detour locally around OBS"
     after = load_pcb(board)
     assert _segments_for_net(after, "REG")
     assert routing_tools.points_connected(
@@ -672,6 +691,7 @@ def test_plan_reports_unrouted_reason_and_steiner_branch_points(tmp_path):
     assert "layer_sequence" not in entry
     assert "via_points" not in entry
     assert entry["corridor"]["regions"] == []
+    assert entry["allowed_layers"] == []
     assert entry["preferred_layers"] == []
     assert entry["via_budget"] == 0
     assert entry["pads"]
@@ -794,6 +814,66 @@ def test_guide_anchor_report_converts_coordinates_and_matches_guide_to_waypoints
     assert hotspots[0]["mm"] == [11.0, 20.5]
     assert hotspots[0]["overflow"] == 2.0
     assert hotspots[0]["capacity"] == 1.0
+
+
+def test_per_net_and_unrouted_hotspots_not_truncated_by_summary_limit():
+    map_payload = {
+        "pitch_mm": 1.0,
+        "origin": [10.0, 20.0],
+        "layers": ["F.Cu", "B.Cu"],
+    }
+    assignment = {
+        "overflow_edges": [
+            {
+                "layer": "F.Cu",
+                "a": [0, 5],
+                "b": [1, 5],
+                "usage": 5.0,
+                "capacity": 1.0,
+                "overflow": 4.0,
+            },
+            {
+                "layer": "B.Cu",
+                "a": [2, 0],
+                "b": [3, 0],
+                "usage": 2.0,
+                "capacity": 1.0,
+                "overflow": 1.0,
+            },
+        ],
+        "subnets": [
+            {
+                "net": "N",
+                "from": {"ref": "P1", "pad": "1"},
+                "to": {"ref": "P2", "pad": "1"},
+                "path": [
+                    {"layer": "B.Cu", "col": 2, "row": 0},
+                    {"layer": "B.Cu", "col": 3, "row": 0},
+                ],
+                "vias": [],
+                "cost": 2.0,
+            }
+        ],
+        "unrouted": [
+            {
+                "net": "SEALED",
+                "from": {"ref": "U1", "pad": "1", "xy": [13.0, 20.5]},
+                "to": {"ref": "U2", "pad": "1", "xy": [13.0, 29.5]},
+                "reason": "no path found",
+            }
+        ],
+    }
+    summary, net_intents, subnets, unrouted, _entries = routing_tools._build_plan_report(
+        assignment, map_payload, 1
+    )
+    assert len(summary["hotspots"]) == 1
+    assert summary["hotspots"][0]["layer"] == "F.Cu"
+    assert [hotspot["layer"] for hotspot in net_intents[0]["hotspots"]] == ["B.Cu"]
+    assert [hotspot["region"] for hotspot in net_intents[0]["hotspots"]] == [
+        {"a": [2, 0], "b": [3, 0]}
+    ]
+    assert subnets[0]["allowed_layers"] == ["B.Cu"]
+    assert [hotspot["layer"] for hotspot in unrouted[0]["hotspots"]] == ["B.Cu"]
 
 
 def test_execute_subset_writes_only_selected_net(monkeypatch, tools, board_copy):
@@ -1079,6 +1159,37 @@ def test_execute_waypoint_violation_returns_evidence_and_writes_no_copper(
     assert not Path(board_copy + ".bak").exists()
 
 
+def test_execute_soft_corridor_layer_not_allowed_is_actionable(monkeypatch, tools, board_copy):
+    plan = _plan(board_copy, nets=["VCC"], options=_options(max_iterations=1))
+    entry = plan["subnets"][0]
+    assert entry["allowed_layers"] == ["F.Cu"]
+    calls: list = []
+
+    def fake_route(req, data=None, *, cancel=None):
+        calls.append(req)
+        result = _fake_route_follow(req, data)
+        assert result.segments
+        result.segments[0].layer = "B.Cu"
+        result.layers_used = ["B.Cu"]
+        return result
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+    before = Path(board_copy).read_bytes()
+    result = _execute(tools, plan["plan_id"], board_copy, selector={"nets": ["VCC"]})
+    assert result["success"] is False
+    assert result["written"] is False
+    assert len(calls) == 1, "no internal automatic retry is allowed"
+    record = result["results"][0]
+    assert record["status"] == "corridor-violation"
+    assert record["failure_category"] == "layer_not_allowed"
+    assert record["disallowed_layers"] == ["B.Cu"]
+    assert record["allowed_layers"] == ["F.Cu"]
+    assert record["suggested_action"]
+    assert record["route"]["segments"]
+    assert Path(board_copy).read_bytes() == before
+    assert not Path(board_copy + ".bak").exists()
+
+
 def test_execute_corridor_violation_returns_outside_point_and_writes_no_copper(
     monkeypatch, tools, board_copy
 ):
@@ -1130,6 +1241,56 @@ def test_execute_route_failure_returns_structured_evidence_without_retry(
     assert record["suggested_action"]
     assert "too deep" in record["reason"]
     assert record["route"]["failed_path"] == [[50.0, 29.5], [52.0, 30.5]]
+    assert Path(board_copy).read_bytes() == before
+    assert not Path(board_copy + ".bak").exists()
+
+
+def test_execute_soft_corridor_via_site_failure_is_actionable(monkeypatch, tools, board_copy):
+    plan = _plan(board_copy, nets=["GND"], options=_options(max_iterations=1))
+    calls: list = []
+
+    def fake_route(req, data=None, *, cancel=None):
+        calls.append(req)
+        raise RouteFailure(
+            "no DRC-clean via spot near requested (40.500, 30.500) within "
+            "tolerance 1.5mm on In1.Cu -> F.Cu; move the via anchor or raise its tol_mm"
+        )
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+    before = Path(board_copy).read_bytes()
+    result = _execute(tools, plan["plan_id"], board_copy, selector={"nets": ["GND"]})
+    assert result["success"] is False
+    assert result["written"] is False
+    assert len(calls) == 1, "no internal automatic retry is allowed"
+    record = result["results"][0]
+    assert record["status"] == "route-failure"
+    assert record["failure_kind"] == "via-site failure"
+    assert record["failure_category"] == "via_site_unavailable"
+    assert "via" in record["suggested_action"].lower()
+    assert record["violated_waypoints"]
+    assert Path(board_copy).read_bytes() == before
+    assert not Path(board_copy + ".bak").exists()
+
+
+def test_execute_soft_corridor_via_pairs_restriction_is_reported(tools, board_copy):
+    plan = _plan(board_copy, nets=["GND"], options=_options(max_iterations=1))
+    subnet_id = plan["subnets"][0]["subnet_id"]
+    before = Path(board_copy).read_bytes()
+    result = _execute(
+        tools,
+        plan["plan_id"],
+        board_copy,
+        selector={"subnet_ids": [subnet_id]},
+        overrides={subnet_id: {"via_pairs": [["F.Cu", "B.Cu"]]}},
+    )
+    assert result["success"] is False
+    assert result["written"] is False
+    record = result["results"][0]
+    assert record["status"] == "route-failure"
+    assert record["failure_kind"] == "via-transition failure"
+    assert record["failure_category"] == "via_transition_not_allowed"
+    assert "via_pairs" in record["reason"]
+    assert record["suggested_action"]
     assert Path(board_copy).read_bytes() == before
     assert not Path(board_copy + ".bak").exists()
 
@@ -1476,6 +1637,14 @@ def test_plan_and_execute_validation_errors(monkeypatch, tools, board_copy):
         overrides={vcc_id: {"via_pairs": [["F.Cu"]]}},
     )
     assert bad_via_pairs["reason"] == "invalid_argument"
+    bad_layer_hint = _execute(
+        tools,
+        plan["plan_id"],
+        board_copy,
+        overrides={vcc_id: {"layer_hint": "F.Cu"}},
+    )
+    assert bad_layer_hint["reason"] == "invalid_argument"
+    assert "waypoints" in bad_layer_hint["error"]
     bad_skip = _execute(
         tools,
         plan["plan_id"],

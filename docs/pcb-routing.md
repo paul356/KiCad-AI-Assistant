@@ -183,14 +183,19 @@ Batch routing follows an explicit agent-owned loop:
 The engine stays deterministic.  There is no automatic DRC→rework loop and
 no internal automatic re-negotiation, corridor retry or rework in the
 detail executor; the agent reviews the coarse route intent, chooses
-nets/order/layer hints or skips subnets, executes the selected subset, and
-reviews DRC separately with `run_drc_check`.  Manual single-net primitives
-(`pcb_route_pad_to_pad`, `pcb_route_diff_pair`) and the localized repair
-primitive (`pcb_route_points`) remain available with unchanged contracts.
+nets/order or skips subnets, supplies explicit waypoint overrides where
+needed, executes the selected subset, and reviews DRC separately with
+`run_drc_check`.  Manual single-net primitives (`pcb_route_pad_to_pad`,
+`pcb_route_diff_pair`) and the localized repair primitive
+(`pcb_route_points`) remain available with unchanged contracts.
 
 The default contract is **net/subnet-level soft intent**: the plan reports
-ordered coarse region corridors, layers and via preference, and Stage C lets
-PNS own the actual path, local detours, layer transitions and via sites.
+ordered coarse region corridors, the corridor's layer sequence and a via
+budget (one planned transition per corridor layer change).  Stage C lets
+PNS own the actual path geometry, local detours around obstacles, tolerance
+of waypoint gates and micro-shift of the via site within its tolerance.
+P0 keeps the corridor's layer transitions fixed; PNS choosing additional
+layer transitions or extra vias within a spare via budget is a P1 follow-up.
 Dense per-node anchor chains are an explicit debug/opt-in view only.
 
 ### Stage A/B: `pcb_route_plan`
@@ -234,15 +239,19 @@ self-contained LLM-readable report.  Default (`detail: "soft"`):
 * `summary`: `iterations`, `converged`, `total_overflow`, `assigned` /
   `unassigned` counts, `all_routed`, selected `nets`, grid `pitch_mm` /
   `origin_mm` / `layers`, `routing_order` (subnet ids ordered by routing
-  priority) and `hotspots`.  Each hotspot is one overflow edge with
-  `layer`, region grid coordinates `region.a` / `region.b`, millimetre
-  midpoint `mm`, `overflow`, `usage`, `capacity`, `affected_nets` (nets
-  whose corridor traverses that edge or whose pad sits in the cell),
-  `pads` (nearby pads with `ref`/`pad`/`net`/`mm`/`layers`) and
-  `nearby_refs`.
+  priority) and `hotspots`.  `summary.hotspots` is capped at
+  `max_hotspots`; each hotspot is one overflow edge with `layer`, region
+  grid coordinates `region.a` / `region.b`, millimetre midpoint `mm`,
+  `overflow`, `usage`, `capacity`, `affected_nets` (nets whose corridor
+  traverses that edge or whose pad sits in the cell), `pads` (nearby pads
+  with `ref`/`pad`/`net`/`mm`/`layers`) and `nearby_refs`.  Per-net and
+  per-unrouted `hotspots` include all matching overflow edges and are not
+  truncated by `max_hotspots`.
 * `nets`: one coarse intent per selected net with `status`, `priority`,
-  `difficulty`, `estimated_cost`, `allowed_layers`, `preferred_layers`,
-  `via_budget`, `via_preference` (`"minimize"`), `subnets` ids, `pads`,
+  `difficulty`, `estimated_cost`, `allowed_layers` (ordered board-stack
+  union of planned corridor layers), `preferred_layers` (corridor
+  traversal order), `via_budget` (sum of planned corridor layer
+  transitions), `via_preference` (`"minimize"`), `subnets` ids, `pads`,
   `topology` (`edges` with endpoints and `steiner_points` for the coarse
   tree), per-subnet `corridors` and net-scoped `hotspots`; unrouted nets
   also carry their `unrouted` reasons/pads/actions.
@@ -251,14 +260,17 @@ self-contained LLM-readable report.  Default (`detail: "soft"`):
   `xy`), `status` (`"planned"`), `steiner_branch`, `priority`,
   `difficulty`, `estimated_cost`, `corridor` (ordered coarse regions
   `{"layer", "col", "row"}` on `pitch_mm`/`origin_mm`, plus
-  `soft_margin_mm`), `allowed_layers` (all plan copper layers),
-  `preferred_layers` (ordered layer runs along the corridor),
-  `via_budget` (number of corridor layer transitions) and
-  `via_preference`.
+  `soft_margin_mm`), `allowed_layers` (ordered board-stack subset covered
+  by the corridor; Stage C rejects routes using any other layer),
+  `preferred_layers` (corridor traversal order), `via_budget` (number of
+  planned corridor layer transitions; P0 fixes the transition sequence)
+  and `via_preference`.
 * `unrouted`: one entry per unassigned subnet with `subnet_id`, `net`,
-  `from` / `to`, the same soft intent fields, a structured `reason`,
-  endpoint `pads`, `nearby_pads`, `nearby_refs`, linked `hotspots` and an
-  actionable `suggested_action`.
+  `from` / `to`, the same soft intent fields (empty `corridor` /
+  `allowed_layers` / `preferred_layers` and `via_budget: 0`), a structured
+  `reason`, endpoint `pads`, `nearby_pads`, `nearby_refs`, linked
+  `hotspots` (all matching overflow edges) and an actionable
+  `suggested_action`.
 
 The default report **does not contain** dense per-node anchor chains,
 `layer_sequence`, `via_points` or legacy `cost`.  Pass
@@ -329,8 +341,8 @@ result = await pcb_route_execute(
                 {"kind": "waypoint", "pos": [30.5, 30.5], "tol_mm": 0.25},
                 {"kind": "via", "pos": [40.5, 30.5], "to_layer": "B.Cu"},
             ],
-            "layer_hint": "F.Cu",        # optional
-            "via_pairs": [["F.Cu", "B.Cu"]],  # optional layer order
+            "layer_hint": "F.Cu",        # only with explicit waypoints
+            "via_pairs": [["F.Cu", "B.Cu"]],  # restrict transitions
         },
         # {"skip": True} skips a subnet
     },
@@ -344,16 +356,26 @@ result = await pcb_route_execute(
 * **Default execution uses the soft corridor** from the plan registry
   (matched by `plan_id` + `pcb_path`, independent of whether the plan
   report was requested with detailed or soft detail).  The corridor's
-  ordered regions are translated by the PNS router into sparse, tolerant
-  gates (corners, layer changes and roughly every 3 mm along straight
-  runs); PNS chooses the actual path, local detours, layer transitions and
-  via sites.  A missed soft gate is informational and does not fail the
-  route.  PNS still gives the plan meaningful guidance: route copper must
-  stay inside the corridor tube (corridor cells buffered by
-  `soft_margin_mm`, one grid pitch by default), use only `allowed_layers`,
-  and respect `via_budget`; local detours around obstacles inside the tube
-  are accepted.  The route is executed once per subnet — there is no
-  automatic re-negotiation, corridor retry or rework loop.
+  ordered regions are translated by the PNS router into sparse waypoint
+  gates (corners and roughly every 3 mm along straight runs) plus one
+  required via gate per corridor layer change.  PNS owns the actual path
+  geometry, local detours around obstacles, waypoint-gate tolerance and
+  micro-shift of the via site within the gate tolerance (default
+  `max(1.5 * pitch, 0.75)` mm).  P0 fixes the corridor layer sequence and
+  via count (`via_budget` = planned transitions); PNS choosing alternative
+  layer transitions or extra vias within a spare budget is a P1 follow-up.
+  Missed waypoint gates are informational and skipped, but via gates are
+  mandatory layer transitions: if no DRC-clean site exists within tolerance
+  (or `via_pairs` excludes a required transition), the subnet returns
+  `route-failure` with an actionable `failure_category`
+  (`via_site_unavailable` or `via_transition_not_allowed`) and
+  `suggested_action`, and writes no copper.  PNS still gives the plan
+  meaningful guidance: route copper must stay inside the corridor tube
+  (corridor cells buffered by `soft_margin_mm`, one grid pitch by default),
+  use only `allowed_layers` (the corridor layer set), and respect
+  `via_budget`; local detours around obstacles inside the tube are
+  accepted.  The route is executed once per subnet — there is no automatic
+  re-negotiation, corridor retry or rework loop.
 * `overrides` is keyed by `subnet_id` from the plan report.  `skip: true`
   skips the subnet.  Supplying `waypoints` (same anchor schema as
   `pcb_route_pad_to_pad`; via entries carry layer transitions) replaces
@@ -362,21 +384,28 @@ result = await pcb_route_execute(
   `include_detailed_guide=True` plan can be passed back directly (their
   informational `layer` / `from_layer` keys are accepted and ignored),
   waypoint violations fail that subnet, and the soft corridor tube check
-  is not applied.  `layer_hint` and `via_pairs` alone refine the soft
-  corridor's layer order / allowed transitions.  Unknown override keys,
-  unknown subnet ids, unknown anchor kinds and invalid values return
+  is not applied.  `layer_hint` is honored only together with explicit
+  `waypoints`; supplying it alone with the default soft corridor returns
+  `invalid_argument` because the corridor fixes the layer sequence.
+  `via_pairs` with the default soft corridor can only restrict which
+  corridor transitions are allowed; it does not rewrite the corridor layer
+  sequence, and omitting a required transition fails with
+  `via_transition_not_allowed`.  Unknown override keys, unknown subnet ids,
+  unknown anchor kinds and invalid values return
   `{"error", "reason": "invalid_argument", ...}` without writing.
 * Under the soft corridor contract, route failures are reported per subnet
   with structured evidence and actionable direction (`failure_category`,
   `suggested_action`) alongside the existing `status` / `reason`:
   * `corridor-violation` with `outside_point` (centreline left the
-    corridor tube), `disallowed_layers` (used a layer outside
-    `allowed_layers`), or `via_count` / `via_budget` (exceeded the via
-    budget), plus the `route` geometry;
+    corridor tube), `disallowed_layers` (used a layer outside the
+    corridor's `allowed_layers`), or `via_count` / `via_budget` (exceeded
+    the planned via budget), plus the `route` geometry;
   * every emitted via is checked with `kcaa/router/via_check.py` before it
     is written (`via-violation` with `via_violations`);
   * router `RouteFailure`s return `route-failure` with `failure_kind`,
-    `violated_waypoints` / `route` evidence;
+    `violated_waypoints` / `route` evidence; via-gate failures use
+    `failure_category` `via_site_unavailable` or
+    `via_transition_not_allowed`;
   * explicit-waypoint overrides keep the historical `waypoint-violation`
     status with `violated_waypoints` and `route` evidence.
   Failed subnets write no copper; other selected subnets still run
@@ -419,7 +448,7 @@ Plan lifecycle and re-entrancy:
 After execution, review independently with `run_drc_check` (plus
 `get_ratsnest` / `list_tracks` / `pcb_get_length_report` as needed).  DRC
 classification and any rework decisions belong to the agent's outer loop:
-replan with `pcb_route_plan`, adjust corridor/layer/order or supply
+replan with `pcb_route_plan`, adjust the selected nets/order or supply
 explicit `pcb_route_execute` `waypoints` overrides, or delete/repair copper
 with `pcb_delete_tracks`, `pcb_delete_vias`, `pcb_route_pad_to_pad` or
 `pcb_route_points`.
@@ -432,7 +461,9 @@ follow-ups are tracked separately:
 
 * **P1:** preflight/dry-run execution mode; selective replan / checkpoint
   flow for partially executed plans; iteration budget, `stopped_reason`
-  and trend reporting; fuller structured failure classification taxonomy.
+  and trend reporting; fuller structured failure classification taxonomy;
+  true Stage-C freedom to choose alternative layer transitions or extra
+  vias within a larger budget (P0 fixes the corridor layer sequence/count).
 * **P2:** placement-routing feedback and routing metrics; any further
   negotiation automation.  Manual routing primitives stay unchanged and no
   automatic DRC→rework loop is introduced.

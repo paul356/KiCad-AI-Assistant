@@ -267,8 +267,10 @@ class RouteRequest:
     ) = None  # internal: candidate pad for auto-retry; not a user knob
     # Optional soft corridor guide: ordered coarse region cells plus allowed /
     # preferred layers and via preference.  The PNS router translates it into
-    # sparse soft gates so local detours, layer transitions and via sites are
-    # chosen by the geometry engine instead of a dense pinned anchor chain.
+    # sparse tolerant waypoint gates plus one required via gate per corridor
+    # layer change; the geometry engine owns local path geometry, detours and
+    # the via-site micro-shift within tolerance (the corridor layer sequence
+    # and via count stay fixed in P0).
     soft_corridor: dict | None = None
 
 
@@ -1844,9 +1846,10 @@ def auto_route_pair(
             # current leg layer, via anchors switch the leg layer at a
             # DRC-validated through-via site.  The A* planner rejects
             # waypoints at entry.  A plan's soft corridor uses a sparse,
-            # tolerant gate subset of this same mechanism (see
-            # ``_soft_corridor_waypoints``); missed soft gates are skipped
-            # silently instead of failing the route.
+            # tolerant waypoint-gate subset plus required via gates from this
+            # same mechanism (see ``_soft_corridor_waypoints``); missed
+            # waypoint gates are skipped in soft mode, while via gates remain
+            # mandatory layer transitions.
             via_forbidden = [
                 poly
                 for poly, _pl, _rf, _pn, _ctr in _same_net_pad_polygons(
@@ -2049,9 +2052,11 @@ def auto_route_pair(
                             run_leg(pending_pos, end_pt, pending_layer, li=li, n_legs=n_legs)
                         except RouteFailure:
                             # Soft stop: record + skip the waypoint, keep going.
-                            # A missed soft-corridor gate is informational, not a
-                            # route failure: the geometry engine owns local
-                            # detours and the tool enforces the corridor tube.
+                            # A missed soft-corridor waypoint gate is
+                            # informational, not a route failure: the geometry
+                            # engine owns local detours and the tool enforces
+                            # the corridor tube.  (Via gates below are mandatory
+                            # layer transitions and are not skipped.)
                             violated_waypoints.append(wpt)
                             if not soft_mode:
                                 waypoint_violated = True
@@ -3595,8 +3600,9 @@ def _layer_engine_obstacles(
 _ANCHOR_SHIFT_STEP_MM = 0.2
 
 # A soft-corridor gate chain is deliberately sparse: corners, layer changes
-# and roughly every 3 mm along straight runs.  Between gates the PNS engine
-# owns the actual path, local detours, layer transitions and via sites.
+# and roughly every 3 mm along straight runs.  Between waypoint gates the PNS
+# engine owns local path geometry, detours and via-site tolerance; corridor
+# layer changes remain required via gates in P0.
 _SOFT_GATE_SPACING_MM = 3.0
 
 
@@ -3606,9 +3612,11 @@ def _soft_corridor_waypoints(corridor: dict[str, Any]) -> list[dict[str, Any]]:
     The corridor is an ordered coarse region path (``layer``/``col``/``row``
     on a ``pitch_mm`` grid rooted at ``origin_mm``).  Only corner cells,
     layer-change cells and periodic straight-run cells become gates; each
-    waypoint gate carries a one-cell soft tolerance and each via gate carries
-    a wider site tolerance so PNS can choose a local DRC-clean spot.  Callers
-    treat a missed gate as informational, not as a route failure.
+    waypoint gate carries soft tolerance, while a layer-change cell emits a
+    required via gate with a wider site tolerance so PNS can micro-shift the
+    via site within tolerance.  A missed waypoint gate is informational in
+    soft mode; via gates are mandatory layer transitions and can fail the
+    route when no DRC-clean site exists.
     """
     path = corridor.get("regions") or []
     if len(path) < 2:

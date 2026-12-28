@@ -60,13 +60,20 @@ yet legally placed.  Continue with the placement/outline steps below.
    `pcb_route_plan` / `pcb_route_execute` evidence separate from later
    repairs; never report a failed execute as a pass.
 2. The agent reads the report, selects a subnet/net subset/order and adjusts
-   only what the evidence calls for (corridor/layer hint, via pairs,
-   explicit `waypoints` override, or skipping subnets).  Replanning is an
-   explicit agent choice, never a silent retry.
+   only what the evidence calls for (`via_pairs` to restrict transitions,
+   explicit `waypoints` override, or skipping subnets; `layer_hint` is
+   accepted only with explicit `waypoints`).  Replanning is an explicit
+   agent choice, never a silent retry.
 3. Execute the reviewed selection with **pcb_route_execute**.  By default
-   PNS uses the soft corridor and owns local detours/layer transitions/via
-   sites within the corridor tube, allowed layers and via budget.  Failed
-   subnets return structured evidence (`status`, `failure_category`,
+   PNS uses the soft corridor: PNS owns local path geometry, detours,
+   waypoint-gate tolerance and via-site micro-shift, while the corridor
+   fixes the layer transition sequence and via budget in P0 (extra
+   layer/via freedom is a P1 follow-up).  Route copper must stay in the
+   corridor tube, use only `allowed_layers` and stay within `via_budget`;
+   missed waypoint gates are informational, but failed via gates return
+   `route-failure` with actionable `failure_category`
+   (`via_site_unavailable` / `via_transition_not_allowed`).  Failed subnets
+   return structured evidence (`status`, `failure_category`,
    `suggested_action`, `reason`, violated waypoints, corridor/layer/via
    exits, via violations) and write no copper.  Read the evidence before
    deciding the next call.  The deterministic reference board runs its full
@@ -77,7 +84,8 @@ yet legally placed.  Continue with the placement/outline steps below.
    `allow_same_net_contact=True` only for intentional same-net
    branches/merges.  Re-run DRC/review after repairs; do not hide failed
    subnets.  Preflight/dry-run, selective replan/checkpoints, iteration
-   budget/trend and placement-routing feedback remain P1/P2 follow-ups.
+   budget/trend, placement-routing feedback and extra Stage-C layer/via
+   freedom remain P1/P2 follow-ups.
 
 ## 3. Routing review and the rollback/repair decision
 

@@ -441,6 +441,15 @@ def _failure_violation(
     caller.  The original router message is preserved in the reason.
     """
     message = str(exc)
+    via_transition = re.search(r"via anchor at\s*\(([-0-9.]+)\s*,\s*([-0-9.]+)\)", message)
+    if via_transition is not None and "not in via_pairs" in message:
+        return [
+            (float(via_transition.group(1)), float(via_transition.group(2)))
+        ], "via-transition failure"
+    if "via_pairs" in message and (
+        "through via_pairs" in message or "anchor chain ends on layer" in message
+    ):
+        return [], "via-transition failure"
     via = re.search(r"requested\s*\(([-0-9.]+)\s*,\s*([-0-9.]+)\)", message)
     if via is not None:
         return [(float(via.group(1)), float(via.group(2)))], "via-site failure"
@@ -1163,7 +1172,15 @@ def _guide_anchor_report(
 
 
 def _soft_corridor_payload(entry: dict[str, Any], map_payload: dict[str, Any]) -> dict[str, Any]:
-    """Coarse soft corridor payload shared by the plan report and execute."""
+    """Coarse soft corridor payload shared by the plan report and execute.
+
+    The corridor's layer coverage is the real layer constraint: ``allowed_layers``
+    is the ordered board-stack subset used by the corridor, and
+    ``preferred_layers`` is the traversal order of the same layers.
+    ``via_budget`` is the number of planned corridor layer transitions (P0
+    fixes that transition sequence; PNS owns local path geometry, detours and
+    via-site tolerance).
+    """
     path = entry.get("path") or []
     origin_x, origin_y = map_payload["origin"]
     pitch = float(map_payload["pitch_mm"])
@@ -1183,11 +1200,13 @@ def _soft_corridor_payload(entry: dict[str, Any], map_payload: dict[str, Any]) -
     if len(path) < 2:
         preferred_layers = []
         regions = []
+    board_layers = [str(layer) for layer in map_payload["layers"]]
+    allowed_layers = [layer for layer in board_layers if layer in preferred_layers]
     return {
         "pitch_mm": pitch,
         "origin_mm": [float(origin_x), float(origin_y)],
         "regions": regions,
-        "allowed_layers": [str(layer) for layer in map_payload["layers"]],
+        "allowed_layers": allowed_layers,
         "preferred_layers": preferred_layers,
         "via_budget": len(entry.get("vias") or []),
         "via_preference": "minimize",
@@ -1228,7 +1247,7 @@ def _endpoint_descriptor(
 def _hotspot_report(
     assignment: dict[str, Any],
     map_payload: dict[str, Any],
-    limit: int,
+    limit: int | None,
     *,
     entries: list[dict[str, Any]] | None = None,
     pads: list[Any] | None = None,
@@ -1306,7 +1325,7 @@ def _hotspot_report(
             tuple(item["region"]["b"]),
         )
     )
-    return hotspots[:limit]
+    return hotspots if limit is None else hotspots[:limit]
 
 
 def _entry_difficulty(entry: dict[str, Any]) -> float:
@@ -1354,7 +1373,8 @@ def _build_plan_report(
         if tree is not None
         else []
     )
-    hotspots = _hotspot_report(assignment, map_payload, max_hotspots, entries=entries, pads=pads)
+    all_hotspots = _hotspot_report(assignment, map_payload, None, entries=entries, pads=pads)
+    hotspots = all_hotspots[:max_hotspots]
     metrics: dict[str, tuple[float, float]] = {}
     for entry in entries:
         if entry["status"] != "unrouted":
@@ -1388,7 +1408,7 @@ def _build_plan_report(
             "difficulty": None,
             "estimated_cost": None,
             "corridor": corridor,
-            "allowed_layers": list(layer_names),
+            "allowed_layers": list(corridor["allowed_layers"]),
             "preferred_layers": list(corridor["preferred_layers"]),
             "via_budget": int(corridor["via_budget"]),
             "via_preference": corridor["via_preference"],
@@ -1426,7 +1446,7 @@ def _build_plan_report(
             )
             relevant_hotspots = [
                 hotspot
-                for hotspot in hotspots
+                for hotspot in all_hotspots
                 if str(entry["net"]) in hotspot["affected_nets"]
                 or any(
                     (hotspot["mm"][0] - ex) ** 2 + (hotspot["mm"][1] - ey) ** 2
@@ -1485,10 +1505,13 @@ def _build_plan_report(
         planned = [item for item in items if item["status"] == "planned"]
         unrouted_items = [item for item in items if item["status"] == "unrouted"]
         preferred_layers: list[str] = []
+        allowed_layers_set: set[str] = set()
         for item in planned:
             for layer in item["preferred_layers"]:
                 if layer not in preferred_layers:
                     preferred_layers.append(layer)
+            allowed_layers_set.update(str(layer) for layer in item["allowed_layers"])
+        net_allowed_layers = [layer for layer in layer_names if layer in allowed_layers_set]
         steiner_points: list[list[float]] = []
         seen_points: set[tuple[float, float]] = set()
         edges: list[dict[str, Any]] = []
@@ -1529,7 +1552,7 @@ def _build_plan_report(
                 "priority": min(priorities) if priorities else None,
                 "difficulty": round(max(difficulties), 6) if difficulties else None,
                 "estimated_cost": round(sum(costs), 6) if costs else None,
-                "allowed_layers": list(layer_names),
+                "allowed_layers": net_allowed_layers,
                 "preferred_layers": preferred_layers,
                 "via_budget": sum(int(item["via_budget"]) for item in planned),
                 "via_preference": "minimize",
@@ -1555,7 +1578,9 @@ def _build_plan_report(
                     }
                     for item in sorted(unrouted_items, key=lambda value: str(value["subnet_id"]))
                 ],
-                "hotspots": [hotspot for hotspot in hotspots if net in hotspot["affected_nets"]],
+                "hotspots": [
+                    hotspot for hotspot in all_hotspots if net in hotspot["affected_nets"]
+                ],
             }
         )
 
@@ -1782,6 +1807,11 @@ def _normalize_route_overrides(plan: _RoutePlan, raw: Any) -> dict[str, dict[str
                 clean_waypoints.append(clean)
             item["waypoints"] = clean_waypoints
         if "layer_hint" in spec:
+            if "waypoints" not in spec:
+                raise ValueError(
+                    f"override layer_hint for {subnet_id!r} requires explicit 'waypoints'; "
+                    "the default soft corridor fixes the layer sequence"
+                )
             layer_hint = spec["layer_hint"]
             if layer_hint is not None and (not isinstance(layer_hint, str) or not layer_hint):
                 raise ValueError(f"override layer_hint for {subnet_id!r} must be a layer name")
@@ -1951,20 +1981,19 @@ def _failure_action(
             ),
             "route-failure": (
                 "inspect route.failed_path and the plan corridor/hotspots, then "
-                "adjust corridor/waypoint/layer_hint overrides or replan after "
-                "clearing the blockage"
+                "adjust explicit waypoint overrides or replan after clearing the "
+                "blockage"
             ),
             "waypoint-violation": (
-                "adjust the override waypoints/layer_hint or omit the waypoint "
-                "override to fall back to the soft corridor guide"
+                "adjust the override waypoints or omit the waypoint override to "
+                "fall back to the soft corridor guide"
             ),
             "corridor-violation": (
-                "review the plan corridor and obstacles, supply explicit "
-                "waypoints/layer_hint overrides, or replan"
+                "review the plan corridor and obstacles, supply explicit waypoint "
+                "overrides, or replan"
             ),
             "via-violation": (
-                "free space around the via site or choose another layer/via_pairs "
-                "override, then retry"
+                "free space around the via site, adjust the corridor/override, then retry"
             ),
             "postcheck-failed": (
                 "inspect existing copper/connectivity for the net, clean up with "
@@ -2178,6 +2207,28 @@ def _execute_route_plan_sync(
                     reason=str(exc),
                     failure_kind=failure_kind,
                 )
+                if failure_kind == "via-site failure":
+                    record.update(
+                        _failure_action(
+                            "route-failure",
+                            category="via_site_unavailable",
+                            suggestion=(
+                                "free copper around the corridor's planned layer-change cell or "
+                                "replan; PNS only micro-shifts the via site within the gate tolerance"
+                            ),
+                        )
+                    )
+                elif failure_kind == "via-transition failure":
+                    record.update(
+                        _failure_action(
+                            "route-failure",
+                            category="via_transition_not_allowed",
+                            suggestion=(
+                                "allow the corridor's required layer transition in via_pairs, "
+                                "supply explicit waypoints, or replan"
+                            ),
+                        )
+                    )
                 if violated:
                     record["violated_waypoints"] = [
                         [round(float(x), 6), round(float(y), 6)] for x, y in violated
@@ -2240,8 +2291,8 @@ def _execute_route_plan_sync(
                             "corridor-violation",
                             category="layer_not_allowed",
                             suggestion=(
-                                "use the plan allowed/preferred layers or supply a "
-                                "layer_hint/via_pairs override, then retry"
+                                "use the plan allowed_layers or supply explicit waypoint "
+                                "overrides / replan, then retry"
                             ),
                         )
                     )
@@ -2266,8 +2317,8 @@ def _execute_route_plan_sync(
                             "corridor-violation",
                             category="via_budget_exceeded",
                             suggestion=(
-                                "reduce layer transitions or supply explicit waypoints / "
-                                "replan with a corridor that permits the needed vias"
+                                "keep the route within the planned corridor layer sequence or "
+                                "supply explicit waypoints / replan"
                             ),
                         )
                     )
@@ -5189,27 +5240,36 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
           ``assigned`` / ``unassigned`` counts, ``all_routed``, selected
           ``nets``, grid ``pitch_mm`` / ``origin_mm`` / ``layers``,
           ``routing_order`` (subnet ids by routing priority),
-          ``hotspots`` (top overflow edges: layer, region ``a``/``b`` grid
-          coordinates, millimetre midpoint ``mm``, ``overflow``, ``usage``,
-          ``capacity``, ``affected_nets``, ``pads`` and ``nearby_refs``).
+          ``hotspots`` (top overflow edges limited by ``max_hotspots``:
+          layer, region ``a``/``b`` grid coordinates, millimetre midpoint
+          ``mm``, ``overflow``, ``usage``, ``capacity``, ``affected_nets``,
+          ``pads`` and ``nearby_refs``).
         * ``nets``: one coarse intent per selected net with ``status``,
           ``priority`` / ``difficulty`` / ``estimated_cost``,
-          ``allowed_layers`` / ``preferred_layers``, ``via_budget`` /
+          ``allowed_layers`` (ordered board-stack union of planned corridor
+          layers), ``preferred_layers`` (corridor traversal order),
+          ``via_budget`` (planned corridor layer transitions) /
           ``via_preference``, ``subnets`` ids, ``pads``, ``topology``
           (subnet edges + Steiner branch points), per-subnet ``corridors``,
-          net-scoped ``hotspots`` and any ``unrouted`` reasons.
+          net-scoped ``hotspots`` (all matching overflow edges, not limited
+          by ``max_hotspots``) and any ``unrouted`` reasons.
         * ``subnets``: one soft intent per assigned subnet with
           ``subnet_id``, ``net``, ``from`` / ``to`` (``ref.pad`` or a
           synthetic Steiner branch point with ``xy``),
           ``priority`` / ``difficulty`` / ``estimated_cost``,
           ``steiner_branch``, ``corridor`` (ordered coarse regions
           ``{layer, col, row}`` on the plan grid plus ``pitch_mm``,
-          ``origin_mm`` and ``soft_margin_mm``), ``allowed_layers`` /
-          ``preferred_layers``, ``via_budget`` and ``via_preference``.
+          ``origin_mm`` and ``soft_margin_mm``), ``allowed_layers``
+          (ordered board-stack subset covered by the corridor; empty when
+          unrouted), ``preferred_layers`` (corridor traversal order),
+          ``via_budget`` (number of planned corridor layer transitions) and
+          ``via_preference``.
         * ``unrouted``: one entry per unassigned subnet with ``subnet_id``,
-          ``net``, ``from`` / ``to``, the same soft intent fields, a
+          ``net``, ``from`` / ``to``, the same soft intent fields (empty
+          corridor/allowed/preferred layers and zero via budget), a
           structured ``reason``, ``pads``, ``nearby_pads``,
-          ``nearby_refs``, linked ``hotspots`` and a ``suggested_action``.
+          ``nearby_refs``, linked ``hotspots`` (all matching overflow edges)
+          and a ``suggested_action``.
 
         Dense legacy detail is opt-in with ``include_detailed_guide=True``
         (``detail: "full"``): it adds millimetre ``anchors`` (guide anchor
@@ -5293,14 +5353,20 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         the same board (compared after canonical path normalization).
         Only Stage C is run: by default each selected subnet's **soft
         region corridor** is handed to the PNS engine as sparse, tolerant
-        gates; PNS owns the actual path, local detours, layer transitions
-        and via sites inside the corridor's allowed layers.  There is **no
-        automatic re-negotiation, corridor retry or rework**; waypoint
-        violations, corridor/layer/via-budget exits, via-check rejections
-        and router failures are returned as structured per-subnet evidence
-        (reason, category, suggested action, violated or out-of-bounds
-        positions, routed segments/vias) for the agent to review and
-        repair.
+        waypoint gates plus one required via gate per corridor layer
+        change.  PNS owns the actual path geometry, local detours, waypoint
+        gate tolerance and micro-shift of the via site within the gate
+        tolerance; P0 keeps the corridor layer sequence and via count fixed
+        (``allowed_layers`` is the corridor layer set and ``via_budget`` is
+        the planned transition count).  Missed waypoint gates are
+        informational; a via gate with no DRC-clean site within tolerance
+        or a transition rejected by ``via_pairs`` returns ``route-failure``
+        with an actionable ``failure_category``.  There is **no automatic
+        re-negotiation, corridor retry or rework**; corridor/layer/
+        via-budget exits, via-check rejections and router failures are
+        returned as structured per-subnet evidence (reason, category,
+        suggested action, violated or out-of-bounds positions, routed
+        segments/vias) for the agent to review and repair.
 
         Selection and overrides:
 
@@ -5319,12 +5385,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
           ``include_detailed_guide=True`` report ``anchors`` entries are
           accepted directly, with their report-only ``layer`` /
           ``from_layer`` keys ignored),
-          ``layer_hint`` (preferred layer) and ``via_pairs`` (allowed
-          ``[from_layer, to_layer]`` transitions).  Unknown keys, unknown
-          subnet ids, unknown anchor kinds and invalid values are rejected
-          with ``{"error", "reason": "invalid_argument", ...}``.  Subnets
-          without a waypoint override use the soft plan corridor: route
-          copper must stay in the corridor tube (cells buffered by
+          ``layer_hint`` (preferred layer; only valid together with
+          explicit ``waypoints`` -- rejected with ``invalid_argument``
+          without them because the soft corridor fixes the layer sequence)
+          and ``via_pairs`` (allowed ``[from_layer, to_layer]`` transitions;
+          with the soft corridor it can only restrict the corridor's
+          required transitions, not rewrite its layer sequence).  Unknown
+          keys, unknown subnet ids, unknown anchor kinds and invalid values
+          are rejected with ``{"error", "reason": "invalid_argument", ...}``.
+          Subnets without a waypoint override use the soft plan corridor:
+          route copper must stay in the corridor tube (cells buffered by
           ``soft_margin_mm`` = one grid pitch), use only ``allowed_layers``
           and stay within ``via_budget``; explicit ``waypoints`` overrides
           replace the corridor check and keep the historical dense-chain
@@ -5376,7 +5446,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             ``outside_point`` or ``disallowed_layers`` / ``via_count`` /
             ``via_budget`` plus ``route``; via failures carry
             ``via_violations`` plus ``route``; route failures carry
-            ``violated_waypoints``/``route`` evidence.
+            ``failure_kind``/``violated_waypoints``/``route`` evidence and
+            via-gate failures use ``failure_category`` values
+            ``via_site_unavailable`` or ``via_transition_not_allowed``.
             Argument/plan errors return ``{"success": False, "error",
             "reason", ...}`` without writing.
 
