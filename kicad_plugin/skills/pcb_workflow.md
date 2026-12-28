@@ -50,27 +50,34 @@ yet legally placed.  Continue with the placement/outline steps below.
 ## 2. Coarse route plan → agent adjustment → detail execute
 
 1. Call **pcb_route_plan** (read-only) with the routing options and inspect
-   `summary` (congestion hotspots/overflow), `subnets` (marks, anchors,
-   layer sequence, via points, costs) and `unrouted` reasons.  Required
-   options include `track_width_mm` and `clearance_mm` (reference fixture:
-   `0.25` / `0.2`).  Keep the selected `pcb_route_plan` /
-   `pcb_route_execute` evidence separate from later repairs; never report a
-   failed execute as a pass.
-2. The agent reads the report, selects a subnet/net subset and adjusts only
-   what the evidence calls for (anchors/waypoints, layer hint, via pairs, or
-   skipping subnets).  Replanning is an explicit agent choice, never a silent
-   retry.
-3. Execute the reviewed selection with **pcb_route_execute**.  Failed
-   subnets return structured evidence (`status`, `reason`, violated
-   waypoints, corridor exits, via violations) and write no copper.  Read the
-   evidence before deciding the next call.  The deterministic reference board
-   now runs its full multi-net batch cleanly (different nets are negotiated
-   out of shared same-layer region cells, with vias/B.Cu where needed); if a
-   subnet still fails, keep the real result and repair explicit pad pairs
-   with **pcb_route_pad_to_pad** (PNS first, A* fallback when a path fails);
-   pass `allow_same_net_contact=True` only for intentional same-net
+   the concise soft-intent report: `summary` (congestion hotspots/overflow +
+   affected nets/pads/refs), `nets` and `subnets` (corridor regions,
+   priority/difficulty/estimated cost, allowed/preferred layers, via
+   budget/preference, topology) and `unrouted` reasons/actions.  Dense
+   anchors/layer sequences/via points require `include_detailed_guide=True`
+   (debug/backward view).  Required options include `track_width_mm` and
+   `clearance_mm` (reference fixture: `0.25` / `0.2`).  Keep the selected
+   `pcb_route_plan` / `pcb_route_execute` evidence separate from later
+   repairs; never report a failed execute as a pass.
+2. The agent reads the report, selects a subnet/net subset/order and adjusts
+   only what the evidence calls for (corridor/layer hint, via pairs,
+   explicit `waypoints` override, or skipping subnets).  Replanning is an
+   explicit agent choice, never a silent retry.
+3. Execute the reviewed selection with **pcb_route_execute**.  By default
+   PNS uses the soft corridor and owns local detours/layer transitions/via
+   sites within the corridor tube, allowed layers and via budget.  Failed
+   subnets return structured evidence (`status`, `failure_category`,
+   `suggested_action`, `reason`, violated waypoints, corridor/layer/via
+   exits, via violations) and write no copper.  Read the evidence before
+   deciding the next call.  The deterministic reference board runs its full
+   multi-net batch cleanly (different nets are negotiated out of shared
+   same-layer region cells, with vias/B.Cu where needed); if a subnet still
+   fails, keep the real result and repair explicit pad pairs with
+   **pcb_route_pad_to_pad** (PNS first, A* fallback when a path fails); pass
+   `allow_same_net_contact=True` only for intentional same-net
    branches/merges.  Re-run DRC/review after repairs; do not hide failed
-   subnets.
+   subnets.  Preflight/dry-run, selective replan/checkpoints, iteration
+   budget/trend and placement-routing feedback remain P1/P2 follow-ups.
 
 ## 3. Routing review and the rollback/repair decision
 

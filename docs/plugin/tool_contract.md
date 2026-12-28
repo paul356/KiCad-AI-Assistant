@@ -987,6 +987,22 @@ automatic pick/best/restore. PCB checkpoint behavior remains
 
 ---
 
+### 3.8 PCB route plan / execute (soft-corridor default, issue #540 P0)
+
+`pcb_route_plan(pcb_path, nets=None, options=None, include_congestion_map=False, include_detailed_guide=False, max_hotspots=5)` is read-only (no board/schematic writes, no `.bak`) and returns:
+
+- top level: `success`, `plan_id`, `pcb_path`, `net_selection`, `options`, `detail` (`"soft"` default / `"full"` with `include_detailed_guide=True`; non-bool rejected), `summary`, `nets`, `subnets`, `unrouted` (plus `congestion_map` only when `include_congestion_map=True`);
+- `summary`: `iterations`, `converged`, `total_overflow`, `assigned`, `unassigned`, `all_routed`, `nets`, `pitch_mm`, `origin_mm`, `layers`, `routing_order`, and `hotspots` (`layer`, `region`, `mm`, `overflow`, `usage`, `capacity`, `affected_nets`, `pads`, `nearby_refs`);
+- `nets`: per-net soft intent (`net`, `status`, `priority`, `difficulty`, `estimated_cost`, `allowed_layers`, `preferred_layers`, `via_budget`, `via_preference`, `subnets`, `pads`, `topology{edges,steiner_points}`, `corridors`, `hotspots`, `unrouted`);
+- `subnets`: per-subnet soft intent (`subnet_id`, `net`, `from`, `to`, `status`, `steiner_branch`, `priority`, `difficulty`, `estimated_cost`, `corridor{pitch_mm,origin_mm,regions,soft_margin_mm}`, `allowed_layers`, `preferred_layers`, `via_budget`, `via_preference`);
+- `unrouted`: soft intent fields plus `reason`, `pads`, `nearby_pads`, `nearby_refs`, `hotspots`, `suggested_action`.
+
+The default response intentionally has **no** dense per-node `anchors`, `layer_sequence`, `via_points` or legacy `cost`.  `include_detailed_guide=True` adds those legacy fields for debug/backward inspection.  `options` accepts only `track_width_mm` and `clearance_mm` (required) plus `pitch_mm`, `via_diameter_mm`, `via_penalty_mm`, `history_growth`, `max_iterations`, `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`; unknown keys/values return `{"error": ...}`.  Deterministic ordering: `subnets`/`unrouted` by `(net, from, to)`; `priority` ranks planned subnets by `(-difficulty, -estimated_cost, subnet_id)`; `difficulty = round(estimated_cost / max(1, (len(path)-1)+len(vias)), 6)`.
+
+`pcb_route_execute(plan_id, pcb_path, selector=None, overrides=None)` executes Stage C from the plan registry.  Default execution hands each subnet's **soft region corridor** to PNS as sparse tolerant guidance; PNS owns the actual path, local detours, layer transitions and via sites, and the route must stay within the corridor tube (`soft_margin_mm`, one grid pitch), `allowed_layers` and `via_budget`.  There is no automatic re-negotiation/retry/rework.  `overrides` accepts `skip`, explicit `waypoints` (replaces the soft corridor for that subnet with the legacy anchor-chain contract), `layer_hint` and `via_pairs`; unknown keys/ids/kinds/values return `{"success": false, "error": ..., "reason": "invalid_argument"}` without writing.  Per-subnet failure records keep the existing `status`/`reason`/evidence shape and add `failure_category` + `suggested_action`; corridor/layer/via-budget failures add `outside_point` or `disallowed_layers` / `via_count` / `via_budget` plus `route`.  Existing `pcb_route_pad_to_pad`, `pcb_route_points`, `pcb_route_diff_pair` contracts are unchanged.  P1/P2 follow-ups (preflight/dry-run, selective replan/checkpoints, iteration budget/stopped_reason/trend, placement-routing feedback/metrics) remain out of P0.
+
+---
+
 ## 4. Deferred Capabilities
 
 | Capability | Reason deferred | Target milestone |

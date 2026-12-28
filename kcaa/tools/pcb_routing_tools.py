@@ -57,6 +57,7 @@ from shapely.ops import nearest_points, unary_union
 
 from kcaa.router.congestion import _positive_float, build_congestion_map
 from kcaa.router.global_route import (
+    _collect_pads,
     _non_negative_float,
     _pitch_mm,
     _positive_int,
@@ -168,6 +169,11 @@ _ROUTE_OPTION_KEYS = frozenset(
 # The internal batch helper keeps the historical bounded Stage-C corridor
 # re-assignment; the public pcb_route_execute tool never retries.
 _INTERNAL_GUIDE_RETRY_LIMIT = 2
+
+# Public execute treats the plan corridor as a soft tube: local PNS detours
+# may leave the exact region cells by up to this many grid pitches, while a
+# whole-board shortcut is still reported as a corridor violation.
+_SOFT_CORRIDOR_MARGIN_PITCHES = 1.0
 
 
 @dataclass
@@ -540,17 +546,20 @@ def _route_outside_guide(
     route_result: Any,
     guide: dict[str, Any],
     map_payload: dict[str, Any],
+    *,
+    margin_mm: float | None = None,
 ) -> tuple[float, float] | None:
     """Return a routed centreline point outside the guide's region cells.
 
     Dense waypoint anchors pin the interior regions.  This safety net also
     checks the pad-to-first-anchor and last-anchor-to-pad legs (and a
-    two-node guide with no anchors).  Cells are buffered by ``pitch / 4`` on
-    each side -- the same tolerance the soft waypoint anchors use -- to allow
-    normal 45-degree corner rounding.  At the default pitch the accepted
-    corridor is therefore about 1.5 cells wide; a whole-cell offset is four
-    times the band and is rejected.  This is a geometric centreline audit,
-    not a DRC-verified clearance result.
+    two-node guide with no anchors).  By default cells are buffered by
+    ``pitch / 4`` on each side -- the same tolerance dense waypoint anchors
+    use -- to allow normal 45-degree corner rounding.  Public soft-corridor
+    execution passes a wider ``margin_mm`` (one grid pitch) so local PNS
+    detours around obstacles are accepted while a route that abandons the
+    corridor is still reported.  This is a geometric centreline audit, not a
+    DRC-verified clearance result.
     """
     path = guide.get("path") or []
     if not path:
@@ -565,7 +574,8 @@ def _route_outside_guide(
         x0 = origin_x + col * pitch
         y0 = origin_y + row * pitch
         cells.setdefault(layer, []).append(box(x0, y0, x0 + pitch, y0 + pitch))
-    polygons = {layer: unary_union(boxes).buffer(pitch * 0.25) for layer, boxes in cells.items()}
+    margin = pitch * 0.25 if margin_mm is None else float(margin_mm)
+    polygons = {layer: unary_union(boxes).buffer(margin) for layer, boxes in cells.items()}
 
     def outside(x: float, y: float, layer: str) -> tuple[float, float] | None:
         polygon = polygons.get(layer)
@@ -1152,12 +1162,96 @@ def _guide_anchor_report(
     return anchors, layer_sequence, via_points
 
 
+def _soft_corridor_payload(entry: dict[str, Any], map_payload: dict[str, Any]) -> dict[str, Any]:
+    """Coarse soft corridor payload shared by the plan report and execute."""
+    path = entry.get("path") or []
+    origin_x, origin_y = map_payload["origin"]
+    pitch = float(map_payload["pitch_mm"])
+    preferred_layers: list[str] = []
+    regions: list[dict[str, Any]] = []
+    for node in path:
+        layer = str(node["layer"])
+        if layer not in preferred_layers:
+            preferred_layers.append(layer)
+        regions.append(
+            {
+                "layer": layer,
+                "col": int(node["col"]),
+                "row": int(node["row"]),
+            }
+        )
+    if len(path) < 2:
+        preferred_layers = []
+        regions = []
+    return {
+        "pitch_mm": pitch,
+        "origin_mm": [float(origin_x), float(origin_y)],
+        "regions": regions,
+        "allowed_layers": [str(layer) for layer in map_payload["layers"]],
+        "preferred_layers": preferred_layers,
+        "via_budget": len(entry.get("vias") or []),
+        "via_preference": "minimize",
+        "soft_margin_mm": round(pitch * _SOFT_CORRIDOR_MARGIN_PITCHES, 6),
+    }
+
+
+def _pad_descriptor(pad: Any) -> dict[str, Any]:
+    return {
+        "ref": str(pad.ref),
+        "pad": str(pad.name),
+        "net": str(pad.net),
+        "mm": [round(float(pad.center[0]), 6), round(float(pad.center[1]), 6)],
+        "layers": [str(layer) for layer in pad.layers],
+    }
+
+
+def _endpoint_descriptor(
+    endpoint: dict[str, Any], pads: list[Any]
+) -> tuple[dict[str, Any], tuple[float, float] | None]:
+    ref = str(endpoint.get("ref", ""))
+    pad_name = str(endpoint.get("pad", ""))
+    xy = endpoint.get("xy")
+    center: tuple[float, float] | None = None
+    if xy is not None:
+        center = (float(xy[0]), float(xy[1]))
+    else:
+        for pad in pads:
+            if str(pad.ref) == ref and str(pad.name) == pad_name:
+                center = (float(pad.center[0]), float(pad.center[1]))
+                break
+    descriptor: dict[str, Any] = {"ref": ref, "pad": pad_name}
+    if center is not None:
+        descriptor["mm"] = [round(center[0], 6), round(center[1], 6)]
+    return descriptor, center
+
+
 def _hotspot_report(
-    assignment: dict[str, Any], map_payload: dict[str, Any], limit: int
+    assignment: dict[str, Any],
+    map_payload: dict[str, Any],
+    limit: int,
+    *,
+    entries: list[dict[str, Any]] | None = None,
+    pads: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
     origin_x, origin_y = map_payload["origin"]
     pitch = float(map_payload["pitch_mm"])
+    pad_list = pads or []
+    nets_by_edge: dict[tuple[str, tuple[int, int], tuple[int, int]], set[str]] = {}
+    for entry in entries or []:
+        net = str(entry.get("net", ""))
+        if not net:
+            continue
+        path = entry.get("path") or []
+        for before, after in zip(path, path[1:]):
+            layer = str(before.get("layer"))
+            if layer != str(after.get("layer")):
+                continue
+            ca = (int(before["col"]), int(before["row"]))
+            cb = (int(after["col"]), int(after["row"]))
+            key = (layer, min(ca, cb), max(ca, cb))
+            nets_by_edge.setdefault(key, set()).add(net)
     hotspots: list[dict[str, Any]] = []
+    near_radius = max(2.0 * pitch, 1e-6)
     for edge in assignment.get("overflow_edges", []) or []:
         try:
             overflow = float(edge.get("overflow", 0.0))
@@ -1165,20 +1259,43 @@ def _hotspot_report(
             continue
         if overflow <= 0.0:
             continue
+        layer = str(edge["layer"])
         a = [int(edge["a"][0]), int(edge["a"][1])]
         b = [int(edge["b"][0]), int(edge["b"][1])]
         ax = origin_x + (a[0] + 0.5) * pitch
         ay = origin_y + (a[1] + 0.5) * pitch
         bx = origin_x + (b[0] + 0.5) * pitch
         by = origin_y + (b[1] + 0.5) * pitch
+        mid = ((ax + bx) / 2.0, (ay + by) / 2.0)
+        key = (layer, min(tuple(a), tuple(b)), max(tuple(a), tuple(b)))
+        affected_nets = set(nets_by_edge.get(key, set()))
+        nearby = sorted(
+            (
+                pad
+                for pad in pad_list
+                if (float(pad.center[0]) - mid[0]) ** 2 + (float(pad.center[1]) - mid[1]) ** 2
+                <= near_radius**2
+            ),
+            key=lambda pad: (str(pad.ref), str(pad.name), str(pad.net)),
+        )
+        for pad in nearby:
+            cell = (
+                int(math.floor((float(pad.center[0]) - origin_x) / pitch)),
+                int(math.floor((float(pad.center[1]) - origin_y) / pitch)),
+            )
+            if cell in (tuple(a), tuple(b)) and layer in {str(x) for x in pad.layers}:
+                affected_nets.add(str(pad.net))
         hotspots.append(
             {
-                "layer": str(edge["layer"]),
+                "layer": layer,
                 "region": {"a": a, "b": b},
-                "mm": [round((ax + bx) / 2.0, 6), round((ay + by) / 2.0, 6)],
+                "mm": [round(mid[0], 6), round(mid[1], 6)],
                 "overflow": round(overflow, 6),
                 "usage": round(float(edge.get("usage", 0.0)), 6),
                 "capacity": round(float(edge.get("capacity", 0.0)), 6),
+                "affected_nets": sorted(affected_nets),
+                "pads": [_pad_descriptor(pad) for pad in nearby],
+                "nearby_refs": sorted({str(pad.ref) for pad in nearby}),
             }
         )
     hotspots.sort(
@@ -1192,50 +1309,256 @@ def _hotspot_report(
     return hotspots[:limit]
 
 
+def _entry_difficulty(entry: dict[str, Any]) -> float:
+    path = entry.get("path") or []
+    steps = max(1, (len(path) - 1) + len(entry.get("vias") or []))
+    return round(float(entry.get("cost", 0.0)) / float(steps), 6)
+
+
+def _unrouted_hint(reason: str) -> str:
+    if "no region contains" in reason:
+        return (
+            "move the affected pad onto the board region grid or clear the blocking "
+            "copper around it, then create a new plan"
+        )
+    if "no path" in reason:
+        return (
+            "clear or move blocking copper/footprints near the listed hotspots or "
+            "reduce congestion, then replan or route manually with "
+            "pcb_route_pad_to_pad / pcb_route_points"
+        )
+    return (
+        "inspect the listed hotspots and nearby footprints, then replan or route "
+        "manually with pcb_route_pad_to_pad / pcb_route_points"
+    )
+
+
 def _build_plan_report(
-    assignment: dict[str, Any], map_payload: dict[str, Any], max_hotspots: int
+    assignment: dict[str, Any],
+    map_payload: dict[str, Any],
+    max_hotspots: int,
+    *,
+    tree: list[Any] | None = None,
+    include_detailed_guide: bool = False,
 ) -> tuple[
     dict[str, Any],
     list[dict[str, Any]],
     list[dict[str, Any]],
     list[dict[str, Any]],
+    list[dict[str, Any]],
 ]:
     entries = _plan_entries(assignment)
+    layer_names = [str(name) for name in map_payload["layers"]]
+    pads = (
+        _collect_pads(tree, {name: index for index, name in enumerate(layer_names)})
+        if tree is not None
+        else []
+    )
+    hotspots = _hotspot_report(assignment, map_payload, max_hotspots, entries=entries, pads=pads)
+    metrics: dict[str, tuple[float, float]] = {}
+    for entry in entries:
+        if entry["status"] != "unrouted":
+            cost = round(float(entry.get("cost", 0.0)), 6)
+            metrics[entry["subnet_id"]] = (cost, _entry_difficulty(entry))
+    priority_order = sorted(
+        metrics,
+        key=lambda subnet_id: (
+            -metrics[subnet_id][1],
+            -metrics[subnet_id][0],
+            subnet_id,
+        ),
+    )
+    priority_by_id = {subnet_id: index + 1 for index, subnet_id in enumerate(priority_order)}
+    origin_x, origin_y = map_payload["origin"]
+    pitch = float(map_payload["pitch_mm"])
     subnets: list[dict[str, Any]] = []
     unrouted: list[dict[str, Any]] = []
     for entry in entries:
+        subnet_id = entry["subnet_id"]
         from_payload = dict(entry["from"])
         to_payload = dict(entry["to"])
+        corridor = _soft_corridor_payload(entry, map_payload)
+        base: dict[str, Any] = {
+            "subnet_id": subnet_id,
+            "net": entry["net"],
+            "from": from_payload,
+            "to": to_payload,
+            "status": entry["status"],
+            "priority": None,
+            "difficulty": None,
+            "estimated_cost": None,
+            "corridor": corridor,
+            "allowed_layers": list(layer_names),
+            "preferred_layers": list(corridor["preferred_layers"]),
+            "via_budget": int(corridor["via_budget"]),
+            "via_preference": corridor["via_preference"],
+            "steiner_branch": (
+                str(from_payload.get("ref")) == "#steiner"
+                or str(to_payload.get("ref")) == "#steiner"
+            ),
+        }
         if entry["status"] == "unrouted":
-            unrouted.append(
+            reason = str(entry.get("reason", "unrouted"))
+            endpoint_descriptors: list[dict[str, Any]] = []
+            endpoint_centers: list[tuple[float, float]] = []
+            for endpoint in (from_payload, to_payload):
+                descriptor, center = _endpoint_descriptor(endpoint, pads)
+                endpoint_descriptors.append(descriptor)
+                if center is not None:
+                    endpoint_centers.append(center)
+            nearby: list[Any] = []
+            for pad in pads:
+                center = (float(pad.center[0]), float(pad.center[1]))
+                if any(
+                    (center[0] - ex) ** 2 + (center[1] - ey) ** 2 <= (2.0 * pitch) ** 2
+                    for ex, ey in endpoint_centers
+                ):
+                    nearby.append(pad)
+            nearby.sort(key=lambda pad: (str(pad.ref), str(pad.name), str(pad.net)))
+            nearby_refs = sorted(
                 {
-                    "subnet_id": entry["subnet_id"],
-                    "net": entry["net"],
-                    "from": from_payload,
-                    "to": to_payload,
-                    "status": "unrouted",
-                    "reason": str(entry.get("reason", "unrouted")),
-                    "anchors": [],
-                    "layer_sequence": [],
-                    "via_points": [],
-                    "cost": None,
+                    str(ref)
+                    for ref in (
+                        [d["ref"] for d in endpoint_descriptors] + [str(pad.ref) for pad in nearby]
+                    )
+                    if ref and not str(ref).startswith("#")
                 }
             )
+            relevant_hotspots = [
+                hotspot
+                for hotspot in hotspots
+                if str(entry["net"]) in hotspot["affected_nets"]
+                or any(
+                    (hotspot["mm"][0] - ex) ** 2 + (hotspot["mm"][1] - ey) ** 2
+                    <= (2.0 * pitch) ** 2
+                    for ex, ey in endpoint_centers
+                )
+            ]
+            payload: dict[str, Any] = {
+                **base,
+                "status": "unrouted",
+                "reason": reason,
+                "pads": endpoint_descriptors,
+                "nearby_pads": [_pad_descriptor(pad) for pad in nearby],
+                "nearby_refs": nearby_refs,
+                "hotspots": relevant_hotspots,
+                "suggested_action": _unrouted_hint(reason),
+            }
+            if include_detailed_guide:
+                anchors, layer_sequence, via_points = _guide_anchor_report(entry, map_payload)
+                payload.update(
+                    {
+                        "anchors": anchors,
+                        "layer_sequence": layer_sequence,
+                        "via_points": via_points,
+                        "cost": None,
+                    }
+                )
+            unrouted.append(payload)
             continue
-        anchors, layer_sequence, via_points = _guide_anchor_report(entry, map_payload)
-        subnets.append(
+        cost, difficulty = metrics[subnet_id]
+        payload = {
+            **base,
+            "status": "planned",
+            "priority": priority_by_id[subnet_id],
+            "difficulty": difficulty,
+            "estimated_cost": cost,
+        }
+        if include_detailed_guide:
+            anchors, layer_sequence, via_points = _guide_anchor_report(entry, map_payload)
+            payload.update(
+                {
+                    "anchors": anchors,
+                    "layer_sequence": layer_sequence,
+                    "via_points": via_points,
+                    "cost": cost,
+                }
+            )
+        subnets.append(payload)
+
+    net_intents: list[dict[str, Any]] = []
+    by_net: dict[str, list[dict[str, Any]]] = {}
+    for payload in [*subnets, *unrouted]:
+        by_net.setdefault(str(payload["net"]), []).append(payload)
+    for net in sorted(by_net):
+        items = by_net[net]
+        planned = [item for item in items if item["status"] == "planned"]
+        unrouted_items = [item for item in items if item["status"] == "unrouted"]
+        preferred_layers: list[str] = []
+        for item in planned:
+            for layer in item["preferred_layers"]:
+                if layer not in preferred_layers:
+                    preferred_layers.append(layer)
+        steiner_points: list[list[float]] = []
+        seen_points: set[tuple[float, float]] = set()
+        edges: list[dict[str, Any]] = []
+        pad_labels: set[str] = set()
+        for item in sorted(items, key=lambda value: str(value["subnet_id"])):
+            edges.append(
+                {
+                    "subnet_id": item["subnet_id"],
+                    "from": item["from"],
+                    "to": item["to"],
+                }
+            )
+            for endpoint in (item["from"], item["to"]):
+                if str(endpoint.get("ref")) == "#steiner" and endpoint.get("xy") is not None:
+                    point = (
+                        round(float(endpoint["xy"][0]), 6),
+                        round(float(endpoint["xy"][1]), 6),
+                    )
+                    if point not in seen_points:
+                        seen_points.add(point)
+                        steiner_points.append([point[0], point[1]])
+                elif endpoint.get("ref") is not None and endpoint.get("pad") is not None:
+                    ref = str(endpoint["ref"])
+                    if not ref.startswith("#"):
+                        pad_labels.add(f"{ref}.{endpoint['pad']}")
+        steiner_points.sort()
+        costs = [float(item["estimated_cost"]) for item in planned]
+        difficulties = [float(item["difficulty"]) for item in planned]
+        priorities = [int(item["priority"]) for item in planned]
+        net_intents.append(
             {
-                "subnet_id": entry["subnet_id"],
-                "net": entry["net"],
-                "from": from_payload,
-                "to": to_payload,
-                "status": "planned",
-                "anchors": anchors,
-                "layer_sequence": layer_sequence,
-                "via_points": via_points,
-                "cost": round(float(entry.get("cost", 0.0)), 6),
+                "net": net,
+                "status": (
+                    "planned"
+                    if planned and not unrouted_items
+                    else ("unrouted" if not planned else "partial")
+                ),
+                "priority": min(priorities) if priorities else None,
+                "difficulty": round(max(difficulties), 6) if difficulties else None,
+                "estimated_cost": round(sum(costs), 6) if costs else None,
+                "allowed_layers": list(layer_names),
+                "preferred_layers": preferred_layers,
+                "via_budget": sum(int(item["via_budget"]) for item in planned),
+                "via_preference": "minimize",
+                "subnets": sorted(str(item["subnet_id"]) for item in items),
+                "pads": sorted(pad_labels),
+                "topology": {"edges": edges, "steiner_points": steiner_points},
+                "corridors": [
+                    {
+                        "subnet_id": item["subnet_id"],
+                        "regions": item["corridor"]["regions"],
+                    }
+                    for item in sorted(planned, key=lambda value: str(value["subnet_id"]))
+                ],
+                "unrouted": [
+                    {
+                        "subnet_id": item["subnet_id"],
+                        "reason": item["reason"],
+                        "pads": item["pads"],
+                        "nearby_pads": item["nearby_pads"],
+                        "nearby_refs": item["nearby_refs"],
+                        "hotspots": item["hotspots"],
+                        "suggested_action": item["suggested_action"],
+                    }
+                    for item in sorted(unrouted_items, key=lambda value: str(value["subnet_id"]))
+                ],
+                "hotspots": [hotspot for hotspot in hotspots if net in hotspot["affected_nets"]],
             }
         )
+
     summary = {
         "iterations": int(assignment.get("iterations", 0)),
         "converged": bool(assignment.get("converged", False)),
@@ -1244,12 +1567,13 @@ def _build_plan_report(
         "unassigned": len(unrouted),
         "all_routed": not unrouted,
         "nets": sorted({entry["net"] for entry in entries}),
-        "pitch_mm": float(map_payload["pitch_mm"]),
-        "origin_mm": [float(map_payload["origin"][0]), float(map_payload["origin"][1])],
+        "pitch_mm": pitch,
+        "origin_mm": [float(origin_x), float(origin_y)],
         "layers": list(map_payload["layers"]),
-        "hotspots": _hotspot_report(assignment, map_payload, max_hotspots),
+        "hotspots": hotspots,
+        "routing_order": priority_order,
     }
-    return summary, subnets, unrouted, entries
+    return summary, net_intents, subnets, unrouted, entries
 
 
 def _build_route_plan_sync(
@@ -1257,6 +1581,7 @@ def _build_route_plan_sync(
     nets: list[str] | None,
     options: dict[str, Any],
     include_congestion_map: bool,
+    include_detailed_guide: bool,
     max_hotspots: int,
     cancel: CancelToken,
 ) -> dict[str, Any]:
@@ -1291,7 +1616,13 @@ def _build_route_plan_sync(
         return {"error": str(exc)}
     if _board_identity(pcb_path) != identity:
         return {"error": "board changed during route planning; no plan created"}
-    summary, subnets, unrouted, entries = _build_plan_report(assignment, map_payload, max_hotspots)
+    summary, net_intents, subnets, unrouted, entries = _build_plan_report(
+        assignment,
+        map_payload,
+        max_hotspots,
+        tree=tree,
+        include_detailed_guide=include_detailed_guide,
+    )
     plan_id = uuid.uuid4().hex
     plan = _RoutePlan(
         plan_id=plan_id,
@@ -1313,7 +1644,9 @@ def _build_route_plan_sync(
         "pcb_path": pcb_path,
         "net_selection": plan.net_selection,
         "options": dict(options),
+        "detail": "full" if include_detailed_guide else "soft",
         "summary": summary,
+        "nets": net_intents,
         "subnets": subnets,
         "unrouted": unrouted,
     }
@@ -1478,6 +1811,8 @@ def _execute_route_request(
     entry: dict[str, Any],
     override: dict[str, Any] | None,
     waypoints: list[dict[str, Any]],
+    *,
+    soft_corridor: dict[str, Any] | None = None,
 ) -> RouteRequest:
     path = entry.get("path") or []
     from_entry = entry["from"]
@@ -1518,6 +1853,7 @@ def _execute_route_request(
         end_xy=end_xy,
         start_layer=start_layer,
         end_layer=end_layer,
+        soft_corridor=soft_corridor,
     )
 
 
@@ -1572,12 +1908,85 @@ def _route_result_evidence(result: Any) -> dict[str, Any]:
     }
 
 
+_ACTIONABLE_FAILURE_STATUSES = frozenset(
+    {
+        "unrouted",
+        "route-failure",
+        "waypoint-violation",
+        "corridor-violation",
+        "via-violation",
+        "postcheck-failed",
+        "write-failed",
+        "external-conflict",
+        "rolled-back",
+    }
+)
+
+
+def _failure_action(
+    status: str,
+    *,
+    category: str | None = None,
+    suggestion: str | None = None,
+) -> dict[str, str]:
+    """Best-effort actionable classification for a non-written subnet result."""
+    if category is None:
+        category = {
+            "unrouted": "planning_unrouted",
+            "route-failure": "route_failure",
+            "waypoint-violation": "waypoint_violation",
+            "corridor-violation": "corridor_violation",
+            "via-violation": "via_violation",
+            "postcheck-failed": "postcheck_failed",
+            "write-failed": "write_failed",
+            "external-conflict": "external_conflict",
+            "rolled-back": "cancelled",
+        }.get(status, status.replace("-", "_"))
+    if suggestion is None:
+        suggestion = {
+            "unrouted": (
+                "review the plan's unreachable reason, nearby pads/footprints and "
+                "hotspots, then replan or route manually with pcb_route_pad_to_pad / "
+                "pcb_route_points"
+            ),
+            "route-failure": (
+                "inspect route.failed_path and the plan corridor/hotspots, then "
+                "adjust corridor/waypoint/layer_hint overrides or replan after "
+                "clearing the blockage"
+            ),
+            "waypoint-violation": (
+                "adjust the override waypoints/layer_hint or omit the waypoint "
+                "override to fall back to the soft corridor guide"
+            ),
+            "corridor-violation": (
+                "review the plan corridor and obstacles, supply explicit "
+                "waypoints/layer_hint overrides, or replan"
+            ),
+            "via-violation": (
+                "free space around the via site or choose another layer/via_pairs "
+                "override, then retry"
+            ),
+            "postcheck-failed": (
+                "inspect existing copper/connectivity for the net, clean up with "
+                "pcb_delete_tracks / pcb_delete_vias, then retry"
+            ),
+            "write-failed": "check board file permissions/locking and retry",
+            "external-conflict": (
+                "review the external board change and create a new plan with pcb_route_plan"
+            ),
+            "rolled-back": "retry after reviewing the cancellation or error cause",
+        }.get(status, "inspect the result evidence before deciding the next action")
+    return {"failure_category": category, "suggested_action": suggestion}
+
+
 def _execution_result_stub(entry: dict[str, Any], status: str, **extra: Any) -> dict[str, Any]:
     record: dict[str, Any] = {
         "subnet_id": entry["subnet_id"],
         "net": entry["net"],
         "status": status,
     }
+    if status in _ACTIONABLE_FAILURE_STATUSES:
+        record.update(_failure_action(status))
     record.update(extra)
     return record
 
@@ -1710,9 +2119,10 @@ def _execute_route_plan_sync(
                 results.append(_execution_result_stub(entry, "skipped", reason="already_executed"))
                 skipped_ids.append(sid)
                 continue
+            soft_corridor: dict[str, Any] | None = None
             if override is not None and "waypoints" in override:
                 waypoints = [dict(w) for w in override["waypoints"]]
-                use_plan_guide = False
+                use_soft_corridor = False
             else:
                 if entry.get("status") == "unrouted" or not entry.get("path"):
                     results.append(
@@ -1722,10 +2132,17 @@ def _execute_route_plan_sync(
                     )
                     failed_ids.append(sid)
                     continue
-                waypoints = guide_to_waypoints(entry, plan.map_payload)
-                use_plan_guide = True
+                waypoints = []
+                soft_corridor = _soft_corridor_payload(entry, plan.map_payload)
+                use_soft_corridor = True
 
-            request = _execute_route_request(plan, entry, override, waypoints)
+            request = _execute_route_request(
+                plan,
+                entry,
+                override,
+                waypoints,
+                soft_corridor=soft_corridor,
+            )
             current_data, digest = _load_with_identity_sync(pcb_path)
             if digest != expected_identity:
                 results.append(
@@ -1787,7 +2204,7 @@ def _execute_route_plan_sync(
                 failed_ids.append(sid)
                 continue
 
-            if route_result.waypoint_violated:
+            if route_result.waypoint_violated and not use_soft_corridor:
                 results.append(
                     _execution_result_stub(
                         entry,
@@ -1803,21 +2220,85 @@ def _execute_route_plan_sync(
                 failed_ids.append(sid)
                 continue
 
-            if use_plan_guide:
-                outside = _route_outside_guide(route_result, entry, plan.map_payload)
-                if outside is not None:
-                    results.append(
-                        _execution_result_stub(
-                            entry,
+            if use_soft_corridor and soft_corridor is not None:
+                used_layers = {str(layer) for layer in route_result.layers_used}
+                used_layers.update(str(seg.layer) for seg in route_result.segments)
+                used_layers.update(str(arc.layer) for arc in route_result.arcs)
+                allowed_layers = {str(layer) for layer in soft_corridor["allowed_layers"]}
+                disallowed_layers = sorted(used_layers - allowed_layers)
+                if disallowed_layers:
+                    record = _execution_result_stub(
+                        entry,
+                        "corridor-violation",
+                        reason="routed copper uses a layer outside the plan allowed layers",
+                        disallowed_layers=disallowed_layers,
+                        allowed_layers=sorted(allowed_layers),
+                        route=_route_result_evidence(route_result),
+                    )
+                    record.update(
+                        _failure_action(
                             "corridor-violation",
-                            reason="routed centreline leaves the plan guide corridor",
-                            outside_point=[
-                                round(float(outside[0]), 6),
-                                round(float(outside[1]), 6),
-                            ],
-                            route=_route_result_evidence(route_result),
+                            category="layer_not_allowed",
+                            suggestion=(
+                                "use the plan allowed/preferred layers or supply a "
+                                "layer_hint/via_pairs override, then retry"
+                            ),
                         )
                     )
+                    results.append(record)
+                    failed_ids.append(sid)
+                    continue
+                via_budget = int(soft_corridor["via_budget"])
+                if len(route_result.vias) > via_budget:
+                    record = _execution_result_stub(
+                        entry,
+                        "corridor-violation",
+                        reason=(
+                            f"route used {len(route_result.vias)} via(s), exceeding the "
+                            f"plan via_budget {via_budget}"
+                        ),
+                        via_count=len(route_result.vias),
+                        via_budget=via_budget,
+                        route=_route_result_evidence(route_result),
+                    )
+                    record.update(
+                        _failure_action(
+                            "corridor-violation",
+                            category="via_budget_exceeded",
+                            suggestion=(
+                                "reduce layer transitions or supply explicit waypoints / "
+                                "replan with a corridor that permits the needed vias"
+                            ),
+                        )
+                    )
+                    results.append(record)
+                    failed_ids.append(sid)
+                    continue
+                outside = _route_outside_guide(
+                    route_result,
+                    entry,
+                    plan.map_payload,
+                    margin_mm=float(soft_corridor["soft_margin_mm"]),
+                )
+                if outside is not None:
+                    record = _execution_result_stub(
+                        entry,
+                        "corridor-violation",
+                        reason="routed centreline leaves the soft plan corridor",
+                        outside_point=[
+                            round(float(outside[0]), 6),
+                            round(float(outside[1]), 6),
+                        ],
+                        soft_margin_mm=float(soft_corridor["soft_margin_mm"]),
+                        route=_route_result_evidence(route_result),
+                    )
+                    record.update(
+                        _failure_action(
+                            "corridor-violation",
+                            category="outside_corridor",
+                        )
+                    )
+                    results.append(record)
                     failed_ids.append(sid)
                     continue
 
@@ -4687,6 +5168,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         nets: list[str] | None = None,
         options: dict | None = None,
         include_congestion_map: bool = False,
+        include_detailed_guide: bool = False,
         max_hotspots: int = 5,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
@@ -4699,25 +5181,40 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         the validated request options and the current assignment state; pass
         it to ``pcb_route_execute`` to write selected subnets.
 
-        Report shape (self-contained; raw ``congestion_map`` is omitted
+        Default report (``detail: "soft"``; concise net/subnet intent, no
+        dense per-node anchor chains; raw ``congestion_map`` is omitted
         unless ``include_congestion_map=True``):
 
         * ``summary``: ``iterations``, ``converged``, ``total_overflow``,
           ``assigned`` / ``unassigned`` counts, ``all_routed``, selected
-          ``nets``, grid ``pitch_mm`` / ``origin_mm`` / ``layers``, and
+          ``nets``, grid ``pitch_mm`` / ``origin_mm`` / ``layers``,
+          ``routing_order`` (subnet ids by routing priority),
           ``hotspots`` (top overflow edges: layer, region ``a``/``b`` grid
-          coordinates, millimetre midpoint ``mm``, ``overflow``, ``usage``
-          and ``capacity``).
-        * ``subnets``: one entry per assigned subnet with ``subnet_id``,
-          ``net``, ``from`` / ``to`` (``ref.pad`` or a synthetic Steiner
-          branch point with ``xy``), ``anchors`` (millimetre guide anchor
-          chain: soft ``waypoint`` entries carry ``pos`` and ``layer``; via
-          entries carry ``from_layer``/``to_layer`` and ``pos``; ``tol_mm``
-          is ``pitch/4``), ``layer_sequence`` (ordered layer runs along the
-          guide), ``via_points`` (millimetre positions and layers of guide
-          layer changes), and ``cost``.
+          coordinates, millimetre midpoint ``mm``, ``overflow``, ``usage``,
+          ``capacity``, ``affected_nets``, ``pads`` and ``nearby_refs``).
+        * ``nets``: one coarse intent per selected net with ``status``,
+          ``priority`` / ``difficulty`` / ``estimated_cost``,
+          ``allowed_layers`` / ``preferred_layers``, ``via_budget`` /
+          ``via_preference``, ``subnets`` ids, ``pads``, ``topology``
+          (subnet edges + Steiner branch points), per-subnet ``corridors``,
+          net-scoped ``hotspots`` and any ``unrouted`` reasons.
+        * ``subnets``: one soft intent per assigned subnet with
+          ``subnet_id``, ``net``, ``from`` / ``to`` (``ref.pad`` or a
+          synthetic Steiner branch point with ``xy``),
+          ``priority`` / ``difficulty`` / ``estimated_cost``,
+          ``steiner_branch``, ``corridor`` (ordered coarse regions
+          ``{layer, col, row}`` on the plan grid plus ``pitch_mm``,
+          ``origin_mm`` and ``soft_margin_mm``), ``allowed_layers`` /
+          ``preferred_layers``, ``via_budget`` and ``via_preference``.
         * ``unrouted``: one entry per unassigned subnet with ``subnet_id``,
-          ``net``, ``from`` / ``to`` and a structured ``reason``.
+          ``net``, ``from`` / ``to``, the same soft intent fields, a
+          structured ``reason``, ``pads``, ``nearby_pads``,
+          ``nearby_refs``, linked ``hotspots`` and a ``suggested_action``.
+
+        Dense legacy detail is opt-in with ``include_detailed_guide=True``
+        (``detail: "full"``): it adds millimetre ``anchors`` (guide anchor
+        chain), ``layer_sequence``, ``via_points`` and legacy ``cost`` to
+        each subnet/unrouted entry for debugging and backward inspection.
 
         ``options`` are the board-stable Stage A/B knobs: ``track_width_mm``
         and ``clearance_mm`` are required; optional keys are ``pitch_mm``,
@@ -4736,16 +5233,21 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             include_congestion_map: Include the raw Stage-A map under
                 ``congestion_map`` (default ``False``; the report normally
                 omits this large payload).
+            include_detailed_guide: Include the legacy dense anchor/layer/via
+                guide fields under ``anchors``, ``layer_sequence``,
+                ``via_points`` and ``cost`` and set ``detail="full"``
+                (default ``False``; soft intent only).
             max_hotspots: Maximum number of top congestion hotspots to
                 include in ``summary.hotspots`` (int >= 1, default 5).
             ctx: MCP context (unused).
 
         Returns:
             On success: ``{"success": True, "plan_id", "pcb_path",
-            "net_selection", "options", "summary", "subnets", "unrouted"}``
-            plus optional ``"congestion_map"``.  Invalid arguments return
-            ``{"error": ...}``.  If the board changes during planning no
-            plan is stored and an error is returned.
+            "net_selection", "options", "detail", "summary", "nets",
+            "subnets", "unrouted"}`` plus optional ``"congestion_map"``.
+            Invalid arguments return ``{"error": ...}``.  If the board
+            changes during planning no plan is stored and an error is
+            returned.
         """
         if nets is not None and (
             not isinstance(nets, list) or not all(isinstance(net, str) for net in nets)
@@ -4753,6 +5255,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             return {"error": "nets must be a list of net names"}
         if not isinstance(include_congestion_map, bool):
             return {"error": "include_congestion_map must be a bool"}
+        if not isinstance(include_detailed_guide, bool):
+            return {"error": "include_detailed_guide must be a bool"}
         if isinstance(max_hotspots, bool) or not isinstance(max_hotspots, int) or max_hotspots < 1:
             return {"error": "max_hotspots must be an int >= 1"}
         try:
@@ -4767,6 +5271,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 nets,
                 validated,
                 include_congestion_map,
+                include_detailed_guide,
                 max_hotspots,
                 cancel,
             )
@@ -4786,13 +5291,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
         ``plan_id`` comes from ``pcb_route_plan`` and ``pcb_path`` must name
         the same board (compared after canonical path normalization).
-        Only Stage C is run: each selected subnet's anchor chain is handed
-        leg-by-leg to the PNS engine once.  There is **no automatic
-        re-negotiation, corridor retry or rework**; waypoint violations,
-        corridor exits, via-check rejections and router failures are
-        returned as structured per-subnet evidence (reason, violated or
-        out-of-bounds positions, routed segments/vias) for the agent to
-        review and repair.
+        Only Stage C is run: by default each selected subnet's **soft
+        region corridor** is handed to the PNS engine as sparse, tolerant
+        gates; PNS owns the actual path, local detours, layer transitions
+        and via sites inside the corridor's allowed layers.  There is **no
+        automatic re-negotiation, corridor retry or rework**; waypoint
+        violations, corridor/layer/via-budget exits, via-check rejections
+        and router failures are returned as structured per-subnet evidence
+        (reason, category, suggested action, violated or out-of-bounds
+        positions, routed segments/vias) for the agent to review and
+        repair.
 
         Selection and overrides:
 
@@ -4803,18 +5311,24 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
           subnet is selected in canonical order.
         * ``overrides`` (optional dict keyed by ``subnet_id``): per-subnet
           edits with keys ``skip`` (bool, skip the subnet),
-          ``waypoints`` (a ``pcb_route_pad_to_pad``-style anchor chain:
-          ``{"kind": "waypoint", "pos": [x, y], "tol_mm"?}`` or
+          ``waypoints`` (a ``pcb_route_pad_to_pad``-style explicit anchor
+          chain: ``{"kind": "waypoint", "pos": [x, y], "tol_mm"?}`` or
           ``{"kind": "via", "pos": [x, y], "to_layer", "tol_mm"?}``;
-          supplying it replaces the plan guide for that subnet; report
-          ``anchors`` entries are accepted directly, with their report-only
-          ``layer`` / ``from_layer`` keys ignored),
+          supplying it replaces the soft plan guide for that subnet and
+          re-enables the explicit anchor-chain/corridor behavior;
+          ``include_detailed_guide=True`` report ``anchors`` entries are
+          accepted directly, with their report-only ``layer`` /
+          ``from_layer`` keys ignored),
           ``layer_hint`` (preferred layer) and ``via_pairs`` (allowed
           ``[from_layer, to_layer]`` transitions).  Unknown keys, unknown
           subnet ids, unknown anchor kinds and invalid values are rejected
           with ``{"error", "reason": "invalid_argument", ...}``.  Subnets
-          without an override use the plan guide converted to millimetre
-          anchors; overrides replace the guide corridor check.
+          without a waypoint override use the soft plan corridor: route
+          copper must stay in the corridor tube (cells buffered by
+          ``soft_margin_mm`` = one grid pitch), use only ``allowed_layers``
+          and stay within ``via_budget``; explicit ``waypoints`` overrides
+          replace the corridor check and keep the historical dense-chain
+          contract.
 
         Write semantics: each successful subnet is committed atomically in
         selection order under the per-board single-writer route lock, with
@@ -4857,9 +5371,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             evidence.  ``written``
             results carry ``segments``, ``arcs``, ``vias``, ``start``,
             ``end``, ``layers_used``, ``via_sites`` and ``backup_path``;
-            corridor failures carry ``outside_point`` plus ``route``;
-            via failures carry ``via_violations`` plus ``route``; route
-            failures carry ``violated_waypoints``/``route`` evidence.
+            actionable failures carry ``failure_category`` and
+            ``suggested_action``; corridor/layer/via-budget failures carry
+            ``outside_point`` or ``disallowed_layers`` / ``via_count`` /
+            ``via_budget`` plus ``route``; via failures carry
+            ``via_violations`` plus ``route``; route failures carry
+            ``violated_waypoints``/``route`` evidence.
             Argument/plan errors return ``{"success": False, "error",
             "reason", ...}`` without writing.
 
