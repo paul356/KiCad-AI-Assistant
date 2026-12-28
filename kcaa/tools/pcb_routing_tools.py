@@ -436,9 +436,10 @@ def _failure_violation(
 ) -> tuple[list[tuple[float, float]], str]:
     """Map a router failure to the anchor/region whose corridor failed.
 
-    Only leg-index and via-site messages are reclassified as corridor
-    failures; every other ``RouteFailure`` remains ``route-failure`` in the
-    caller.  The original router message is preserved in the reason.
+    Only leg-index, via-site and via-transition (``via_pairs``) messages are
+    reclassified as corridor failures; every other ``RouteFailure`` remains
+    ``route-failure`` in the caller.  The original router message is
+    preserved in the reason.
     """
     message = str(exc)
     via_transition = re.search(r"via anchor at\s*\(([-0-9.]+)\s*,\s*([-0-9.]+)\)", message)
