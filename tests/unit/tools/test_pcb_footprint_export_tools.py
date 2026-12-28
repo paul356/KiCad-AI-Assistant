@@ -963,14 +963,18 @@ class TestCreate3rdPartyLibrary:
             lib.library_name for lib in project["index_mgr"].get_all_libraries()
         ]
 
-    def test_collision_with_indexed_other_project_library(self, tools, tmp_path, project):
-        """A nickname indexed under any project blocks creation."""
+    def test_global_creation_not_blocked_by_other_project_library(self, tools, tmp_path, project):
+        """Global nicknames are scoped independently from project-local ones:
+        a sibling project's local nickname does not block global creation."""
         project["index_mgr"]._db.save_library(
             "OtherProjLib", "u", "/x", "d", "c", [], project="/other/project"
         )
         result = _run(tools["create_footprint_library"](name="OtherProjLib", ctx=None))
-        assert "error" in result
-        assert "already exists" in result["error"]
+        assert "error" not in result, result
+        assert result["library"] == "OtherProjLib"
+        rows = project["index_mgr"]._db.get_all_libraries(project=None)
+        by_project = {row.project: row for row in rows if row.library_name == "OtherProjLib"}
+        assert set(by_project) == {"", "/other/project"}
 
     def test_refuses_existing_directory(self, tools, tmp_path, project):
         """A pre-existing <name>.pretty directory blocks creation."""
@@ -1034,6 +1038,62 @@ class TestCreateProjectLibrary:
         assert "error" in result
         assert "already exists" in result["error"]
         assert not (proj_dir / "TestSys.pretty").exists()
+
+    def test_sibling_project_reuses_local_nickname(self, tools, tmp_path, project):
+        """A sibling project's local 'parts' library must not block creating a
+        same-nickname local library in another project; each indexes and
+        queries its own footprints independently, while same-project duplicate
+        creation is still rejected."""
+        proj_a = tmp_path / "projA"
+        proj_b = tmp_path / "projB"
+        proj_a.mkdir()
+        proj_b.mkdir()
+        created_a = _run(
+            tools["create_footprint_library"](name="parts", project_dir=str(proj_a), ctx=None)
+        )
+        assert "error" not in created_a, created_a
+        created_b = _run(
+            tools["create_footprint_library"](name="parts", project_dir=str(proj_b), ctx=None)
+        )
+        assert "error" not in created_b, created_b
+
+        real_a = os.path.realpath(str(proj_a))
+        real_b = os.path.realpath(str(proj_b))
+        (proj_a / "parts.pretty" / "FP_A.kicad_mod").write_text(
+            '(footprint "FP_A" (layer "F.Cu") (descr "A only"))', encoding="utf-8"
+        )
+        (proj_b / "parts.pretty" / "FP_B.kicad_mod").write_text(
+            '(footprint "FP_B" (layer "F.Cu") (descr "B only"))', encoding="utf-8"
+        )
+        db = project["index_mgr"]._db
+        assert (
+            project["index_mgr"].index_library(
+                "parts", str(proj_a / "parts.pretty"), project=real_a
+            )
+            == 1
+        )
+        assert (
+            project["index_mgr"].index_library(
+                "parts", str(proj_b / "parts.pretty"), project=real_b
+            )
+            == 1
+        )
+        rows = [r for r in db.get_all_libraries(None) if r.library_name == "parts"]
+        assert {r.project for r in rows} == {real_a, real_b}
+        assert [r.footprint_name for r in db.get_library_footprints("parts", project=real_a)] == [
+            "FP_A"
+        ]
+        assert [r.footprint_name for r in db.get_library_footprints("parts", project=real_b)] == [
+            "FP_B"
+        ]
+        assert db.get_footprint("parts", "FP_A", project=real_b) is None
+        assert db.get_footprint("parts", "FP_B", project=real_a) is None
+
+        duplicate = _run(
+            tools["create_footprint_library"](name="parts", project_dir=str(proj_a), ctx=None)
+        )
+        assert "error" in duplicate
+        assert "already exists" in duplicate["error"]
 
 
 class TestAddFootprints:
@@ -1559,6 +1619,30 @@ class TestDeleteFootprintLibrary:
         result = _run(tools["delete_footprint_library"](library="MyVendor", ctx=None))
         assert "error" not in result, result
         assert result["deleted"] is True
+
+    def test_delete_project_library_leaves_sibling_project_row(self, tools, tmp_path, project):
+        """Deleting project A's 'parts' library removes only A's index row;
+        sibling project B's same-nickname row survives."""
+        proj_a = tmp_path / "projA"
+        proj_b = tmp_path / "projB"
+        proj_a.mkdir()
+        proj_b.mkdir()
+        for proj in (proj_a, proj_b):
+            created = _run(
+                tools["create_footprint_library"](name="parts", project_dir=str(proj), ctx=None)
+            )
+            assert "error" not in created, created
+
+        real_a = os.path.realpath(str(proj_a))
+        real_b = os.path.realpath(str(proj_b))
+        deleted = _run(
+            tools["delete_footprint_library"](library="parts", project_dir=str(proj_a), ctx=None)
+        )
+        assert "error" not in deleted, deleted
+        assert deleted["deleted"] is True
+        db = project["index_mgr"]._db
+        assert db.get_library_by_name_exact("parts", real_a) is None
+        assert db.get_library_by_name_exact("parts", real_b) is not None
 
     def test_unregister_failure_reports_partial_state(self, tools, project, monkeypatch):
         """P3-1: unregister_library_in_table raising after the directory was

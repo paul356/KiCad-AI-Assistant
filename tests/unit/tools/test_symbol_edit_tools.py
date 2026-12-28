@@ -714,6 +714,54 @@ class TestAddSymbolToSchematic:
         assert ref.startswith("R"), f"expected reference like R1, got {ref!r}"
         assert result["units_added"] >= 1
 
+    def test_add_works_after_library_path_relocation(self, tools, tmp_sch, tmp_path):
+        """A symbol library indexed through a symlink alias stores its
+        canonical path and add_symbol_to_schematic still resolves it after
+        relocation (issue #536)."""
+        from kcaa.utils.symbol_index_manager import SymbolIndexManager
+        from kcaa.utils.symbol_index_reader import LibraryTableEntry
+
+        real_dir = tmp_path / "real_lib"
+        real_dir.mkdir()
+        real_lib = real_dir / "Device.kicad_sym"
+        real_lib.write_text(Path(TEST_SYM_PATH).read_text(encoding="utf-8"), encoding="utf-8")
+        alias_dir = tmp_path / "alias_lib"
+        os.symlink(real_dir, alias_dir)
+        alias_lib = alias_dir / "Device.kicad_sym"
+
+        class _Reader:
+            def get_libraries(self):
+                return [
+                    LibraryTableEntry(
+                        name="Device",
+                        lib_type="KiCad",
+                        uri=str(alias_lib),
+                        options="",
+                        descr="",
+                        table_path="",
+                    )
+                ]
+
+        mgr = SymbolIndexManager(_Reader(), db_path=":memory:")
+        try:
+            stats = mgr.sync()
+            assert stats.failed == 0
+            assert mgr.get_library_by_name("Device").file_path == os.path.realpath(str(real_lib))
+            with patch("kcaa.tools.symbol_edit_tools._get_index_manager", return_value=mgr):
+                result = asyncio.run(
+                    tools["add_symbol_to_schematic"](
+                        schematic_path=tmp_sch,
+                        library_name="Device",
+                        symbol_name="R_Small",
+                        x=50.0,
+                        y=50.0,
+                    )
+                )
+            assert result.get("success") is True, result
+            assert result["reference_assigned"].startswith("R")
+        finally:
+            mgr.close()
+
     def test_creates_backup(self, tools, tmp_sch):
         """A .bak file should appear next to the schematic after adding."""
         mgr = _make_mock_manager()

@@ -325,7 +325,7 @@ class TestFootprintDatabase:
         db = _make_db(tmp_path)
         db.save_library("L", "u", "/p", "d", "c", [_make_record("L", "F1")])
         states = db.get_library_states()
-        lib_id = states["L"][0]
+        lib_id = states[("", "L")][0]
         db.delete_library(lib_id)
         assert db.get_library_footprints("L") == []
         assert "L" not in db.get_library_states()
@@ -333,11 +333,11 @@ class TestFootprintDatabase:
     def test_touch_library(self, tmp_path):
         db = _make_db(tmp_path)
         db.save_library("L", "u", "/old_path", "d", "csum1", [_make_record("L", "F1")])
-        lib_id = db.get_library_states()["L"][0]
+        lib_id = db.get_library_states()[("", "L")][0]
         db.touch_library(lib_id, "csum2", "/new_path")
         states = db.get_library_states()
-        assert states["L"][1] == "csum2"
-        assert states["L"][2] == "/new_path"
+        assert states[("", "L")][1] == "csum2"
+        assert states[("", "L")][2] == "/new_path"
 
     def test_search_by_name(self, tmp_path):
         db = _make_db(tmp_path)
@@ -358,8 +358,8 @@ class TestFootprintDatabase:
         db = _make_db(tmp_path)
         db.save_library("LibA", "rawA", "/dirA", "d", "csumA", [_make_record("LibA", "F")])
         states = db.get_library_states()
-        assert "LibA" in states
-        lib_id, checksum, dir_path = states["LibA"]
+        assert ("", "LibA") in states
+        lib_id, checksum, dir_path = states[("", "LibA")]
         assert isinstance(lib_id, int)
         assert checksum == "csumA"
         assert dir_path == "/dirA"
@@ -1495,7 +1495,7 @@ class TestFootprintIndexManagerRemoveLibrary:
             "csum",
             [_make_record("ProjLib", "FP1")],
         )
-        assert proj_mgr._db.get_library_states(project=None)["ProjLib"]
+        assert proj_mgr._db.get_library_states(project=None)[("", "ProjLib")]
 
         # a *global-scoped* manager must still be able to drop it
         global_mgr = FootprintIndexManager(db_path=str(db_path))
@@ -1800,3 +1800,186 @@ class TestLookupIndexFallbackPolicy:
         stats_after = mgr.get_stats()
         assert stats_after.library_count == stats_before.library_count
         assert stats_after.footprint_count == stats_before.footprint_count
+
+
+# ---------------------------------------------------------------------------
+# Canonical footprint cache paths, alias cleanup and project-owned removal
+# ---------------------------------------------------------------------------
+
+
+class TestFootprintCanonicalSync:
+    def _mgr(self, tmp_path, project_path=None):
+        return FootprintIndexManager(
+            db_path=str(tmp_path / "canonical_fp.db"), project_path=project_path
+        )
+
+    def test_sync_canonicalizes_symlink_alias_and_lookups_work(self, tmp_path, monkeypatch):
+        real_dir = _make_pretty(tmp_path, "RealLib", ["FP1"])
+        alias_dir = tmp_path / "AliasLib.pretty"
+        os.symlink(real_dir, alias_dir)
+        entries = [
+            {
+                "nickname": "RealLib",
+                "uri": str(alias_dir),
+                "raw_uri": "${KICAD10_FOOTPRINT_DIR}/RealLib.pretty",
+                "description": "",
+            }
+        ]
+        monkeypatch.setattr(
+            "kcaa.utils.footprint_index_manager.build_effective_library_list",
+            lambda project_path=None: entries,
+        )
+        mgr = self._mgr(tmp_path)
+        stats = mgr.sync()
+        assert stats.added == 1
+        libs = mgr.get_all_libraries()
+        assert len(libs) == 1
+        assert libs[0].dir_path == os.path.realpath(real_dir)
+        assert libs[0].raw_uri == "${KICAD10_FOOTPRINT_DIR}/RealLib.pretty"
+        assert mgr.get_footprint("RealLib", "FP1") is not None
+        assert [r.footprint_name for r in mgr.get_library_footprints("RealLib")] == ["FP1"]
+        assert any(r.footprint_name == "FP1" for r in mgr.search_footprints("FP1"))
+
+    def test_failed_sync_cleans_alias_rows_idempotently(self, tmp_path, monkeypatch):
+        from sqlalchemy import text
+
+        real_dir = _make_pretty(tmp_path, "RealLib", ["FP1"])
+        alias_dir = tmp_path / "AliasLib.pretty"
+        os.symlink(real_dir, alias_dir)
+        entries = [
+            {
+                "nickname": "AliasA",
+                "uri": str(real_dir),
+                "raw_uri": "${FP}/RealLib.pretty",
+                "description": "",
+            }
+        ]
+        monkeypatch.setattr(
+            "kcaa.utils.footprint_index_manager.build_effective_library_list",
+            lambda project_path=None: entries,
+        )
+        mgr = self._mgr(tmp_path)
+        with mgr._db._engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO fp_libraries "
+                    "(id, library_name, project, raw_uri, dir_path, description, "
+                    " checksum, footprint_count, last_indexed, origin) VALUES "
+                    "(1, 'AliasA', '', 'u', :alias, 'd', 'old', 1, 1.0, 'table'), "
+                    "(2, 'AliasB', '', 'u', :real, 'd', 'old', 1, 2.0, 'table')"
+                ),
+                {"alias": str(alias_dir), "real": str(real_dir)},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO footprints "
+                    "(library_name, footprint_name, library_id, description, tags, attr, "
+                    " pad_count, has_3d_model) "
+                    "VALUES ('AliasA', 'FP1', 1, '', '', '', 0, 0), "
+                    "       ('AliasB', 'FP1', 2, '', '', '', 0, 0)"
+                )
+            )
+
+        orig_parse = mgr._parse_library
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("parse failure")
+
+        monkeypatch.setattr(mgr, "_parse_library", _boom)
+        stats = mgr.sync()
+        assert stats.failed == 1
+        rows = mgr._db.get_all_libraries(None)
+        assert len(rows) == 1
+        assert rows[0].library_name == "AliasA"
+        assert rows[0].dir_path == os.path.realpath(real_dir)
+
+        # Second failed run is idempotent (still one canonical row).
+        mgr.sync()
+        assert len(mgr._db.get_all_libraries(None)) == 1
+
+        monkeypatch.setattr(mgr, "_parse_library", orig_parse)
+        stats2 = mgr.sync()
+        assert stats2.failed == 0
+        assert len(mgr._db.get_all_libraries(None)) == 1
+        assert mgr.get_footprint("AliasA", "FP1") is not None
+        assert any(r.footprint_name == "FP1" for r in mgr.search_footprints("FP1"))
+
+    def test_sibling_project_local_parts_sync_independently(self, tmp_path, monkeypatch):
+        proj_a = tmp_path / "projA"
+        proj_b = tmp_path / "projB"
+        proj_a.mkdir()
+        proj_b.mkdir()
+        lib_a = _make_pretty(proj_a, "parts", ["A_FP"])
+        lib_b = _make_pretty(proj_b, "parts", ["B_FP"])
+        table_a = os.path.realpath(str(proj_a / "fp-lib-table"))
+        table_b = os.path.realpath(str(proj_b / "fp-lib-table"))
+
+        def _effective(project_path=None):
+            if project_path and str(proj_a) in str(project_path):
+                return [
+                    {
+                        "nickname": "parts",
+                        "uri": lib_a,
+                        "raw_uri": "${KIPRJMOD}/parts.pretty",
+                        "description": "",
+                        "table_path": table_a,
+                    }
+                ]
+            return [
+                {
+                    "nickname": "parts",
+                    "uri": lib_b,
+                    "raw_uri": "${KIPRJMOD}/parts.pretty",
+                    "description": "",
+                    "table_path": table_b,
+                }
+            ]
+
+        monkeypatch.setattr(
+            "kcaa.utils.footprint_index_manager.build_effective_library_list", _effective
+        )
+        db_path = tmp_path / "shared_fp.db"
+        mgr_a = FootprintIndexManager(db_path=str(db_path), project_path=str(proj_a))
+        mgr_b = FootprintIndexManager(db_path=str(db_path), project_path=str(proj_b))
+        assert mgr_a.sync().added == 1
+        assert mgr_b.sync().added == 1
+
+        rows = mgr_b._db.get_all_libraries(None)
+        by_project = {row.project: row for row in rows if row.library_name == "parts"}
+        assert set(by_project) == {os.path.realpath(str(proj_a)), os.path.realpath(str(proj_b))}
+        assert [r.footprint_name for r in mgr_a.get_library_footprints("parts")] == ["A_FP"]
+        assert [r.footprint_name for r in mgr_b.get_library_footprints("parts")] == ["B_FP"]
+        assert mgr_a.get_footprint("parts", "A_FP") is not None
+        assert mgr_a.get_footprint("parts", "B_FP") is None
+
+
+class TestFootprintRemoveLibraryOwnership:
+    def test_remove_library_scopes_to_exact_project(self, tmp_path):
+        mgr = FootprintIndexManager(db_path=str(tmp_path / "fp.db"))
+        for scope, dir_path, fp in [
+            ("", "/g/parts.pretty", "G_FP"),
+            ("/pA", "/a/parts.pretty", "A_FP"),
+            ("/pB", "/b/parts.pretty", "B_FP"),
+        ]:
+            mgr._db.save_library(
+                "parts",
+                "u",
+                dir_path,
+                "d",
+                "c",
+                [_make_record("parts", fp)],
+                project=scope,
+            )
+
+        assert mgr.remove_library("parts", project="/pA") is True
+        assert mgr._db.get_library_by_name_exact("parts", "/pA") is None
+        assert mgr._db.get_library_by_name_exact("parts", "/pB") is not None
+        assert mgr._db.get_library_by_name_exact("parts", "") is not None
+
+        assert mgr.remove_library("parts", project="/nope") is False
+        assert mgr.remove_library("parts", project="") is True
+        assert mgr._db.get_library_by_name_exact("parts", "") is None
+        assert mgr._db.get_library_by_name_exact("parts", "/pB") is not None
+
+        assert mgr.remove_library("parts") is True  # legacy any-scope
+        assert mgr._db.get_library_by_name_exact("parts", "/pB") is None

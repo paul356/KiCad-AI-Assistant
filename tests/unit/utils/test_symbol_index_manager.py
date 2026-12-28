@@ -4,10 +4,13 @@ parsing, and database storage through sync() and search/lookup methods.
 
 import os
 from pathlib import Path
+import sqlite3
+
+from sqlalchemy import text
 
 from kcaa.utils.config import ServerConfig
 from kcaa.utils.symbol_index_manager import SymbolIndexManager
-from kcaa.utils.symbol_index_reader import SymbolIndexReader
+from kcaa.utils.symbol_index_reader import LibraryTableEntry, SymbolIndexReader
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -768,3 +771,207 @@ class TestSyncExistenceGuard:
             "C",
         }
         assert g_row.id != p_row.id
+
+
+# ---------------------------------------------------------------------------
+# Canonical paths: alias dedupe, relocation and failed-sync cleanup
+# ---------------------------------------------------------------------------
+
+
+class _StaticSymbolReader:
+    def __init__(self, entries: list[LibraryTableEntry]):
+        self._entries = entries
+
+    def get_libraries(self) -> list[LibraryTableEntry]:
+        return list(self._entries)
+
+
+def _lib_entry(name: str, uri) -> LibraryTableEntry:
+    return LibraryTableEntry(
+        name=name,
+        lib_type="KiCad",
+        uri=str(uri),
+        options="",
+        descr="",
+        table_path="",
+    )
+
+
+def _device_copy(tmp_path: Path) -> Path:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_file = real_dir / "Device.kicad_sym"
+    real_file.write_text(
+        (FIXTURES_DIR / "test_device.kicad_sym").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return real_file
+
+
+class TestCanonicalPathSync:
+    def test_two_alias_entries_index_one_canonical_row(self, tmp_path):
+        real_file = _device_copy(tmp_path)
+        alias_dir = tmp_path / "alias"
+        os.symlink(real_file.parent, alias_dir)
+        alias_file = alias_dir / real_file.name
+        mgr = SymbolIndexManager(
+            _StaticSymbolReader(
+                [
+                    _lib_entry("TestDevice", alias_file),
+                    _lib_entry("TestDevice", real_file),
+                ]
+            ),
+            db_path=":memory:",
+        )
+        try:
+            stats = mgr.sync()
+            assert stats.added == 1
+            assert stats.failed == 0
+            libs = mgr.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(real_file))
+            assert mgr.get_library_by_name("TestDevice") is not None
+            assert mgr.get_symbol("TestDevice", "R") is not None
+            assert mgr._db.get_symbol_file_index("TestDevice", "R") == 0
+            assert set(mgr._db.get_library_states("")) == {os.path.realpath(str(real_file))}
+        finally:
+            mgr.close()
+
+    def test_sync_relocates_legacy_alias_row_without_duplicate(self, tmp_path):
+        real_file = _device_copy(tmp_path)
+        alias_file = tmp_path / "legacy_alias.kicad_sym"
+        os.symlink(real_file, alias_file)
+        db_path = tmp_path / "symbols.db"
+
+        from kcaa.utils.symbol_database import SymbolDatabase
+
+        init = SymbolDatabase(str(db_path))
+        init.close()
+        checksum = SymbolIndexManager._compute_checksum(str(real_file))
+        stat = os.stat(real_file)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "INSERT INTO libraries "
+                "(id, library_name, file_path, file_size, mtime, checksum, symbol_count, "
+                " last_indexed, kicad_version, project) "
+                "VALUES (1, 'TestDevice', ?, ?, ?, ?, 2, 1.0, '', '')",
+                (str(alias_file), stat.st_size, stat.st_mtime, checksum),
+            )
+            conn.execute(
+                "INSERT INTO symbols "
+                "(library_name, symbol_name, library_id, description, keywords, "
+                " pin_count, file_index) "
+                "VALUES ('TestDevice', 'R', 1, 'Resistor', '', 2, 0), "
+                "       ('TestDevice', 'C', 1, 'Capacitor', '', 2, 1)"
+            )
+
+        mgr = SymbolIndexManager(
+            _StaticSymbolReader([_lib_entry("TestDevice", real_file)]),
+            db_path=str(db_path),
+        )
+        try:
+            mgr.sync()
+            libs = mgr.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(real_file))
+            assert mgr.get_symbol("TestDevice", "R") is not None
+            assert mgr._db.get_symbol_file_index("TestDevice", "C") == 1
+        finally:
+            mgr.close()
+
+    def test_failed_parse_sync_cleans_alias_rows_idempotently(self, tmp_path, monkeypatch):
+        real_file = _device_copy(tmp_path)
+        alias_file = tmp_path / "stale_alias.kicad_sym"
+        os.symlink(real_file, alias_file)
+        mgr = SymbolIndexManager(
+            _StaticSymbolReader([_lib_entry("TestDevice", real_file)]),
+            db_path=":memory:",
+        )
+        try:
+            with mgr._db._engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO libraries "
+                        "(id, library_name, file_path, file_size, mtime, checksum, "
+                        " symbol_count, last_indexed, kicad_version, project) "
+                        "VALUES "
+                        "(1, 'TestDevice', :alias, 1, 0.0, 'old', 1, 1.0, '', ''), "
+                        "(2, 'TestDevice', :real, 1, 0.0, 'old', 1, 2.0, '', '')"
+                    ),
+                    {"alias": str(alias_file), "real": str(real_file)},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO symbols "
+                        "(library_name, symbol_name, library_id, description, keywords, "
+                        " pin_count, file_index) "
+                        "VALUES ('TestDevice', 'R', 2, 'Resistor', '', 2, 0)"
+                    )
+                )
+
+            orig_parse = mgr._parse_library
+
+            def _boom(*_args, **_kwargs):
+                raise RuntimeError("parse boom")
+
+            monkeypatch.setattr(mgr, "_parse_library", _boom)
+            stats = mgr.sync()
+            assert stats.failed == 1
+            libs = mgr.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(real_file))
+            assert mgr.get_symbol("TestDevice", "R") is not None
+
+            # A second failed run is idempotent — no duplicate alias row.
+            mgr.sync()
+            assert len(mgr.get_all_libraries()) == 1
+
+            monkeypatch.setattr(mgr, "_parse_library", orig_parse)
+            stats2 = mgr.sync()
+            assert stats2.failed == 0
+            assert len(mgr.get_all_libraries()) == 1
+            assert mgr.get_symbol("TestDevice", "R") is not None
+        finally:
+            mgr.close()
+
+    def test_checksum_failure_leaves_no_duplicate_aliases(self, tmp_path, monkeypatch):
+        real_file = _device_copy(tmp_path)
+        alias_file = tmp_path / "alias2.kicad_sym"
+        os.symlink(real_file, alias_file)
+        mgr = SymbolIndexManager(
+            _StaticSymbolReader([_lib_entry("TestDevice", real_file)]),
+            db_path=":memory:",
+        )
+        try:
+            with mgr._db._engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO libraries "
+                        "(id, library_name, file_path, file_size, mtime, checksum, "
+                        " symbol_count, last_indexed, kicad_version, project) "
+                        "VALUES "
+                        "(1, 'TestDevice', :alias, 1, 0.0, 'old', 1, 1.0, '', ''), "
+                        "(2, 'TestDevice', :real, 1, 0.0, 'old', 1, 2.0, '', '')"
+                    ),
+                    {"alias": str(alias_file), "real": str(real_file)},
+                )
+
+            orig_checksum = mgr._compute_checksum
+
+            def _boom(_path):
+                raise OSError("checksum failure")
+
+            monkeypatch.setattr(mgr, "_compute_checksum", _boom)
+            stats = mgr.sync()
+            assert stats.failed == 1
+            assert len(mgr.get_all_libraries()) == 1
+            row = mgr.get_library_by_name("TestDevice")
+            assert row.file_path == os.path.realpath(str(real_file))
+
+            monkeypatch.setattr(mgr, "_compute_checksum", orig_checksum)
+            stats2 = mgr.sync()
+            assert stats2.failed == 0
+            assert len(mgr.get_all_libraries()) == 1
+            assert mgr.get_symbol("TestDevice", "R") is not None
+        finally:
+            mgr.close()

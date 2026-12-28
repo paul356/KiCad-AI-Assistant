@@ -34,6 +34,7 @@ from pathlib import Path
 import threading
 import time
 
+from kcaa.utils.cache_paths import canonical_path, canonical_path_key
 from kcaa.utils.footprint_database import (
     DbStats,
     FootprintDatabase,
@@ -125,6 +126,10 @@ class FootprintIndexManager:
           (AppImage re-mount, same files).
         * Different fingerprint → full reparse.
 
+        Library directory paths are canonicalized (symlinks/AppImage mounts
+        resolve to one canonical path) and duplicate aliases collapse to one
+        library identity per project scope.
+
         Pass ``force=True`` to bypass all change detection and reparse every
         library.
         Pass ``progress_callback(current, total, library_name)`` to receive
@@ -147,21 +152,118 @@ class FootprintIndexManager:
         project_id = self._project_id
         project_path = self._project_path
         entries = build_effective_library_list(project_path)
-        # Only global + current-project libraries participate: other projects'
-        # rows must never be touched by this sync.
-        db_known = self._db.get_library_states(project_id)
-        current_names: set[str] = set()
-        total = len(entries)
-        project_table = os.path.join(project_id, "fp-lib-table") if project_id else None
+        project_table = (
+            canonical_path(os.path.join(project_id, "fp-lib-table")) if project_id else None
+        )
 
-        for i, entry in enumerate(entries):
+        current_entries: list[dict[str, str]] = []
+        seen_keys: set[str] = set()
+        for entry in entries:
             lib_name = entry["nickname"]
             raw_uri = entry.get("raw_uri", entry["uri"])
-            dir_path = entry["uri"]  # resolved path to .pretty directory
-            description = entry.get("description", "")
+            raw_dir = entry.get("uri", "")
+            dir_path = canonical_path(raw_dir) if raw_dir else ""
+            key = canonical_path_key(dir_path) if dir_path else ""
+            if key and key in seen_keys:
+                log.debug("Skipping duplicate path alias for %s: %s", lib_name, dir_path)
+                continue
+            if key:
+                seen_keys.add(key)
             # Libraries listed in the project's own fp-lib-table belong to the
             # project; everything else (global user/system tables) is global.
             entry_project = project_id if entry.get("table_path") == project_table else ""
+            current_entries.append(
+                {
+                    "nickname": lib_name,
+                    "raw_uri": raw_uri,
+                    "dir_path": dir_path,
+                    "key": key,
+                    "description": entry.get("description", ""),
+                    "project": entry_project,
+                }
+            )
+
+        # Self-heal duplicate rows (alias paths / repeated relocation) in this
+        # scope before reconciling table entries.  Independent of per-library
+        # parse/stat/checksum failures.
+        self._db.heal_duplicates(project_id)
+
+        def _load_states():
+            states = self._db.get_library_states(project_id)
+            by_scope_name: dict[tuple[str, str], dict] = {}
+            by_canonical: dict[tuple[str, str], dict] = {}
+            for (row_project, name), (lib_id, checksum, db_dir) in states.items():
+                canonical = canonical_path(db_dir)
+                info = {
+                    "id": lib_id,
+                    "checksum": checksum,
+                    "dir_path": canonical,
+                    "name": name,
+                    "project": row_project,
+                }
+                by_scope_name[(row_project, name)] = info
+                by_canonical[(row_project, canonical_path_key(canonical))] = info
+            return states, by_scope_name, by_canonical
+
+        db_known, by_scope_name, by_canonical = _load_states()
+        current_by_key = {
+            (entry["project"], entry["key"]): entry for entry in current_entries if entry["key"]
+        }
+
+        # Pre-pass reconcile: canonicalize relocated row paths and drop extra
+        # alias rows for the same project+canonical-path identity.
+        chosen_for_key: dict[tuple[str, str], int | None] = {}
+        for entry in current_entries:
+            if not entry["key"]:
+                continue
+            key = (entry["project"], entry["key"])
+            candidate = by_scope_name.get((entry["project"], entry["nickname"])) or (
+                by_canonical.get(key)
+            )
+            if candidate is None:
+                chosen_for_key[key] = None
+                continue
+            chosen_for_key[key] = candidate["id"]
+            if os.path.isdir(entry["dir_path"]) and candidate["dir_path"] != entry["dir_path"]:
+                try:
+                    self._db.touch_library(
+                        candidate["id"],
+                        candidate["checksum"],
+                        entry["dir_path"],
+                        raw_uri=entry["raw_uri"],
+                    )
+                    candidate["dir_path"] = entry["dir_path"]
+                except Exception as exc:
+                    log.warning(
+                        "Could not update footprint library path %s → %s: %s",
+                        candidate["dir_path"],
+                        entry["dir_path"],
+                        exc,
+                    )
+
+        for (row_project, name), (lib_id, _checksum, db_dir) in db_known.items():
+            key = (row_project, canonical_path_key(db_dir))
+            if key not in current_by_key:
+                continue
+            target_id = chosen_for_key.get(key)
+            if target_id is None or lib_id == target_id:
+                continue
+            log.info("Removing stale alias footprint library row: %s (%s)", name, db_dir)
+            self._db.delete_library(lib_id)
+            stats.removed += 1
+
+        db_known, by_scope_name, by_canonical = _load_states()
+
+        current_names: set[str] = set()
+        current_owned: set[tuple[str, str]] = set()
+        total = len(current_entries)
+
+        for i, entry in enumerate(current_entries):
+            lib_name = entry["nickname"]
+            raw_uri = entry["raw_uri"]
+            dir_path = entry["dir_path"]
+            description = entry["description"]
+            entry_project = entry["project"]
 
             if progress_callback is not None:
                 try:
@@ -175,6 +277,7 @@ class FootprintIndexManager:
                 continue
 
             current_names.add(lib_name)
+            current_owned.add((entry_project, lib_name))
 
             try:
                 new_checksum = self._compute_dir_checksum(dir_path)
@@ -183,17 +286,25 @@ class FootprintIndexManager:
                 stats.failed += 1
                 continue
 
-            if lib_name in db_known:
-                lib_id, db_checksum, db_dir_path = db_known[lib_name]
-
-                if not force and new_checksum == db_checksum and db_checksum != "":
+            candidate = by_scope_name.get((entry_project, lib_name)) or by_canonical.get(
+                (entry_project, entry["key"])
+            )
+            if candidate is not None:
+                lib_id = candidate["id"]
+                identity_changed = candidate["name"] != lib_name
+                if (
+                    not force
+                    and not identity_changed
+                    and new_checksum == candidate["checksum"]
+                    and candidate["checksum"] != ""
+                ):
                     # Content unchanged — just refresh dir_path if it moved
                     # (e.g. AppImage re-mounted at a new temp path).
-                    if db_dir_path != dir_path:
+                    if candidate["dir_path"] != dir_path or candidate["checksum"] != new_checksum:
                         log.debug(
                             f"[{i + 1}/{total}] Path relocated, content unchanged: {lib_name}"
                         )
-                        self._db.touch_library(lib_id, new_checksum, dir_path)
+                        self._db.touch_library(lib_id, new_checksum, dir_path, raw_uri=raw_uri)
                     else:
                         log.debug(f"[{i + 1}/{total}] Unchanged: {lib_name}")
                     stats.skipped += 1
@@ -225,12 +336,19 @@ class FootprintIndexManager:
             except Exception as exc:
                 log.warning("progress_callback raised on completion: %s", exc)
 
-        # Remove libraries no longer in the effective table.
-        for lib_name, (lib_id, _, _) in db_known.items():
-            if lib_name not in current_names:
-                log.info(f"Removing: {lib_name}")
-                self._db.delete_library(lib_id)
-                stats.removed += 1
+        # Remove rows no longer represented by an effective table entry.
+        # Scope is global + current project; a global row shadowed by a
+        # same-nickname project entry is kept (it is shared state), while
+        # other projects' rows never enter this scope.
+        post_states, _, _ = _load_states()
+        for (row_project, name), (lib_id, _checksum, _dir_path) in post_states.items():
+            if (row_project, name) in current_owned:
+                continue
+            if row_project == "" and name in current_names:
+                continue
+            log.info(f"Removing: {name}")
+            self._db.delete_library(lib_id)
+            stats.removed += 1
 
         stats.elapsed_seconds = time.time() - t0
         log.info(
@@ -275,18 +393,19 @@ class FootprintIndexManager:
             except Exception:
                 effective_names = set()
             origin = "table" if library_name in effective_names else "export"
-        if not os.path.isdir(dir_path):
+        canonical_dir = canonical_path(dir_path)
+        if not os.path.isdir(canonical_dir):
             log.warning("index_library: not a directory: %s", dir_path)
             return -1
         try:
-            new_checksum = self._compute_dir_checksum(dir_path)
+            new_checksum = self._compute_dir_checksum(canonical_dir)
         except OSError as exc:
             log.warning("index_library: cannot fingerprint %s: %s", dir_path, exc)
             return -1
         return self._index_library(
             library_name,
             raw_uri or dir_path,
-            dir_path,
+            canonical_dir,
             description,
             new_checksum,
             project,
@@ -326,38 +445,43 @@ class FootprintIndexManager:
         manager's project (global + project libraries)."""
         return self._db.get_all_libraries(project=self._project_id)
 
-    def library_name_exists(self, library_name: str) -> bool:
-        """True if any indexed library (any project) has this nickname.
+    def library_name_exists(self, library_name: str, project: str | None = None) -> bool:
+        """True if an indexed library row exists for *project* scope.
 
-        Nicknames are globally unique — used to block same-name library
-        creation regardless of project.
+        ``project`` omitted uses the manager's own project scope (``""`` for
+        the global manager).  Passing ``""`` checks only global rows; a
+        project id checks only that project's own rows, so sibling projects
+        may reuse a local nickname.
         """
-        return self._db.library_name_exists(library_name)
+        scope = self._project_id if project is None else project
+        return self._db.library_name_exists(library_name, project=scope)
 
-    def remove_library(self, library_name: str) -> bool:
+    def remove_library(self, library_name: str, project: str | None = None) -> bool:
         """Drop one library (and its footprints) from the index database.
 
         Only the index entry is removed — the ``.pretty`` directory and the
         fp-lib-table entry are left untouched (callers own those).
 
-        Match is deliberately cross-project: library nicknames are globally
-        unique (see ``library_name_exists``), so a project-scoped manager
-        must still be able to drop the row regardless of which project scope
-        created it.  By contrast the symbol-side manager
-        (``SymbolIndexManager``) matches by exact ownership via
-        ``get_library_by_name_exact`` — its ``remove_library(library,
-        project=X)`` deletes only the row owned by X (or the global row for
-        ``project=""``), because symbol nicknames are NOT globally unique
-        across projects.
+        **Ownership-scoped by default**: with *project* given (``""`` for a
+        global library, a project id for a project library), only the row
+        whose ``project`` matches **exactly** is removed — a same-nickname
+        row owned by another project is NEVER touched.  With ``project=None``
+        the historic first-match-any-scope behavior is kept for callers that
+        do not know ownership (e.g. tests).
 
         :param library_name: Library nickname to remove.
+        :param project: Exact owning project (``""`` = global); ``None`` for
+            the legacy any-scope match.
         :returns: True when a matching row was deleted.
         """
-        for rec in self._db.get_all_libraries(project=None):
-            if rec.library_name == library_name:
-                self._db.delete_library(rec.id)
-                return True
-        return False
+        if project is not None:
+            rec = self._db.get_library_by_name_exact(library_name, project)
+        else:
+            rec = self._db.get_library_by_name(library_name, project=None)
+        if rec is None:
+            return False
+        self._db.delete_library(rec.id)
+        return True
 
     def get_all_footprint_names(self) -> set[str]:
         """Return every footprint name indexed in the manager's project scope
@@ -416,15 +540,16 @@ class FootprintIndexManager:
         """Parse all .kicad_mod files in dir_path and persist to the database.
         Returns the number of footprints stored, or -1 on error.
         """
+        canonical_dir = canonical_path(dir_path)
         try:
-            footprints = self._parse_library(library_name, dir_path)
+            footprints = self._parse_library(library_name, canonical_dir)
         except Exception as exc:
-            log.error(f"Parse failed for {dir_path}: {exc}")
+            log.error(f"Parse failed for {canonical_dir}: {exc}")
             # Clear any stale checksum so the next sync retries this library
             self._db.save_library(
                 library_name=library_name,
                 raw_uri=raw_uri,
-                dir_path=dir_path,
+                dir_path=canonical_dir,
                 description=description,
                 checksum="",
                 footprints=[],
@@ -436,7 +561,7 @@ class FootprintIndexManager:
         n = self._db.save_library(
             library_name=library_name,
             raw_uri=raw_uri,
-            dir_path=dir_path,
+            dir_path=canonical_dir,
             description=description,
             checksum=checksum,
             footprints=footprints,
