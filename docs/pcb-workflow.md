@@ -26,13 +26,33 @@ with its own evidence.
    - Adjust the proposal with `refs`/`overrides`, then call
      `pcb_apply_placement_plan` (a stale/expired/consumed plan is refused).
 2. **Coarse route plan → agent adjustment → detail execute**
-   - `pcb_route_plan` is read-only and returns a `plan_id` plus the report:
-     congestion summary/hotspots, per-subnet anchors/layer sequence/via
-     points/costs, and unrouted reasons.
+   - `pcb_route_plan` is read-only and returns a `plan_id` plus the coarse
+     soft-intent report: congestion summary/hotspots with affected nets,
+     pads and nearby footprint refs, per-net/per-subnet corridor regions,
+     priority/difficulty/estimated cost, allowed/preferred layers, via
+     budget/preference, and actionable unrouted reasons.  Dense per-node
+     anchors/layer sequences/via coordinates are only returned with
+     `include_detailed_guide=True` for debug/backward inspection.
    - The agent reads the report, selects a subnet/net subset and supplies
-     overrides only where the evidence requires it.
+     overrides only where the evidence requires it (explicit `waypoints`,
+     `via_pairs`, or `skip`; `layer_hint` is accepted only together with
+     explicit `waypoints`).  Corridor `allowed_layers` is the corridor's
+     layer set, `preferred_layers` its traversal order, and `via_budget`
+     the planned corridor layer-transition count.
    - `pcb_route_execute` routes the reviewed selection through Stage C once
-     per subnet; failures return structured evidence and write no copper.
+     per subnet using the soft corridor by default: PNS owns local path
+     geometry, detours, waypoint-gate tolerance and via-site micro-shift,
+     while P0 keeps the corridor layer sequence/via count fixed (extra
+     layer/via freedom is a P1 follow-up).  Route copper must stay in the
+     corridor tube, use only `allowed_layers` and stay within `via_budget`;
+     missed waypoint gates are informational, while failed via gates return
+     `route-failure` with `failure_category` `via_site_unavailable` /
+     `via_transition_not_allowed`.  Failures include `suggested_action` and
+     write no copper.  There is no automatic DRC→rework loop.
+   - P0 covers soft-corridor intent and execution; preflight/dry-run,
+     selective replan/checkpoints, iteration budgets/stopped_reason/trend,
+     placement-routing feedback and extra Stage-C layer/via freedom remain
+     P1/P2 follow-ups.
 3. **Routing review → explicit decision**
    - `pcb_review_routing` aggregates DRC groups with net/reference
      attribution, ratsnest connectivity, length/skew rule findings and

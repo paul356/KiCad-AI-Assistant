@@ -59,6 +59,7 @@ import json
 import logging
 import math
 import os
+from typing import Any
 
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry import box as _shapely_box
@@ -264,6 +265,13 @@ class RouteRequest:
         ]
         | None
     ) = None  # internal: candidate pad for auto-retry; not a user knob
+    # Optional soft corridor guide: ordered coarse region cells plus allowed /
+    # preferred layers and via preference.  The PNS router translates it into
+    # sparse tolerant waypoint gates plus one required via gate per corridor
+    # layer change; the geometry engine owns local path geometry, detours and
+    # the via-site micro-shift within tolerance (the corridor layer sequence
+    # and via count stay fixed in P0).
+    soft_corridor: dict | None = None
 
 
 @dataclass
@@ -446,6 +454,13 @@ def auto_route_pair(
             f"waypoints are only supported with algorithm='pns' (got "
             f"algorithm={req.algorithm!r}); route {req.ref_a}/{req.pad_a} -> "
             f"{req.ref_b}/{req.pad_b} needs to drop the waypoints or use the "
+            "PNS engine"
+        )
+    if req.soft_corridor is not None and req.algorithm != "pns":
+        raise RouteFailure(
+            f"soft_corridor is only supported with algorithm='pns' (got "
+            f"algorithm={req.algorithm!r}); route {req.ref_a}/{req.pad_a} -> "
+            f"{req.ref_b}/{req.pad_b} needs to drop the corridor or use the "
             "PNS engine"
         )
 
@@ -1196,6 +1211,13 @@ def auto_route_pair(
         # stay straight-through (KiCad behavior): never filleted.
         via_anchors: set[tuple[float, float]] = set()
         fillet_excluded: set[tuple[float, float]] = set()
+        # Soft corridor execution: the plan guide is a sparse, soft gate
+        # chain, never a dense pinned anchor chain.  An explicit ``waypoints``
+        # request always owns the chain (manual/edit override contract).
+        soft_mode = req.soft_corridor is not None and not req.waypoints
+        chain_specs = (
+            _soft_corridor_waypoints(req.soft_corridor) if soft_mode else list(req.waypoints)
+        )
 
         # ``same_net_fixed`` (built once above, with the unfiltered world)
         # is the route's own copper: same-net to the route, but hard copper
@@ -1453,7 +1475,7 @@ def auto_route_pair(
                 return
             anchors = [
                 (_anchor_pos(spec, "waypoint"), float(spec.get("tol_mm", 0.0)))
-                for spec in req.waypoints
+                for spec in chain_specs
                 if spec.get("kind") == "waypoint"
                 and _anchor_pos(spec, "waypoint") not in violated_waypoints
             ]
@@ -1818,12 +1840,16 @@ def auto_route_pair(
             anchored.sort(key=lambda t: (t[0], t[1]))
             arcs_out = [a for _, _, a in anchored]
 
-        if req.waypoints:
+        if chain_specs:
             # -- Anchor chain (waypoints / via anchors) ----------------
             # Each anchor consumes one leg boundary: waypoints split the
             # current leg layer, via anchors switch the leg layer at a
             # DRC-validated through-via site.  The A* planner rejects
-            # waypoints at entry.
+            # waypoints at entry.  A plan's soft corridor uses a sparse,
+            # tolerant waypoint-gate subset plus required via gates from this
+            # same mechanism (see ``_soft_corridor_waypoints``); missed
+            # waypoint gates are skipped in soft mode, while via gates remain
+            # mandatory layer transitions.
             via_forbidden = [
                 poly
                 for poly, _pl, _rf, _pn, _ctr in _same_net_pad_polygons(
@@ -1837,7 +1863,7 @@ def auto_route_pair(
                 if start_layer != end_layer
                 else [start_layer]
             )
-            n_legs = len(req.waypoints) + 1
+            n_legs = len(chain_specs) + 1
             chain: list[tuple[float, float]] = [pad_a_xy]
             # -- Cocircular chain fast path ----------------------------
             # A soft-anchored single-layer waypoint chain whose anchors
@@ -1854,17 +1880,18 @@ def auto_route_pair(
             # -- the legacy behavior is preserved untouched.
             cocircular = None
             if (
-                start_layer == end_layer
-                and len(req.waypoints) >= 4
+                not soft_mode
+                and start_layer == end_layer
+                and len(chain_specs) >= 4
                 and all(
                     spec.get("kind") == "waypoint" and float(spec.get("tol_mm", 0.0)) > 0.0
-                    for spec in req.waypoints
+                    for spec in chain_specs
                 )
             ):
-                wpt_pts = [_anchor_pos(spec, "waypoint") for spec in req.waypoints]
+                wpt_pts = [_anchor_pos(spec, "waypoint") for spec in chain_specs]
                 chain_pts = [pad_a_xy, *wpt_pts, pad_b_xy]
                 chain = list(chain_pts)  # exact-anchor chain for the render
-                tol_fit = max(float(spec["tol_mm"]) for spec in req.waypoints)
+                tol_fit = max(float(spec["tol_mm"]) for spec in chain_specs)
                 cocircular = _chain_cocircular_arc(chain_pts, tol_mm=tol_fit)
             arc_emitted = False
             if cocircular is not None:
@@ -1954,7 +1981,7 @@ def auto_route_pair(
                     )
                     arc_emitted = True
             if not arc_emitted:
-                for li, spec in enumerate(req.waypoints):
+                for li, spec in enumerate(chain_specs):
                     kind = spec.get("kind")
                     if kind == "waypoint":
                         wpt = _anchor_pos(spec, "waypoint")
@@ -2025,8 +2052,14 @@ def auto_route_pair(
                             run_leg(pending_pos, end_pt, pending_layer, li=li, n_legs=n_legs)
                         except RouteFailure:
                             # Soft stop: record + skip the waypoint, keep going.
-                            waypoint_violated = True
+                            # A missed soft-corridor waypoint gate is
+                            # informational, not a route failure: the geometry
+                            # engine owns local detours and the tool enforces
+                            # the corridor tube.  (Via gates below are mandatory
+                            # layer transitions and are not skipped.)
                             violated_waypoints.append(wpt)
+                            if not soft_mode:
+                                waypoint_violated = True
                             continue
                         pending_pos = end_pt
                         continue
@@ -2104,7 +2137,7 @@ def auto_route_pair(
                     pending_pos,
                     pad_b_xy,
                     pending_layer,
-                    li=len(req.waypoints),
+                    li=len(chain_specs),
                     n_legs=n_legs,
                 )
                 used_chain = list(chain)
@@ -3565,6 +3598,88 @@ def _layer_engine_obstacles(
 # walk outward ring by ring (0 -> axes -> diagonal, then the next ring),
 # so the DRC-clean site closest to the request is always preferred.
 _ANCHOR_SHIFT_STEP_MM = 0.2
+
+# A soft-corridor gate chain is deliberately sparse: corners, layer changes
+# and roughly every 3 mm along straight runs.  Between waypoint gates the PNS
+# engine owns local path geometry, detours and via-site tolerance; corridor
+# layer changes remain required via gates in P0.
+_SOFT_GATE_SPACING_MM = 3.0
+
+
+def _soft_corridor_waypoints(corridor: dict[str, Any]) -> list[dict[str, Any]]:
+    """Translate a soft region corridor into sparse tolerant PNS gates.
+
+    The corridor is an ordered coarse region path (``layer``/``col``/``row``
+    on a ``pitch_mm`` grid rooted at ``origin_mm``).  Only corner cells,
+    layer-change cells and periodic straight-run cells become gates; each
+    waypoint gate carries soft tolerance, while a layer-change cell emits a
+    required via gate with a wider site tolerance so PNS can micro-shift the
+    via site within tolerance.  A missed waypoint gate is informational in
+    soft mode; via gates are mandatory layer transitions and can fail the
+    route when no DRC-clean site exists.
+    """
+    path = corridor.get("regions") or []
+    if len(path) < 2:
+        return []
+    try:
+        pitch = float(corridor["pitch_mm"])
+        origin = corridor.get("origin_mm", corridor.get("origin"))
+        origin_x, origin_y = float(origin[0]), float(origin[1])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return []
+    if not math.isfinite(pitch) or pitch <= 0.0:
+        return []
+    waypoint_tol = round(max(pitch, 0.5), 6)
+    via_tol = round(max(pitch * 1.5, 0.75), 6)
+    stride = max(2, int(round(_SOFT_GATE_SPACING_MM / max(pitch, 0.5))))
+    waypoints: list[dict[str, Any]] = []
+    last_gate = 0
+    for index in range(1, len(path)):
+        node = path[index]
+        previous = path[index - 1]
+        layer = str(node["layer"])
+        col = int(node["col"])
+        row = int(node["row"])
+        x = origin_x + (col + 0.5) * pitch
+        y = origin_y + (row + 0.5) * pitch
+        if layer != str(previous["layer"]):
+            waypoints.append(
+                {
+                    "kind": "via",
+                    "pos": [x, y],
+                    "to_layer": layer,
+                    "tol_mm": via_tol,
+                }
+            )
+            last_gate = index
+            continue
+        next_node = path[index + 1] if index + 1 < len(path) else None
+        if next_node is not None:
+            next_layer = str(next_node["layer"])
+            next_col = int(next_node["col"])
+            next_row = int(next_node["row"])
+            if next_layer == layer:
+                if next_col == col and next_row == row:
+                    continue  # redundant duplicate cell
+            elif next_col == col and next_row == row:
+                continue  # via gate at index + 1 covers this cell
+        corner = False
+        if next_node is not None and str(next_node["layer"]) == layer:
+            if str(previous["layer"]) == layer:
+                d1 = (col - int(previous["col"]), row - int(previous["row"]))
+                d2 = (int(next_node["col"]) - col, int(next_node["row"]) - row)
+                corner = d1 != (0, 0) and d2 != (0, 0) and d1 != d2
+        periodic = (index - last_gate) >= stride
+        if corner or periodic:
+            waypoints.append(
+                {
+                    "kind": "waypoint",
+                    "pos": [x, y],
+                    "tol_mm": waypoint_tol,
+                }
+            )
+            last_gate = index
+    return waypoints
 
 
 def _anchor_pos(spec: dict, kind: str) -> tuple[float, float]:

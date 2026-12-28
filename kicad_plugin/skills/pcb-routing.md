@@ -189,44 +189,81 @@ instead of relying on any automatic repair:
 1. **pcb_route_plan(pcb_path, nets=None, options=...)** runs Stage A
    (congestion map) and Stage B (subnet decomposition + negotiated
    assignment) read-only.  It writes nothing and returns a `plan_id` bound
-   to the board fingerprint, options and current state, plus an
-   LLM-readable report:
+   to the board fingerprint, options and current state, plus a concise
+   soft-intent report (`detail: "soft"`):
    - `summary`: `iterations`, `converged`, `total_overflow`, assigned /
-     unassigned counts, and top congestion `hotspots` (layer, region
-     coordinates, millimetre midpoint, overflow, usage, capacity);
-   - `subnets`: `subnet_id`, `net`, `from`/`to`, millimetre `anchors`
-     (waypoint/via chain with layers), `layer_sequence`, `via_points`,
-     `cost`;
-   - `unrouted`: unrouted subnets with structured `reason`s.
-   Required `options`: `track_width_mm`, `clearance_mm`; optional Stage A/B
-   knobs: `pitch_mm`, `via_diameter_mm`, `via_penalty_mm`,
-   `history_growth`, `max_iterations`, `pres_fac_init`, `pres_fac_mult`,
-   `pres_fac_cap`.  Raw `congestion_map` is only included with
-   `include_congestion_map=True`.
+     unassigned counts, `routing_order`, and top congestion `hotspots`
+     (capped at `max_hotspots`) with layer/region/mm/overflow/usage/capacity
+     plus `affected_nets`, `pads` and `nearby_refs`;
+   - `nets`: per-net coarse intent (`status`, `priority`, `difficulty`,
+     `estimated_cost`, `allowed_layers` ordered board-stack union of
+     planned corridor layers, `preferred_layers` corridor traversal order,
+     `via_budget` planned corridor transition sum, `via_preference`,
+     `subnets`, `pads`, `topology` with edges/Steiner branch points,
+     `corridors`, net-scoped `hotspots` (all matching overflow edges, not
+     capped by `max_hotspots`) and unrouted reasons);
+   - `subnets`: per-subnet soft intent (`subnet_id`, `net`, `from`/`to`,
+     `priority`, `difficulty`, `estimated_cost`, `steiner_branch`,
+     `corridor` ordered coarse `{layer,col,row}` regions with grid and
+     `soft_margin_mm`, `allowed_layers` ordered board-stack corridor layer
+     subset, `preferred_layers`, `via_budget` planned corridor transitions,
+     `via_preference`);
+   - `unrouted`: unrouted subnets with structured `reason`, endpoint
+     `pads`, `nearby_pads`, `nearby_refs`, linked `hotspots` (all matching
+     overflow edges), `suggested_action`; unrouted corridor/allowed/
+     preferred layers are empty and via budget is 0.
+   Dense `anchors` / `layer_sequence` / `via_points` / legacy `cost` are
+   NOT in the default report; pass `include_detailed_guide=True`
+   (`detail: "full"`) to opt into that legacy/debug view.  Required
+   `options`: `track_width_mm`, `clearance_mm`; optional Stage A/B knobs:
+   `pitch_mm`, `via_diameter_mm`, `via_penalty_mm`, `history_growth`,
+   `max_iterations`, `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`.
+   Raw `congestion_map` is only included with `include_congestion_map=True`.
 2. **LLM review / adjustment**: inspect the report (and `export_pcb_layer_image`
-   when vision is available), choose a net/subnet subset, and prepare
-   per-subnet anchor overrides (`waypoints` with `pcb_route_pad_to_pad`
-   syntax, `layer_hint`, `via_pairs`, or `skip`).  Do not re-plan blindly;
-   adjust anchors/layers when a route does not fit.
+   when vision is available), choose a net/subnet subset/order, and
+   prepare overrides only where the evidence requires them (`waypoints`
+   with `pcb_route_pad_to_pad` syntax to replace the soft corridor,
+   `via_pairs` to restrict transitions, or `skip`; `layer_hint` is accepted
+   only together with explicit `waypoints` -- without them it returns
+   `invalid_argument` because the soft corridor fixes layer sequence).
+   Do not re-plan blindly; use the corridor/hotspot/ref evidence to
+   decide.
 3. **pcb_route_execute(plan_id, pcb_path, selector=..., overrides=...)**
-   executes Stage C only for the selected subnets: the plan guide (or the
-   override anchor chain) is handed to the PNS router once per subnet.
-   There is no automatic re-negotiation, corridor retry or rework.
-   Successful subnets are written atomically with a `.bak` backup,
+   executes Stage C only for the selected subnets: by default the plan's
+   soft region corridor is handed to PNS as sparse waypoint gates (tolerant)
+   plus one required via gate per corridor layer change.  PNS owns local
+   path geometry, detours, waypoint-gate tolerance and via-site micro-shift
+   within tolerance; P0 keeps the corridor layer sequence and via count
+   fixed (extra layer/via freedom is a P1 follow-up).  Route copper must
+   stay inside the corridor tube (`soft_margin_mm`), use only
+   `allowed_layers` (the corridor layer set) and respect `via_budget`.
+   Missed waypoint gates are informational, but a via gate with no
+   DRC-clean site (or a transition excluded by `via_pairs`) returns
+   `route-failure` with `failure_category` `via_site_unavailable` /
+   `via_transition_not_allowed` and `suggested_action`.  Supplying
+   `waypoints` replaces the soft corridor with the explicit anchor-chain
+   contract.  There is no automatic re-negotiation, corridor retry or
+   rework.  Successful subnets are written atomically with a `.bak` backup,
    single-writer lock and post-write connectivity validation; failed
-   subnets return structured evidence (`status`, `reason`,
-   `violated_waypoints`, `outside_point`, `via_violations`, `route`) and
-   write no copper.  A plan becomes stale as soon as the board file
-   changes externally; execute refuses with `reason: "stale_plan"`.
-   `selector` filters by `nets` / `subnet_ids`; overrides are keyed by
-   `subnet_id`.  Already-executed subnets are skipped
-   (`reason: "already_executed"`), and remaining subnets can be executed
-   later with the same `plan_id` until an external edit intervenes.
+   subnets return structured evidence (`status`, `failure_category`,
+   `suggested_action`, `reason`, `violated_waypoints`, `outside_point`,
+   `disallowed_layers`, `via_count`/`via_budget`, `via_violations`,
+   `route`) and write no copper.  A plan becomes stale as soon as the
+   board file changes externally; execute refuses with
+   `reason: "stale_plan"`.  `selector` filters by `nets` / `subnet_ids`;
+   overrides are keyed by `subnet_id`.  Already-executed subnets are
+   skipped (`reason: "already_executed"`), and remaining subnets can be
+   executed later with the same `plan_id` until an external edit
+   intervenes.
 4. **Review independently**: call **run_drc_check** (and `get_ratsnest` /
-   `list_tracks`), then decide whether to replan, change anchors/layers,
-   delete bad copper with `pcb_delete_tracks` / `pcb_delete_vias`, or
-   repair locally with `pcb_route_pad_to_pad` / `pcb_route_points`.
-   DRC review and rework decisions belong to the agent's outer loop.
+   `list_tracks`), then decide whether to replan, adjust selected
+   nets/order or explicit overrides, delete bad copper with
+   `pcb_delete_tracks` / `pcb_delete_vias`, or repair locally with
+   `pcb_route_pad_to_pad` / `pcb_route_points`.  DRC review and rework
+   decisions belong to the agent's outer loop; P1/P2 follow-ups
+   (preflight/dry-run, selective replan/checkpoints, iteration
+   budget/stopped_reason/trend, placement-routing feedback and extra
+   Stage-C layer/via freedom) are not part of P0.
 
 ## Reference routing loop and failure handling
 
