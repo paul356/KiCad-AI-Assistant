@@ -18,6 +18,7 @@ from kcaa.tools.symbol_edit_tools import (
     _do_add_symbol_to_library,
     _do_create_symbol_library,
     _find_project_dir,
+    _target_project_of,
 )
 
 FIXTURE_SCH = str(
@@ -866,6 +867,271 @@ class TestOwnershipScopedIndexWrites:
         assert "error" not in result, result
         assert result["deleted"] is True
         assert index_mgr_proj.get_library_by_name("ProjOwned") is None
+
+
+class TestSymlinkedProjectTable:
+    """Project sym-lib-table symlinks must stay project-scoped everywhere."""
+
+    def _sym_table(self, entries: list[tuple[str, str]]) -> str:
+        body = "".join(
+            f'\t(lib (name "{name}") (type "KiCad") (uri "{uri}") (options "") (descr ""))\n'
+            for name, uri in entries
+        )
+        return "(sym_lib_table\n" + body + ")\n"
+
+    def _setup_shadow_project(
+        self,
+        tmp_path,
+        monkeypatch,
+        env,
+        *,
+        project_lib_text: str | None = None,
+    ):
+        helper = TestOwnershipScopedIndexWrites()
+        proj, proj_real, global_mgr, proj_mgr = helper._project_env(tmp_path, monkeypatch, env)
+        shared = tmp_path / "shared_tables"
+        shared.mkdir()
+        real_table = shared / "sym-lib-table"
+        real_table.write_text(
+            self._sym_table([("TestLib", "${KIPRJMOD}/TestLib.kicad_sym")]),
+            encoding="utf-8",
+        )
+        os.symlink(real_table, proj / "sym-lib-table")
+        project_file = proj / "TestLib.kicad_sym"
+        project_file.write_text(
+            project_lib_text
+            if project_lib_text is not None
+            else "(kicad_symbol_lib\n  (version 20220914)\n)\n",
+            encoding="utf-8",
+        )
+        global_row = global_mgr._db.get_library_by_name_exact("TestLib", "")
+        assert global_row is not None
+        assert global_row.file_path != os.path.realpath(str(project_file))
+        return (
+            proj,
+            proj_real,
+            global_mgr,
+            proj_mgr,
+            real_table,
+            project_file,
+            global_row.file_path,
+        )
+
+    def test_target_project_of_canonicalizes_symlinked_table(self, tmp_path):
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        real_table = shared / "sym-lib-table"
+        real_table.write_text("(sym_lib_table\n)\n", encoding="utf-8")
+        link = proj / "sym-lib-table"
+        os.symlink(real_table, link)
+        proj_real = os.path.realpath(str(proj))
+
+        assert _target_project_of(str(real_table), str(proj)) == proj_real
+        assert _target_project_of(str(link), str(proj)) == proj_real
+        assert _target_project_of(str(real_table), None) == ""
+        other = tmp_path / "other"
+        other.mkdir()
+        assert _target_project_of(str(real_table), str(other)) == ""
+
+    def test_create_symbol_library_preserves_symlinked_project_table(
+        self, tools, env, tmp_path, monkeypatch
+    ):
+        helper = TestOwnershipScopedIndexWrites()
+        proj, proj_real, global_mgr, proj_mgr = helper._project_env(tmp_path, monkeypatch, env)
+        shared = tmp_path / "shared_tables"
+        shared.mkdir()
+        real_table = shared / "sym-lib-table"
+        real_table.write_text(
+            self._sym_table([("Keep", "/keep.kicad_sym")]),
+            encoding="utf-8",
+        )
+        link = proj / "sym-lib-table"
+        os.symlink(real_table, link)
+
+        created = _do_create_symbol_library("SharedProj", project_dir=str(proj))
+        assert "error" not in created, created
+        assert os.path.islink(link), "project table symlink was replaced"
+        assert created["table_path"] == os.path.realpath(str(real_table))
+        target_text = real_table.read_text(encoding="utf-8")
+        assert 'name "SharedProj"' in target_text
+        assert 'name "Keep"' in target_text
+        assert 'name "SharedProj"' in link.read_text(encoding="utf-8")
+
+        proj_row = proj_mgr._db.get_library_by_name_exact("SharedProj", proj_real)
+        assert proj_row is not None
+        assert proj_row.project == proj_real
+        assert global_mgr.get_library_by_name("SharedProj") is None
+
+        # A sibling project sharing the same real table sees the new entry
+        # (and can resolve the library file through its own KIPRJMOD).
+        proj_b = tmp_path / "proj_b"
+        proj_b.mkdir()
+        os.symlink(real_table, proj_b / "sym-lib-table")
+        os.symlink(proj / "SharedProj.kicad_sym", proj_b / "SharedProj.kicad_sym")
+        from kcaa.utils.symbol_library_utils import build_effective_symbol_library_list
+
+        libs_b = build_effective_symbol_library_list(str(proj_b))
+        shared_b = next(lib for lib in libs_b if lib["nickname"] == "SharedProj")
+        assert os.path.realpath(shared_b["uri"]) == os.path.realpath(
+            str(proj / "SharedProj.kicad_sym")
+        )
+
+    def test_add_and_remove_through_symlinked_project_table_keep_shadow(
+        self, tools, env, tmp_path, monkeypatch
+    ):
+        pin_fixture = (Path(__file__).parent / "fixtures" / "pin_edit_symbols.kicad_sym").read_text(
+            encoding="utf-8"
+        )
+        (
+            proj,
+            proj_real,
+            global_mgr,
+            proj_mgr,
+            real_table,
+            project_file,
+            global_path,
+        ) = self._setup_shadow_project(tmp_path, monkeypatch, env, project_lib_text=pin_fixture)
+        assert proj_mgr.index_library("TestLib", str(project_file), project=proj_real) > 0
+
+        added = _run(
+            tools["add_symbols_to_library"],
+            schematic_path=str(proj / "tools_test.kicad_sch"),
+            symbols=["Device:R_Small"],
+            library="TestLib",
+        )
+        assert "error" not in added, added
+        assert added["exported_count"] == 1
+        assert added["indexed"] >= 1
+        proj_row = proj_mgr._db.get_library_by_name_exact("TestLib", proj_real)
+        assert proj_row is not None
+        assert proj_row.file_path == os.path.realpath(str(project_file))
+        assert "R_Small" in {
+            symbol.symbol_name for symbol in proj_mgr.get_library_symbols("TestLib")
+        }
+        global_row = global_mgr._db.get_library_by_name_exact("TestLib", "")
+        assert global_row is not None
+        assert global_row.file_path == global_path
+        assert global_row.symbol_count == 0
+
+        removed = _run(
+            tools["remove_symbols_from_library"],
+            library="TestLib",
+            symbols=["R_Small"],
+            project_dir=str(proj),
+        )
+        assert "error" not in removed, removed
+        assert removed["removed_count"] == 1
+        assert removed["indexed"] > 0
+        proj_row = proj_mgr._db.get_library_by_name_exact("TestLib", proj_real)
+        assert proj_row is not None
+        assert proj_row.file_path == os.path.realpath(str(project_file))
+        assert "R_Small" not in {
+            symbol.symbol_name for symbol in proj_mgr.get_library_symbols("TestLib")
+        }
+        global_row = global_mgr._db.get_library_by_name_exact("TestLib", "")
+        assert global_row is not None
+        assert global_row.file_path == global_path
+        assert os.path.islink(proj / "sym-lib-table")
+        assert "TestLib" in real_table.read_text(encoding="utf-8")
+
+    def test_create_symbol_through_symlinked_project_table_keeps_shadow(
+        self, tools, env, tmp_path, monkeypatch
+    ):
+        (
+            proj,
+            proj_real,
+            global_mgr,
+            proj_mgr,
+            _real_table,
+            project_file,
+            global_path,
+        ) = self._setup_shadow_project(tmp_path, monkeypatch, env)
+        assert proj_mgr.index_library("TestLib", str(project_file), project=proj_real) == 0
+
+        result = _run(
+            tools["create_symbol"],
+            library="TestLib",
+            symbol_name="MYOP",
+            pins=[{"number": "1", "name": "A", "type": "input", "direction": "left"}],
+            project_dir=str(proj),
+        )
+        assert "error" not in result, result
+        assert result.get("success") is True
+        proj_row = proj_mgr._db.get_library_by_name_exact("TestLib", proj_real)
+        assert proj_row is not None
+        assert proj_row.file_path == os.path.realpath(str(project_file))
+        assert "MYOP" in {symbol.symbol_name for symbol in proj_mgr.get_library_symbols("TestLib")}
+        global_row = global_mgr._db.get_library_by_name_exact("TestLib", "")
+        assert global_row is not None
+        assert global_row.file_path == global_path
+        assert global_row.symbol_count == 0
+
+    def test_update_pin_through_symlinked_project_table_keeps_shadow(
+        self, tools, env, tmp_path, monkeypatch
+    ):
+        pin_fixture = (Path(__file__).parent / "fixtures" / "pin_edit_symbols.kicad_sym").read_text(
+            encoding="utf-8"
+        )
+        (
+            proj,
+            proj_real,
+            global_mgr,
+            proj_mgr,
+            _real_table,
+            project_file,
+            global_path,
+        ) = self._setup_shadow_project(tmp_path, monkeypatch, env, project_lib_text=pin_fixture)
+        assert proj_mgr.index_library("TestLib", str(project_file), project=proj_real) > 0
+
+        result = _run(
+            tools["update_library_symbol_pin"],
+            project_dir=str(proj),
+            lib_id="TestLib:Plain",
+            pins=[{"pin_number": "P$1", "new_number": "1"}],
+        )
+        assert "error" not in result, result
+        assert result["success"] is True
+        assert result["changed"] is True
+        assert result["indexed"] is True
+        proj_row = proj_mgr._db.get_library_by_name_exact("TestLib", proj_real)
+        assert proj_row is not None
+        assert proj_row.file_path == os.path.realpath(str(project_file))
+        global_row = global_mgr._db.get_library_by_name_exact("TestLib", "")
+        assert global_row is not None
+        assert global_row.file_path == global_path
+        assert global_row.symbol_count == 0
+
+    def test_delete_through_symlinked_project_table_keeps_shadow(
+        self, tools, env, tmp_path, monkeypatch
+    ):
+        (
+            proj,
+            proj_real,
+            global_mgr,
+            proj_mgr,
+            real_table,
+            project_file,
+            global_path,
+        ) = self._setup_shadow_project(tmp_path, monkeypatch, env)
+        assert proj_mgr.index_library("TestLib", str(project_file), project=proj_real) == 0
+
+        result = _run(
+            tools["delete_symbol_library"],
+            library="TestLib",
+            project_dir=str(proj),
+        )
+        assert "error" not in result, result
+        assert result["deleted"] is True
+        assert result["index_removed"] is True
+        assert not project_file.exists()
+        assert proj_mgr._db.get_library_by_name_exact("TestLib", proj_real) is None
+        global_row = global_mgr._db.get_library_by_name_exact("TestLib", "")
+        assert global_row is not None
+        assert global_row.file_path == global_path
+        assert os.path.islink(proj / "sym-lib-table")
+        assert "TestLib" not in real_table.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

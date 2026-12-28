@@ -16,6 +16,7 @@ import uuid
 from fastmcp import Context, FastMCP
 import sexpdata
 
+from kcaa.utils.cache_paths import canonical_path
 from kcaa.utils.config import config
 from kcaa.utils.footprint_index_manager import get_footprint_index_manager, normalize_project_id
 from kcaa.utils.fp_lib_table_utils import (
@@ -1268,35 +1269,40 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
             nickname = sanitize_lib_nickname(name)
             if not nickname:
                 return {"error": f"Invalid library name: {name!r}"}
-            # Nicknames are globally unique: block any name that already
-            # exists in the index (any project) or the global fp-lib-table.
-            # library_name_exists is deliberately cross-project, so no
-            # project-scoped stats guard.
-            # Global scope: nickname uniqueness is enforced across projects
-            # anyway (library_name_exists), so any manager scope works.
-            mgr = get_footprint_index_manager()
-            if mgr.library_name_exists(nickname) or nickname in {
-                lib["nickname"] for lib in build_effective_library_list(None)
-            }:
+            if project_dir:
+                if not os.path.isdir(project_dir):
+                    return {"error": f"Project directory not found: {project_dir}"}
+                project_id = os.path.realpath(project_dir)
+                project_scope: str = project_id
+                library_dir = os.path.join(project_dir, f"{nickname}.pretty")
+                uri = f"${{KIPRJMOD}}/{nickname}.pretty"
+                table_path = canonical_path(os.path.join(project_dir, "fp-lib-table"))
+                effective_names = {
+                    lib["nickname"] for lib in build_effective_library_list(project_dir)
+                }
+            else:
+                library_dir = os.path.join(_3rd_party_footprints_dir(), f"{nickname}.pretty")
+                uri = f"${{KICAD{config.kicad_version.split('.')[0]}_3RD_PARTY}}/footprints/{nickname}.pretty"
+                table_path = get_user_fp_lib_table_path()
+                project_scope = ""
+                effective_names = {lib["nickname"] for lib in build_effective_library_list(None)}
+            # Nicknames are unique per project scope: global creation only
+            # checks global rows/tables; project creation checks this
+            # project's table/rows (plus global collision) and is never
+            # blocked by a sibling project's local nickname.
+            mgr = get_footprint_index_manager(project_dir)
+            collision = nickname in effective_names or mgr.library_name_exists(
+                nickname, project=project_scope
+            )
+            if project_scope:
+                collision = collision or mgr.library_name_exists(nickname, project="")
+            if collision:
                 return {
                     "error": (
                         f"Library '{nickname}' already exists; "
                         "use add_footprints_to_library to export into it."
                     )
                 }
-            if project_dir:
-                if not os.path.isdir(project_dir):
-                    return {"error": f"Project directory not found: {project_dir}"}
-                project_id = os.path.realpath(project_dir)
-                library_dir = os.path.join(project_dir, f"{nickname}.pretty")
-                uri = f"${{KIPRJMOD}}/{nickname}.pretty"
-                table_path = os.path.join(project_dir, "fp-lib-table")
-                project_scope: str = project_id
-            else:
-                library_dir = os.path.join(_3rd_party_footprints_dir(), f"{nickname}.pretty")
-                uri = f"${{KICAD{config.kicad_version.split('.')[0]}_3RD_PARTY}}/footprints/{nickname}.pretty"
-                table_path = get_user_fp_lib_table_path()
-                project_scope = ""
             if os.path.exists(library_dir):
                 return {
                     "error": (
@@ -1379,8 +1385,12 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
             # project-local fp-lib-table library is indexed under the project,
             # a global one under "".
             project_id = normalize_project_id(pcb_path)
-            project_table = os.path.join(project_id, "fp-lib-table")
-            target_project = project_id if os.path.realpath(target_table) == project_table else ""
+            project_table = canonical_path(os.path.join(project_id, "fp-lib-table"))
+            target_project = (
+                project_id
+                if project_id and target_table and canonical_path(target_table) == project_table
+                else ""
+            )
             # Same source of truth as find_footprints_not_in_libraries: the
             # (library, name) pairs in the index DB (project-scoped), with a
             # live scan only when the index is empty.  A *name* is skipped
@@ -1552,9 +1562,9 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
             # project, a global one under "".
             target_project = ""
             if project_dir:
-                project_id = os.path.realpath(project_dir)
-                project_table = os.path.join(project_id, "fp-lib-table")
-                if os.path.realpath(target_table) == project_table:
+                project_id = canonical_path(project_dir)
+                project_table = canonical_path(os.path.join(project_id, "fp-lib-table"))
+                if target_table and canonical_path(target_table) == project_table:
                     target_project = project_id
             indexed = _index_library_entry(library, library_dir, project_id=target_project)
             return {
@@ -1633,7 +1643,15 @@ def register_pcb_library_tools(mcp: FastMCP) -> None:
             def _cleanup_index() -> bool:
                 """Best-effort index removal; never raises."""
                 try:
-                    return get_footprint_index_manager().remove_library(library)
+                    target_project = ""
+                    if project_dir:
+                        project_id = canonical_path(project_dir)
+                        project_table = canonical_path(os.path.join(project_id, "fp-lib-table"))
+                        if target_table and canonical_path(target_table) == project_table:
+                            target_project = project_id
+                    return get_footprint_index_manager(project_dir).remove_library(
+                        library, project=target_project
+                    )
                 except Exception as exc:
                     log.error(
                         "delete_footprint_library: index cleanup failed for %s: %s",
