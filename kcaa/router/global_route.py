@@ -117,7 +117,7 @@ from kcaa.router.congestion import (
     blocked_area,
     build_congestion_map,
 )
-from kcaa.router.router import _find_pad_center, _get_pad_name, _pad_layers
+from kcaa.router.router import _get_pad_name, _pad_layers, _pad_node_center
 from kcaa.router.world_model import _footprint_ref, _get_net, build_world_model
 from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.pcb_sexp_utils import load_pcb
@@ -442,57 +442,152 @@ def _pitch_mm(value: Any, name: str = "pitch_mm") -> float:
     return result
 
 
-def _collect_pads(data: list[Any], layer_index: dict[str, int]) -> list[_Pad]:
-    """Collect one pad per logical pin from the board's footprints.
+class PadResolutionError(ValueError):
+    """Structured board-pad ambiguity/conflict detected before planning."""
 
-    A footprint may declare several pads with the same number (mounting-hole
-    thermal pads, connector shield pads, edge-connector fingers).  KiCad
-    identifies a physical connection by ``(ref, pad_name)``, so those pads
-    are one logical pin and must not become separate routing endpoints or
-    degenerate self-pair subnets.  Keep the first declared pad per
-    ``(ref, pad_name)``: that is the same pad :func:`_find_pad_center`
-    resolves without a layer, and ``center`` deliberately comes from that
-    helper so Stage B and Stage C agree on the physical location.
+    def __init__(self, reason: str, message: str, details: dict[str, Any]) -> None:
+        self.reason = reason
+        self.details = dict(details)
+        super().__init__(message)
+
+
+def _collect_pads(data: list[Any], layer_index: dict[str, int]) -> list[_Pad]:
+    """Collect one deterministic pad per logical pin from the footprints.
+
+    Deduplication is scoped to one footprint node and only consumes a
+    net-connected, correctly positioned, copper-bearing pad.  Footprints
+    that declare several pads with the same number (mounting-hole thermal
+    pads, connector shield pads, edge-connector fingers) therefore collapse
+    one logical ``(footprint, pad_name)`` pin to the first valid same-net
+    pad *instance*: a netless or malformed first pad never shadows a later
+    connected pad, and center/layers come from that exact instance.
+
+    Same-number pads in one footprint assigned to different nets, or
+    missing/empty/duplicate footprint references across distinct
+    footprints, are ambiguous for the ``(ref, pad)`` endpoint contract and
+    raise :class:`PadResolutionError` instead of silently dropping a net or
+    collapsing two pins.
     """
-    pads: list[_Pad] = []
-    seen_pins: set[tuple[str, str]] = set()
-    for item in data:
+    footprints: list[tuple[int, list[Any], str | None, list[Any], bool]] = []
+    for board_index, item in enumerate(data):
         if not (isinstance(item, list) and item and sym_str(item[0]) == "footprint"):
             continue
-        ref = _footprint_ref(item)
-        if ref is None:
+        pad_nodes = [sub for sub in item if isinstance(sub, list) and sub and str(sub[0]) == "pad"]
+        if not pad_nodes:
             continue
-        for sub in item:
-            if not (isinstance(sub, list) and sub and str(sub[0]) == "pad"):
-                continue
-            name = _get_pad_name(sub)
-            pin_key = (ref, name)
-            if pin_key in seen_pins:
-                continue
-            seen_pins.add(pin_key)
-            net = _get_net(sub)
-            if net is None:
-                continue
-            center = _find_pad_center(data, ref, name)
-            if center is None:
-                continue
-            layers = tuple(
-                sorted(
-                    {layer for layer in _pad_layers(sub) if layer in layer_index},
-                    key=lambda layer: layer_index[layer],
-                )
+        ref = _footprint_ref(item)
+        has_net_pad = any(_get_net(sub) is not None for sub in pad_nodes)
+        footprints.append((board_index, item, ref, pad_nodes, has_net_pad))
+
+    ref_occurrences: dict[str, list[int]] = {}
+    for board_index, _item, ref, _pad_nodes, _has_net_pad in footprints:
+        if isinstance(ref, str) and ref.strip():
+            ref_occurrences.setdefault(ref, []).append(board_index)
+
+    reference_errors: list[dict[str, Any]] = []
+    for board_index, _item, ref, _pad_nodes, has_net_pad in footprints:
+        if not has_net_pad:
+            continue
+        if ref is None or not isinstance(ref, str) or not ref.strip():
+            code = "missing_reference" if ref is None else "empty_reference"
+            reference_errors.append(
+                {
+                    "code": code,
+                    "footprint_index": board_index,
+                    "reference": "" if ref is None else ref,
+                    "message": (
+                        f"footprint at board index {board_index} with net-connected pads "
+                        f"has a {code.replace('_', ' ')}; endpoint identity requires a "
+                        "non-empty unique reference"
+                    ),
+                }
             )
-            if not layers:
+    for ref in sorted(ref_occurrences):
+        indices = ref_occurrences[ref]
+        if len(indices) <= 1:
+            continue
+        if not any(
+            has_net_pad
+            for board_index, _item, _ref, _pad_nodes, has_net_pad in footprints
+            if board_index in indices
+        ):
+            continue
+        reference_errors.append(
+            {
+                "code": "duplicate_reference",
+                "reference": ref,
+                "footprint_indices": list(indices),
+                "message": (
+                    f"duplicate footprint reference {ref!r} appears in {len(indices)} "
+                    f"footprints (indices {indices}); references must be unique for "
+                    "deterministic pad resolution"
+                ),
+            }
+        )
+    if reference_errors:
+        message = "; ".join(str(error["message"]) for error in reference_errors)
+        raise PadResolutionError(
+            "ambiguous_footprint_reference",
+            f"ambiguous footprint reference: {message}",
+            {
+                "footprint_reference_errors": reference_errors,
+                "footprint_reference_error_count": len(reference_errors),
+            },
+        )
+
+    pads: list[_Pad] = []
+    conflicts: list[dict[str, Any]] = []
+    for _board_index, item, ref, pad_nodes, has_net_pad in footprints:
+        if not has_net_pad or not isinstance(ref, str):
+            continue
+        by_name: dict[str, list[list[Any]]] = {}
+        for sub in pad_nodes:
+            if _get_net(sub) is None:
                 continue
-            pads.append(
-                _Pad(
-                    ref=ref,
-                    name=name,
-                    center=center,
-                    layers=layers,
-                    net=net,
+            by_name.setdefault(_get_pad_name(sub), []).append(sub)
+        for name in sorted(by_name):
+            candidates = by_name[name]
+            nets = sorted({str(_get_net(sub)) for sub in candidates})
+            if len(nets) > 1:
+                conflicts.append({"ref": ref, "pad": name, "nets": nets})
+                continue
+            for sub in candidates:
+                center = _pad_node_center(item, sub)
+                if center is None:
+                    continue
+                layers = tuple(
+                    sorted(
+                        {layer for layer in _pad_layers(sub) if layer in layer_index},
+                        key=lambda layer: layer_index[layer],
+                    )
                 )
-            )
+                if not layers:
+                    continue
+                pads.append(
+                    _Pad(
+                        ref=ref,
+                        name=name,
+                        center=center,
+                        layers=layers,
+                        net=nets[0],
+                    )
+                )
+                break
+
+    if conflicts:
+        conflicts.sort(key=lambda conflict: (conflict["ref"], conflict["pad"]))
+        message = "; ".join(
+            f"footprint {conflict['ref']} pad {conflict['pad']} has multiple nets "
+            f"({', '.join(conflict['nets'])})"
+            for conflict in conflicts
+        )
+        raise PadResolutionError(
+            "conflicting_duplicate_pad_numbers",
+            "conflicting duplicate pad numbers: "
+            f"{message}; same-number pads with different nets are not supported",
+            {"conflicts": conflicts, "conflict_count": len(conflicts)},
+        )
+
     pads.sort(key=lambda pad: pad.order_key)
     return pads
 

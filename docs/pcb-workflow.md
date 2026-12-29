@@ -56,16 +56,28 @@ plan executes as a no-op with no checkpoint.
      `null` and lists are rejected at the MCP boundary before planning.
      Dense per-node anchors/layer sequences/via coordinates are only
      returned with `include_detailed_guide=True` for debug/backward
-     inspection.  Plan `subnet_id`s are unique: a logical pin is
-     `(ref, pad_number)`, so multi-pad same-number footprints (mounting
-     holes, connector shields, edge fingers) yield one deterministic
-     representative and never degenerate self-pair subnets
-     (`net:X.Y->X.Y`); a net collapsing to one logical pin is not planned.
-     `assigned`/`unassigned` and per-net `subnets`/`pads` count those
-     unique logical subnets/pins.  Duplicate `subnet_id`s are a structured
-     validation error (`success: false`, `reason: "duplicate_subnet_id"`,
-     `validation_errors`, `duplicate_subnet_ids`,
-     `duplicate_subnet_id_counts`, `duplicate_entry_count`) with no plan
+     inspection.  Plan `subnet_id`s are unique: deduplication is scoped to
+     one footprint and a logical `(footprint, pad_number)` pin collapses
+     only to the first valid net-connected, center/copper-bearing pad
+     instance.  A netless/malformed first same-number pad never shadows a
+     later connected pad; multi-pad same-number footprints (mounting
+     holes, connector shields, edge fingers) yield one representative whose
+     exact center/layers Stage B and Stage C share, with no degenerate
+     self-pair (`net:X.Y->X.Y`); a net collapsing to one logical pin is not
+     planned.  `assigned`/`unassigned` and per-net `subnets`/`pads` count
+     those unique logical subnets/pins.  Same-number pads on different nets
+     in one footprint (jumper pattern) are rejected with
+     `reason: "conflicting_duplicate_pad_numbers"`, `conflicts`
+     (`ref`/`pad`/`nets`) and `conflict_count`; missing/empty/duplicate
+     footprint references among net-connected footprints are rejected with
+     `reason: "ambiguous_footprint_reference"` and
+     `footprint_reference_errors` (`missing_reference`/`empty_reference`/
+     `duplicate_reference`) plus
+     `footprint_reference_error_count` -- never silent net/pad omission or
+     `all_routed: true`.  Duplicate `subnet_id`s and malformed raw
+     assignment entries are structured validation errors (`success: false`,
+     `reason: "duplicate_subnet_id"` / `"invalid_plan_entry"`,
+     `validation_errors`, plus duplicate-id counts/fields) with no plan
      created and the board untouched.
    - `pcb_route_preflight` (read-only, same selector/overrides as execute)
      evaluates each selected subnet through the same PNS dry-run and gates

@@ -295,24 +295,54 @@ stored and the board is untouched), and direct tool calls return
 `{"error": "include_... must be a JSON boolean (true/false); ..."}`.
 No new dependencies and no `kicad-cli` are required.
 
-**Subnet identity and uniqueness (#553).**  A plan entry's `subnet_id` is
-`<net>:<from_ref>.<from_pad>-><to_ref>.<to_pad>`.  A logical pin is
-`(ref, pad_number)`: footprints that declare several pads with the same
-number (mounting-hole thermal pads, connector shield pads, edge-connector
-fingers) contribute exactly one deterministic representative — the first
-declared pad, matching `_find_pad_center`'s layerless lookup — so Stage B
-never emits a degenerate self-pair (`net:X.Y->X.Y`) or duplicate
-`subnet_id`.  A net whose pads collapse to one logical pin (for example a
-shield net containing only repeated pad `6` instances) is not a multi-pad
-net and is not planned; distinct pad numbers and normal nets are
-unaffected.  `summary.assigned` / `summary.unassigned` and per-net
-`subnets` / `pads` count these unique logical subnets and pins honestly.
+**Subnet identity, pad resolution and uniqueness (#553).**  A plan entry's
+`subnet_id` is `<net>:<from_ref>.<from_pad>-><to_ref>.<to_pad>`.  A logical
+pin is one `(footprint, pad_number)` pair.  Deduplication is scoped to one
+footprint and consumes a candidate only after it has a net, a valid center
+and copper on at least one board copper layer.  Footprints that declare
+several pads with the same number (mounting-hole thermal pads, connector
+shield pads, edge-connector fingers) collapse to the first valid same-net
+pad *instance*: a netless or malformed first pad never shadows a later
+connected pad, and the representative's center and layers come from that
+exact instance.  Stage C's pad-center/size/rotation/net lookups accept the
+requested net and prefer net-matching same-name pads, so Stage B and Stage
+C resolve the same physical pad and Stage B never emits a degenerate
+self-pair (`net:X.Y->X.Y`) or duplicate `subnet_id`.  A net whose pads
+collapse to one logical pin (for example a shield net containing only
+repeated pad `6` instances) is not a multi-pad net and is not planned;
+distinct pad numbers and normal nets are unaffected.
+`summary.assigned` / `summary.unassigned` and per-net `subnets` / `pads`
+count these unique logical subnets and pins honestly.
+
+Same-number pads in one footprint assigned to different nets (KiCad's
+duplicate-pad-number jumper pattern) are not disambiguated end-to-end:
+the present `(ref, pad)` endpoint contract cannot identify two instances,
+so planning fails explicitly instead of silently dropping a net or
+reporting `all_routed: true` with missing pads.  The same applies to
+distinct footprints whose reference designator is missing, empty or
+duplicated among net-connected footprints.  `pcb_route_plan` returns
+`success: false`, an actionable `error`, structured `validation_errors`,
+and no plan (board untouched):
+
+* `reason: "conflicting_duplicate_pad_numbers"` with `conflicts`
+  (`[{"ref", "pad", "nets"}]`) and `conflict_count` when one footprint's
+  same-number pads carry different nets.
+* `reason: "ambiguous_footprint_reference"` with
+  `footprint_reference_errors` (`code` `missing_reference`,
+  `empty_reference` or `duplicate_reference`; `reference`; footprint
+  index/indices) and `footprint_reference_error_count` when endpoint
+  identity would be ambiguous.
+
 Duplicate `subnet_id` entries are rejected by a shared validator before
 any dict conversion: `pcb_route_plan` returns `success: false`,
 `reason: "duplicate_subnet_id"`, an actionable `error`,
 `validation_errors` (`code: "duplicate_subnet_id"`, `subnet_id`, `count`,
 `message`), `duplicate_subnet_ids`, `duplicate_subnet_id_counts` and
-`duplicate_entry_count`, and creates no plan (board untouched).
+`duplicate_entry_count`, and creates no plan (board untouched).  Malformed
+raw assignment entries (and any unexpected structural rebuild failure)
+return `success: false`, `reason: "invalid_plan_entry"`, structured
+`validation_errors` with section/index/issues, and no plan instead of a
+raw exception.
 
 The result carries an opaque `plan_id` bound to the board file fingerprint,
 the validated options and the current assignment state, plus a concise

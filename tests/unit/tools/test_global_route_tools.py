@@ -15,7 +15,7 @@ import pytest
 import sexpdata
 from shapely.geometry import LineString, box
 
-from kcaa.router.global_route import guide_to_waypoints
+from kcaa.router.global_route import _collect_pads, guide_to_waypoints
 from kcaa.router.path_postprocess import OutputSegment, OutputVia
 import kcaa.router.router as router_module
 from kcaa.router.router import (
@@ -84,6 +84,53 @@ def _adjacent_board(tmp_path) -> str:
 def _self_pair_board(tmp_path, name: str = "self_pair.kicad_pcb") -> str:
     dst = tmp_path / name
     shutil.copy(_SELF_PAIR_FIXTURE, dst)
+    return str(dst)
+
+
+def _custom_pad(
+    number: str,
+    x: float,
+    y: float,
+    net: str | None = None,
+    *,
+    layer: str = "F.Cu",
+) -> str:
+    net_line = f'\t\t\t(net "{net}")\n' if net is not None else ""
+    return (
+        f'\t\t(pad "{number}" smd rect\n'
+        f"\t\t\t(at {x} {y})\n"
+        f"\t\t\t(size 0.5 0.5)\n"
+        f'\t\t\t(layers "{layer}" "F.Mask" "F.Paste")\n'
+        f"{net_line}"
+        "\t\t)\n"
+    )
+
+
+def _custom_footprint(
+    ref: str,
+    x: float,
+    y: float,
+    pads: list[str],
+    *,
+    jumpers: bool = False,
+) -> str:
+    jumper_line = "\t\t(duplicate_pad_numbers_are_jumpers yes)\n" if jumpers else ""
+    return (
+        '\t(footprint "Test:Custom"\n'
+        '\t\t(layer "F.Cu")\n'
+        f"\t\t(at {x} {y})\n"
+        f'\t\t(property "Reference" "{ref}" (at 0 0 0) '
+        '(layer "F.SilkS") (effects (font (size 1 1))))\n'
+        f"{jumper_line}" + "".join(pads) + "\t)\n"
+    )
+
+
+def _custom_board(tmp_path, extra: str, name: str = "custom.kicad_pcb") -> str:
+    text = _SELF_PAIR_FIXTURE.read_text(encoding="utf-8")
+    anchor = "\t(embedded_fonts no)"
+    assert anchor in text
+    dst = tmp_path / name
+    dst.write_text(text.replace(anchor, extra + anchor), encoding="utf-8")
     return str(dst)
 
 
@@ -4572,6 +4619,176 @@ def test_plan_collapses_same_number_pads_into_unique_subnet_ids(tmp_path):
     assert _mtime_ns(board) == before_mtime
     assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
     assert not Path(board + ".bak").exists()
+
+
+def test_plan_netless_first_same_number_pad_uses_connected_instance(tmp_path):
+    extra = _custom_footprint(
+        "N1",
+        15,
+        18,
+        [
+            _custom_pad("1", 0, 0, None),
+            _custom_pad("1", 2, 0, "GND2"),
+        ],
+    ) + _custom_footprint("R3", 24, 18, [_custom_pad("1", 0, 0, "GND2")])
+    board = _custom_board(tmp_path, extra)
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+    before_files = sorted(path.name for path in Path(board).parent.iterdir())
+
+    plan = _plan(board, nets=["GND2"], options=_options(max_iterations=1))
+    assert plan["success"] is True, plan
+    assert [entry["subnet_id"] for entry in plan["subnets"]] == ["GND2:N1.1->R3.1"]
+    assert plan["unrouted"] == []
+    assert plan["summary"]["assigned"] == 1
+    assert plan["summary"]["unassigned"] == 0
+    assert plan["summary"]["all_routed"] is True
+    net_intent = next(entry for entry in plan["nets"] if entry["net"] == "GND2")
+    assert net_intent["pads"] == ["N1.1", "R3.1"]
+    assert _sha256(board) == before_hash
+    assert _mtime_ns(board) == before_mtime
+    assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
+
+    data = load_pcb(board)
+    pads = _collect_pads(data, {"F.Cu": 0, "B.Cu": 1})
+    n1 = next(pad for pad in pads if pad.ref == "N1" and pad.name == "1")
+    assert n1.net == "GND2"
+    assert n1.center == pytest.approx((17.0, 18.0))
+    assert n1.layers == ("F.Cu",)
+    # The legacy layer-only lookup still sees the first netless pad; the
+    # net-aware lookup used by Stage C resolves the same connected pad as B.
+    assert _find_pad_center(data, "N1", "1", "F.Cu") == pytest.approx((15.0, 18.0))
+    assert _find_pad_center(data, "N1", "1", "F.Cu", net="GND2") == pytest.approx((17.0, 18.0))
+
+
+def test_plan_rejects_conflicting_same_number_different_net_pads(tmp_path):
+    extra = _custom_footprint(
+        "JP1",
+        15,
+        18,
+        [
+            _custom_pad("1", 0, 0, "A"),
+            _custom_pad("1", 2, 0, "B"),
+        ],
+        jumpers=True,
+    ) + _custom_footprint("R4", 24, 18, [_custom_pad("1", 0, 0, "A")])
+    extra += _custom_footprint("R5", 24, 22, [_custom_pad("1", 0, 0, "B")])
+    board = _custom_board(tmp_path, extra)
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+    before_files = sorted(path.name for path in Path(board).parent.iterdir())
+    plans_before = set(routing_tools._ROUTE_PLANS)
+
+    for nets in (None, ["A"]):
+        result = _plan(board, nets=nets, options=_options(max_iterations=1))
+        assert result["success"] is False
+        assert result["reason"] == "conflicting_duplicate_pad_numbers"
+        assert "JP1" in result["error"]
+        assert "pad 1" in result["error"]
+        assert "A" in result["error"] and "B" in result["error"]
+        assert result["conflicts"] == [{"ref": "JP1", "pad": "1", "nets": ["A", "B"]}]
+        assert result["conflict_count"] == 1
+        assert result["validation_errors"][0]["code"] == "conflicting_duplicate_pad_numbers"
+        assert "plan_id" not in result
+        assert "all_routed" not in result
+        assert set(routing_tools._ROUTE_PLANS) == plans_before
+        assert _sha256(board) == before_hash
+        assert _mtime_ns(board) == before_mtime
+        assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
+        assert not Path(board + ".bak").exists()
+
+
+@pytest.mark.parametrize("variant", ["duplicate", "empty"])
+def test_plan_rejects_ambiguous_footprint_references(tmp_path, variant):
+    if variant == "duplicate":
+        extra = (
+            _custom_footprint("D1", 15, 18, [_custom_pad("1", 0, 0, "D")])
+            + _custom_footprint("D1", 24, 18, [_custom_pad("1", 0, 0, "D")])
+            + _custom_footprint("R6", 24, 22, [_custom_pad("1", 0, 0, "D")])
+        )
+    else:
+        extra = _custom_footprint("", 15, 18, [_custom_pad("1", 0, 0, "E")]) + _custom_footprint(
+            "R7", 24, 18, [_custom_pad("1", 0, 0, "E")]
+        )
+    board = _custom_board(tmp_path, extra)
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+    before_files = sorted(path.name for path in Path(board).parent.iterdir())
+    plans_before = set(routing_tools._ROUTE_PLANS)
+
+    result = _plan(board, nets=None, options=_options(max_iterations=1))
+    assert result["success"] is False
+    assert result["reason"] == "ambiguous_footprint_reference"
+    assert result["footprint_reference_error_count"] == 1
+    reference_error = result["footprint_reference_errors"][0]
+    if variant == "duplicate":
+        assert "duplicate footprint reference 'D1'" in result["error"]
+        assert reference_error["code"] == "duplicate_reference"
+        assert reference_error["reference"] == "D1"
+        assert len(reference_error["footprint_indices"]) == 2
+    else:
+        assert "empty reference" in result["error"]
+        assert reference_error["code"] == "empty_reference"
+        assert reference_error["reference"] == ""
+        assert isinstance(reference_error["footprint_index"], int)
+    assert result["validation_errors"][0]["code"] == "ambiguous_footprint_reference"
+    assert "plan_id" not in result
+    assert "all_routed" not in result
+    assert set(routing_tools._ROUTE_PLANS) == plans_before
+    assert _sha256(board) == before_hash
+    assert _mtime_ns(board) == before_mtime
+    assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
+    assert not Path(board + ".bak").exists()
+
+
+def test_plan_creation_rejects_malformed_assignment_with_structured_error(monkeypatch, tmp_path):
+    board = _self_pair_board(tmp_path)
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+    before_files = sorted(path.name for path in Path(board).parent.iterdir())
+    plans_before = set(routing_tools._ROUTE_PLANS)
+
+    cases = [
+        (
+            {"subnets": [{"net": "N"}], "unrouted": []},
+            {"missing from endpoint", "missing to endpoint"},
+        ),
+        (
+            {
+                "subnets": [{"net": "N", "from": {"ref": "R1", "pad": "1"}}],
+                "unrouted": [],
+            },
+            {"missing to endpoint"},
+        ),
+    ]
+    for assignment, expected_issues in cases:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                routing_tools,
+                "assign_subnets",
+                lambda *args, _assignment=assignment, **kwargs: _assignment,
+            )
+            result = _plan(board, nets=["SIG"], options=_options(max_iterations=1))
+        assert result["success"] is False
+        assert result["reason"] == "invalid_plan_entry"
+        assert "route plan assignment contains malformed entry/entries" in result["error"]
+        assert "no plan was created" in result["error"]
+        validation = result["validation_errors"][0]
+        assert validation["code"] == "invalid_plan_entry"
+        assert validation["section"] == "subnets"
+        assert validation["index"] == 0
+        assert expected_issues.issubset(set(validation["issues"]))
+        assert "plan_id" not in result
+        assert set(routing_tools._ROUTE_PLANS) == plans_before
+        assert _sha256(board) == before_hash
+        assert _mtime_ns(board) == before_mtime
+        assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
+        assert not Path(board + ".bak").exists()
+
+    with pytest.raises(routing_tools._PlanValidationError) as excinfo:
+        routing_tools._plan_entries({"subnets": [{"net": "N"}], "unrouted": []})
+    assert excinfo.value.reason == "invalid_plan_entry"
+    assert excinfo.value.errors[0]["code"] == "invalid_plan_entry"
 
 
 def test_selective_replan_solo_and_steiner_group_preserves_executed_copper(
