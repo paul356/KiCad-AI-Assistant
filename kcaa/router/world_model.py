@@ -1050,6 +1050,9 @@ def _arc_to_line(
     p_mid: tuple[float, float],
     p_end: tuple[float, float],
     n: int = 16,
+    *,
+    max_sagitta: float | None = None,
+    max_segments: int = 4096,
 ) -> LineString:
     """Sample a 3-point arc (start, mid, end) into a polyline.
 
@@ -1089,6 +1092,19 @@ def _arc_to_line(
         sweep = ccw
     if abs(sweep) < 1e-12:
         return LineString([p_start, p_end])
+    if max_sagitta is not None and max_sagitta > 0.0:
+        # Bound the maximum chord-to-arc sagitta so sampled polylines can
+        # support geometric checks: sagitta = r * (1 - cos(step/2)).
+        if r <= max_sagitta:
+            needed = 32
+        else:
+            cos_half = min(1.0, max(-1.0, 1.0 - max_sagitta / r))
+            max_half_step = math.acos(cos_half)
+            needed = (
+                1 if max_half_step <= 1e-12 else int(math.ceil(abs(sweep) / (2.0 * max_half_step)))
+            )
+        n = max(n, needed)
+        n = min(n, max(1, int(max_segments)))
     pts = [
         (ux + r * math.cos(a1 + sweep * i / n), uy + r * math.sin(a1 + sweep * i / n))
         for i in range(n + 1)

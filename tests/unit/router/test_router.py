@@ -1621,6 +1621,31 @@ def test_check_segments_in_board_enforces_edge_clearance() -> None:
     _check_segments_in_board(segs, (0.0, 0.0, 10.0, 10.0), edge_clearance=0.3)
 
 
+def test_check_segments_in_board_arc_audit_uses_true_curve_not_16_chords() -> None:
+    """A large-radius arc whose 16-chord sample stays inside the allowed box
+    while the true curve dips below the edge must be rejected."""
+    from shapely.geometry import box
+
+    from kcaa.router.world_model import _arc_to_line
+
+    radius = 10.0
+    sagitta = 0.02
+    step = 2.0 * math.acos(1.0 - sagitta / radius)
+    cx, cy = 50.0, 10.615  # true arc bottom at y=0.615 < 0.625 inset
+    start_angle = -math.pi / 2.0 - 7.5 * step
+    end_angle = start_angle + 16.0 * step
+    start = (cx + radius * math.cos(start_angle), cy + radius * math.sin(start_angle))
+    mid = (cx, cy - radius)
+    end = (cx + radius * math.cos(end_angle), cy + radius * math.sin(end_angle))
+    arc = OutputArc(start=start, mid=mid, end=end, width=0.25, layer="F.Cu", net="VCC")
+    allowed = box(0.625, 0.625, 99.375, 99.375)
+    assert allowed.covers(_arc_to_line(start, mid, end, n=16))
+    with pytest.raises(RouteFailure) as excinfo:
+        _check_segments_in_board([], (0.0, 0.0, 100.0, 100.0), edge_clearance=0.5, arcs=[arc])
+    assert excinfo.value.detail["failure_kind"] == "board-edge"
+    assert "Arc 0" in str(excinfo.value)
+
+
 def test_check_segments_in_board_enforces_edge_clearance_on_arcs() -> None:
     arc = OutputArc(
         start=(1.0, 0.5),
@@ -2948,9 +2973,24 @@ def test_board_bbox_includes_footprint_edge_cuts_profile(tmp_path: Path) -> None
     assert bbox == (20.0, 20.0, 70.0, 64.0)
 
 
-def test_auto_route_pair_reaches_pad_in_footprint_drawn_bay(tmp_path: Path) -> None:
+def test_world_model_board_shape_includes_footprint_drawn_bay(tmp_path: Path) -> None:
+    """The physical board shape merges the footprint-drawn bay into the
+    main Edge.Cuts face while the max-area outline still excludes it."""
+    from kcaa.router.world_model import build_world_model
+
+    dst = _board_with_bay_connector(tmp_path)
+    world = build_world_model(str(dst))
+    assert world.board_outline is not None
+    assert world.board_outline.bounds == pytest.approx((20.0, 20.0, 70.0, 60.0))
+    assert world.board_shape is not None
+    assert world.board_shape.bounds == pytest.approx((20.0, 20.0, 70.0, 64.0))
+    assert world.board_shape.area > world.board_outline.area
+
+
+@pytest.mark.parametrize("algorithm", ["astar", "pns"])
+def test_auto_route_pair_reaches_pad_in_footprint_drawn_bay(tmp_path: Path, algorithm: str) -> None:
     """A route into a pad sitting in a footprint-drawn bay (above the gr-only
-    outline) must pass the board-bounds check once the outline includes the
+    outline) must succeed on both A* and PNS once board_shape includes the
     footprint Edge.Cuts profile."""
     dst = _board_with_bay_connector(tmp_path)
     req = RouteRequest(
@@ -2962,6 +3002,8 @@ def test_auto_route_pair_reaches_pad_in_footprint_drawn_bay(tmp_path: Path) -> N
         net="VCC",
         # R1/1 SMD F.Cu → X1/T THT; both share F.Cu → single-layer.
         width=0.25,
+        algorithm=algorithm,
+        via_pairs=(),
     )
     result = auto_route_pair(req)
     assert result.end == pytest.approx((64.0, 62.0), abs=0.02)
@@ -5312,12 +5354,14 @@ def _make_edge_clearance_board(
     board_height: float = 20.0,
     pad_y: float = 0.3,
     project_edge: float | None = 0.5,
+    pad_b_layer: str = "F.Cu",
 ) -> str:
     pcb = f"""(kicad_pcb
 	(version 20260206)
 	(generator "test")
 	(layers
 		(0 "F.Cu" signal)
+		(31 "B.Cu" signal)
 		(44 "Edge.Cuts" user)
 	)
 	(net "VCC")
@@ -5333,13 +5377,13 @@ def _make_edge_clearance_board(
 		)
 	)
 	(footprint "R"
-		(layer "F.Cu")
+		(layer "{pad_b_layer}")
 		(at 16.0 {pad_y} 0.0)
 		(property "Reference" "R2")
 		(pad "1" smd rect
 			(at 0.0 0.0)
 			(size 0.5 0.5)
-			(layers "F.Cu" "F.Mask")
+			(layers "{pad_b_layer}" "{"F.Mask" if pad_b_layer == "F.Cu" else "B.Mask"}")
 			(net "VCC")
 		)
 	)
@@ -5446,6 +5490,77 @@ def test_route_near_edge_board_limit_failure_is_structured(
     assert excinfo.value.detail["failure_kind"] == "board-edge"
     assert excinfo.value.detail["constraint"] == "board_edge"
     assert excinfo.value.detail["edge_clearance"] == pytest.approx(0.5)
+
+
+def test_via_placement_board_edge_failure_preserves_detail(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    pcb = _make_edge_clearance_board(
+        tmp_path,
+        board_height=1.2,
+        pad_y=0.6,
+        project_edge=0.5,
+        pad_b_layer="B.Cu",
+    )
+    with pytest.raises(RouteFailure) as excinfo:
+        auto_route_pair(
+            RouteRequest(
+                pcb_path=pcb,
+                ref_a="R1",
+                pad_a="1",
+                ref_b="R2",
+                pad_b="1",
+                net="VCC",
+                width=0.1,
+                clearance=0.2,
+                edge_clearance=0.5,
+                algorithm="pns",
+                via_pairs=(("F.Cu", "B.Cu"),),
+            )
+        )
+    detail = excinfo.value.detail
+    assert detail["failure_kind"] == "board-edge"
+    assert detail["constraint"] == "board_edge"
+    assert detail["stage"] == "via-site"
+    assert detail["violation_kind"] == "board_edge"
+    assert detail["edge_clearance"] == pytest.approx(0.5)
+    assert "Board-edge clearance failed" in str(excinfo.value)
+
+
+def test_explicit_via_site_board_edge_failure_preserves_detail(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    pcb = _make_edge_clearance_board(
+        tmp_path,
+        board_height=1.2,
+        pad_y=0.6,
+        project_edge=0.5,
+        pad_b_layer="B.Cu",
+    )
+    with pytest.raises(RouteFailure) as excinfo:
+        auto_route_pair(
+            RouteRequest(
+                pcb_path=pcb,
+                ref_a="R1",
+                pad_a="1",
+                ref_b="R2",
+                pad_b="1",
+                net="VCC",
+                width=0.1,
+                clearance=0.2,
+                edge_clearance=0.5,
+                algorithm="pns",
+                via_pairs=(("F.Cu", "B.Cu"),),
+                waypoints=[{"kind": "via", "pos": (10.0, 0.6), "to_layer": "B.Cu", "tol_mm": 0.5}],
+            )
+        )
+    detail = excinfo.value.detail
+    assert detail["failure_kind"] == "board-edge"
+    assert detail["constraint"] == "board_edge"
+    assert detail["stage"] == "explicit-via-site"
+    assert detail["violation_kind"] == "board_edge"
+    assert detail["edge_clearance"] == pytest.approx(0.5)
+    assert "near requested (10.000, 0.600)" in str(excinfo.value)
 
 
 def test_via_check_uses_max_of_project_and_explicit_edge_clearance(

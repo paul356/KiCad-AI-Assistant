@@ -195,7 +195,12 @@ nets/order or skips subnets, supplies explicit waypoint overrides where
 needed, executes the selected subset, and reviews DRC separately with
 `run_drc_check`.  Manual single-net primitives (`pcb_route_pad_to_pad`,
 `pcb_route_diff_pair`) and the localized repair primitive
-(`pcb_route_points`) remain available with unchanged contracts.
+(`pcb_route_points`) remain available; `pcb_route_pad_to_pad` and
+`pcb_route_points` now resolve and enforce effective board-edge clearance
+(project rule or default 0.5 mm), while `pcb_route_diff_pair` remains
+outside #560's Stage-C edge enforcement (envelope-only corridor and
+project edge clearance on paired vias only; see the manual/diff-pair
+scope note above).
 
 The default contract is **net/subnet-level soft intent**: the plan reports
 ordered coarse region corridors, the corridor's layer sequence and a via
@@ -307,9 +312,21 @@ Board-edge failures return structured classification
 `failure_kind: "board-edge"`, `constraint: "board_edge"`) and preflight/
 execute write no violating copper or perform an automatic retry/rework.
 
-Manual routing primitives (`pcb_route_pad_to_pad`, `pcb_route_points`,
-diff-pair routing) leave `RouteRequest.clearance=None` and keep their
-existing design-rule-only behavior.  Optional board-stable Stage A/B
+Manual primitive scope (`pcb_route_pad_to_pad`, `pcb_route_points`):
+these leave `RouteRequest.clearance=None` (copper clearance stays
+design-rule-only), but they route through `auto_route_pair`, so they
+resolve and enforce effective board-edge copper clearance: project
+`copper_edge_clearance` when rules resolve, otherwise KiCad's default
+0.5 mm, with malformed `.kicad_pro` failing loudly.  `pcb_route_points`
+uses the same rule as `pcb_route_pad_to_pad`.  **Out-of-scope
+limitation:** `pcb_route_diff_pair` remains outside #560's Stage-C
+enforcement — its corridor tracks are confined only by the pair envelope
+against the board outline (no additional project/default edge clearance),
+and paired-via validation uses project `copper_edge_clearance` only
+(no 0.5 mm fallback or explicit edge rule).  Use
+`pcb_route_pad_to_pad`/`pcb_route_points` or Stage-C plan/execute when
+strict board-edge clearance is required; paired trace/via edge clearance
+is a follow-up.  Optional board-stable Stage A/B
 knobs: `pitch_mm`, `via_diameter_mm`,
 `via_penalty_mm`, `history_growth`, `max_iterations`,
 `stagnation_patience`, `pres_fac_init`, `pres_fac_mult` and
@@ -1021,16 +1038,18 @@ taxonomy.  Non-goals and remaining follow-ups:
 * No automatic DRC→rework/re-negotiation loop and no one-shot convergence
   requirement; the agent chooses review/replan/rollback actions.
 * Manual routing primitives (`pcb_route_pad_to_pad`, `pcb_route_points`,
-  multi-layer PNS) stay unchanged.
+  multi-layer PNS) remain available; pad-to-pad/points apply the effective
+  board-edge clearance above, while diff-pair edge clearance remains an
+  explicit follow-up limitation.
 * True Stage-C freedom to choose alternative layer transitions or extra
   vias within a larger budget remains out of scope (the soft corridor
   still fixes the planned layer sequence/count).
 * **P2:** placement-routing feedback and routing metrics remain a
   separate follow-up.  The merged baseline already includes the THT/Steiner
   planning fixes, strict boolean option validation (`StrictBool`) and
-  version `0.2.17`; no automatic DRC→rework loop, unchanged manual routing
-  primitives and no one-shot convergence requirement remain the scope
-  boundaries above.
+  version `0.2.17`; no automatic DRC→rework loop, manual routing primitives
+  with the pad-to-pad/points edge-clearance behavior above, and no one-shot
+  convergence requirement remain the scope boundaries above.
 
 ## Measuring copper length
 
@@ -1470,7 +1489,11 @@ await pcb_route_diff_pair(
 
 The partner pad at each station is the pad on that footprint carrying the
 other net, closest to the named pad; a station without both nets fails
-(the two nets do not need to use a `_P`/`_N` naming convention).  The
+(the two nets do not need to use a `_P`/`_N` naming convention).
+Board-edge scope limitation: diff-pair routing is not part of #560's
+Stage-C edge-clearance enforcement; corridor copper is fenced only by the
+pair envelope against the board outline, and paired vias check only the
+project `copper_edge_clearance` (no default 0.5 mm/explicit rule).  The
 centreline is routed through the existing PNS search with the pair
 envelope (`2 * width + gap`); the pair's own copper is not an obstacle —
 the pair is one object.  Two traces sit at `(width + gap) / 2` from the
@@ -1654,6 +1677,8 @@ Signature and inputs:
   sizing resolve from the board's design rules (manual primitives leave
   `RouteRequest.clearance=None`; the explicit `RouteRequest.clearance`
   field is populated by Stage-C plan requests from `options.clearance_mm`).
+  Board-edge clearance resolves like pad-to-pad: project
+  `copper_edge_clearance`, otherwise KiCad default 0.5 mm.
 * `algorithm=None` defaults to `"pns"` for vision-capable models and
   `"astar"` for text-only models.  `waypoints` uses the same schema and
   rules as `pcb_route_pad_to_pad` (soft `waypoint` and `via` anchors);

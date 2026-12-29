@@ -2129,6 +2129,15 @@ def _classify_failure_text(text: str) -> str | None:
     if any(
         token in lowered
         for token in (
+            "edge.cuts",
+            "edge clearance",
+            "outside the board outline",
+        )
+    ):
+        return "board_edge"
+    if any(
+        token in lowered
+        for token in (
             "outside_corridor",
             "outside corridor",
             "outside the corridor",
@@ -2138,15 +2147,6 @@ def _classify_failure_text(text: str) -> str | None:
         )
     ):
         return "corridor_exhausted"
-    if any(
-        token in lowered
-        for token in (
-            "edge.cuts",
-            "edge clearance",
-            "outside the board outline",
-        )
-    ):
-        return "board_edge"
     if any(
         token in lowered
         for token in (
@@ -6834,7 +6834,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         The track's width defaults to the net's netclass ``track_width`` from
         the matching ``.kicad_pro`` (or 0.25 mm if no project file is
         found).  Clearance is taken from the board's effective design rules
-        (see :mod:`kcaa.utils.pcb_design_rules`).
+        (see :mod:`kcaa.utils.pcb_design_rules`).  Board-edge copper
+        clearance is resolved through the same router rule as Stage-C
+        (project ``copper_edge_clearance`` when present, otherwise KiCad's
+        default 0.5 mm) and enforced for tracks/arcs/vias; malformed project
+        files fail loudly.
 
         Layer selection is automatic: SMD pads use their fixed layer;
         thru-hole pads pick a shared copper layer, preferring the
@@ -7374,7 +7378,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         conflict detection and PNS shove semantics reuse the exact
         ``pcb_route_pad_to_pad`` machinery.  ``dry_run=True`` computes the
         same route and split preview in memory (including the guards) but
-        never writes the board and never creates a ``.bak``.
+        never writes the board and never creates a ``.bak``.  Board-edge
+        clearance resolves and enforces the same effective rule as
+        ``pcb_route_pad_to_pad`` (project rule or default 0.5 mm).
 
         Args:
             pcb_path: Absolute path to the ``.kicad_pcb`` file.
@@ -7777,6 +7783,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
         Read-only inputs otherwise: netclass values are author-owned, and
         nothing is written until the whole pair validates.
+
+        Edge-clearance scope (#560): ``pcb_route_diff_pair`` is currently
+        out of Stage-C board-edge clearance scope.  The corridor is
+        confined only by the pair envelope against the board outline (no
+        extra project/default edge clearance), and paired-via validation
+        applies the project ``copper_edge_clearance`` only (no explicit
+        option or 0.5 mm fallback).  Use ``pcb_route_pad_to_pad`` /
+        ``pcb_route_points`` or Stage-C ``pcb_route_plan``/``execute`` when
+        strict board-edge clearance is required; paired via/trace edge
+        clearance is a tracked follow-up.
 
         ``options``:
 

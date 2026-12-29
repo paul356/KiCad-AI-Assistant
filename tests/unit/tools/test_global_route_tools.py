@@ -2490,6 +2490,51 @@ def test_execute_steiner_group_skip_override_aborts_siblings(monkeypatch, tools,
     assert plan_obj.executed == set()
 
 
+def test_execute_steiner_group_board_edge_failure_leaves_no_partial_copper(tmp_path, tools):
+    """Board-edge failure inside a Steiner branch group keeps the structured
+    board_edge result on the failing leg and aborts siblings atomically."""
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    assert len(group_ids) >= 2
+    failing_sid = group_ids[-1]
+    before_bytes = Path(board).read_bytes()
+    result = _execute(
+        tools,
+        plan["plan_id"],
+        board,
+        overrides={
+            failing_sid: {
+                "waypoints": [{"kind": "via", "pos": [0.0, 0.0], "to_layer": "B.Cu", "tol_mm": 0.1}]
+            }
+        },
+    )
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert set(result["failed_ids"]) == set(group_ids)
+    records = {record["subnet_id"]: record for record in result["results"]}
+    failing = records[failing_sid]
+    assert failing["status"] == "route-failure"
+    assert failing["failure_category"] == "board_edge"
+    assert failing["failure_group"] == "clearance_violation"
+    assert failing["failure_kind"] == "board-edge"
+    assert failing["constraint"] == "board_edge"
+    assert "near requested (0.000, 0.000)" in failing["reason"]
+    for sid in group_ids:
+        if sid == failing_sid:
+            continue
+        assert records[sid]["status"] == "route-failure"
+        assert records[sid]["reason_code"] == "steiner_branch_aborted"
+        assert records[sid]["failure_category"] == "steiner_branch_aborted"
+    assert Path(board).read_bytes() == before_bytes
+    assert not Path(board + ".bak").exists()
+    assert result["checkpoint_id"] is None
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
 def test_execute_steiner_group_route_failure_on_last_leg_leaves_no_partial_copper(
     monkeypatch, tools, tmp_path
 ):
@@ -4498,6 +4543,18 @@ def test_failure_taxonomy_classifier_maps_all_groups_and_fallbacks():
         assert resolved_category == category
         assert group == expected_group
         assert suggestion
+
+    # Board-edge evidence must beat generic corridor wording in the same text.
+    edge_category, edge_group, edge_suggestion = routing_tools._classify_failure(
+        "route-failure",
+        reason=(
+            "no DRC-clean via spot on the direct pad-to-pad corridor; "
+            "Board-edge clearance failed: edge clearance 0.5 mm"
+        ),
+    )
+    assert edge_category == "board_edge"
+    assert edge_group == "clearance_violation"
+    assert edge_suggestion
 
 
 @pytest.mark.parametrize(
@@ -6631,8 +6688,10 @@ def _edge_clearance_board(
     pad_y: float = 2.0,
     project_edge: float | None = None,
     name: str = "edge_clearance.kicad_pcb",
+    pad_b_layer: str = "F.Cu",
 ) -> str:
-    pcb = """(kicad_pcb
+    b_mask = "F.Mask" if pad_b_layer == "F.Cu" else "B.Mask"
+    pcb = f"""(kicad_pcb
 \t(version 20260206)
 \t(generator "test")
 \t(layers
@@ -6643,7 +6702,7 @@ def _edge_clearance_board(
 \t(net "VCC")
 \t(footprint "R"
 \t\t(layer "F.Cu")
-\t\t(at 4.0 %s 0.0)
+\t\t(at 4.0 {pad_y} 0.0)
 \t\t(property "Reference" "R1")
 \t\t(pad "1" smd rect
 \t\t\t(at 0.0 0.0)
@@ -6653,26 +6712,25 @@ def _edge_clearance_board(
 \t\t)
 \t)
 \t(footprint "R"
-\t\t(layer "F.Cu")
-\t\t(at 16.0 %s 0.0)
+\t\t(layer "{pad_b_layer}")
+\t\t(at 16.0 {pad_y} 0.0)
 \t\t(property "Reference" "R2")
 \t\t(pad "1" smd rect
 \t\t\t(at 0.0 0.0)
 \t\t\t(size 0.5 0.5)
-\t\t\t(layers "F.Cu" "F.Mask")
+\t\t\t(layers "{pad_b_layer}" "{b_mask}")
 \t\t\t(net "VCC")
 \t\t)
 \t)
 \t(gr_rect
 \t\t(start 0.0 0.0)
-\t\t(end 20.0 %s)
+\t\t(end 20.0 {height})
 \t\t(stroke (width 0.1) (type solid))
 \t\t(fill none)
 \t\t(layer "Edge.Cuts")
 \t)
 )
 """
-    pcb = pcb.replace("%s", str(pad_y), 2).replace("%s", str(height), 1)
     path = tmp_path / name
     path.write_text(pcb, encoding="utf-8")
     if project_edge is not None:
@@ -6800,6 +6858,85 @@ def test_plan_edge_clearance_propagates_to_preflight_and_execute(tmp_path, tools
     assert executed["written"] is True
     assert executed["edge_clearance_mm"] == pytest.approx(0.9)
     assert all(req.edge_clearance == pytest.approx(0.9) for req in captured)
+
+
+def test_via_edge_failure_is_board_edge_not_corridor_or_via_site(tmp_path, tools):
+    """No via can satisfy radius+edge clearance on this 20x1.2 mm board:
+    both the staged via gate and an explicit via anchor must classify as
+    actionable board-edge constraint, never corridor_exhausted/via_site."""
+    pcb = _edge_clearance_board(
+        tmp_path,
+        height=1.2,
+        pad_y=0.6,
+        project_edge=0.5,
+        pad_b_layer="B.Cu",
+    )
+    before_bytes = Path(pcb).read_bytes()
+    before_hash = _sha256(pcb)
+    plan = _plan(pcb, options={"track_width_mm": 0.1, "clearance_mm": 0.2, "max_iterations": 1})
+    assert plan["success"] is True, plan
+    assert len(plan["subnets"]) == 1
+    sid = plan["subnets"][0]["subnet_id"]
+
+    preflight = _preflight(tools, plan["plan_id"], pcb)
+    assert preflight["success"] is True, preflight
+    pre_record = preflight["results"][0]
+    assert pre_record["status"] == "blocked"
+    assert pre_record["blocking_class"] == "actionable_constraint"
+    assert pre_record["failure_category"] == "board_edge"
+    assert pre_record["failure_group"] == "clearance_violation"
+    assert pre_record["failure_kind"] == "board-edge"
+    assert pre_record["constraint"] == "board_edge"
+
+    normal = _execute(tools, plan["plan_id"], pcb)
+    assert normal["success"] is False
+    assert normal["written"] is False
+    assert normal["written_ids"] == []
+    normal_record = normal["results"][0]
+    assert normal_record["subnet_id"] == sid
+    assert normal_record["status"] == "route-failure"
+    assert normal_record["failure_category"] == "board_edge"
+    assert normal_record["failure_group"] == "clearance_violation"
+    assert normal_record["failure_kind"] == "board-edge"
+    assert normal_record["constraint"] == "board_edge"
+    assert Path(pcb).read_bytes() == before_bytes
+    assert _sha256(pcb) == before_hash
+    assert not Path(pcb + ".bak").exists()
+    assert normal["checkpoint_id"] is None
+
+    explicit = _execute(
+        tools,
+        plan["plan_id"],
+        pcb,
+        overrides={
+            sid: {
+                "waypoints": [
+                    {
+                        "kind": "via",
+                        "pos": [10.0, 0.6],
+                        "to_layer": "B.Cu",
+                        "tol_mm": 0.5,
+                    }
+                ]
+            }
+        },
+    )
+    assert explicit["success"] is False
+    assert explicit["written"] is False
+    assert explicit["written_ids"] == []
+    explicit_record = explicit["results"][0]
+    assert explicit_record["subnet_id"] == sid
+    assert explicit_record["status"] == "route-failure"
+    assert explicit_record["failure_category"] == "board_edge"
+    assert explicit_record["failure_group"] == "clearance_violation"
+    assert explicit_record["failure_kind"] == "board-edge"
+    assert explicit_record["constraint"] == "board_edge"
+    assert "near requested (10.000, 0.600)" in explicit_record["reason"]
+    assert Path(pcb).read_bytes() == before_bytes
+    assert _sha256(pcb) == before_hash
+    assert not Path(pcb + ".bak").exists()
+    assert explicit["checkpoint_id"] is None
+    assert not Path(pcb).with_name("route-checkpoints").exists()
 
 
 def test_board_edge_failure_is_structured_and_writes_no_copper(tmp_path, tools):

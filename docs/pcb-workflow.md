@@ -236,9 +236,16 @@ plan executes as a no-op with no checkpoint.
      known design-rule values) still fails loudly;
      if neither project rules nor explicit clearance is available, the
      structured error names `clearance=` and `options.clearance_mm`.
-     Manual primitives (`pcb_route_pad_to_pad`, `pcb_route_points`,
-     diff-pair) keep `RouteRequest.clearance=None` and their old
-     design-rule-only behavior.  Stage A/B coarse planning is unchanged.
+     Manual primitives (`pcb_route_pad_to_pad`, `pcb_route_points`) keep
+     `RouteRequest.clearance=None` for copper clearance but, via
+     `auto_route_pair`, resolve and enforce effective board-edge clearance
+     (project `copper_edge_clearance`, else default 0.5 mm; malformed
+     project fails loudly).  Diff-pair routing is currently outside #560
+     Stage-C edge enforcement: its tracks use only the pair envelope
+     against the board outline and paired vias use project edge clearance
+     only (no 0.5 mm fallback or explicit rule); use pad-to-pad/points or
+     Stage-C when strict edge clearance is required.  Stage A/B coarse
+     planning is unchanged.
    - Stage-C board-edge clearance (#560): optional plan option
      `edge_clearance_mm` (finite non-negative non-boolean) resolves against
      the project `copper_edge_clearance` as `max(project, explicit)` (never
@@ -257,7 +264,9 @@ plan executes as a no-op with no checkpoint.
    - P1 (#543) covers preflight/dry-run, selective replan, automatic
      checkpoints/restore guidance, iteration control and the failure
      taxonomy.  P2 placement-routing feedback and extra Stage-C layer/via
-     freedom remain separate; manual routing primitives stay unchanged.
+     freedom remain separate; manual routing primitives remain available,
+     with pad-to-pad/points enforcing effective board-edge clearance and
+     diff-pair edge clearance documented as a follow-up limitation.
 3. **Routing review → explicit decision**
    - `pcb_review_routing` aggregates DRC groups with net/reference
      attribution, ratsnest connectivity, length/skew rule findings and
@@ -447,7 +456,9 @@ No joint placement-routing optimizer, automatic convergence loop,
 automatic DRC→rework/re-negotiation or auto-rollback; no electrical/SI/EMC
 sign-off; no multi-user or remote checkpoint storage.  Manual routing
 primitives (`pcb_route_pad_to_pad`, `pcb_route_points`, multi-layer PNS)
-stay unchanged.  P2 placement-routing feedback/evaluation metrics remain
+remain available; pad-to-pad/points enforce effective board-edge clearance,
+and diff-pair edge clearance is an explicit follow-up limitation.  P2
+placement-routing feedback/evaluation metrics remain
 out of scope; the merged baseline already includes the THT/Steiner planning
 fixes, strict boolean option validation (`StrictBool`) and version
 `0.2.17`, and there is no automatic DRC→rework loop or one-shot convergence

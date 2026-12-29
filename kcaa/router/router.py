@@ -815,6 +815,7 @@ def auto_route_pair(
             obstacles=[o for o in model_all.obstacles if req.net is None or o.net != req.net],
             board_bbox=model_all.board_bbox,
             board_outline=model_all.board_outline,
+            board_shape=model_all.board_shape,
         )
     else:
         model = build_world_model(req.pcb_path, net_filter=req.net, data=data, cancel=cancel)
@@ -2369,7 +2370,11 @@ def auto_route_pair(
                             # No DRC-clean site: render the blocking copper
                             # around the request into the failure message.
                             msg = str(exc)
-                            raise RouteFailure(msg) from exc
+                            raise RouteFailure(
+                                msg,
+                                last_path=exc.last_path,
+                                detail=exc.detail,
+                            ) from exc
                         via_anchors.add(site)
                         # A via junction stays a straight-through connection
                         # (KiCad behavior): never rounded by the chain
@@ -3682,7 +3687,12 @@ def _check_segments_in_board(
                     last_path=[arc.start, arc.mid, arc.end],
                     detail=_edge_failure_detail(),
                 )
-            line = _arc_to_line(arc.start, arc.mid, arc.end)
+            line = _arc_to_line(
+                arc.start,
+                arc.mid,
+                arc.end,
+                max_sagitta=1e-4,
+            )
             if not allowed.covers(line):
                 raise RouteFailure(
                     f"Arc {i} from ({arc.start[0]:.3f},{arc.start[1]:.3f}) to "
@@ -3848,6 +3858,30 @@ def _resolve_layer_sequence(
     return seq
 
 
+def _via_board_edge_detail(
+    violation: Any,
+    *,
+    stage: str,
+    edge_clearance: float,
+    via_diameter: float,
+) -> dict[str, Any]:
+    """Build structured RouteFailure detail for a board-edge via rejection."""
+    raw = violation.detail if isinstance(violation.detail, dict) else {}
+    return {
+        "failure_kind": "board-edge",
+        "constraint": "board_edge",
+        "stage": stage,
+        "edge_clearance": raw.get("edge_clearance", edge_clearance),
+        "via_radius": raw.get("via_radius", via_diameter / 2.0),
+        "board_bbox": raw.get("board_bbox"),
+        "x": raw.get("x"),
+        "y": raw.get("y"),
+        "violation_kind": violation.kind,
+        "violation_message": violation.message,
+        "violation_detail": dict(raw),
+    }
+
+
 def _pick_via_positions(
     pcb_path: str,
     layer_seq: list[str],
@@ -3937,21 +3971,38 @@ def _pick_via_positions(
             if any(poly.contains(pt) or poly.touches(pt) for poly in via_forbidden):
                 bad.add(i)
     out: list[tuple[float, float]] = []
+    edge_bad = {v.index for v in violations if v.kind == "board_edge"}
     for t in range(n_trans):
+        base = t * n_offsets
         chosen = next(
             (
-                (proposed[t * n_offsets + k].x, proposed[t * n_offsets + k].y)
+                (proposed[base + k].x, proposed[base + k].y)
                 for k in range(n_offsets)
-                if t * n_offsets + k not in bad
+                if base + k not in bad
             ),
             None,
         )
         if chosen is None:
-            raise RouteFailure(
+            msg = (
                 f"no DRC-clean via spot on the direct pad-to-pad corridor for "
                 f"transition {layer_seq[t]} -> {layer_seq[t + 1]} on net "
                 f"{net!r}; move a track or split the route with waypoints."
             )
+            if all(base + k in edge_bad for k in range(n_offsets)):
+                edge_violation = next(
+                    v for v in violations if v.kind == "board_edge" and v.index == base
+                )
+                msg += f" Board-edge clearance failed: {edge_violation.message}."
+                raise RouteFailure(
+                    msg,
+                    detail=_via_board_edge_detail(
+                        edge_violation,
+                        stage="via-site",
+                        edge_clearance=edge_clearance,
+                        via_diameter=via_diameter,
+                    ),
+                )
+            raise RouteFailure(msg)
         out.append(chosen)
     return out
 
@@ -4488,6 +4539,7 @@ def _pick_explicit_via_site(
         data=data,
     )
     bad = {v.index for v in violations}
+    edge_bad = {v.index for v in violations if v.kind == "board_edge"}
     for idx, (dx, dy) in enumerate(candidates):
         if idx in bad:
             continue
@@ -4495,11 +4547,24 @@ def _pick_explicit_via_site(
         if any(poly.contains(pt) or poly.touches(pt) for poly in via_forbidden):
             continue
         return (float(pt.x), float(pt.y))
-    raise RouteFailure(
+    msg = (
         f"no DRC-clean via spot near requested ({requested[0]:.3f}, "
         f"{requested[1]:.3f}) within tolerance {tol_mm}mm on {from_layer} -> "
         f"{to_layer}; move the via anchor or raise its tol_mm"
     )
+    if all(idx in edge_bad for idx in range(len(candidates))):
+        edge_violation = next(v for v in violations if v.kind == "board_edge")
+        msg += f" Board-edge clearance failed: {edge_violation.message}."
+        raise RouteFailure(
+            msg,
+            detail=_via_board_edge_detail(
+                edge_violation,
+                stage="explicit-via-site",
+                edge_clearance=edge_clearance,
+                via_diameter=via_diameter,
+            ),
+        )
+    raise RouteFailure(msg)
 
 
 def _route_polyline(

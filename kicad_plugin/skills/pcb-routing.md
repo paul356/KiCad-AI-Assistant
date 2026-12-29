@@ -496,7 +496,13 @@ instead of relying on any automatic repair:
    `pcb_route_pad_to_pad` / `pcb_route_points`.  DRC review and rework
    decisions belong to the agent's outer loop.  Manual routing primitives
    (`pcb_route_pad_to_pad`, `pcb_route_points`, multi-layer PNS) remain
-   unchanged.  P2 placement-routing feedback/evaluation metrics remain out
+   available; `pcb_route_pad_to_pad`/`pcb_route_points` now resolve and
+   enforce board-edge clearance (project rule or default 0.5 mm).
+   `pcb_route_diff_pair` is currently outside #560 Stage-C edge
+   enforcement: tracks use the pair envelope against the board outline and
+   paired vias use project edge clearance only (no default 0.5 mm/explicit
+   rule) — use pad-to-pad/points or Stage-C when strict edge clearance is
+   required.  P2 placement-routing feedback/evaluation metrics remain out
    of scope; the merged baseline already includes THT/Steiner planning
    fixes, strict boolean option validation and version `0.2.17`, with no
    automatic DRC→rework loop or one-shot convergence requirement.
@@ -551,6 +557,11 @@ close the skew.
    ``via_gap`` is a lower bound, never a cap: a station below the
    geometric minimum is widened until both rings clear the opposite
    trace.  The board gains the complete pair or stays byte-identical.
+   Edge-clearance limitation (#560): diff-pair routing is out of Stage-C
+   scope; tracks use only the pair envelope against the board outline and
+   paired vias use project edge clearance only (no default 0.5 mm or
+   explicit rule).  Use pad-to-pad/points or Stage-C when strict
+   board-edge clearance is required.
 3. **Match lengths** — ``pcb_tune_length`` tunes nets to an absolute
    copper length (``target_mm``) or matches a group to the longest net
    in the submitted list (``target_mm="longest"``) with arc-based
