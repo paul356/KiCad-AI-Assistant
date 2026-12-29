@@ -92,10 +92,16 @@ plan executes as a no-op with no checkpoint.
      `reason: "duplicate_subnet_id"` / `"invalid_plan_entry"`,
      `validation_errors`, plus duplicate-id counts/fields) with no plan
      created and the board untouched.
-   - `pcb_route_preflight` (read-only, same selector/overrides as execute)
-     evaluates each selected subnet through the same PNS dry-run and gates
-     without writing copper, `.bak` or checkpoints and without mutating or
-     pruning the plan registry.  It reports per-subnet feasibility and
+   - `pcb_route_preflight` (read-only, same selector/overrides schema as
+     execute) is a per-entry dry run: it evaluates each selected subnet
+     through the same PNS dry-run request and gates without writing copper,
+     `.bak` or checkpoints and without mutating or pruning the plan
+     registry.  It does not enforce execute's Steiner branch-group
+     all-or-nothing selection rules (partial selection, group-leg `skip`,
+     mixed executed/non-executed groups) or branch-level atomic
+     commit/postcheck, so a partial group leg can be `feasible` here while
+     execute refuses/stages the whole group; execute enforces those rules.
+     It reports per-subnet feasibility and
      `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
      `actionable_constraint`), blocking reason, corridor/layer/via/pad/ref
      evidence, `failure_category`/`failure_group`/`suggested_action` and
@@ -141,10 +147,13 @@ plan executes as a no-op with no checkpoint.
      no copper; planning-unrouted entries also carry `reason_code`, and
      withheld incomplete Steiner branches return `status: "unrouted"` and
      write nothing.  Synthetic Steiner branch groups execute atomically:
-     all legs are routed against the same pre-commit board snapshot,
-     staged together and committed in one save with a branch-level
-     connectivity postcheck (copper island partition and all endpoints/pads
-     connected; no isolated new island/dangling branch).  Partial selection,
+     all legs are routed sequentially on one working in-memory board
+     snapshot (including earlier legs' staged copper and shove
+     displacements), staged together and committed in one save with a
+     combined foreign-net clearance/same-net-overlap audit and a
+     branch-level postcheck (staged leg coverage, copper island partition,
+     all resolved plan pad/Steiner endpoints connected; no isolated new
+     island/dangling group endpoint).  Partial selection,
      group-leg `skip: true`, malformed legs, mixed executed/non-executed
      groups, leg route failures and group commit/postcheck failures leave
      no partial branch copper and return structured per-subnet results

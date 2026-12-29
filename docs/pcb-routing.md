@@ -598,8 +598,9 @@ result = await pcb_route_execute(
   (corridor cells buffered by `soft_margin_mm`, one grid pitch by default),
   use only `allowed_layers` (the corridor layer set), and respect
   `via_budget`; local detours around obstacles inside the tube are
-  accepted.  The route is executed once per subnet — there is no automatic
-  re-negotiation, corridor retry or rework loop.
+  accepted.  The route is executed once per subnet or complete synthetic
+  Steiner branch group — there is no automatic re-negotiation, corridor
+  retry or rework loop.
 * `overrides` is keyed by `subnet_id` from the plan report.  `skip: true`
   skips the subnet.  Supplying `waypoints` (same anchor schema as
   `pcb_route_pad_to_pad`; via entries carry layer transitions) replaces
@@ -666,18 +667,30 @@ result = await pcb_route_execute(
   adjust overrides, retry, or replan.  No automatic DRC→rework loop exists.
 * **Synthetic Steiner branch groups execute atomically.**  All legs of a
   connected `#steiner` branch group (the same
-  `_plan_steiner_groups` grouping used by plan/replan) are routed against
-  the same pre-commit board snapshot, staged together (segments, arcs,
-  vias and displaced tracks) and committed in **one**
-  `_commit_board_with_postcheck` call: one save, one pre-write identity
-  check and one branch-level postcheck.  Intermediate
+  `_plan_steiner_groups` grouping used by plan/replan) are routed
+  sequentially against one working in-memory board snapshot (the base
+  board plus earlier legs' staged copper and shove displacements), staged
+  together (segments, arcs, vias and displaced tracks) and committed in
+  **one** `_commit_board_with_postcheck` call: one save, one pre-write
+  identity check and one branch-level postcheck.  Intermediate
   `#steiner->#steiner` legs are never written or connectivity-checked
-  alone.  The branch-level postcheck verifies each involved net's copper
-  island partition with `copper_components`/`_connectivity_error` (no
-  split, no island increase, no isolated new island or dangling branch)
-  and that every leg's endpoints plus all branch endpoints/pads are
-  mutually connected; per-leg corridor/layer/via/waypoint checks still run
-  before staging.  A group is all-or-nothing:
+  alone.  Before the commit, a defense-in-depth combined-board audit checks
+  the final staged copper against final-board foreign-net obstacles
+  (including displaced foreign tracks) using the plan clearance and rejects
+  duplicate/overlapping collinear same-net group copper; a combined
+  clearance failure returns `route-failure` with
+  `reason_code`/`failure_category`/`failure_group: "clearance_violation"`
+  and writes nothing, while a staged-leg coverage mismatch returns
+  `route-failure` with `steiner_branch_aborted`.  The branch-level
+  postcheck verifies the staged leg ID set equals the expected complete
+  group, each involved net's copper island partition with
+  `copper_components`/`_connectivity_error` (no split, no island increase,
+  no isolated new island; a net with zero initial copper may form one
+  island), that every resolved real plan pad centre and synthetic
+  `#steiner` point is connected to one common anchor per net, and that no
+  newly staged track/arc endpoint is dangling; per-leg
+  corridor/layer/via/waypoint checks still run before staging.  A group is
+  all-or-nothing:
   * a selector that omits group legs returns `route-failure` with
     `reason_code`/`failure_category: "steiner_branch_partial_selection"`
     for each selected leg and writes nothing;
@@ -693,12 +706,14 @@ result = await pcb_route_execute(
     a fresh plan; no partial branch is staged or written);
   * withheld/unrouted incomplete groups keep the existing
     `unrouted`/`steiner_branch_incomplete` results and write nothing;
-  * a routing/corridor/via failure on any leg keeps that leg's real
-    failure status/reason while the other selected legs return
+  * a routing/corridor/via/waypoint failure on any leg keeps that leg's
+    real failure status/reason while the other selected legs return
     `route-failure`/`steiner_branch_aborted`;
   * a group commit/postcheck failure restores the pre-branch board bytes
     and reports every selected group leg as `postcheck-failed` (or
-    `write-failed`), never `written`.
+    `write-failed`), never `written`; a postcheck restore failure reports
+    `partial_write: true` honestly with the surviving backup path and
+    warning.
   The `steiner_branch_*` reason codes are operational
   (`failure_group: null`) with actionable `suggested_action`.  No partial
   or dangling branch copper remains on failure and no checkpoint is created
@@ -783,11 +798,18 @@ Plan lifecycle and re-entrancy:
 ### Feasibility preflight (dry-run): `pcb_route_preflight`
 
 `pcb_route_preflight(plan_id, pcb_path, selector=None, overrides=None)` is
-the read-only dry-run added in P1.  It accepts the same plan/board binding,
-selector and override schema as `pcb_route_execute`, holds the per-board
-route lock and verifies the board fingerprint before and after.  It writes
-nothing: no board bytes/mtime change, no `.bak`, no checkpoint and no plan
-registry mutation (identity, options and executed ids are untouched).
+the read-only per-entry dry-run added in P1.  It accepts the same
+plan/board binding, selector and override schema as `pcb_route_execute`,
+holds the per-board route lock and verifies the board fingerprint before
+and after.  It writes nothing: no board bytes/mtime change, no `.bak`, no
+checkpoint and no plan registry mutation (identity, options and executed
+ids are untouched).  Preflight is a per-entry dry run, not a full execute
+simulation: it does not enforce execute's Steiner branch-group
+all-or-nothing rules (partial selection, group-leg `skip`, mixed
+executed/non-executed groups) and does not run the branch-level atomic
+commit/postcheck, so a single leg of a complete branch may preflight
+`feasible` while `pcb_route_execute` refuses the partial selection or
+stages the whole group atomically.  Execute enforces those group rules.
 
 ```python
 preflight = await pcb_route_preflight(
@@ -798,10 +820,11 @@ preflight = await pcb_route_preflight(
 )
 ```
 
-For each selected subnet it evaluates the plan entry with the exact same
-PNS dry-run request, soft-corridor/override semantics and gates as
-`pcb_route_execute` (waypoint, allowed-layer, via-budget, soft-corridor
-tube and via-check gates), without writing copper.  Per result:
+For each selected subnet it evaluates that plan entry with the same
+per-entry PNS dry-run request, soft-corridor/override semantics and gates
+as `pcb_route_execute` (waypoint, allowed-layer, via-budget,
+soft-corridor tube and via-check gates), without writing copper.  Per
+result:
 `subnet_id`, `net`, `feasible`, `status` (`feasible` / `blocked` /
 `skipped`), `blocking_class`, `blocking_reason`, `reason_code` (for
 planning-unrouted entries), `failure_category`, `failure_group` (with

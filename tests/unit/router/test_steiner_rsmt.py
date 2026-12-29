@@ -227,6 +227,37 @@ def _write_branch_steiner_board(tmp_path: Path, *, solo_nets: bool = False) -> P
     return path
 
 
+def _write_shove_branch_steiner_board(tmp_path: Path) -> Path:
+    """Branch fixture plus a parallel foreign track leg 1 shoves into leg 5.
+
+    The FOREIGN track at x=50.25 (y 44.3..45.7) sits 0.3 mm from the first
+    synthetic->synthetic trunk at x=50.0.  PNS shoves it clear of leg 1
+    toward +x, into the clearance envelope of the later ``S2->Q4`` leg;
+    sequential staging makes that later leg see the displaced copper, while
+    base-snapshot staging leaves a clearance collision in the combined board.
+    """
+    path = _write_branch_steiner_board(tmp_path)
+    text = path.read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    foreign = (
+        "\t(segment (start 50.25 44.3) (end 50.25 45.7) "
+        '(width 0.25) (layer "F.Cu") (net "FOREIGN"))\n'
+    )
+    path.write_text(text[:-1] + foreign + ")\n", encoding="utf-8")
+    return path
+
+
+def _write_multilayer_branch_steiner_board(tmp_path: Path) -> Path:
+    """Branch fixture whose ``Q4.1`` pad is on B.Cu (forces a via on that leg)."""
+    path = _write_branch_steiner_board(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    old = _footprint("Q4", [_pad(1, 52, 46, "BR")])
+    new = _footprint("Q4", [_pad(1, 52, 46, "BR", layer="B.Cu")])
+    assert old in text
+    path.write_text(text.replace(old, new), encoding="utf-8")
+    return path
+
+
 def _assign(path: Path, *, nets: list[str] | None = None, max_iterations: int = 30) -> dict:
     return assign_subnets(
         str(path),

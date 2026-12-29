@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import replace
 import hashlib
 import json
 import math
 from pathlib import Path
 import shutil
+import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 import sexpdata
@@ -33,6 +36,8 @@ from kcaa.utils.pcb_sexp_utils import load_pcb
 from tests.unit.router.test_global_route import _write_oversubscribed
 from tests.unit.router.test_steiner_rsmt import (
     _write_branch_steiner_board,
+    _write_multilayer_branch_steiner_board,
+    _write_shove_branch_steiner_board,
     _write_steiner_board,
     _write_tht_steiner_board,
 )
@@ -2260,6 +2265,62 @@ def _assert_branch_copper_connected(board: str) -> None:
         assert endpoints.count(point) >= 2, f"dangling BR segment endpoint at {point}"
 
 
+def _stage_group_against_base(
+    board: str, plan_id: str
+) -> tuple[dict, list[str], list[dict], list, list, list]:
+    """Stage every group leg against the same base snapshot (old behavior)."""
+    plan_obj = routing_tools._ROUTE_PLANS[plan_id]
+    groups = routing_tools._plan_steiner_groups(plan_obj.entries)
+    assert len(groups) == 1
+    group_ids = groups[0]
+    entries = {
+        str(entry["subnet_id"]): entry for entry in plan_obj.entries if isinstance(entry, dict)
+    }
+    base_data = load_pcb(board)
+    staged = []
+    for sid in group_ids:
+        staged_leg, failure = routing_tools._route_plan_entry_stage(
+            plan_obj,
+            entries[sid],
+            None,
+            base_data,
+            routing_tools.CancelToken(),
+        )
+        assert failure is None, failure
+        assert staged_leg is not None
+        staged.append(staged_leg)
+    combined = list(base_data)
+    for leg in staged:
+        routing_tools._apply_route_result_to_data(combined, leg.route_result)
+    return (
+        plan_obj,
+        group_ids,
+        [entries[sid] for sid in group_ids],
+        base_data,
+        staged,
+        combined,
+    )
+
+
+def _kicad_drc_violations(board: str, tmp_path: Path) -> dict[str, list[dict]]:
+    exe = shutil.which("kicad-cli")
+    if exe is None:
+        return {}
+    report = tmp_path / "group-drc.json"
+    proc = subprocess.run(
+        [exe, "pcb", "drc", "--format", "json", "--all-track-errors", "-o", str(report), board],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(report.read_text(encoding="utf-8"))
+    grouped: dict[str, list[dict]] = {}
+    for violation in data.get("violations", []):
+        grouped.setdefault(str(violation.get("type", "")), []).append(violation)
+    return grouped
+
+
 def test_execute_branch_steiner_group_is_atomic_and_connectivity_clean(
     monkeypatch, tools, tmp_path
 ):
@@ -2800,6 +2861,614 @@ def test_execute_group_then_replan_remaining_and_execute_solos(monkeypatch, tool
     after_all = load_pcb(board)
     assert _segments_for_net(after_all, "AA_SOLO")
     assert _segments_for_net(after_all, "ZZ_SOLO")
+
+
+def test_execute_branch_group_sequential_staging_avoids_shoved_foreign_collision(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_shove_branch_steiner_board(tmp_path))
+    before_bytes = Path(board).read_bytes()
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    assert plan["unrouted"] == []
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    assert len(group_ids) == 5
+
+    # Base-snapshot staging (the old behavior) routes the later S2->Q4 leg
+    # against the un-shoved FOREIGN track and leaves a clearance collision.
+    _, _, expected_entries, base_data, base_legs, base_combined = _stage_group_against_base(
+        board, plan["plan_id"]
+    )
+    base_error = routing_tools._steiner_group_validation_error(
+        board,
+        base_legs,
+        base_combined,
+        base_data,
+        expected_entries,
+        ["BR"],
+        {"BR": routing_tools.copper_components(board, "BR", data=base_data)},
+        0.2,
+    )
+    assert base_error is not None
+    assert "combined group clearance check failed" in base_error
+    assert "FOREIGN" in base_error
+    assert "BR" in base_error
+
+    captured: dict[str, object] = {}
+    real_stage = routing_tools._stage_steiner_group_legs
+
+    def capture_stage(plan_arg, members, overrides, current_data, cancel):
+        legs, working, failure, failing_sid = real_stage(
+            plan_arg, members, overrides, current_data, cancel
+        )
+        captured["legs"] = legs
+        captured["base_data"] = list(current_data)
+        captured["working_data"] = working
+        return legs, working, failure, failing_sid
+
+    monkeypatch.setattr(routing_tools, "_stage_steiner_group_legs", capture_stage)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is True, result
+    assert result["written"] is True
+    assert result["written_ids"] == result["written_subnets"] == group_ids
+    assert result["failed_ids"] == result["failed_subnets"] == []
+    assert all(record["status"] == "written" for record in result["results"])
+    assert result["failed_ids"] == []
+    final_data = load_pcb(board)
+    staged_legs = captured["legs"]
+    assert isinstance(staged_legs, list)
+    assert (
+        routing_tools._steiner_group_clearance_error(
+            board, staged_legs, final_data, captured["base_data"], 0.2
+        )
+        is None
+    )
+    assert (
+        routing_tools._steiner_group_validation_error(
+            board,
+            staged_legs,
+            final_data,
+            captured["base_data"],
+            expected_entries,
+            ["BR"],
+            {"BR": routing_tools.copper_components(board, "BR", data=base_data)},
+            0.2,
+        )
+        is None
+    )
+    assert _segments_for_net(final_data, "FOREIGN") != _segments_for_net(base_data, "FOREIGN")
+    assert len(_segments_for_net(final_data, "FOREIGN")) == 1
+    _assert_branch_copper_connected(board)
+    grouped_drc = _kicad_drc_violations(board, tmp_path)
+    if grouped_drc:
+        for serious in ("clearance", "shorting_items", "tracks_crossing", "copper_clearance"):
+            assert not grouped_drc.get(serious), grouped_drc[serious]
+        for violation in grouped_drc.get("track_dangling", []):
+            descriptions = " ".join(
+                str(item.get("description", "")) for item in violation.get("items", [])
+            )
+            assert "[BR]" not in descriptions, violation
+    assert Path(board).read_bytes() != before_bytes
+
+    dropped_legs = staged_legs[:-1]
+    missing_error = routing_tools._steiner_group_staged_ids_error(group_ids, dropped_legs)
+    assert missing_error is not None
+    assert "missing staged leg" in missing_error
+    assert group_ids[-1] in missing_error
+    duplicate_error = routing_tools._steiner_group_staged_ids_error(
+        group_ids, staged_legs + [staged_legs[-1]]
+    )
+    assert duplicate_error is not None and "duplicate staged leg" in duplicate_error
+    extra_leg = replace(staged_legs[-1], sid="BR:extra-staged-leg")
+    extra_error = routing_tools._steiner_group_staged_ids_error(
+        group_ids, staged_legs + [extra_leg]
+    )
+    assert extra_error is not None and "unexpected staged leg" in extra_error
+    assert plan_obj.executed == set(group_ids)
+
+
+def test_steiner_group_clearance_rejects_duplicate_same_net_group_copper(tmp_path):
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    _, _, _, base_data, staged, combined = _stage_group_against_base(board, plan["plan_id"])
+    first_segment = staged[0].route_result.segments[0]
+    duplicate_route = SimpleNamespace(
+        segments=[first_segment, first_segment],
+        arcs=[],
+        vias=[],
+        moved_pairs=[],
+    )
+    duplicate_leg = replace(staged[0], route_result=duplicate_route)
+    error = routing_tools._steiner_group_clearance_error(
+        board, [duplicate_leg], combined, base_data, 0.2
+    )
+    assert error is not None
+    assert "duplicate/overlapping same-net track copper" in error
+    assert "no leg of this branch was written" in error
+
+
+def test_execute_steiner_group_dropped_staged_leg_aborts_before_write(monkeypatch, tools, tmp_path):
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+    real_stage = routing_tools._stage_steiner_group_legs
+
+    def drop_last_stage(plan_arg, members, overrides, current_data, cancel):
+        return real_stage(plan_arg, members[:-1], overrides, current_data, cancel)
+
+    monkeypatch.setattr(routing_tools, "_stage_steiner_group_legs", drop_last_stage)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    assert [record["subnet_id"] for record in result["results"]] == group_ids
+    for record in result["results"]:
+        assert record["status"] == "route-failure"
+        assert record["reason_code"] == "steiner_branch_aborted"
+        assert "missing staged leg" in record["reason"]
+        assert group_ids[-1] in record["reason"]
+        assert record["suggested_action"]
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+    assert result["checkpoint_id"] is None
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
+def test_execute_steiner_group_attached_dangling_stub_rejected(monkeypatch, tools, tmp_path):
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_attached_stub(req, data=None, *, cancel=None):
+        res = real_route(req, data=data, cancel=cancel)
+        if req.ref_b == "Q4" and req.pad_b == "1":
+            res.segments = list(res.segments) + [
+                OutputSegment(
+                    x1=51.0,
+                    y1=46.0,
+                    x2=51.0,
+                    y2=47.0,
+                    width=req.width or 0.25,
+                    layer="F.Cu",
+                    net=req.net,
+                )
+            ]
+        return res
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_attached_stub)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    assert [record["subnet_id"] for record in result["results"]] == group_ids
+    for record in result["results"]:
+        assert record["status"] == "postcheck-failed"
+        assert "dangling group track endpoint" in record["reason"]
+        assert "51.0, 47.0" in record["reason"]
+        assert "connectivity check failed" in record["reason"]
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+    assert _segments_for_net(load_pcb(board), "BR") == []
+    assert len(routing_tools.copper_components(board, "BR")) == 4
+    assert plan_obj.executed == set()
+
+
+def test_steiner_group_connectivity_handles_zero_initial_copper(tmp_path):
+    board = str(_write_branch_steiner_board(tmp_path))
+    base_data = load_pcb(board)
+    entries = [
+        {
+            "subnet_id": "ZERO:#steiner.2.0,2.0->#steiner.4.0,2.0",
+            "net": "ZERO",
+            "from": {"ref": "#steiner", "pad": "2.0,2.0", "xy": [2.0, 2.0]},
+            "to": {"ref": "#steiner", "pad": "4.0,2.0", "xy": [4.0, 2.0]},
+            "path": [
+                {"layer": "F.Cu", "col": 0, "row": 0},
+                {"layer": "F.Cu", "col": 0, "row": 0},
+            ],
+        }
+    ]
+    leg = SimpleNamespace(
+        sid=entries[0]["subnet_id"],
+        net="ZERO",
+        start_xy=(2.0, 2.0),
+        end_xy=(4.0, 2.0),
+        start_layer="F.Cu",
+        end_layer="F.Cu",
+    )
+    one_segment = list(base_data)
+    one_segment.append(
+        routing_tools._segment_to_sexp(
+            OutputSegment(x1=2.0, y1=2.0, x2=4.0, y2=2.0, width=0.25, layer="F.Cu", net="ZERO")
+        )
+    )
+    assert (
+        routing_tools._steiner_group_connectivity_error(
+            board, [leg], one_segment, entries, ["ZERO"], {"ZERO": []}
+        )
+        is None
+    )
+    two_segments = list(one_segment)
+    two_segments.append(
+        routing_tools._segment_to_sexp(
+            OutputSegment(x1=5.0, y1=2.0, x2=6.0, y2=2.0, width=0.25, layer="F.Cu", net="ZERO")
+        )
+    )
+    disconnected = routing_tools._steiner_group_connectivity_error(
+        board, [leg], two_segments, entries, ["ZERO"], {"ZERO": []}
+    )
+    assert disconnected is not None
+    assert "has 2 copper islands" in disconnected
+    assert "was 0" in disconnected
+
+
+@pytest.mark.parametrize("fail_call_index", [0, 2])
+def test_execute_steiner_group_route_failure_on_early_or_middle_leg(
+    monkeypatch, tools, tmp_path, fail_call_index
+):
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+    real_route = routing_tools.auto_route_pair
+    calls: list[tuple[str, str]] = []
+
+    def fail_selected_leg(req, data=None, *, cancel=None):
+        calls.append((str(req.ref_a), str(req.ref_b)))
+        if len(calls) == fail_call_index + 1:
+            raise RouteFailure(f"blocked by test obstacle on call {fail_call_index}")
+        return real_route(req, data=data, cancel=cancel)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fail_selected_leg)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    assert result["skipped_ids"] == result["skipped_subnets"] == []
+    assert len(calls) == fail_call_index + 1
+    assert [record["subnet_id"] for record in result["results"]] == group_ids
+    by_id = {record["subnet_id"]: record for record in result["results"]}
+    failing_sid = group_ids[fail_call_index]
+    failing = by_id[failing_sid]
+    assert failing["status"] == "route-failure"
+    assert f"blocked by test obstacle on call {fail_call_index}" in failing["reason"]
+    for sid in group_ids:
+        if sid == failing_sid:
+            continue
+        record = by_id[sid]
+        assert record["status"] == "route-failure"
+        assert record["reason_code"] == "steiner_branch_aborted"
+        assert failing_sid in record["reason"]
+        assert "no leg of this branch was written" in record["reason"]
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+    assert result["checkpoint_id"] is None
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
+def test_execute_steiner_group_write_failure_reports_all_legs(monkeypatch, tools, tmp_path):
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+
+    def fail_save(path, data):
+        raise OSError("simulated disk full on group save")
+
+    monkeypatch.setattr(routing_tools, "save_pcb", fail_save)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    assert result["backup_path"] is None
+    assert [record["subnet_id"] for record in result["results"]] == group_ids
+    for record in result["results"]:
+        assert record["status"] == "write-failed"
+        assert "simulated disk full on group save" in record["reason"]
+        assert record["failure_category"] == "write_failed"
+        assert record["failure_group"] is None
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+    assert _segments_for_net(load_pcb(board), "BR") == []
+    assert plan_obj.executed == set()
+
+
+def test_execute_steiner_group_restore_failure_reports_partial_write(monkeypatch, tools, tmp_path):
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+
+    def fail_restore(path, payload):
+        raise OSError("simulated disk full during group restore")
+
+    monkeypatch.setattr(routing_tools, "points_connected", lambda *args, **kwargs: False)
+    monkeypatch.setattr(routing_tools, "_atomic_write_bytes", fail_restore)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is True
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    assert [record["subnet_id"] for record in result["results"]] == group_ids
+    for record in result["results"]:
+        assert record["status"] == "postcheck-failed"
+        assert record["restored"] is False
+        assert record["partial_write"] is True
+        assert "board could not be restored" in record["reason"]
+        assert "simulated disk full during group restore" in record["reason"]
+        assert record["warning"] and board + ".bak" in record["warning"]
+        assert record["backup_path"] == board + ".bak"
+    assert Path(board).read_bytes() != before
+    assert Path(board + ".bak").read_bytes() == before
+    assert plan_obj.executed == set()
+
+
+def test_execute_steiner_group_cancellation_writes_nothing(monkeypatch, tools, tmp_path):
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+    real_route = routing_tools.auto_route_pair
+    calls: list[int] = []
+
+    def cancel_second_leg(req, data=None, *, cancel=None):
+        calls.append(1)
+        if len(calls) == 2:
+            if cancel is not None:
+                cancel.cancel()
+            raise RouteCancelled("cancel requested by test")
+        return real_route(req, data=data, cancel=cancel)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", cancel_second_leg)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["cancelled"] is True
+    assert result["reason"] == "cancelled"
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["checkpoint_id"] is None
+    assert result["checkpoint_sha256"] is None
+    assert [record["subnet_id"] for record in result["results"]] == group_ids
+    assert {record["status"] for record in result["results"]} == {"not-attempted"}
+    assert all("cancelled" in record["reason"] for record in result["results"])
+    assert len(calls) == 2
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
+def test_execute_steiner_group_external_conflict_writes_nothing(monkeypatch, tools, tmp_path):
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+    external_bytes = before + b"\n"
+    external_hash = hashlib.sha256(external_bytes).hexdigest()
+    real_route = routing_tools.auto_route_pair
+    calls: list[int] = []
+
+    def external_save_during_second_leg(req, data=None, *, cancel=None):
+        calls.append(1)
+        if len(calls) == 2:
+            Path(board).write_bytes(external_bytes)
+        return real_route(req, data=data, cancel=cancel)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", external_save_during_second_leg)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["reason"] == "external_conflict"
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["checkpoint_id"] is None
+    assert result["checkpoint_sha256"] is None
+    assert result["board_sha256_after"] == external_hash
+    assert [record["subnet_id"] for record in result["results"]] == group_ids
+    assert {record["status"] for record in result["results"]} == {"external-conflict"}
+    assert all(record["failure_category"] == "external_conflict" for record in result["results"])
+    assert Path(board).read_bytes() == external_bytes
+    assert not Path(board + ".bak").exists()
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
+def test_execute_steiner_group_waypoint_override_is_honored_and_atomic(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    q4_sid = next(sid for sid in group_ids if sid.endswith("->Q4.1"))
+    requests: list[RouteRequest] = []
+    real_route = routing_tools.auto_route_pair
+
+    def record_route(req, data=None, *, cancel=None):
+        requests.append(req)
+        return real_route(req, data=data, cancel=cancel)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", record_route)
+    override_waypoints = [{"kind": "waypoint", "pos": [51.0, 46.5], "tol_mm": 0.25}]
+    result = _execute(
+        tools,
+        plan["plan_id"],
+        board,
+        overrides={q4_sid: {"waypoints": override_waypoints}},
+    )
+    assert result["success"] is True, result
+    assert result["written_ids"] == result["written_subnets"] == group_ids
+    assert all(record["status"] == "written" for record in result["results"])
+    q4_request = next(req for req in requests if req.ref_b == "Q4")
+    assert [dict(item) for item in q4_request.waypoints] == override_waypoints
+    assert q4_request.soft_corridor is None
+    assert all(req.soft_corridor is not None for req in requests if req.ref_b != "Q4")
+    q4_record = next(record for record in result["results"] if record["subnet_id"] == q4_sid)
+    vertices = {
+        (round(float(segment["x1"]), 6), round(float(segment["y1"]), 6))
+        for segment in q4_record["segments"]
+    } | {
+        (round(float(segment["x2"]), 6), round(float(segment["y2"]), 6))
+        for segment in q4_record["segments"]
+    }
+    assert (51.0, 46.5) in vertices
+    _assert_branch_copper_connected(board)
+
+    failing_dir = tmp_path / "failing"
+    failing_dir.mkdir()
+    failing_board = str(_write_branch_steiner_board(failing_dir))
+    failing_plan = _plan(failing_board, nets=["BR"], options=_options(max_iterations=5))
+    assert failing_plan["success"] is True, failing_plan
+    failing_plan_obj, failing_group_ids = _branch_group_details(failing_plan["plan_id"])
+    before_fail = Path(failing_board).read_bytes()
+    q3_sid = next(sid for sid in failing_group_ids if sid.endswith("->Q3.1"))
+    calls: list[int] = []
+
+    def violate_override_waypoint(req, data=None, *, cancel=None):
+        calls.append(1)
+        res = real_route(req, data=data, cancel=cancel)
+        if req.ref_b == "Q3":
+            res.waypoint_violated = True
+            res.violated_waypoints = [(50.0, 47.0)]
+        return res
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", violate_override_waypoint)
+    failing_result = _execute(
+        tools,
+        failing_plan["plan_id"],
+        failing_board,
+        overrides={
+            q3_sid: {"waypoints": [{"kind": "waypoint", "pos": [50.0, 47.0], "tol_mm": 0.25}]}
+        },
+    )
+    assert failing_result["success"] is False
+    assert failing_result["written"] is False
+    assert failing_result["written_ids"] == failing_result["written_subnets"] == []
+    assert failing_result["failed_ids"] == failing_result["failed_subnets"] == failing_group_ids
+    failing_records = {record["subnet_id"]: record for record in failing_result["results"]}
+    q3_record = failing_records[q3_sid]
+    assert q3_record["status"] == "waypoint-violation"
+    assert q3_record["violated_waypoints"] == [[50.0, 47.0]]
+    for sid in failing_group_ids:
+        if sid == q3_sid:
+            continue
+        assert failing_records[sid]["status"] == "route-failure"
+        assert failing_records[sid]["reason_code"] == "steiner_branch_aborted"
+    assert len(calls) == 4
+    assert Path(failing_board).read_bytes() == before_fail
+    assert not Path(failing_board + ".bak").exists()
+    assert failing_result["checkpoint_id"] is None
+    assert failing_plan_obj.executed == set()
+
+
+def test_execute_steiner_group_via_pairs_override_is_honored_and_failure_atomic(
+    monkeypatch, tools, tmp_path
+):
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    board = str(_write_multilayer_branch_steiner_board(ok_dir))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    q1_sid = next(sid for sid in group_ids if sid.endswith("->Q1.1"))
+    requests: list[RouteRequest] = []
+    real_route = routing_tools.auto_route_pair
+
+    def record_route(req, data=None, *, cancel=None):
+        requests.append(req)
+        return real_route(req, data=data, cancel=cancel)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", record_route)
+    result = _execute(
+        tools,
+        plan["plan_id"],
+        board,
+        overrides={q1_sid: {"via_pairs": [["F.Cu", "B.Cu"]]}},
+    )
+    assert result["success"] is True, result
+    assert result["written_ids"] == result["written_subnets"] == group_ids
+    q1_request = next(req for req in requests if req.ref_b == "Q1")
+    assert q1_request.via_pairs == (("F.Cu", "B.Cu"),)
+    assert all(record["status"] == "written" for record in result["results"])
+    q1_record = next(record for record in result["results"] if record["subnet_id"] == q1_sid)
+    assert q1_record["vias"]
+    assert len(routing_tools.copper_components(board, "BR")) == 1
+    for pad_key in (("Q1", "1"), ("Q2", "1"), ("Q3", "1"), ("Q4", "1")):
+        assert routing_tools.pads_connected(board, "BR", ("Q1", "1"), pad_key)
+
+    fail_dir = tmp_path / "fail"
+    fail_dir.mkdir()
+    failing_board = str(_write_multilayer_branch_steiner_board(fail_dir))
+    failing_plan = _plan(failing_board, nets=["BR"], options=_options(max_iterations=5))
+    assert failing_plan["success"] is True, failing_plan
+    failing_plan_obj, failing_group_ids = _branch_group_details(failing_plan["plan_id"])
+    failing_q1 = next(sid for sid in failing_group_ids if sid.endswith("->Q1.1"))
+    before_fail = Path(failing_board).read_bytes()
+    failing_result = _execute(
+        tools,
+        failing_plan["plan_id"],
+        failing_board,
+        overrides={failing_q1: {"via_pairs": [["F.Cu", "In1.Cu"]]}},
+    )
+    assert failing_result["success"] is False
+    assert failing_result["written"] is False
+    assert failing_result["written_ids"] == failing_result["written_subnets"] == []
+    assert failing_result["failed_ids"] == failing_result["failed_subnets"] == failing_group_ids
+    failing_records = {record["subnet_id"]: record for record in failing_result["results"]}
+    assert failing_records[failing_q1]["status"] == "route-failure"
+    assert failing_records[failing_q1]["failure_category"] == "via_transition_not_allowed"
+    for sid in failing_group_ids:
+        if sid == failing_q1:
+            continue
+        assert failing_records[sid]["status"] == "route-failure"
+        assert failing_records[sid]["reason_code"] == "steiner_branch_aborted"
+    assert Path(failing_board).read_bytes() == before_fail
+    assert not Path(failing_board + ".bak").exists()
+    assert failing_result["checkpoint_id"] is None
+    assert failing_plan_obj.executed == set()
+
+
+def test_preflight_is_per_entry_dry_run_for_steiner_group(tools, tmp_path):
+    board = str(_write_branch_steiner_board(tmp_path))
+    plan = _plan(board, nets=["BR"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    _, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+    preflight = _preflight(
+        tools,
+        plan["plan_id"],
+        board,
+        selector={"subnet_ids": [group_ids[0]]},
+    )
+    assert preflight["success"] is True
+    assert preflight["results"][0]["status"] == "feasible"
+    assert Path(board).read_bytes() == before
+    execute = _execute(
+        tools,
+        plan["plan_id"],
+        board,
+        selector={"subnet_ids": [group_ids[0]]},
+    )
+    assert execute["success"] is False
+    assert execute["written"] is False
+    assert execute["results"][0]["reason_code"] == "steiner_branch_partial_selection"
+    assert Path(board).read_bytes() == before
 
 
 _NON_BOOL_FLAG_VALUES = ["yes", "true", "false", "1", 1, 0, 1.0, [True], {"x": 1}, None]

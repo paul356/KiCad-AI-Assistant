@@ -297,11 +297,16 @@ instead of relying on any automatic repair:
    strings like `"yes"`/`"true"`, ints `1`/`0`, floats, `null` and lists
    are rejected at the MCP schema boundary before planning.
 2. **pcb_route_preflight(plan_id, pcb_path, selector=..., overrides=...)**
-   is the read-only dry-run before writing copper.  It uses the exact same
-   selector/override/soft-corridor request semantics and gates as
-   `pcb_route_execute`, holds the per-board route lock and verifies the
-   board hash before/after, but writes nothing (no board bytes/mtime
-   change, no `.bak`, no checkpoint, no plan mutation).  Each result
+   is the read-only per-entry dry-run before writing copper.  It uses the
+   same selector/override schema and per-entry soft-corridor request
+   semantics/gates as `pcb_route_execute`, holds the per-board route lock
+   and verifies the board hash before/after, but writes nothing (no board
+   bytes/mtime change, no `.bak`, no checkpoint, no plan mutation).  It
+   does not enforce execute's Steiner branch-group all-or-nothing rules
+   (partial selection, group-leg `skip`, mixed executed/non-executed
+   groups) or branch-level atomic commit/postcheck, so a partial group leg
+   can preflight `feasible` while execute refuses/stages the whole group;
+   execute enforces those rules.  Each result
    reports `feasible`, `status` (`feasible`/`blocked`/`skipped`),
    `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
    `actionable_constraint` or `None`), `blocking_reason`, `reason_code`
@@ -348,11 +353,14 @@ instead of relying on any automatic repair:
    `layer_via_restriction` and `suggested_action`.  Supplying `waypoints`
    replaces the soft corridor with the explicit anchor-chain contract.
    Synthetic Steiner branch groups execute atomically: all legs of a
-   connected `#steiner` group are routed against the same pre-commit board
-   snapshot, staged together and committed in one save with a branch-level
-   connectivity postcheck (copper island partition plus all leg/branch
-   endpoints and pads connected; no isolated new island/dangling branch);
-   intermediate `#steiner->#steiner` legs are never written alone.  Groups
+   connected `#steiner` group are routed sequentially on one working
+   in-memory board snapshot (including earlier legs' staged copper and
+   shove displacements), staged together and committed in one save after a
+   combined foreign-net clearance/same-net-overlap audit and a branch-level
+   postcheck (staged leg coverage, copper island partition, all resolved
+   plan pad/Steiner endpoints connected; no isolated new island/dangling
+   group endpoint); intermediate `#steiner->#steiner` legs are never
+   written alone.  Groups
    are all-or-nothing: partial selection returns per-selected-leg
    `route-failure`/`steiner_branch_partial_selection`; a leg `skip: true`
    returns that leg `skipped`/`skipped_by_override` and siblings
@@ -364,10 +372,14 @@ instead of relying on any automatic repair:
    `unrouted`/`steiner_branch_incomplete`; a leg route/corridor/via failure
    keeps its real status/reason and marks siblings `steiner_branch_aborted`;
    group commit/postcheck failure restores pre-branch bytes and reports all
-   selected legs `postcheck-failed` (or `write-failed`), never `written`.
-   These `steiner_branch_*` codes are operational (`failure_group: null`)
-   with actionable `suggested_action`; results are one per selected entry
-   in canonical selection/plan order.  No partial branch remains and no
+   selected legs `postcheck-failed` (or `write-failed`), never `written`
+   (restore failure reports `partial_write: true` with backup warning);
+   combined clearance/overlap failure reports `route-failure` with
+   `reason_code`/`failure_category`/`failure_group: "clearance_violation"`
+   before any commit.  These `steiner_branch_*` codes are operational
+   (`failure_group: null`) with actionable `suggested_action`; results are
+   one per selected entry in canonical selection/plan order.  No partial
+   branch remains and no
    checkpoint is created when failure occurs before a commit; previously
    committed non-group entries stay written and later entries continue.
    A successful group commit records all legs in `written_ids` and

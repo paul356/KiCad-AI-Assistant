@@ -78,6 +78,9 @@ from kcaa.router.length import (
     CopperSegment,
     _build_geometry,
     _pad_copper,
+    _point_arc_distance,
+    _point_segment_distance,
+    _pour_shapes,
     _via_span_layers,
     arc_length_mm,
     board_nets,
@@ -3489,6 +3492,552 @@ def _steiner_group_aborted_result(
     )
 
 
+_STEINER_GROUP_OVERLAP_TOL_MM = 1e-3
+_STEINER_GROUP_ENDPOINT_TOL_MM = 0.01
+
+
+def _apply_route_result_to_data(data: list, route_result: Any) -> None:
+    """Append one staged route's copper and shove displacements in place."""
+    for segment in route_result.segments:
+        data.append(_segment_to_sexp(segment))
+    for arc in route_result.arcs:
+        data.append(_arc_to_sexp(arc))
+    for via in route_result.vias:
+        data.append(_via_to_sexp(via))
+    _apply_shoved_tracks(data, route_result.moved_pairs)
+
+
+def _stage_steiner_group_legs(
+    plan: _RoutePlan,
+    group_selected: list[dict[str, Any]],
+    overrides: dict[str, dict[str, Any]],
+    current_data: list,
+    cancel: CancelToken,
+) -> tuple[list[_StagedRouteLeg], list, dict[str, Any] | None, str]:
+    """Route and stage a Steiner group sequentially on a working snapshot.
+
+    Every leg sees the copper and shove displacements staged by the
+    previous legs in the same in-memory board snapshot.  Nothing is saved
+    here; the caller commits the accumulated ``working_data`` once.
+    """
+    working_data = list(current_data)
+    staged_legs: list[_StagedRouteLeg] = []
+    for member in group_selected:
+        member_sid = str(member.get("subnet_id", ""))
+        staged, leg_failure = _route_plan_entry_stage(
+            plan,
+            member,
+            overrides.get(member_sid),
+            working_data,
+            cancel,
+        )
+        if leg_failure is None and staged is None:
+            leg_failure = _execution_result_stub(
+                member,
+                "route-failure",
+                reason="routing stage returned no staged result for a Steiner branch leg",
+                failure_kind="internal-error",
+            )
+        if leg_failure is not None:
+            return staged_legs, working_data, leg_failure, member_sid
+        if staged is None:  # pragma: no cover - guarded above; explicit for type narrowing
+            return staged_legs, working_data, None, member_sid
+        staged_legs.append(staged)
+        _apply_route_result_to_data(working_data, staged.route_result)
+    return staged_legs, working_data, None, ""
+
+
+def _steiner_group_staged_ids_error(
+    expected_sids: Sequence[str], staged_legs: Sequence[_StagedRouteLeg]
+) -> str | None:
+    """Require the staged legs to match the expected group legs exactly."""
+    expected = [str(sid) for sid in expected_sids]
+    expected_set = set(expected)
+    staged = [str(leg.sid) for leg in staged_legs]
+    counts: dict[str, int] = {}
+    for sid in staged:
+        counts[sid] = counts.get(sid, 0) + 1
+    duplicates = sorted(sid for sid, count in counts.items() if count > 1)
+    missing = [sid for sid in expected if sid not in counts]
+    extra = [sid for sid in staged if sid not in expected_set]
+    if not duplicates and not missing and not extra:
+        return None
+    parts: list[str] = []
+    if missing:
+        parts.append(f"missing staged leg(s): {', '.join(missing)}")
+    if extra:
+        parts.append(f"unexpected staged leg(s): {', '.join(sorted(set(extra)))}")
+    if duplicates:
+        parts.append(f"duplicate staged leg(s): {', '.join(duplicates)}")
+    return (
+        "Steiner branch staging does not cover the complete group: "
+        + "; ".join(parts)
+        + "; no leg of this branch was written"
+    )
+
+
+def _steiner_group_plan_points(
+    pcb_path: str,
+    data: list,
+    entries: Sequence[dict[str, Any]],
+) -> tuple[dict[str, list[tuple[float, float, str, str]]], str | None]:
+    """Resolve every plan group endpoint (real pads and synthetic Steiner points)."""
+    points_by_net: dict[str, list[tuple[float, float, str, str]]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return {}, "Steiner branch plan entry is not a dict"
+        sid = str(entry.get("subnet_id", ""))
+        net = str(entry.get("net", ""))
+        path = entry.get("path") if isinstance(entry.get("path"), list) else []
+        for key, path_index in (("from", 0), ("to", -1)):
+            endpoint = entry.get(key)
+            if not isinstance(endpoint, dict):
+                return {}, f"Steiner branch plan entry {sid!r} is missing its {key} endpoint"
+            layer: str | None = None
+            node = path[path_index] if path and -len(path) <= path_index < len(path) else None
+            if isinstance(node, dict) and node.get("layer"):
+                layer = str(node["layer"])
+            xy = _virtual_endpoint(endpoint)
+            if xy is None:
+                ref = str(endpoint.get("ref", ""))
+                pad_name = str(endpoint.get("pad", ""))
+                center = _find_pad_center(data, ref, pad_name, layer, net=net)
+                if center is None and layer is not None:
+                    center = _find_pad_center(data, ref, pad_name, net=net)
+                if center is None:
+                    return (
+                        {},
+                        f"Steiner branch plan endpoint {ref}/{pad_name} for {sid!r} "
+                        "cannot be resolved on the final board",
+                    )
+                xy = (float(center[0]), float(center[1]))
+            if layer is None:
+                return (
+                    {},
+                    f"Steiner branch plan endpoint {key} for {sid!r} has no copper layer",
+                )
+            points_by_net.setdefault(net, []).append(
+                (float(xy[0]), float(xy[1]), layer, f"{sid}:{key}")
+            )
+    return points_by_net, None
+
+
+def _route_arc_line(
+    start: tuple[float, float], mid: tuple[float, float], end: tuple[float, float]
+) -> Any:
+    try:
+        center = ArcSeg(start=start, mid=mid, end=end, radius=0.0).center()
+        radius = math.hypot(start[0] - center[0], start[1] - center[1])
+        if radius < 1e-9:
+            return None
+        points = ArcSeg(start=start, mid=mid, end=end, radius=radius).as_polyline(n=16)
+    except (ValueError, ZeroDivisionError):
+        return None
+    if len(points) < 2:
+        return None
+    return LineString(points)
+
+
+def _steiner_group_clearance_error(
+    pcb_path: str,
+    staged_legs: Sequence[_StagedRouteLeg],
+    final_data: list,
+    base_data: list | None,
+    clearance_mm: float,
+) -> str | None:
+    """Defense-in-depth combined clearance/overlap audit of group copper."""
+    segments: list[Any] = []
+    arcs: list[Any] = []
+    vias: list[Any] = []
+    for leg in staged_legs:
+        segments.extend(leg.route_result.segments)
+        arcs.extend(leg.route_result.arcs)
+        vias.extend(leg.route_result.vias)
+    if not segments and not arcs and not vias:
+        return None
+
+    geom = _build_geometry(pcb_path, final_data)
+    copper_layers = geom.copper_layers
+    world = build_world_model(pcb_path, data=final_data)
+
+    via_layers_by_key: dict[tuple[str, float, float], frozenset[str]] = {}
+    for net_vias in geom.vias.values():
+        for via in net_vias:
+            via_layers_by_key[(via.net, round(via.x, 6), round(via.y, 6))] = _via_contact_layers(
+                via.layers, copper_layers
+            )
+
+    def _obstacle_layers(obs: Any) -> frozenset[str]:
+        if obs.kind != "via":
+            return obs.layers
+        key = (
+            obs.net or "",
+            round(float(obs.shape.centroid.x), 6),
+            round(float(obs.shape.centroid.y), 6),
+        )
+        found = via_layers_by_key.get(key)
+        if found is not None:
+            return found
+        return _via_contact_layers(tuple(obs.layers), copper_layers)
+
+    obstacles_by_layer: dict[str, list[Any]] = {}
+    for obs in world.obstacles:
+        for layer in _obstacle_layers(obs):
+            obstacles_by_layer.setdefault(layer, []).append(obs)
+
+    new_shapes = _new_copper_shapes(segments, arcs, vias, copper_layers)
+    for net, layer, kind, shape in new_shapes:
+        for obs in obstacles_by_layer.get(layer, ()):
+            if net and obs.net == net:
+                continue
+            distance = float(shape.distance(obs.shape))
+            intersects = bool(shape.intersects(obs.shape))
+            if not intersects and distance >= float(clearance_mm) - 1e-9:
+                continue
+            if intersects and not shape.intersection(obs.shape).is_empty:
+                point = shape.intersection(obs.shape).representative_point()
+                x, y = float(point.x), float(point.y)
+            else:
+                p_new, _ = nearest_points(shape, obs.shape)
+                x, y = float(p_new.x), float(p_new.y)
+            obs_desc = obs.kind if obs.net is None else f"{obs.kind} (net {obs.net})"
+            return (
+                "combined group clearance check failed: "
+                f"net {net!r} new {kind} overlaps or comes within {distance:.4f} mm of "
+                f"foreign {obs_desc} at ({round(x, 4)}, {round(y, 4)}) on {layer} "
+                f"(requires {clearance_mm} mm clearance); no leg of this branch was written"
+            )
+
+    new_lines: list[tuple[str, str, Any]] = []
+    for seg in segments:
+        if seg.width <= 0 or math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) <= 1e-9:
+            continue
+        new_lines.append((seg.net, seg.layer, LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])))
+    for arc in arcs:
+        if arc.width <= 0:
+            continue
+        line = _route_arc_line(arc.start, arc.mid, arc.end)
+        if line is not None:
+            new_lines.append((arc.net, arc.layer, line))
+
+    def _overlap_error(net: str, layer: str, first: Any, second: Any, source: str) -> str | None:
+        if first.is_empty or second.is_empty:
+            return None
+        intersection = first.intersection(second)
+        if intersection.is_empty:
+            return None
+        overlap = float(intersection.length)
+        if overlap <= _STEINER_GROUP_OVERLAP_TOL_MM:
+            return None
+        point = intersection.representative_point()
+        return (
+            "combined group clearance check failed: "
+            f"net {net!r} has duplicate/overlapping same-net track copper on {layer} "
+            f"({source}, overlap {overlap:.4f} mm at "
+            f"({round(float(point.x), 4)}, {round(float(point.y), 4)})); "
+            "no leg of this branch was written"
+        )
+
+    for i, (net_a, layer_a, line_a) in enumerate(new_lines):
+        for j in range(i + 1, len(new_lines)):
+            net_b, layer_b, line_b = new_lines[j]
+            if net_a != net_b or layer_a != layer_b:
+                continue
+            err = _overlap_error(net_a, layer_a, line_a, line_b, "group legs")
+            if err is not None:
+                return err
+
+    if base_data is not None:
+        base_geom = _build_geometry(pcb_path, base_data)
+        base_lines: dict[tuple[str, str], list[Any]] = {}
+        for net, net_segments in base_geom.segments.items():
+            for seg in net_segments:
+                if (
+                    seg.width <= 0
+                    or math.hypot(seg.end[0] - seg.start[0], seg.end[1] - seg.start[1]) <= 1e-9
+                ):
+                    continue
+                base_lines.setdefault((net, seg.layer), []).append(LineString([seg.start, seg.end]))
+        for net, net_arcs in base_geom.arcs.items():
+            for arc in net_arcs:
+                if arc.width <= 0:
+                    continue
+                line = _route_arc_line(arc.start, arc.mid, arc.end)
+                if line is not None:
+                    base_lines.setdefault((net, arc.layer), []).append(line)
+        for net, layer, line in new_lines:
+            for existing in base_lines.get((net, layer), ()):
+                err = _overlap_error(net, layer, line, existing, "group leg vs existing copper")
+                if err is not None:
+                    return err
+
+    return None
+
+
+def _steiner_group_dangling_error(
+    pcb_path: str,
+    staged_legs: Sequence[_StagedRouteLeg],
+    final_data: list,
+    plan_entries: Sequence[dict[str, Any]],
+) -> str | None:
+    """Reject any free end on newly staged group track/arc copper."""
+    points_by_net, err = _steiner_group_plan_points(pcb_path, final_data, plan_entries)
+    if err is not None:
+        return f"post-write connectivity check failed: {err}"
+    geom = _build_geometry(pcb_path, final_data)
+
+    def _round_xy(xy: tuple[float, float]) -> tuple[float, float]:
+        return (round(float(xy[0]), 6), round(float(xy[1]), 6))
+
+    def _supported(
+        net: str,
+        layer: str,
+        x: float,
+        y: float,
+        expected: Sequence[tuple[float, float]],
+        *,
+        skip_segment: tuple[str, str, tuple[float, float], tuple[float, float], float]
+        | None = None,
+        skip_arc: tuple[
+            str, str, tuple[float, float], tuple[float, float], tuple[float, float], float
+        ]
+        | None = None,
+    ) -> bool:
+        for ex, ey in expected:
+            if math.hypot(x - ex, y - ey) <= _STEINER_GROUP_ENDPOINT_TOL_MM:
+                return True
+        point = Point(x, y)
+        for pad in geom.pads.get(net, ()):
+            if layer not in pad.layers:
+                continue
+            if pad.contains(x, y):
+                return True
+            copper = _pad_copper(pad)
+            if copper is not None and copper.distance(point) <= _STEINER_GROUP_ENDPOINT_TOL_MM:
+                return True
+        for via in geom.vias.get(net, ()):
+            span = _via_span_layers(via.layers, geom.copper_layers)
+            if layer not in span or via.diameter <= 0:
+                continue
+            if (
+                math.hypot(x - via.x, y - via.y)
+                <= via.diameter / 2.0 + _STEINER_GROUP_ENDPOINT_TOL_MM
+            ):
+                return True
+        for pour_layer, shape in _pour_shapes(geom.pours.get(net, [])):
+            if pour_layer == layer and shape.distance(point) <= _STEINER_GROUP_ENDPOINT_TOL_MM:
+                return True
+        for other in geom.segments.get(net, ()):
+            if other.layer != layer:
+                continue
+            key = (
+                other.net,
+                other.layer,
+                _round_xy(other.start),
+                _round_xy(other.end),
+                round(float(other.width), 6),
+            )
+            if skip_segment is not None and key == skip_segment:
+                continue
+            if (
+                _point_segment_distance(x, y, other.start, other.end)
+                <= other.width / 2.0 + _STEINER_GROUP_ENDPOINT_TOL_MM
+            ):
+                return True
+        for other in geom.arcs.get(net, ()):
+            if other.layer != layer:
+                continue
+            key = (
+                other.net,
+                other.layer,
+                _round_xy(other.start),
+                _round_xy(other.mid),
+                _round_xy(other.end),
+                round(float(other.width), 6),
+            )
+            if skip_arc is not None and key == skip_arc:
+                continue
+            if (
+                _point_arc_distance(other, x, y)
+                <= other.width / 2.0 + _STEINER_GROUP_ENDPOINT_TOL_MM
+            ):
+                return True
+        return False
+
+    for leg in staged_legs:
+        net = leg.net
+        expected = [(x, y) for x, y, _layer, _label in points_by_net.get(net, [])]
+        for seg in leg.route_result.segments:
+            skip_segment = (
+                seg.net,
+                seg.layer,
+                _round_xy((seg.x1, seg.y1)),
+                _round_xy((seg.x2, seg.y2)),
+                round(float(seg.width), 6),
+            )
+            for x, y in ((seg.x1, seg.y1), (seg.x2, seg.y2)):
+                if not _supported(
+                    net, seg.layer, float(x), float(y), expected, skip_segment=skip_segment
+                ):
+                    return (
+                        "post-write connectivity check failed: "
+                        f"net {net!r} has a dangling group track endpoint at "
+                        f"({round(float(x), 4)}, {round(float(y), 4)}) on {seg.layer}"
+                    )
+        for arc in leg.route_result.arcs:
+            skip_arc = (
+                arc.net,
+                arc.layer,
+                _round_xy(arc.start),
+                _round_xy(arc.mid),
+                _round_xy(arc.end),
+                round(float(arc.width), 6),
+            )
+            for x, y in (arc.start, arc.end):
+                if not _supported(net, arc.layer, float(x), float(y), expected, skip_arc=skip_arc):
+                    return (
+                        "post-write connectivity check failed: "
+                        f"net {net!r} has a dangling group arc endpoint at "
+                        f"({round(float(x), 4)}, {round(float(y), 4)}) on {arc.layer}"
+                    )
+    return None
+
+
+def _steiner_group_connectivity_error(
+    pcb_path: str,
+    staged_legs: Sequence[_StagedRouteLeg],
+    final_data: list,
+    plan_entries: Sequence[dict[str, Any]],
+    group_nets: Sequence[str],
+    islands_before_by_net: dict[str, list[frozenset[tuple[str, float, float]]]],
+) -> str | None:
+    """Validate island partitions and all real/synthetic plan endpoints."""
+    points_by_net, err = _steiner_group_plan_points(pcb_path, final_data, plan_entries)
+    if err is not None:
+        return f"post-write connectivity check failed: {err}"
+    nets = sorted(set(group_nets) | set(points_by_net))
+    for net in nets:
+        islands_before = islands_before_by_net.get(net, [])
+        islands_after = copper_components(pcb_path, net, data=final_data)
+        if islands_before:
+            split = _connectivity_error(islands_before, islands_after, net)
+            if split is not None:
+                return split
+            before_nodes = {node for island in islands_before for node in island}
+            if any(island.isdisjoint(before_nodes) for island in islands_after):
+                return (
+                    "post-write connectivity check failed: net "
+                    f"{net!r} has an isolated new copper island detached from the "
+                    "Steiner branch"
+                )
+        elif len(islands_after) > 1:
+            return (
+                "post-write connectivity check failed: net "
+                f"{net!r} has {len(islands_after)} copper islands after adding the "
+                "Steiner branch, was 0; the complete branch must form one copper island"
+            )
+
+    for leg in staged_legs:
+        if (
+            leg.start_xy is not None
+            and leg.end_xy is not None
+            and not points_connected(
+                pcb_path,
+                leg.net,
+                leg.start_xy,
+                leg.end_xy,
+                start_layer=leg.start_layer,
+                end_layer=leg.end_layer,
+                data=final_data,
+            )
+        ):
+            return (
+                "post-write connectivity check failed: net "
+                f"{leg.net!r} route endpoints are not connected"
+            )
+        for point, layer in (
+            (leg.start_xy, leg.start_layer),
+            (leg.end_xy, leg.end_layer),
+        ):
+            if point is None:
+                continue
+            if not any(
+                points_connected(
+                    pcb_path,
+                    leg.net,
+                    point,
+                    (px, py),
+                    start_layer=layer,
+                    end_layer=player,
+                    data=final_data,
+                )
+                for px, py, player, _label in points_by_net.get(leg.net, [])
+            ):
+                return (
+                    "post-write connectivity check failed: net "
+                    f"{leg.net!r} staged endpoint at "
+                    f"({round(float(point[0]), 4)}, {round(float(point[1]), 4)}) on "
+                    f"{layer} is not connected to any planned branch endpoint"
+                )
+
+    for net, points in points_by_net.items():
+        if len(points) < 2:
+            continue
+        ax, ay, alayer, alabel = points[0]
+        for px, py, player, plabel in points[1:]:
+            if not points_connected(
+                pcb_path,
+                net,
+                (ax, ay),
+                (px, py),
+                start_layer=alayer,
+                end_layer=player,
+                data=final_data,
+                tol=_STEINER_GROUP_ENDPOINT_TOL_MM,
+            ):
+                return (
+                    "post-write connectivity check failed: "
+                    f"net {net!r} branch endpoints {alabel} at "
+                    f"({round(ax, 4)}, {round(ay, 4)}) and {plabel} at "
+                    f"({round(px, 4)}, {round(py, 4)}) are not connected "
+                    "(missing/disconnected Steiner branch)"
+                )
+    return None
+
+
+def _steiner_group_validation_error(
+    pcb_path: str,
+    staged_legs: Sequence[_StagedRouteLeg],
+    final_data: list,
+    base_data: list,
+    plan_entries: Sequence[dict[str, Any]],
+    group_nets: Sequence[str],
+    islands_before_by_net: dict[str, list[frozenset[tuple[str, float, float]]]],
+    clearance_mm: float,
+) -> str | None:
+    """Complete branch validation: staged coverage, connectivity, dangling, clearance."""
+    expected_sids = [str(entry.get("subnet_id", "")) for entry in plan_entries]
+    coverage = _steiner_group_staged_ids_error(expected_sids, staged_legs)
+    if coverage is not None:
+        return coverage
+    connectivity = _steiner_group_connectivity_error(
+        pcb_path,
+        staged_legs,
+        final_data,
+        plan_entries,
+        group_nets,
+        islands_before_by_net,
+    )
+    if connectivity is not None:
+        return connectivity
+    dangling = _steiner_group_dangling_error(pcb_path, staged_legs, final_data, plan_entries)
+    if dangling is not None:
+        return dangling
+    return _steiner_group_clearance_error(
+        pcb_path, staged_legs, final_data, base_data, clearance_mm
+    )
+
+
 def _route_plan_entry_stage(
     plan: _RoutePlan,
     entry: dict[str, Any],
@@ -4078,24 +4627,13 @@ def _execute_route_plan_sync(
             )
         check_cancel(cancel, "pcb-route-execute")
 
-        staged_legs: list[_StagedRouteLeg] = []
-        failure_record: dict[str, Any] | None = None
-        failing_sid = ""
-        for member in group_selected:
-            member_sid = str(member.get("subnet_id", ""))
-            staged, leg_failure = _route_plan_entry_stage(
-                plan,
-                member,
-                overrides.get(member_sid),
-                current_data,
-                cancel,
-            )
-            if leg_failure is not None:
-                failure_record = leg_failure
-                failing_sid = member_sid
-                break
-            assert staged is not None
-            staged_legs.append(staged)
+        staged_legs, new_data, failure_record, failing_sid = _stage_steiner_group_legs(
+            plan,
+            group_selected,
+            overrides,
+            current_data,
+            cancel,
+        )
 
         if failure_record is not None:
             records = {}
@@ -4116,82 +4654,31 @@ def _execute_route_plan_sync(
             record_group(group_selected, records)
             return None
 
-        group_nets = sorted({leg.net for leg in staged_legs})
+        expected_group_entries = [entry_by_id[gid] for gid in group_ids if gid in entry_by_id]
+        group_nets = sorted(
+            {
+                str(entry.get("net", ""))
+                for entry in expected_group_entries
+                if str(entry.get("net", ""))
+            }
+        )
         islands_before_by_net = {
             net: copper_components(pcb_path, net, data=current_data) for net in group_nets
         }
-        new_data = list(current_data)
-        moved_pairs: list[tuple[TrackObstacle, TrackObstacle]] = []
-        for leg in staged_legs:
-            for segment in leg.route_result.segments:
-                new_data.append(_segment_to_sexp(segment))
-            for arc in leg.route_result.arcs:
-                new_data.append(_arc_to_sexp(arc))
-            for via in leg.route_result.vias:
-                new_data.append(_via_to_sexp(via))
-            moved_pairs.extend(leg.route_result.moved_pairs)
-        _apply_shoved_tracks(new_data, moved_pairs)
+        clearance_mm = float(plan.options["clearance_mm"])
 
-        def _validate_group(
-            staged_legs=staged_legs,
-            group_nets=group_nets,
-            islands_before_by_net=islands_before_by_net,
-        ) -> tuple[bool, str]:
-            for net in group_nets:
-                islands_before = islands_before_by_net[net]
-                islands_after = copper_components(pcb_path, net)
-                split = _connectivity_error(islands_before, islands_after, net)
-                if split is not None:
-                    return False, split
-                before_nodes = {node for island in islands_before for node in island}
-                if any(island.isdisjoint(before_nodes) for island in islands_after):
-                    return (
-                        False,
-                        f"post-write connectivity check failed: net {net!r} has an "
-                        "isolated new copper island detached from the Steiner branch",
-                    )
-            anchor: tuple[str, tuple[float, float], str] | None = None
-            for leg in staged_legs:
-                if (
-                    leg.start_xy is not None
-                    and leg.end_xy is not None
-                    and not points_connected(
-                        pcb_path,
-                        leg.net,
-                        leg.start_xy,
-                        leg.end_xy,
-                        start_layer=leg.start_layer,
-                        end_layer=leg.end_layer,
-                    )
-                ):
-                    return (
-                        False,
-                        f"post-write connectivity check failed: net {leg.net!r} "
-                        "route endpoints are not connected",
-                    )
-                for point, layer in (
-                    (leg.start_xy, leg.start_layer),
-                    (leg.end_xy, leg.end_layer),
-                ):
-                    if point is None:
-                        continue
-                    if anchor is None:
-                        anchor = (leg.net, point, layer)
-                    elif anchor[0] == leg.net and not points_connected(
-                        pcb_path,
-                        leg.net,
-                        anchor[1],
-                        point,
-                        start_layer=anchor[2],
-                        end_layer=layer,
-                    ):
-                        return (
-                            False,
-                            f"post-write connectivity check failed: net {leg.net!r} "
-                            "Steiner branch endpoints are not connected "
-                            "(isolated or dangling branch)",
-                        )
-            return True, ""
+        def _validate_group() -> tuple[bool, str]:
+            error = _steiner_group_validation_error(
+                pcb_path,
+                staged_legs,
+                new_data,
+                current_data,
+                expected_group_entries,
+                group_nets,
+                islands_before_by_net,
+                clearance_mm,
+            )
+            return (error is None), (error or "")
 
         if _board_identity(pcb_path) != expected_identity:
             for member in group_selected:
@@ -4206,6 +4693,49 @@ def _execute_route_plan_sync(
             return conflict_payload(
                 "board changed externally during route execution; refusing to write"
             )
+
+        coverage_error = _steiner_group_staged_ids_error(group_ids, staged_legs)
+        clearance_error = (
+            None
+            if coverage_error is not None
+            else _steiner_group_clearance_error(
+                pcb_path,
+                staged_legs,
+                new_data,
+                current_data,
+                clearance_mm,
+            )
+        )
+        precommit_error = coverage_error or clearance_error
+        if precommit_error is not None:
+            records = {}
+            for member in group_selected:
+                member_sid = str(member.get("subnet_id", ""))
+                if coverage_error is not None:
+                    record = _steiner_group_failure_result(
+                        member,
+                        status="route-failure",
+                        reason=coverage_error,
+                        reason_code="steiner_branch_aborted",
+                        failure_kind="steiner-branch-staging-incomplete",
+                        suggestion=_STEINER_GROUP_RETRY_SUGGESTION,
+                    )
+                else:
+                    record = _steiner_group_failure_result(
+                        member,
+                        status="route-failure",
+                        reason=clearance_error or "combined group clearance check failed",
+                        reason_code="clearance_violation",
+                        failure_kind="group-clearance-violation",
+                        suggestion=(
+                            "resolve the overlapping/colliding Steiner branch copper "
+                            "(replan or route manually), then retry the complete branch; "
+                            "no leg was written"
+                        ),
+                    )
+                records[member_sid] = (record, "failed")
+            record_group(group_selected, records)
+            return None
 
         try:
             checkpoint_meta = ensure_checkpoint()
@@ -4439,11 +4969,28 @@ def _execute_route_plan_sync(
             staged, failure_record = _route_plan_entry_stage(
                 plan, entry, override, current_data, cancel
             )
+            if failure_record is None and staged is None:
+                failure_record = _execution_result_stub(
+                    entry,
+                    "route-failure",
+                    reason="routing stage returned no staged result",
+                    failure_kind="internal-error",
+                )
             if failure_record is not None:
                 results.append(failure_record)
                 failed_ids.append(sid)
                 continue
-            assert staged is not None
+            if staged is None:  # pragma: no cover - guarded above for type narrowing
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "route-failure",
+                        reason="routing stage returned no staged result",
+                        failure_kind="internal-error",
+                    )
+                )
+                failed_ids.append(sid)
+                continue
             route_result = staged.route_result
             net = staged.net
             islands_before = copper_components(pcb_path, net, data=current_data)
@@ -8781,17 +9328,28 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
         Synthetic Steiner branch groups (the same connected ``#steiner``
         groups used by plan/replan) execute atomically: all selected legs of
-        a group are routed against the same pre-commit board snapshot,
-        their new copper (segments/arcs/vias and displaced tracks) is
-        staged together, and the whole branch is committed in **one**
-        ``_commit_board_with_postcheck`` call (one save, one pre-write
-        identity check, one branch-level postcheck).  Intermediate
+        a group are routed sequentially against one working in-memory board
+        snapshot (base board plus earlier legs' staged copper and shove
+        displacements), their new copper (segments/arcs/vias and displaced
+        tracks) is staged together, and the whole branch is committed in
+        **one** ``_commit_board_with_postcheck`` call (one save, one
+        pre-write identity check, one branch-level postcheck).  Intermediate
         ``#steiner->#steiner`` legs are never written or connectivity-checked
-        alone.  The branch-level postcheck verifies that every involved net
-        keeps its copper-island partition (no split, no isolated new island
-        or dangling branch) and that every leg plus all branch endpoints/
-        pads are mutually connected; per-leg corridor/layer/via/waypoint
-        checks still run before staging.  A group is all-or-nothing:
+        alone.  Before commit a combined-board audit checks the final staged
+        copper against final-board foreign-net obstacles using the plan
+        clearance and rejects duplicate/overlapping collinear same-net group
+        copper; clearance failure returns ``route-failure`` with
+        ``reason_code``/``failure_category``/``failure_group``
+        ``"clearance_violation"`` and staged-leg coverage failure returns
+        ``route-failure``/``steiner_branch_aborted``, both writing nothing.
+        The branch-level postcheck verifies staged leg coverage equals the
+        complete group, every involved net keeps its copper-island partition
+        (no split, no increase, no isolated new island; zero-initial-copper
+        nets may form one island), every resolved plan pad centre and
+        synthetic Steiner point connects to one common anchor per net, and
+        no new track/arc endpoint is dangling; per-leg
+        corridor/layer/via/waypoint checks still run before staging.  A
+        group is all-or-nothing:
         * a selector omitting some legs returns ``route-failure`` with
           ``reason_code: "steiner_branch_partial_selection"`` for each
           selected leg and writes nothing;
@@ -9028,11 +9586,18 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         """Dry-run selected route plan subnets against the board without writing copper.
 
-        Reads the existing plan from the plan registry and evaluates each
-        selected subnet with the exact same request, soft-corridor and
-        override semantics as ``pcb_route_execute``, including the same
-        waypoint, allowed-layer, via-budget, outside-corridor and via-check
-        gates.  Nothing is written: board bytes/mtime stay unchanged, no
+        Reads the existing plan from the plan registry and performs a
+        **per-entry** dry run: each selected subnet is evaluated with the
+        same request, soft-corridor and override semantics as
+        ``pcb_route_execute``, including the same waypoint, allowed-layer,
+        via-budget, outside-corridor and via-check gates.  It does not
+        enforce execute's Steiner branch-group all-or-nothing rules
+        (partial selection, group-leg ``skip``, mixed executed/non-executed
+        groups) and does not run the branch-level atomic commit/postcheck,
+        so a single leg of a complete branch may preflight ``feasible``
+        while execute refuses that partial selection or stages the whole
+        group atomically; execute enforces those group rules.  Nothing is
+        written: board bytes/mtime stay unchanged, no
         ``.bak`` and no checkpoint are created, and the plan registry is not
         mutated or pruned (identity, options and executed ids are untouched;
         expired plans are reported unavailable without eviction).
