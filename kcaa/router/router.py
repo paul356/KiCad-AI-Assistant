@@ -331,6 +331,32 @@ class RouteResult:
 # ---------------------------------------------------------------------------
 
 
+def _merge_run_replacement(
+    old_nodes: Sequence[RouteNode],
+    merged: Sequence[tuple[float, float]],
+    layer: str,
+    next_node_id: int,
+) -> tuple[list[RouteNode], int]:
+    """Build the replacement nodes for a merged same-layer run.
+
+    ``merge_parallel_diagonals(..., keep_anchor_vertices=True)`` can return
+    *more* vertices than the original run because it re-inserts anchors as
+    collinear split points.  Preserve existing node ids positionally and
+    allocate fresh ids for the added anchor vertices so every node remains
+    uniquely identified for downstream postprocessing.  Returns the
+    replacement nodes and the next free node id.
+    """
+    replacement: list[RouteNode] = []
+    for k, (x, y) in enumerate(merged):
+        if k < len(old_nodes):
+            nid = old_nodes[k].node_id
+        else:
+            nid = next_node_id
+            next_node_id += 1
+        replacement.append(RouteNode(x=x, y=y, layer=layer, node_id=nid))
+    return replacement, next_node_id
+
+
 def auto_route_pair(
     req: RouteRequest,
     data: list | None = None,
@@ -1561,15 +1587,9 @@ def auto_route_pair(
                         # instead of indexing into the old slice, preserving
                         # existing node ids and allocating fresh ones for the
                         # added anchor vertices.
-                        old_ids = [nd.node_id for nd in nodes[start : stop + 1]]
-                        replacement: list[RouteNode] = []
-                        for k, (x, y) in enumerate(merged):
-                            if k < len(old_ids):
-                                nid = old_ids[k]
-                            else:
-                                nid = node_id
-                                node_id += 1
-                            replacement.append(RouteNode(x=x, y=y, layer=layer, node_id=nid))
+                        replacement, node_id = _merge_run_replacement(
+                            nodes[start : stop + 1], merged, layer, node_id
+                        )
                         nodes[start : stop + 1] = replacement
                         stop = start + len(replacement) - 1
                 start = stop + 1

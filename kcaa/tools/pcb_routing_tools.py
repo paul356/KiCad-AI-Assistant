@@ -149,6 +149,16 @@ def _call_save_checkpoint(*args: Any, **kwargs: Any) -> dict[str, Any]:
     return _checkpoint_manager.save_checkpoint(*args, **kwargs)
 
 
+def _discard_checkpoint_file(checkpoint_meta: dict[str, Any]) -> None:
+    """Best-effort removal of a just-created checkpoint that cannot be used."""
+    path = checkpoint_meta.get("checkpoint_path")
+    if isinstance(path, str) and path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 # Stable rejection reasons for the pre-routing / post-routing connectivity
 # guards.  Callers branch on these instead of parsing the human message.
 REASON_ALREADY_CONNECTED = "already_connected"
@@ -389,7 +399,7 @@ def _virtual_endpoint(entry: dict[str, Any]) -> tuple[float, float] | None:
         return None
     try:
         return float(xy[0]), float(xy[1])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -1129,6 +1139,20 @@ def _plan_subnet_id(entry: dict[str, Any]) -> str:
     )
 
 
+_MAX_PLAN_NUMERIC_ABS = 1e9
+
+
+def _is_finite_plan_number(value: Any) -> bool:
+    """Return True for a finite, usable non-bool number in a plan record."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(number) and abs(number) <= _MAX_PLAN_NUMERIC_ABS
+
+
 def _endpoint_validation_issues(endpoint: Any, label: str) -> list[str]:
     """Return structural problems for one plan endpoint record."""
     if not isinstance(endpoint, dict):
@@ -1145,9 +1169,7 @@ def _endpoint_validation_issues(endpoint: Any, label: str) -> list[str]:
             issues.append(f"{label} endpoint xy must be a 2-element [x, y] pair")
         else:
             values = xy[:2]
-            if any(
-                isinstance(value, bool) or not isinstance(value, (int, float)) for value in values
-            ) or not all(math.isfinite(float(value)) for value in values):
+            if not all(_is_finite_plan_number(value) for value in values):
                 issues.append(f"{label} endpoint xy must be a finite [x, y] pair")
     return issues
 
@@ -1185,28 +1207,29 @@ def _plan_entry_validation_issues(entry: Any) -> list[str]:
                 if not isinstance(layer, str) or not layer:
                     issues.append(f"path[{index}] missing layer")
                     break
-                for key in ("col", "row"):
-                    value = node.get(key)
-                    if isinstance(value, bool) or not isinstance(value, (int, float)):
-                        issues.append(f"path[{index}] invalid {key}")
-                        break
-                else:
-                    continue
-                break
+                invalid_key = next(
+                    (key for key in ("col", "row") if not _is_finite_plan_number(node.get(key))),
+                    None,
+                )
+                if invalid_key is not None:
+                    issues.append(f"path[{index}] invalid {invalid_key}")
+                    break
         vias = entry.get("vias")
         if not isinstance(vias, list):
             issues.append("planned entry missing vias list")
         else:
             for index, via in enumerate(vias):
-                if not isinstance(via, dict) or "col" not in via or "row" not in via:
-                    issues.append(f"vias[{index}] missing col/row")
+                if not isinstance(via, dict):
+                    issues.append(f"vias[{index}] is not a dict")
                     break
-        cost = entry.get("cost")
-        if (
-            isinstance(cost, bool)
-            or not isinstance(cost, (int, float))
-            or not math.isfinite(float(cost))
-        ):
+                invalid_key = next(
+                    (key for key in ("col", "row") if not _is_finite_plan_number(via.get(key))),
+                    None,
+                )
+                if invalid_key is not None:
+                    issues.append(f"vias[{index}] invalid {invalid_key}")
+                    break
+        if not _is_finite_plan_number(entry.get("cost")):
             issues.append("planned entry invalid cost")
     return issues
 
@@ -1245,7 +1268,7 @@ def _synthetic_endpoint_xy(endpoint: Any) -> tuple[float, float] | None:
     try:
         x = float(xy[0])
         y = float(xy[1])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(x) or not math.isfinite(y):
         return None
@@ -1521,12 +1544,12 @@ def _safe_soft_corridor_payload(
     """Corridor payload fallback for malformed/unusable plan entries."""
     try:
         return _soft_corridor_payload(entry if isinstance(entry, dict) else {}, map_payload)
-    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError):
         origin = map_payload.get("origin") or [0.0, 0.0]
         try:
             pitch = float(map_payload.get("pitch_mm", 0.0) or 0.0)
             origin_xy = [float(origin[0]), float(origin[1])]
-        except (TypeError, ValueError, IndexError):
+        except (TypeError, ValueError, IndexError, OverflowError):
             pitch = 0.0
             origin_xy = [0.0, 0.0]
         return {
@@ -1646,7 +1669,7 @@ def _hotspot_report(
                 cb = (int(after["col"]), int(after["row"]))
                 key = (layer, min(ca, cb), max(ca, cb))
                 nets_by_edge.setdefault(key, set()).add(net)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
     hotspots: list[dict[str, Any]] = []
     near_radius = max(2.0 * pitch, 1e-6)
@@ -1661,7 +1684,7 @@ def _hotspot_report(
             layer = str(edge["layer"])
             a = [int(edge["a"][0]), int(edge["a"][1])]
             b = [int(edge["b"][0]), int(edge["b"][1])]
-        except (KeyError, TypeError, ValueError, IndexError):
+        except (KeyError, TypeError, ValueError, IndexError, OverflowError):
             continue
         ax = origin_x + (a[0] + 0.5) * pitch
         ay = origin_y + (a[1] + 0.5) * pitch
@@ -3212,11 +3235,11 @@ def _execute_route_plan_sync(
     checkpoint_id: str | None = None
     checkpoint_sha256: str | None = None
 
-    def ensure_checkpoint() -> None:
+    def ensure_checkpoint() -> dict[str, Any] | None:
         """Create the byte-exact pre-write checkpoint on first real write."""
         nonlocal checkpoint_id, checkpoint_sha256
         if checkpoint_id is not None:
-            return
+            return None
         checkpoint_meta = _call_save_checkpoint(
             pcb_path,
             label="pcb_route_execute",
@@ -3228,6 +3251,7 @@ def _execute_route_plan_sync(
         )
         checkpoint_id = str(checkpoint_meta.get("checkpoint_id"))
         checkpoint_sha256 = str(checkpoint_meta.get("sha256"))
+        return checkpoint_meta
 
     try:
         for entry in selected:
@@ -3593,12 +3617,41 @@ def _execute_route_plan_sync(
                 new_data.append(_via_to_sexp(via))
             _apply_shoved_tracks(new_data, route_result.moved_pairs)
 
+            # Final identity check immediately before creating the lazy
+            # checkpoint: a foreign save during path computation must return
+            # external_conflict without capturing the external board bytes.
+            if _board_identity(pcb_path) != expected_identity:
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "external-conflict",
+                        reason="board changed externally; refusing to write",
+                    )
+                )
+                results.extend(
+                    _not_attempted_results(selected, results, "board changed externally")
+                )
+                return _execute_conflict_payload(
+                    plan_id,
+                    pcb_path,
+                    results,
+                    written_ids,
+                    failed_ids,
+                    skipped_ids,
+                    committed_any,
+                    "board changed externally during route execution; refusing to write",
+                    plan=plan,
+                    checkpoint_id=checkpoint_id,
+                    checkpoint_sha256=checkpoint_sha256,
+                    board_sha256_before=board_sha256_before,
+                )
+
             # Lazy byte-exact checkpoint: created under the route lock right
             # before the first actual board write so failed/skipped/no-write
             # calls leave no checkpoint behind.  A checkpoint failure still
             # aborts before any board byte is written.
             try:
-                ensure_checkpoint()
+                checkpoint_meta = ensure_checkpoint()
             except Exception as exc:
                 payload = {
                     "success": False,
@@ -3631,6 +3684,38 @@ def _execute_route_plan_sync(
                     )
                 )
                 return payload
+
+            if checkpoint_meta is not None and checkpoint_sha256 != board_sha256_before:
+                # A foreign save landed between the identity check and the
+                # checkpoint read: discard the orphan checkpoint and report
+                # external_conflict with no rollback checkpoint.
+                _discard_checkpoint_file(checkpoint_meta)
+                checkpoint_id = None
+                checkpoint_sha256 = None
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "external-conflict",
+                        reason="board changed externally; refusing to write",
+                    )
+                )
+                results.extend(
+                    _not_attempted_results(selected, results, "board changed externally")
+                )
+                return _execute_conflict_payload(
+                    plan_id,
+                    pcb_path,
+                    results,
+                    written_ids,
+                    failed_ids,
+                    skipped_ids,
+                    committed_any,
+                    "board changed externally during route execution; refusing to write",
+                    plan=plan,
+                    checkpoint_id=None,
+                    checkpoint_sha256=None,
+                    board_sha256_before=board_sha256_before,
+                )
 
             commit = _commit_board_with_postcheck(
                 pcb_path,
@@ -4004,13 +4089,13 @@ def _preflight_route_plan_evaluate(
             or bool(refs & set(hotspot.get("nearby_refs", [])))
         ]
 
-    def base_result(entry: dict[str, Any]) -> dict[str, Any]:
+    def base_result(entry: dict[str, Any], *, include_path: bool = True) -> dict[str, Any]:
         linked = linked_hotspots(entry)
         extra_pads: list[dict[str, Any]] = []
         for hotspot in linked:
             extra_pads.extend(hotspot.get("pads") or [])
         context = _entry_failure_context(entry, hotspots=linked, pads=extra_pads)
-        corridor = _safe_soft_corridor_payload(entry, plan.map_payload)
+        corridor = _safe_soft_corridor_payload(entry if include_path else {}, plan.map_payload)
         return {
             "subnet_id": str(entry.get("subnet_id", "")),
             "net": str(entry.get("net", "")),
@@ -4038,7 +4123,11 @@ def _preflight_route_plan_evaluate(
         check_cancel(cancel, "pcb-route-preflight")
         sid = str(entry.get("subnet_id", "")) if isinstance(entry, dict) else ""
         override = overrides.get(sid)
-        record = base_result(entry if isinstance(entry, dict) else {})
+        entry_issues = _plan_entry_validation_issues(entry)
+        record = base_result(
+            entry if isinstance(entry, dict) else {},
+            include_path=not entry_issues,
+        )
         if override is not None and override.get("skip"):
             record.update(
                 {
@@ -4057,7 +4146,6 @@ def _preflight_route_plan_evaluate(
             )
             results.append(record)
             continue
-        entry_issues = _plan_entry_validation_issues(entry)
         if entry_issues:
             reason = "malformed plan entry: " + "; ".join(entry_issues)
             category, group, suggestion = _classify_failure(
@@ -4464,6 +4552,25 @@ def _replan_route_plan_sync(
             "route plan is stale: board changed since plan; create a new plan",
         )
 
+    malformed_existing: list[str] = []
+    for index, entry in enumerate(plan.entries):
+        entry_issues = _plan_entry_validation_issues(entry)
+        if not entry_issues:
+            continue
+        label = entry.get("subnet_id") if isinstance(entry, dict) else None
+        if not isinstance(label, str) or not label:
+            label = f"entry[{index}]"
+        malformed_existing.append(f"{label}: {'; '.join(entry_issues)}")
+    if malformed_existing:
+        return _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            "existing plan entry/entries are malformed: "
+            + "; ".join(malformed_existing)
+            + "; plan unchanged (create a new plan with pcb_route_plan)",
+        )
+
     if requested_subnet_ids is None:
         selected_entries = [
             entry
@@ -4494,7 +4601,11 @@ def _replan_route_plan_sync(
                 "invalid_argument",
                 "subnet_ids must contain only strings",
             )
-        known_ids = {entry["subnet_id"] for entry in plan.entries}
+        known_ids = {
+            entry["subnet_id"]
+            for entry in plan.entries
+            if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+        }
         unknown = sorted(set(requested_subnet_ids) - known_ids)
         if unknown:
             return _replan_error_payload(
@@ -7709,8 +7820,13 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         no copper (all selected subnets skipped, unrouted, malformed,
         pre-write route-failure/corridor-violation or no-write batches)
         create no checkpoint and report ``checkpoint_id: null`` with
-        no-checkpoint ``restore_guidance``.  A checkpoint failure aborts the
-        call before the write with ``success: false``,
+        no-checkpoint ``restore_guidance``.  The board identity is
+        re-checked immediately before checkpoint creation; a foreign change
+        before/during the checkpoint read discards any just-created
+        checkpoint file and returns ``success: false``,
+        ``reason: "external_conflict"`` with ``checkpoint_id: null`` and
+        no-checkpoint/external-save guidance.  A checkpoint failure aborts
+        the call before the write with ``success: false``,
         ``reason: "checkpoint_failed"``, no board/``.bak`` change and no
         checkpoint file.  Each successful subnet is then committed
         atomically in selection order under the per-board single-writer
@@ -7721,7 +7837,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         subnets and all existing copper not displaced by the PNS shove stay
         untouched.  A failed subnet writes no copper and the remaining
         selected subnets still run (report-and-continue).  Malformed or
-        incomplete plan entries never raise a raw exception or abort the
+        incomplete plan entries (including non-finite/huge numeric path/via
+        cells or endpoints) never raise a raw exception or abort the
         batch: each affected selected subnet returns a structured
         ``route-failure`` result with ``failure_category:
         "invalid_plan_entry"``, ``reason_code: "invalid_plan_entry"``,
@@ -7925,8 +8042,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``actionable_constraint`` or ``None``), ``blocking_reason``,
         ``failure_category`` / ``failure_group`` / ``suggested_action``,
         corridor fields, pads/refs/hotspots and route evidence when
-        available.  Malformed/incomplete plan entries return a structured
-        ``blocked`` record with ``blocking_class: "planning_unrouted"``,
+        available.  Malformed/incomplete plan entries (including
+        non-finite/huge numeric path/via cells or endpoints) return a
+        structured ``blocked`` record with
+        ``blocking_class: "planning_unrouted"``,
         ``reason_code``/``failure_category: "invalid_plan_entry"``,
         ``failure_group: null`` and actionable ``suggested_action`` without
         aborting sibling results; unexpected router exceptions become
@@ -8053,12 +8172,15 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         plan entries are replaced and superseded entries are reported.  The
         board is read-only: no copper, ``.bak`` or checkpoint is written,
         the plan registry is not pruned, and no automatic execute or
-        DRC-to-rework loop runs.  Rebuilt entries are validated for endpoint,
-        path, status, via and cost completeness; if the new decomposition no
-        longer matches selected/old subnet ids, is incomplete/malformed, or
-        the rebuilt entry set is inconsistent, the call fails with
-        ``success: false``, ``reason: "replan_failed"`` and leaves the plan
-        unchanged (create a fresh plan with ``pcb_route_plan``).  Optional
+        DRC-to-rework loop runs.  Existing plan entries and rebuilt entries
+        are validated for endpoint/path/status/via/cost completeness before
+        filter building and commit; if an existing entry is malformed, the
+        new decomposition no longer matches selected/old subnet ids, is
+        incomplete/malformed, or the rebuilt entry set is inconsistent, the
+        call fails with ``success: false``, ``reason: "replan_failed"`` and
+        leaves the plan unchanged (entries, options, executed set,
+        assignment, map payload, ``created_at`` and identity; create a fresh
+        plan with ``pcb_route_plan``).  Optional
         partial ``options`` are merged
         over ``plan.options`` and validated; only Stage-B negotiation keys
         may change (structural Stage-A keys such as ``pitch_mm``,

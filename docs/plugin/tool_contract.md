@@ -1006,19 +1006,26 @@ The default response intentionally has **no** dense per-node `anchors`, `layer_s
 `pcb_route_execute(plan_id, pcb_path, selector=None, overrides=None)` executes Stage C from the plan registry.  Default execution hands each subnet's **soft region corridor** to PNS as sparse tolerant waypoint gates plus one required via gate per corridor layer change.  PNS owns the actual path geometry, local detours, waypoint-gate tolerance and via-site micro-shift within tolerance; the corridor fixes the layer sequence and via count (`via_budget` = planned transitions), while extra layer/via freedom remains out of scope.  The route must stay within the corridor tube (`soft_margin_mm`, one grid pitch), the corridor's `allowed_layers` set and `via_budget`.  Missed waypoint gates are informational; a via gate with no DRC-clean site or a transition excluded by `via_pairs` returns `route-failure` with `failure_category` `via_site_unavailable` or `via_transition_not_allowed`, `failure_group` `layer_via_restriction` and `suggested_action`.  There is no automatic re-negotiation/retry/rework or automatic restore.  `overrides` accepts `skip`, explicit `waypoints` (replaces the soft corridor for that subnet with the legacy anchor-chain contract), `layer_hint` (only together with explicit `waypoints`; otherwise `invalid_argument` because the soft corridor fixes layer sequence) and `via_pairs` (restricts transitions; cannot rewrite corridor sequence); unknown keys/ids/kinds/values return `{"success": false, "error": ..., "reason": "invalid_argument"}` without writing.  Per-subnet failure records keep the existing `status`/`reason`/evidence shape and add `failure_category`, evidence-backed `failure_group` (or `null` for operational `postcheck_failed`/`write_failed`/`external_conflict`/`cancelled`), `suggested_action` and linked `failure_context`/`hotspots`; corridor/layer/via-budget failures add `outside_point` or `disallowed_layers` / `via_count` / `via_budget` plus `route`.  After validation and the stale check, execute captures `board_sha256_before` from the pre-call board bytes and lazily saves a byte-exact automatic checkpoint under the route lock immediately before the first actual copper write (`save_checkpoint`, label `pcb_route_execute`, default storage outside project); save failure aborts before the write with `reason: "checkpoint_failed"` and no board/`.bak` change; calls that write no copper create no checkpoint and report `checkpoint_id: null` with no-checkpoint guidance.  Completed/partial/cancelled/error/external-conflict responses with a write carry `checkpoint_id`, `checkpoint_sha256`, `board_sha256_before`/`board_sha256_after` (plus `board_hash_*` aliases), `restore_tool: "restore_pcb_checkpoint"` and `restore_guidance` (early validation/stale failures return `checkpoint_id: null` and no-checkpoint guidance; external conflicts warn to review the external save first and never auto-restore over it).  All return paths include consistent `written_subnets`/`written_ids`, `failed_subnets`/`failed_ids`, `remaining_subnet_ids`/`remaining_ids` aliases.  `pcb_route_pad_to_pad`, `pcb_route_points` and `pcb_route_diff_pair` contracts are unchanged.  P2 placement-routing feedback/evaluation metrics remain out of scope; the merged baseline already includes the THT/Steiner planning fixes, strict boolean option validation (`StrictBool`) and version `0.2.17`, with no automatic DRC→rework loop or one-shot convergence requirement.
 
 Malformed-entry and no-write clarifications (issue #548): malformed or
-incomplete route-plan entries never leak a raw `IndexError`/traceback or abort
-selected sibling subnets.  `pcb_route_preflight` returns a per-subnet `blocked`
-record and `pcb_route_execute` a per-subnet `route-failure` record with
-`reason_code`/`failure_category: "invalid_plan_entry"`, `failure_group: null`
-and actionable `suggested_action`; unexpected router exceptions return
+incomplete route-plan entries (including non-finite/huge numeric path/via
+cells or endpoint coordinates) never leak a raw `IndexError`/traceback or
+abort selected sibling subnets.  `pcb_route_preflight` returns a per-subnet
+`blocked` record and `pcb_route_execute` a per-subnet `route-failure` record
+with `reason_code`/`failure_category: "invalid_plan_entry"`, `failure_group:
+null` and actionable `suggested_action`; unexpected router exceptions return
 per-subnet records with `failure_kind: "internal-error"`.  `pcb_route_execute`
 creates no checkpoint when no copper write occurs (reporting
 `checkpoint_id: null` and no-checkpoint `restore_guidance`), creates the
 byte-exact checkpoint lazily immediately before the first actual write, and
 aborts before any write with `reason: "checkpoint_failed"` if that save fails.
-`pcb_route_replan` validates every rebuilt plan entry and returns
-`reason: "replan_failed"` with the plan unchanged if selected/existing entries
-are missing, incomplete/malformed, duplicated or inconsistent.
+The board identity is re-checked immediately before checkpoint creation; a
+foreign change before/during the checkpoint read discards any just-created
+checkpoint file and returns `reason: "external_conflict"` with
+`checkpoint_id: null` and no-checkpoint/external-save guidance.
+`pcb_route_replan` validates existing entries before selection/filter building
+and every rebuilt plan entry, and returns `reason: "replan_failed"` with the
+plan unchanged (entries, options, executed set, assignment, map payload,
+`created_at`, identity) if existing/selected entries are missing,
+incomplete/malformed, duplicated or inconsistent.
 
 ---
 

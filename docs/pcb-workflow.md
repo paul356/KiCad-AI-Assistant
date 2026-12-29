@@ -80,8 +80,9 @@ with its own evidence.
      operational suggested actions; clearance/obstacle evidence is
      classified before layer/via heuristics so real PNS failures map
      correctly.  `invalid_plan_entry` is operational (`failure_group:
-     null`) and reported per malformed subnet by both preflight and
-     execute without aborting sibling subnets.
+     null`) and reported per malformed subnet (including non-finite/huge
+     numeric path/via/endpoint values) by both preflight and execute
+     without aborting sibling subnets.
    - `pcb_route_execute` routes the reviewed selection through Stage C once
      per subnet using the soft corridor by default: PNS owns local path
      geometry, detours, waypoint-gate tolerance and via-site micro-shift,
@@ -101,9 +102,13 @@ with its own evidence.
      byte-exact automatic checkpoint immediately before the first actual
      copper write and returns `checkpoint_id`, checkpoint/board hashes and
      `restore_guidance`; calls that write no copper create no checkpoint
-     and report `checkpoint_id: null` with no-checkpoint guidance.
-     Checkpoint save failure aborts before the write with
-     `checkpoint_failed` and writes nothing.  Responses include consistent
+     and report `checkpoint_id: null` with no-checkpoint guidance.  The
+     board identity is re-checked immediately before checkpoint creation;
+     if a foreign change lands before/during the checkpoint read, any
+     just-created checkpoint file is discarded and the call returns
+     `external_conflict` with `checkpoint_id: null`.  Checkpoint save
+     failure aborts before the write with `checkpoint_failed` and writes
+     nothing.  Responses include consistent
      `written_ids`/`failed_ids`/`remaining_ids` aliases.  There is no
      automatic DRC→rework loop and no automatic restore.
    - `pcb_route_replan` reuses the existing Stage-A grid/map and selectively
@@ -151,8 +156,10 @@ with its own evidence.
      `board_sha256_before`/`board_sha256_after` and `restore_guidance`;
      calls that write no copper (all selected subnets skipped/unrouted/
      malformed/failed before a commit) create no checkpoint and report
-     `checkpoint_id: null` with no-checkpoint guidance.  Checkpoint save
-     failure aborts before any board write with `reason:
+     `checkpoint_id: null` with no-checkpoint guidance; a foreign change
+     before/during the checkpoint read discards any orphan checkpoint and
+     returns `external_conflict` with `checkpoint_id: null`.  Checkpoint
+     save failure aborts before any board write with `reason:
      "checkpoint_failed"`.  Partial failures/cancellation/errors after a
      write keep the checkpoint and remaining state for explicit
      review/rollback.  External conflicts warn to review the external save

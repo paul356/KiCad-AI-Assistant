@@ -108,8 +108,12 @@ yet legally placed.  Continue with the placement/outline steps below.
    pre-write checkpoint immediately before the first actual copper write
    and returns `checkpoint_id`, checkpoint/board hashes and
    `restore_guidance`; calls that write no copper create no checkpoint and
-   report `checkpoint_id: null` with no-checkpoint guidance.  Checkpoint
-   failure aborts before any write with `checkpoint_failed`.  Responses
+   report `checkpoint_id: null` with no-checkpoint guidance.  A foreign
+   change before/during the checkpoint read discards any just-created
+   checkpoint and returns `external_conflict` with `checkpoint_id: null`.
+   Checkpoint failure aborts before any write with `checkpoint_failed`.
+   Malformed non-finite/huge numeric entry fields are rejected as
+   `invalid_plan_entry` before geometry is built.  Responses
    include consistent `written_ids`/`failed_ids`/`remaining_ids` aliases.
    Clearance/obstacle
    PNS failures are classified before layer/via heuristics (real
@@ -161,8 +165,10 @@ yet legally placed.  Continue with the placement/outline steps below.
 immediately before the first actual copper write and returns
 `checkpoint_id`, `checkpoint_sha256`, `board_sha256_before`/`after` and
 `restore_guidance`; calls that write no copper create no checkpoint and
-report `checkpoint_id: null` with no-checkpoint guidance, and checkpoint
-save failure aborts before any write.  Partial
+report `checkpoint_id: null` with no-checkpoint guidance, a foreign
+change before/during the checkpoint read discards any orphan checkpoint
+and returns `external_conflict` with no checkpoint, and checkpoint save
+failure aborts before any write.  Partial
 failures/cancellation/errors after a write keep that checkpoint and the
 remaining state for explicit review.  For external conflicts review the
 external save first and never auto-restore over it.  After each reviewed round,

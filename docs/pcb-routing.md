@@ -532,10 +532,11 @@ result = await pcb_route_execute(
     status (category `waypoint_violation`, group `corridor_exhausted`)
     with `violated_waypoints` and `route` evidence.
   * malformed/incomplete plan entries (missing/invalid `from`/`to`, path,
-    status, via or cost fields) return a structured `route-failure` with
-    `reason_code`/`failure_category: "invalid_plan_entry"`,
-    `failure_group: null` and `suggested_action`; unexpected router
-    exceptions return `route-failure` with `failure_kind:
+    status, via or cost fields, including non-finite/out-of-range numeric
+    path/via cells or endpoint coordinates) return a structured
+    `route-failure` with `reason_code`/`failure_category:
+    "invalid_plan_entry"`, `failure_group: null` and `suggested_action`;
+    unexpected router exceptions return `route-failure` with `failure_kind:
     "internal-error"`.  Neither aborts the selected sibling subnets.
   Failed subnets write no copper; other selected subnets still run
   (report-and-continue) so the agent decides whether to change the plan,
@@ -551,7 +552,13 @@ result = await pcb_route_execute(
   unrouted, malformed, or failing route/corridor/via gates before any
   commit; empty/no-write batches) create no checkpoint and report
   `checkpoint_id: null` with `restore_guidance` explaining that no
-  checkpoint was created because no copper write occurred.  If the
+  checkpoint was created because no copper write occurred.  The board
+  identity is re-checked immediately before checkpoint creation; if a
+  foreign save modifies the board before or during the checkpoint read
+  (the checkpoint's recorded SHA-256 no longer equals
+  `board_sha256_before`), any just-created checkpoint file is discarded
+  and the call returns `reason: "external_conflict"` with
+  `checkpoint_id: null` and no-checkpoint/external-save guidance.  If the
   checkpoint save fails, the call aborts before writing with
   `success: false`, `reason: "checkpoint_failed"`, no board/`.bak` change
   and no checkpoint file.  Every completed/partial/cancelled/error/
@@ -699,11 +706,14 @@ replanned = await pcb_route_replan(
   map is kept authoritative so unselected entries' corridors cannot shift.
   Selective replan reuses the existing Stage-A grid/map and recomputes
   Stage B only for selected remaining entries on the current board using
-  `subnet_filter` (including Steiner endpoints); if the new decomposition
-  no longer matches a selected old subnet, or rebuilt entries are
-  incomplete/malformed or the merged entry set is inconsistent, the call
-  fails with `reason: "replan_failed"` and leaves the plan unchanged — it
-  never silently drops or corrupts an entry.  Every returned plan entry
+  `subnet_filter` (including Steiner endpoints); existing plan entries are
+  validated before selection/filter building, and if any existing entry is
+  malformed, the new decomposition no longer matches a selected old
+  subnet, rebuilt entries are incomplete/malformed, or the merged entry
+  set is inconsistent, the call fails with `reason: "replan_failed"` and
+  leaves the plan unchanged (entries, options, executed set, assignment,
+  map payload, `created_at` and identity are preserved) — it never
+  silently drops or corrupts an entry.  Every returned plan entry
   carries complete endpoint/status/path/via/cost fields.  The merged
   assignment is normalized so every
   Steiner branch is either completely planned or completely withheld with

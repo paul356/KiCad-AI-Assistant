@@ -319,7 +319,12 @@ instead of relying on any automatic repair:
    `suggested_action`, `failure_context`, `reason`,
    `violated_waypoints`, `outside_point`, `disallowed_layers`,
    `via_count`/`via_budget`, `via_violations`, `route`) and write no
-   copper.  Responses include consistent `written_ids`/`written_subnets`,
+   copper.  Malformed numeric fields (non-finite/huge path/via cells or
+   endpoint coordinates) are rejected as `invalid_plan_entry` before any
+   geometry is built; a foreign change before/during the lazy checkpoint
+   read discards any orphan checkpoint and returns `external_conflict`
+   with `checkpoint_id: null` and no-checkpoint guidance.  Responses
+   include consistent `written_ids`/`written_subnets`,
    `failed_ids`/`failed_subnets`, `remaining_ids`/`remaining_subnet_ids`.
    A plan becomes stale as soon as the board file changes externally;
    execute refuses with `reason: "stale_plan"`.  `selector` filters by
@@ -356,9 +361,10 @@ instead of relying on any automatic repair:
    entries so unselected corridors cannot shift.  Replan normalizes any
    mixed Steiner group to all-withheld `steiner_branch_incomplete`; execute
    and preflight also refuse a planned Steiner leg whose plan-level group
-   is incomplete, even with explicit waypoint overrides.  Rebuilt entries
-   are validated for endpoint/path/status/via/cost completeness; an
-   incomplete/malformed rebuild or inconsistent entry set fails with
+   is incomplete, even with explicit waypoint overrides.  Existing plan
+   entries are validated before selection/filter building;
+   a malformed existing entry, incomplete/malformed rebuild or
+   inconsistent entry set fails with
    `reason: "replan_failed"` and leaves the plan unchanged (create a fresh
    plan with `pcb_route_plan`).  Replan never prunes the plan registry.
 6. **Review independently**: call **run_drc_check** (and `get_ratsnest` /
