@@ -3,7 +3,10 @@
 KiCad-AI-Assistant supports KiCad 10 boards only.  KiCad 10 writes name-only
 net references (``(net "NAME")``), has no numbered top-level net table, and
 identifies zones with ``(uuid "...")``.  Pre-KiCad-10 boards carry a lower
-board version, numbered net references, or ``(tstamp ...)`` zone ids.
+board version, numbered net references, or board/object-level ``(tstamp ...)``
+ids outside footprints (zone ids use ``zone_tstamp_id``).  Legacy
+footprint-local ``(tstamp ...)`` tokens embedded from allowed ``.kicad_mod``
+seeds are ignored because they are not board-dialect markers.
 
 This module deliberately does not parse or convert the legacy syntaxes.  It
 only detects the board version and the dialect markers so callers can fail
@@ -42,13 +45,14 @@ _SUPPORTED_SUGGESTION = (
 
 
 class _Frame:
-    __slots__ = ("head", "expect_head", "arg_index", "in_zone")
+    __slots__ = ("head", "expect_head", "arg_index", "in_zone", "in_footprint")
 
-    def __init__(self, in_zone: bool) -> None:
+    def __init__(self, in_zone: bool, in_footprint: bool) -> None:
         self.head: str | None = None
         self.expect_head = True
         self.arg_index = 0
         self.in_zone = in_zone
+        self.in_footprint = in_footprint
 
 
 def _is_plain_int(value: Any) -> bool:
@@ -110,20 +114,30 @@ def _build_issue(
     }
 
 
-def _walk_dialects(node: list[Any], in_zone: bool, dialects: list[str]) -> None:
+def _walk_dialects(
+    node: list[Any],
+    in_zone: bool,
+    in_footprint: bool,
+    dialects: list[str],
+) -> None:
     if not node or not isinstance(node[0], str):
         return
     head = sym_str(node[0])
-    if head == "tstamp":
+    # Legacy footprint-local tstamps come from allowed old .kicad_mod seeds;
+    # they are not the pre-KiCad-10 board/object dialect (which lives outside
+    # footprints, including zone tstamps).  A zone nested inside a footprint
+    # stays footprint-local too.
+    if head == "tstamp" and not in_footprint:
         dialects.append("zone_tstamp_id" if in_zone else "tstamp_id")
     # Numbered net references are pre-KiCad-10 wherever they appear, including
     # the legacy ``(zone (net 2) (net_name "GND"))`` zone dialect.
     if head == "net" and len(node) >= 2 and _is_plain_int(node[1]):
         dialects.append("numbered_net_refs")
     child_in_zone = in_zone or head == "zone"
+    child_in_footprint = in_footprint or head == "footprint"
     for child in node[1:]:
         if isinstance(child, list):
-            _walk_dialects(child, child_in_zone, dialects)
+            _walk_dialects(child, child_in_zone, child_in_footprint, dialects)
 
 
 def detect_board_format(data: Any) -> dict[str, Any] | None:
@@ -140,7 +154,7 @@ def detect_board_format(data: Any) -> dict[str, Any] | None:
         return None
     version = _top_level_version(data)
     dialects: list[str] = []
-    _walk_dialects(data, False, dialects)
+    _walk_dialects(data, False, False, dialects)
     return _build_issue(version, dialects)
 
 
@@ -171,7 +185,9 @@ def detect_board_format_text(text: str) -> dict[str, Any] | None:
                 root_head = frame.head
             if frame.head == "zone":
                 frame.in_zone = True
-            if frame.head == "tstamp":
+            if frame.head == "footprint":
+                frame.in_footprint = True
+            if frame.head == "tstamp" and not frame.in_footprint:
                 dialects.append("zone_tstamp_id" if frame.in_zone else "tstamp_id")
             return True
         if frame.arg_index == 0 and token is not None and not is_string:
@@ -204,10 +220,12 @@ def detect_board_format_text(text: str) -> dict[str, Any] | None:
                 if root_count > 1:
                     return None
                 parent_in_zone = False
+                parent_in_footprint = False
             else:
                 stack[-1].arg_index += 1
                 parent_in_zone = stack[-1].in_zone
-            stack.append(_Frame(parent_in_zone))
+                parent_in_footprint = stack[-1].in_footprint
+            stack.append(_Frame(parent_in_zone, parent_in_footprint))
             index += 1
             continue
         if char == ")":

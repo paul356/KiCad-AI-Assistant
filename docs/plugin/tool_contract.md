@@ -996,8 +996,10 @@ query/zone tools (`list_nets`, `get_ratsnest`, `list_zones`, `add_zone`,
 `delete_zone`) detect the board version and dialect markers before using the
 board: pre-KiCad-10 version headers (`< 20251028`), numbered net references
 (`(net 0 "")`, `(net 1 "GND")`, etc. in pads/footprints/nets), and
-`(tstamp ...)` zone ids are unsupported even when the header claims a KiCad 10
-version.  Such calls return a structured error with `success: false`,
+board/object-level `(tstamp ...)` ids outside footprints (zone tstamps are
+`zone_tstamp_id`) are unsupported even when the header claims a KiCad 10
+version; legacy `(tstamp ...)` tokens local to a footprint from an allowed
+`.kicad_mod` seed are ignored.  Such calls return a structured error with `success: false`,
 `reason: "unsupported_board_format"`, `board_version`/`detected_version`,
 `format_dialect`, `detected_dialects`, `error` and `suggestion`, and write no
 board/`.bak`/checkpoint.  A board that contains pads/nets but whose net
