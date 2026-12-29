@@ -62,7 +62,7 @@ import sexpdata
 from shapely.geometry import LineString, Point, box
 from shapely.ops import nearest_points, unary_union
 
-from kcaa.router.congestion import _positive_float, build_congestion_map
+from kcaa.router.congestion import _copper_layers, _positive_float, build_congestion_map
 from kcaa.router.global_route import (
     DEFAULT_MAX_ITERATIONS,
     DEFAULT_STAGNATION_PATIENCE,
@@ -125,6 +125,15 @@ from kcaa.tools.render_board_tools import _validate_region, estimate_image_token
 from kcaa.tools.render_route_state import render_route_attempt
 from kcaa.utils import checkpoint_manager as _checkpoint_manager
 from kcaa.utils.atomic_io import atomic_write_with
+from kcaa.utils.board_format import (
+    board_net_coverage,
+    detect_board_format,
+    format_issue_payload,
+    has_unresolvable_net_refs,
+    load_supported_pcb,
+    net_coverage_issue,
+    read_board_format_issue,
+)
 from kcaa.utils.board_locks import route_lock_for
 from kcaa.utils.cancellation import CancelToken, RouteCancelled, check_cancel
 from kcaa.utils.config import (
@@ -233,6 +242,8 @@ class _GlobalRouteJob:
     cancel_requested: bool = False
     result: dict[str, Any] | None = None
     error: str | None = None
+    error_reason: str | None = None
+    error_details: dict[str, Any] | None = None
     created_at: float = field(default_factory=time.time)
     final_identity: tuple[int, str] | None = None
 
@@ -308,6 +319,11 @@ def _batch_route_status_payload(job: _GlobalRouteJob) -> dict[str, Any]:
         payload["result"] = job.result
     if job.state == "failed":
         payload["error"] = job.error or "global route job failed"
+        if job.error_reason:
+            payload["reason"] = job.error_reason
+        if job.error_details:
+            for key, value in job.error_details.items():
+                payload.setdefault(key, value)
     return payload
 
 
@@ -934,9 +950,22 @@ def _run_global_route_job(job: _GlobalRouteJob) -> None:
         job.state = "running"
         job.phase = "map"
 
-        tree, pre_job_identity = _load_with_identity_sync(job.pcb_path)
+        try:
+            tree, issue = load_supported_pcb(job.pcb_path)
+        except (OSError, ValueError) as exc:
+            job.state = "failed"
+            job.error = f"Cannot read PCB: {exc}"
+            return
+        if issue is not None:
+            _fail_route_job_for_issue(job, issue)
+            return
+        pre_job_identity = _board_identity(job.pcb_path)
         if pre_job_identity is None:
             raise RuntimeError("could not fingerprint the board at the assignment read")
+        coverage_issue = _route_coverage_issue(tree)
+        if coverage_issue is not None:
+            _fail_route_job_for_issue(job, coverage_issue)
+            return
 
         map_options = {
             key: job.options[key]
@@ -2380,6 +2409,31 @@ def _build_plan_report(
     return summary, net_intents, subnets, unrouted, entries
 
 
+def _route_coverage_issue(tree: list[Any]) -> dict[str, Any] | None:
+    """Return a structured issue when coverage would yield a vacuous plan."""
+    coverage = board_net_coverage(tree)
+    if not has_unresolvable_net_refs(coverage):
+        return None
+    if coverage["malformed_net_refs"] > 0 or coverage["numbered_net_refs"] > 0:
+        return net_coverage_issue(tree)
+    layer_names = _copper_layers(tree)
+    extracted = [
+        pad
+        for pad in _collect_pads(tree, {name: index for index, name in enumerate(layer_names)})
+        if pad.net
+    ]
+    if not extracted:
+        return net_coverage_issue(tree)
+    return None
+
+
+def _fail_route_job_for_issue(job: _GlobalRouteJob, issue: dict[str, Any]) -> None:
+    job.state = "failed"
+    job.error_reason = str(issue.get("reason") or "unsupported_board_format")
+    job.error = str(issue.get("error") or "unsupported board format")
+    job.error_details = dict(issue)
+
+
 def _build_route_plan_sync(
     pcb_path: str,
     nets: list[str] | None,
@@ -2390,11 +2444,17 @@ def _build_route_plan_sync(
     cancel: CancelToken,
 ) -> dict[str, Any]:
     try:
-        tree, identity = _load_with_identity_sync(pcb_path)
+        tree, issue = load_supported_pcb(pcb_path)
     except (OSError, ValueError) as exc:
         return {"error": f"Cannot read PCB: {exc}"}
+    if issue is not None:
+        return format_issue_payload(issue)
+    identity = _board_identity(pcb_path)
     if identity is None:
         return {"error": f"could not read board {pcb_path!r}"}
+    coverage_issue = _route_coverage_issue(tree)
+    if coverage_issue is not None:
+        return format_issue_payload(coverage_issue)
     map_options = {
         key: options[key]
         for key in ("pitch_mm", "track_width_mm", "clearance_mm")
@@ -4050,6 +4110,13 @@ def _preflight_route_plan_evaluate(
         current_data, digest = _load_with_identity_sync(pcb_path)
     except (OSError, ValueError) as exc:
         return _preflight_error_payload(plan_id, "read_failed", f"Cannot read PCB: {exc}", pcb_path)
+    format_issue = detect_board_format(current_data)
+    if format_issue is not None:
+        payload = _preflight_error_payload(
+            plan_id, "unsupported_board_format", format_issue["error"], pcb_path
+        )
+        payload.update(format_issue)
+        return payload
     if digest != plan.identity:
         return _preflight_error_payload(
             plan_id,
@@ -4709,6 +4776,13 @@ def _replan_route_plan_sync(
         tree, identity = _load_with_identity_sync(pcb_path)
     except (OSError, ValueError) as exc:
         return _replan_error_payload(plan_id, pcb_path, "read_failed", f"Cannot read PCB: {exc}")
+    format_issue = detect_board_format(tree)
+    if format_issue is not None:
+        payload = _replan_error_payload(
+            plan_id, pcb_path, "unsupported_board_format", format_issue["error"]
+        )
+        payload.update(format_issue)
+        return payload
     if identity != plan.identity:
         return _replan_error_payload(
             plan_id,
@@ -7916,6 +7990,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "pcb_path must be a non-empty string",
                 plan_id=plan_id,
             )
+        format_issue = await _board_format_issue_async(pcb_path)
+        if format_issue is not None:
+            payload = _execute_early_payload(
+                "unsupported_board_format",
+                format_issue["error"],
+                plan_id=plan_id,
+                pcb_path=pcb_path,
+            )
+            payload.update(format_issue)
+            return payload
         _prune_route_plans()
         with _ROUTE_PLANS_LOCK:
             plan = _ROUTE_PLANS.get(plan_id)
@@ -8075,6 +8159,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "invalid_argument",
                 "pcb_path must be a non-empty string",
             )
+        format_issue = await _board_format_issue_async(pcb_path)
+        if format_issue is not None:
+            payload = _preflight_error_payload(
+                plan_id,
+                "unsupported_board_format",
+                format_issue["error"],
+                pcb_path,
+            )
+            payload.update(format_issue)
+            return payload
         plan = _live_route_plan(plan_id)
         if plan is None:
             return _preflight_error_payload(
@@ -8222,6 +8316,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "invalid_argument",
                 "pcb_path must be a non-empty string",
             )
+        format_issue = await _board_format_issue_async(pcb_path)
+        if format_issue is not None:
+            payload = _replan_error_payload(
+                plan_id,
+                pcb_path,
+                "unsupported_board_format",
+                format_issue["error"],
+            )
+            payload.update(format_issue)
+            return payload
         plan = _live_route_plan(plan_id)
         if plan is None:
             return _replan_error_payload(
@@ -9163,6 +9267,12 @@ def _load_with_identity_sync(pcb_path: str) -> tuple[list, tuple[int, str] | Non
     """
     data = load_pcb(pcb_path)
     return data, _board_identity(pcb_path)
+
+
+async def _board_format_issue_async(pcb_path: str) -> dict[str, Any] | None:
+    """Run the read-only board format scan in the dedicated board-I/O pool."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_BOARD_IO_EXECUTOR, read_board_format_issue, pcb_path)
 
 
 async def _load_with_identity(pcb_path: str) -> tuple[list, tuple[int, str] | None]:

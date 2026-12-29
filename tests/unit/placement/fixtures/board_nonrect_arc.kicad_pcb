@@ -20,8 +20,6 @@
 	(setup
 		(pad_to_mask_clearance 0)
 	)
-	(net 0 "")
-	(net 1 "N1")
 	(gr_line
 		(start 0 0)
 		(end 40 0)

@@ -20,7 +20,7 @@ review calls for a change.
 
 | Parameter | Meaning |
 | --- | --- |
-| `pcb_path` | Path to the `.kicad_pcb` file.  Missing, unreadable or non-PCB input returns `{"success": False, "error": ...}`. |
+| `pcb_path` | Path to the `.kicad_pcb` file.  Missing, unreadable or non-PCB input returns `{"success": False, "error": ...}`.  Pre-KiCad-10 boards are rejected with the structured `unsupported_board_format` error (`board_version`, `format_dialect`) and never reported as `clean`. |
 | `nets` | Optional list of net names.  `None` or `[]` reports the whole board.  A non-empty list limits DRC entries/groups, connectivity, length/skew findings, `net_summary` and summary counts to the matched nets; unknown names are listed in `unmatched_nets` and known names still filter normally.  When the list matches no board net, `summary.filter_matched` is `false` and `clean` is `false` (empty sections, never a vacuous pass). |
 | `include_image` | When `True`, a successful render returns `(json_text, Image)` (a PNG overlay).  Default `False` returns the report dict only. |
 | `output_dir` | Only effective with `include_image=True`: also write the PNG as `review_routing_<board_stem>.png` in this directory and report its path in `render.output_path`.  With `include_image=False` no file is created. |
@@ -35,7 +35,15 @@ review calls for a change.
   why, counts/groups are empty, the remaining blocks are still computed and
   `clean` is `false`.
 * **Connectivity** — `compute_ratsnest(pcb_path)` reports unconnected pad
-  pairs.  `connectivity.by_net` groups them per net as
+  pairs.  A connectivity error (for example `unsupported_board_format` from
+  zero net coverage) makes `pcb_review_routing` return that error payload
+  directly: top-level `success: false`, `reason`, `error`,
+  `unconnected: []`, `unconnected_count: null`, `fully_routed: false` (no
+  `clean`, `summary` or `connectivity` object), so it never becomes a vacuous
+  `clean: true` / `fully_routed: true` result.  In a normal report
+  `connectivity` carries `available` and `error`; an unavailable block has
+  `available: false`, `error` explaining why, `fully_routed: null` and
+  `unconnected_count: null`.  `connectivity.by_net` groups pairs per net as
   `{"count": int, "pairs": [{"from": {"ref","pad","x","y"}, "to": ...}]}`.
   DRC items in the `unconnected_items` category are tallied separately in
   `drc_unconnected_count` and `drc_unconnected_by_net` (never merged into the
@@ -138,7 +146,7 @@ are empty while all keys remain present (`drc.groups: []`, `drc.by_type: {}`,
 | `clean` | See above. |
 | `summary` | `clean`, `pass`, `filter_matched`, `drc_available`, `drc_violation_count`, `drc_error_count`, `drc_warning_count`, `copper_violation_count`, `non_copper_violation_count`, `unconnected_count`, `unconnected_net_count`, `length_violation_count`, `skew_violation_count`, `affected_nets`, `affected_refs`.  `filter_matched` is `true` for whole-board reports and when at least one requested net exists on the board, `false` when a non-empty filter matched nothing.  All counts exclude excluded findings; `affected_nets`/`affected_refs` are the sorted unions of filtered non-excluded DRC, ratsnest and length/skew involvement. |
 | `drc` | `available`, `success`, `error`, `kicad_version`, `total_count`, `error_count`, `warning_count`, `exclusion_count`, `by_type`, `by_category` (`violations`, `unconnected_items`, `schematic_parity`), `non_copper_counts`, `groups` (`{type, severity, category, count, violations}`).  `total_count` and all buckets count included (non-excluded) findings only; `exclusion_count` counts excluded findings.  Each violation object includes `excluded` (always `false` for reported violations). |
-| `connectivity` | `fully_routed`, `unconnected_count`, `by_net`, `drc_unconnected_count`, `drc_unconnected_by_net`. |
+| `connectivity` | `available`, `error`, `fully_routed`, `unconnected_count`, `by_net`, `drc_unconnected_count`, `drc_unconnected_by_net`.  `available: false` with an explanatory `error` and `fully_routed`/`unconnected_count` `null` when connectivity is unavailable. |
 | `length` | `available`, `error`, `violations` (`{kind, net, pair, rule, actual, limit, detail}`), `nets_over`, `pairs_over`, `evaluated_nets`, `evaluated_pairs`.  `available: false` with an explanatory `error` when the board/pair length report fails or the `.kicad_dru`/rules summary is unavailable; violations/counts are then empty/0 and `clean` is `false`. |
 | `net_summary` | Per net: `segments`, `arcs`, `vias`, `layers`, `drc_violation_count`, `drc_by_type`, `unconnected_count`, `length_violations`, `length_mm`. |
 | `render` | `rendered`, `output_path`, `reason`.  With `include_image=False` this is always `{"rendered": False, "output_path": None, "reason": None}` and no file is written. |
@@ -198,6 +206,25 @@ The soft corridor keeps the planned layer transitions fixed; PNS choosing
 additional layer transitions or extra vias beyond the planned budget remains
 out of scope.
 Dense per-node anchor chains are an explicit debug/opt-in view only.
+
+**Board format policy (KiCad 10 only):** the routing entry points
+(`pcb_route_plan`, `pcb_route_preflight`, `pcb_route_replan`,
+`pcb_route_execute`) and the shared query/zone tools (`list_nets`,
+`get_ratsnest`, `list_zones`, `add_zone`, `delete_zone`) reject pre-KiCad-10
+boards early.  Detection is read-only and covers a board version below
+`20251028`, numbered net references (`(net <id> ...)` in pads/footprints/nets),
+and `(tstamp ...)` zone ids, even when the version header claims KiCad 10.
+Rejected calls return `{"success": false, "reason": "unsupported_board_format",
+"board_version", "format_dialect", "detected_dialects", "error", "suggestion"}`
+and never parse the old dialect into an empty `all_routed`/`fully_routed`
+success or write the board, `.bak` or a checkpoint.  A board with pads/nets
+whose net extraction yields zero nets fails explicitly for the same reason.
+`list_zones` omits zones lacking a valid stable `(uuid "...")` id (never
+returns `uuid: ""`); `delete_zone` rejects empty/whitespace ids
+(`invalid_argument`), duplicate/ambiguous ids (`ambiguous_zone_uuid`) and
+unknown ids (`not_found`) without modifying the board or creating a backup.
+`pcb_route_execute` on a zero-subnet plan writes nothing and creates no
+checkpoint (`checkpoint_id: null`).
 
 ### Stage A/B: `pcb_route_plan`
 
@@ -550,7 +577,8 @@ result = await pcb_route_execute(
   per-board route lock **immediately before the first actual copper
   write**.  Calls that write no copper (all selected subnets skipped,
   unrouted, malformed, or failing route/corridor/via gates before any
-  commit; empty/no-write batches) create no checkpoint and report
+  commit; empty/no-write batches including a zero-subnet plan) create no
+  checkpoint and report
   `checkpoint_id: null` with `restore_guidance` explaining that no
   checkpoint was created because no copper write occurred.  The board
   identity is re-checked immediately before checkpoint creation; if a

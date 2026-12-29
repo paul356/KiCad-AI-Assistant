@@ -96,7 +96,6 @@ _MULTILAYER_KEEPOUT_BOARD = """(kicad_pcb (version 20260206) (generator "pcbnew"
   (gr_line (start 40 40) (end 0 40) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
   (gr_line (start 0 40) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
   (zone
-    (net 0 "")
     (layers "F.Cu" "B.Cu")
     (keepout
       (tracks not_allowed)
@@ -661,7 +660,6 @@ def _unfillable_board(tmp_path: Path) -> Path:
     text = KEEPOUT_FIXTURE.read_text(encoding="utf-8")
     zone = """
     (zone
-        (net 0 "")
         (layer "F.Cu")
         (keepout
             (tracks not_allowed)

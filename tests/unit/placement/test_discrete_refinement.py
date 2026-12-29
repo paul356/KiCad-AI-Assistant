@@ -95,11 +95,10 @@ def _board(
     extra: str = "",
 ) -> str:
     body_text = body if isinstance(body, str) else "\n".join(body)
-    net_decls = " ".join(f'(net {index} "{name}")' for index, name in enumerate(nets, 1))
+    net_decls = " ".join(f'(net "{name}")' for name in nets)
     return (
         '(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")\n'
         '  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))\n'
-        '  (net 0 "")\n'
         f"  {net_decls}\n"
         f"  (gr_line (start 0 0) (end {width} 0) (stroke (width 0.1) (type solid)) "
         '(layer "Edge.Cuts"))\n'
@@ -247,7 +246,7 @@ def _blocked_board(
         expected_rule = "outline_violation"
     elif rule == "keepout":
         keepout = (
-            '(zone (net 0 "") (layer "F.Cu") '
+            '(zone (layer "F.Cu") '
             "(keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) "
             "(copperpour not_allowed) (footprints not_allowed)) "
             "(hatch edge 0.5) "

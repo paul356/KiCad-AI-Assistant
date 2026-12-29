@@ -40,7 +40,7 @@ board is laid out.  Coordinates are chosen for a readable margin.
 | `zone_boundary_endpoint.kicad_pcb` | attachment is boundary-inclusive: the net `EDGE` track ends exactly on the fill's x = 7 edge |
 | `zone_invalid_ring.kicad_pcb` | an invalid (double-wound) fill ring is repaired before predicates run, so the pads it encloses attach |
 | `zone_keepout_with_fill.kicad_pcb` | a `keepout` zone is not copper even when the record carries `filled_polygon` geometry (no real board does this, so the skip is only observable here) |
-| `zone_numbered_net.kicad_pcb` | the legacy `(net 2) (net_name "GND")` zone form resolves to the net name the pads use |
+| `zone_name_only_net.kicad_pcb` | the KiCad 10 name-only `(net "GND")` zone form resolves to the net name the pads use |
 | `zone_layer_mismatch.kicad_pcb` | a fill on F.Cu does not attach B.Cu-only pads |
 | `pad_trapezoid_overhang.kicad_pcb` | the pour pre-filter must bound the real copper, not the size box: a 2 × 2 trapezoid with `rect_delta 1.5 0` reaches y ±1.75 while its size box stops at ±1, and the fill touches only that overhang |
 | `pad_custom_anchor.kicad_pcb` | a custom pad's circle anchor is sized by `size.x`: the 2 × 1 pad's anchor radius is 1 mm, and the fill sits inside it and 0.348528 mm outside a `min(w, h)/2` circle |

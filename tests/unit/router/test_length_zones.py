@@ -32,7 +32,7 @@ PAD_SHAPE_GAP = FIXTURES / "pad_shape_gap.kicad_pcb"
 BOUNDARY_ENDPOINT = FIXTURES / "zone_boundary_endpoint.kicad_pcb"
 INVALID_RING = FIXTURES / "zone_invalid_ring.kicad_pcb"
 KEEPOUT_WITH_FILL = FIXTURES / "zone_keepout_with_fill.kicad_pcb"
-NUMBERED_NET = FIXTURES / "zone_numbered_net.kicad_pcb"
+NAME_ONLY_NET = FIXTURES / "zone_name_only_net.kicad_pcb"
 LAYER_MISMATCH = FIXTURES / "zone_layer_mismatch.kicad_pcb"
 TRAPEZOID_OVERHANG = FIXTURES / "pad_trapezoid_overhang.kicad_pcb"
 CUSTOM_ANCHOR = FIXTURES / "pad_custom_anchor.kicad_pcb"
@@ -303,10 +303,10 @@ class TestKeepoutZone:
 
 
 class TestZoneNetForms:
-    """The legacy numbered zone net resolves to the pads' net name."""
+    """A KiCad 10 name-only zone net resolves to the pads' net name."""
 
-    def test_numbered_zone_net_matches_name_only_pads(self):
-        result = measure_net(str(NUMBERED_NET), "GND")
+    def test_name_only_zone_net_matches_name_only_pads(self):
+        result = measure_net(str(NAME_ONLY_NET), "GND")
 
         assert result["pad_count"] == 2
         assert result["unrouted"] is False

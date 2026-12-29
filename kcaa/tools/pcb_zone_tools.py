@@ -13,16 +13,29 @@ All mutation tools create a ``.kicad_pcb.bak`` backup before writing.
 """
 
 import logging
+import re
 from typing import Any
 import uuid
 
 from fastmcp import Context, FastMCP
 import sexpdata
 
-from kcaa.utils.pcb_sexp_utils import load_pcb, save_pcb
+from kcaa.utils.board_format import format_issue_payload, load_supported_pcb
+from kcaa.utils.pcb_sexp_utils import save_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
+
+# A zone id is a KiCad stable identifier (UUID in KiCad 10).  Empty/whitespace
+# or otherwise unusable ids must never be treated as a match.
+_ZONE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+
+
+def _clean_zone_id(value: Any) -> str:
+    """Return *value* stripped of whitespace and surrounding quotes, or ""."""
+    if not isinstance(value, str):
+        return ""
+    return value.strip().strip('"').strip()
 
 
 # ---------------------------------------------------------------------------
@@ -66,7 +79,10 @@ def _parse_zone(node: list[Any]) -> dict[str, Any]:
         key = _sym(sub[0])
 
         if key == "uuid":
-            result["uuid"] = _sym(sub[1])
+            if len(sub) >= 2:
+                candidate = _clean_zone_id(sub[1])
+                if candidate and _ZONE_ID_RE.match(candidate):
+                    result["uuid"] = candidate
         elif key == "net":
             if len(sub) >= 2 and isinstance(sub[1], str) and sub[1] != "":
                 result["net"] = None
@@ -272,9 +288,17 @@ def register_pcb_zone_tools(mcp: FastMCP) -> None:
                 copper_pour_count: number of copper-pour zones.
                 keepout_count: number of keepout zones.
         """
-        data = load_pcb(pcb_path)
+        data, issue = load_supported_pcb(pcb_path)
+        if issue is not None:
+            return format_issue_payload(
+                issue,
+                zones=[],
+                count=0,
+                copper_pour_count=0,
+                keepout_count=0,
+            )
         indexed = _find_zones(data)
-        zones = [z for _, z in indexed]
+        zones = [z for _, z in indexed if z.get("uuid")]
         copper = sum(1 for z in zones if z["zone_type"] == "copper_pour")
         keepout = sum(1 for z in zones if z["zone_type"] == "keepout")
         return {
@@ -335,7 +359,9 @@ def register_pcb_zone_tools(mcp: FastMCP) -> None:
             except (TypeError, ValueError):
                 return {"error": "Each polygon point must use numeric 'x' and 'y' values."}
 
-        data = load_pcb(pcb_path)
+        data, issue = load_supported_pcb(pcb_path)
+        if issue is not None:
+            return format_issue_payload(issue)
         if layer not in _get_layer_names(data):
             return {"error": f"Layer '{layer}' is not declared in this PCB file."}
 
@@ -412,22 +438,60 @@ def register_pcb_zone_tools(mcp: FastMCP) -> None:
                 backup_path: path to the backup file (if write succeeded).
                 pcb_path: echoed back.
         """
-        data = load_pcb(pcb_path)
-        indexed = _find_zones(data)
-
-        target_idx = None
-        for idx, zone in indexed:
-            if zone["uuid"] == zone_uuid:
-                target_idx = idx
-                break
-
-        if target_idx is None:
+        if not isinstance(zone_uuid, str):
             return {
+                "success": False,
                 "deleted": False,
-                "zone_uuid": zone_uuid,
-                "error": f"Zone with UUID '{zone_uuid}' not found.",
+                "zone_uuid": "",
+                "reason": "invalid_argument",
+                "error": "zone_uuid must be a non-empty zone UUID from list_zones.",
                 "pcb_path": pcb_path,
             }
+        requested = _clean_zone_id(zone_uuid)
+        if not requested:
+            return {
+                "success": False,
+                "deleted": False,
+                "zone_uuid": zone_uuid,
+                "reason": "invalid_argument",
+                "error": "zone_uuid must be a non-empty zone UUID from list_zones.",
+                "pcb_path": pcb_path,
+            }
+
+        data, issue = load_supported_pcb(pcb_path)
+        if issue is not None:
+            return format_issue_payload(
+                issue,
+                deleted=False,
+                zone_uuid=zone_uuid,
+                pcb_path=pcb_path,
+            )
+        indexed = _find_zones(data)
+
+        matches = [(idx, zone) for idx, zone in indexed if zone.get("uuid") == requested]
+        if not matches:
+            return {
+                "success": False,
+                "deleted": False,
+                "zone_uuid": zone_uuid,
+                "reason": "not_found",
+                "error": f"Zone with UUID '{requested}' not found.",
+                "pcb_path": pcb_path,
+            }
+        if len(matches) > 1:
+            return {
+                "success": False,
+                "deleted": False,
+                "zone_uuid": zone_uuid,
+                "reason": "ambiguous_zone_uuid",
+                "error": (
+                    f"Zone UUID '{requested}' matches {len(matches)} zones; "
+                    "refusing to delete an ambiguous zone."
+                ),
+                "matching_zone_count": len(matches),
+                "pcb_path": pcb_path,
+            }
+        target_idx = matches[0][0]
 
         del data[target_idx]
 
@@ -435,8 +499,10 @@ def register_pcb_zone_tools(mcp: FastMCP) -> None:
             backup_path = save_pcb(pcb_path, data)
         except OSError as exc:
             return {
+                "success": False,
                 "deleted": False,
                 "zone_uuid": zone_uuid,
+                "reason": "write_failed",
                 "error": f"Failed to write PCB file: {exc}",
             }
 
