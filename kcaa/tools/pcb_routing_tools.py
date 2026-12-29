@@ -173,12 +173,16 @@ _to_thread = asyncio.to_thread
 # ---------------------------------------------------------------------------
 
 
-_ROUTE_OPTION_KEYS = frozenset(
+_STAGE_A_OPTION_KEYS = frozenset(
     {
         "pitch_mm",
         "track_width_mm",
         "clearance_mm",
         "via_diameter_mm",
+    }
+)
+_REPLAN_OPTION_KEYS = frozenset(
+    {
         "via_penalty_mm",
         "history_growth",
         "max_iterations",
@@ -188,6 +192,7 @@ _ROUTE_OPTION_KEYS = frozenset(
         "pres_fac_cap",
     }
 )
+_ROUTE_OPTION_KEYS = _STAGE_A_OPTION_KEYS | _REPLAN_OPTION_KEYS
 
 # The internal batch helper keeps the historical bounded Stage-C corridor
 # re-assignment; the public pcb_route_execute tool never retries.
@@ -1097,6 +1102,18 @@ def _prune_route_plans(now: float | None = None) -> None:
             _ROUTE_PLANS.pop(oldest, None)
 
 
+def _live_route_plan(plan_id: str, now: float | None = None) -> _RoutePlan | None:
+    """Return a non-expired plan without mutating the registry."""
+    current_time = time.time() if now is None else now
+    with _ROUTE_PLANS_LOCK:
+        plan = _ROUTE_PLANS.get(plan_id)
+    if plan is None:
+        return None
+    if current_time - plan.created_at > _ROUTE_PLAN_TTL_SECONDS:
+        return None
+    return plan
+
+
 def _plan_subnet_id(entry: dict[str, Any]) -> str:
     from_entry = entry["from"]
     to_entry = entry["to"]
@@ -1372,9 +1389,9 @@ _FAILURE_GROUPS = (
 )
 
 # Deterministic mapping from every emitted failure_category to the normalized
-# failure_group taxonomy.  Fallback categories keep their own group so callers
-# can distinguish "no signal" from a classified geometric/planning cause.
-_FAILURE_GROUP_BY_CATEGORY = {
+# failure_group taxonomy.  Only evidence-backed geometric/routing failures map
+# to one of the six groups; operational failures keep failure_group null.
+_FAILURE_GROUP_BY_CATEGORY: dict[str, str | None] = {
     "pad_escape_blocked": "pad_escape_blocked",
     "planner_region_graph_gap": "planner_region_graph_gap",
     "obstacle_blocked": "obstacle_blocked",
@@ -1385,10 +1402,10 @@ _FAILURE_GROUP_BY_CATEGORY = {
     "route_failure": "route_failure",
     "outside_corridor": "corridor_exhausted",
     "waypoint_violation": "corridor_exhausted",
-    "postcheck_failed": "obstacle_blocked",
-    "write_failed": "obstacle_blocked",
-    "external_conflict": "obstacle_blocked",
-    "cancelled": "corridor_exhausted",
+    "postcheck_failed": None,
+    "write_failed": None,
+    "external_conflict": None,
+    "cancelled": None,
     "layer_not_allowed": "layer_via_restriction",
     "via_budget_exceeded": "layer_via_restriction",
     "via_violation": "layer_via_restriction",
@@ -1461,8 +1478,8 @@ _FAILURE_SUGGESTIONS = {
     ),
     "via_violation": ("free space around the via site, adjust the corridor/override, then retry"),
     "postcheck_failed": (
-        "inspect existing copper/connectivity for the net, clean up with "
-        "pcb_delete_tracks / pcb_delete_vias, then retry"
+        "review the post-write connectivity failure and retry; if the board was left "
+        "partially written, restore the pre-execute checkpoint with restore_pcb_checkpoint"
     ),
     "write_failed": "check board file permissions/locking and retry",
     "external_conflict": (
@@ -1473,12 +1490,11 @@ _FAILURE_SUGGESTIONS = {
 }
 
 
-def _failure_group_for(category: str) -> str:
+def _failure_group_for(category: str) -> str | None:
     """Normalize a failure category into the documented failure_group taxonomy."""
-    mapped = _FAILURE_GROUP_BY_CATEGORY.get(category)
-    if mapped is not None:
-        return mapped
-    return category if category in _FAILURE_GROUPS else "route_failure"
+    if category in _FAILURE_GROUP_BY_CATEGORY:
+        return _FAILURE_GROUP_BY_CATEGORY[category]
+    return category if category in _FAILURE_GROUPS else None
 
 
 def _classify_failure_text(text: str) -> str | None:
@@ -1522,13 +1538,23 @@ def _classify_failure_text(text: str) -> str | None:
         )
     ):
         return "corridor_exhausted"
-    if re.search(r"\blayers?\b|layer_|layer_hint|disallowed_layers|\bvias?\b|via_|via-", lowered):
-        return "layer_via_restriction"
-    if re.search(r"clearance|spacing|\bdrc\b|design rule|too close", lowered):
+    if any(
+        token in lowered
+        for token in (
+            "clearance",
+            "spacing",
+            "final drc audit",
+            "drc audit",
+            "drc check",
+            "design rule",
+            "too close",
+        )
+    ):
         return "clearance_violation"
     if any(
         token in lowered
         for token in (
+            "no obstacle-avoiding path",
             "obstacle",
             "keepout",
             "keep-out",
@@ -1541,7 +1567,49 @@ def _classify_failure_text(text: str) -> str | None:
         )
     ):
         return "obstacle_blocked"
+    if _has_layer_via_restriction_evidence(lowered):
+        return "layer_via_restriction"
     return None
+
+
+def _has_layer_via_restriction_evidence(lowered: str) -> bool:
+    """True only for explicit layer/via restriction evidence, not layer names."""
+    if any(
+        token in lowered
+        for token in (
+            "layer_hint",
+            "layer_not_allowed",
+            "disallowed_layers",
+            "allowed_layers",
+            "via_site",
+            "via-site",
+            "via_pair",
+            "via-pair",
+            "via_transition",
+            "via-transition",
+            "via_budget",
+            "via-budget",
+            "via_check",
+            "via-check",
+        )
+    ):
+        return True
+    if re.search(
+        r"\blayers?\b[^.;\n]{0,40}\b(?:not allowed|restricted|restriction|disallowed|policy)\b"
+        r"|\b(?:disallowed|restricted|not allowed)\s+layers?\b",
+        lowered,
+    ):
+        return True
+    if re.search(
+        r"\b(?:via|vias)\b[^.;\n]{0,60}\b(?:site|sites|spot|pair|pairs|transition|"
+        r"transitions|budget|policy|restriction|restricted|unavailable|not allowed|"
+        r"anchor|anchors|tolerance)\b"
+        r"|\b(?:site|pair|transition|budget|policy|restriction|restricted|unavailable|"
+        r"not allowed|anchor|anchors)\b[^.;\n]{0,60}\b(?:via|vias)\b",
+        lowered,
+    ):
+        return True
+    return False
 
 
 def _failure_evidence_text(reason: str, failure_kind: str | None, detail: Any) -> str:
@@ -1562,8 +1630,12 @@ def _classify_failure(
     category: str | None = None,
     failure_kind: str | None = None,
     detail: Any = None,
-) -> tuple[str, str, str]:
-    """Return deterministic ``(failure_category, failure_group, suggested_action)``."""
+) -> tuple[str, str | None, str]:
+    """Return deterministic ``(failure_category, failure_group, suggested_action)``.
+
+    Clearance and obstacle evidence is checked before layer/via heuristics;
+    ``failure_group`` is ``None`` for operational/non-geometric categories.
+    """
     if category is None:
         if status == "unrouted":
             category = _classify_failure_text(str(reason)) or "planning_unrouted"
@@ -1734,9 +1806,7 @@ def _build_plan_report(
                     for ex, ey in endpoint_centers
                 )
             ]
-            failure_category, failure_group, _ = _classify_failure(
-                "unrouted", reason=reason
-            )
+            failure_category, failure_group, _ = _classify_failure("unrouted", reason=reason)
             failure_pads = list(endpoint_descriptors)
             seen_pad_keys = {(str(item.get("ref")), str(item.get("pad"))) for item in failure_pads}
             for pad in nearby:
@@ -2352,6 +2422,7 @@ def _failure_action(
 
 
 def _execution_result_stub(entry: dict[str, Any], status: str, **extra: Any) -> dict[str, Any]:
+    detail = extra.pop("detail", None)
     record: dict[str, Any] = {
         "subnet_id": entry["subnet_id"],
         "net": entry["net"],
@@ -2363,7 +2434,7 @@ def _execution_result_stub(entry: dict[str, Any], status: str, **extra: Any) -> 
                 status,
                 reason=str(extra.get("reason", "")),
                 failure_kind=extra.get("failure_kind"),
-                detail=extra.get("detail"),
+                detail=detail,
             )
         )
         if "failure_context" not in extra:
@@ -2849,6 +2920,7 @@ def _execute_route_plan_sync(
                     "route-failure",
                     reason=str(exc),
                     failure_kind=failure_kind,
+                    detail=exc.detail,
                 )
                 if failure_kind == "via-site failure":
                     record.update(
@@ -3365,15 +3437,40 @@ def _preflight_error_payload(
     }
 
 
-def _preflight_route_plan_sync(
+def _preflight_cancelled_payload(
+    plan_id: str,
+    pcb_path: str | None,
+    board_sha256_before: str | None = None,
+) -> dict[str, Any]:
+    after_sha = _current_board_sha(pcb_path)
+    before_sha = board_sha256_before if board_sha256_before is not None else after_sha
+    unchanged: bool | None = None
+    if before_sha is not None and after_sha is not None:
+        unchanged = before_sha == after_sha
+    return {
+        "success": False,
+        "reason": "cancelled",
+        "error": "route preflight cancelled",
+        "plan_id": plan_id,
+        "pcb_path": pcb_path,
+        "dry_run": True,
+        "written": False,
+        "board_sha256_before": before_sha,
+        "board_sha256_after": after_sha,
+        "board_unchanged": unchanged,
+        "summary": _empty_preflight_summary(),
+        "results": [],
+    }
+
+
+def _preflight_route_plan_evaluate(
     plan_id: str,
     selected_ids: list[str],
     overrides: dict[str, dict[str, Any]],
     cancel: CancelToken,
 ) -> dict[str, Any]:
     """Evaluate selected plan subnets without writing copper or mutating state."""
-    with _ROUTE_PLANS_LOCK:
-        plan = _ROUTE_PLANS.get(plan_id)
+    plan = _live_route_plan(plan_id)
     if plan is None:
         return _preflight_error_payload(
             plan_id,
@@ -3751,6 +3848,22 @@ def _preflight_route_plan_sync(
     }
 
 
+def _preflight_route_plan_sync(
+    plan_id: str,
+    selected_ids: list[str],
+    overrides: dict[str, dict[str, Any]],
+    cancel: CancelToken,
+) -> dict[str, Any]:
+    """Run preflight evaluation, returning a structured payload on cancellation."""
+    try:
+        return _preflight_route_plan_evaluate(plan_id, selected_ids, overrides, cancel)
+    except RouteCancelled:
+        plan = _live_route_plan(plan_id)
+        if plan is None:
+            return _preflight_cancelled_payload(plan_id, None)
+        return _preflight_cancelled_payload(plan_id, plan.pcb_path, plan.identity[1])
+
+
 def _replan_error_payload(
     plan_id: str,
     pcb_path: str | None,
@@ -3780,8 +3893,7 @@ def _replan_route_plan_sync(
     cancel: CancelToken,
 ) -> dict[str, Any]:
     """Recompute selected remaining/failed subnets without touching copper."""
-    with _ROUTE_PLANS_LOCK:
-        plan = _ROUTE_PLANS.get(plan_id)
+    plan = _live_route_plan(plan_id)
     if plan is None:
         return _replan_error_payload(
             plan_id,
@@ -3848,6 +3960,26 @@ def _replan_route_plan_sync(
         return _replan_error_payload(
             plan_id, pcb_path, "invalid_argument", "options must be a dict"
         )
+    if raw_options:
+        unknown = sorted(set(raw_options) - _ROUTE_OPTION_KEYS)
+        if unknown:
+            names = ", ".join(repr(key) for key in unknown)
+            return _replan_error_payload(
+                plan_id,
+                pcb_path,
+                "invalid_argument",
+                f"unknown route option key(s): {names}",
+            )
+        structural = sorted(set(raw_options) & _STAGE_A_OPTION_KEYS)
+        if structural:
+            names = ", ".join(repr(key) for key in structural)
+            return _replan_error_payload(
+                plan_id,
+                pcb_path,
+                "invalid_argument",
+                "pcb_route_replan cannot change Stage A structural option(s): "
+                f"{names}; create a fresh plan with pcb_route_plan",
+            )
     merged_options = dict(plan.options)
     if raw_options:
         merged_options.update(raw_options)
@@ -3867,11 +3999,6 @@ def _replan_route_plan_sync(
             "stale_plan",
             "route plan is stale: board changed since plan; create a new plan",
         )
-    map_options = {
-        key: validated_options[key]
-        for key in ("pitch_mm", "track_width_mm", "clearance_mm")
-        if key in validated_options
-    }
     subnet_filter = [
         {
             "net": entry["net"],
@@ -3881,7 +4008,9 @@ def _replan_route_plan_sync(
         for entry in selected_entries
     ]
     try:
-        new_map = build_congestion_map(pcb_path, data=tree, cancel=cancel, **map_options)
+        # Structural Stage A options cannot change during replan, so the
+        # existing map grid stays authoritative for unselected entries.
+        new_map = plan.map_payload
         check_cancel(cancel, "pcb-route-replan")
         new_assignment = assign_subnets(
             pcb_path,
@@ -4003,7 +4132,10 @@ def _replan_route_plan_sync(
 
     with _ROUTE_PLANS_LOCK:
         current = _ROUTE_PLANS.get(plan_id)
-        if current is not plan:
+        expired = current is not None and (
+            time.time() - current.created_at > _ROUTE_PLAN_TTL_SECONDS
+        )
+        if current is not plan or expired:
             return _replan_error_payload(
                 plan_id,
                 pcb_path,
@@ -4046,7 +4178,13 @@ def _preflight_route_plan_worker(
     owner: _RouteLockOwner,
 ) -> dict[str, Any]:
     try:
-        return _preflight_route_plan_sync(plan_id, selected_ids, overrides, cancel)
+        try:
+            return _preflight_route_plan_sync(plan_id, selected_ids, overrides, cancel)
+        except RouteCancelled:
+            plan = _live_route_plan(plan_id)
+            if plan is None:
+                return _preflight_cancelled_payload(plan_id, None)
+            return _preflight_cancelled_payload(plan_id, plan.pcb_path, plan.identity[1])
     finally:
         owner.worker_finished()
 
@@ -7069,9 +7207,13 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         waypoint, allowed-layer, via-budget, outside-corridor and via-check
         gates.  Nothing is written: board bytes/mtime stay unchanged, no
         ``.bak`` and no checkpoint are created, and the plan registry is not
-        mutated (identity, options and executed ids are untouched).  The
-        per-board route lock is held for the duration so concurrent writers
-        cannot race the dry-run.
+        mutated or pruned (identity, options and executed ids are untouched;
+        expired plans are reported unavailable without eviction).
+        Cancellation during the PNS dry-run or a gate returns a structured
+        ``reason: "cancelled"`` payload with unchanged board hashes and
+        empty results; protocol ``asyncio.CancelledError`` still propagates.
+        The per-board route lock is held for the duration so concurrent
+        writers cannot race the dry-run.
 
         Each result carries ``subnet_id``, ``net``, ``feasible``, ``status``
         (``feasible`` / ``blocked`` / ``skipped``), ``blocking_class``
@@ -7103,9 +7245,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "invalid_argument",
                 "pcb_path must be a non-empty string",
             )
-        _prune_route_plans()
-        with _ROUTE_PLANS_LOCK:
-            plan = _ROUTE_PLANS.get(plan_id)
+        plan = _live_route_plan(plan_id)
         if plan is None:
             return _preflight_error_payload(
                 plan_id,
@@ -7144,8 +7284,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         try:
             await _acquire_route_lock(lock)
             acquired = True
-            with _ROUTE_PLANS_LOCK:
-                plan = _ROUTE_PLANS.get(plan_id)
+            plan = _live_route_plan(plan_id)
             if plan is None:
                 return _preflight_error_payload(
                     plan_id,
@@ -7191,18 +7330,21 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         """Selectively replan remaining or failed route plan subnets without writing copper.
 
-        Recomputes Stage A/B for only the requested non-executed subnet ids
+        Recomputes Stage B for only the requested non-executed subnet ids
         (``subnet_ids=None`` selects every remaining non-executed entry,
-        including previously failed/unrouted entries).  Existing executed
-        copper, the plan id, board binding, ``created_at`` and ``executed``
-        set are preserved; only the selected plan entries are replaced and
-        superseded entries are reported.  The board is read-only: no copper,
-        ``.bak`` or checkpoint is written, and no automatic execute or
+        including previously failed/unrouted entries) using the existing
+        plan grid map.  Existing executed copper, the plan id, board binding,
+        ``created_at`` and ``executed`` set are preserved; only the selected
+        plan entries are replaced and superseded entries are reported.  The
+        board is read-only: no copper, ``.bak`` or checkpoint is written,
+        the plan registry is not pruned, and no automatic execute or
         DRC-to-rework loop runs.  Optional partial ``options`` are merged
-        over ``plan.options`` and validated (for example ``max_iterations``
-        or ``stagnation_patience``) before any mutation; invalid options or
-        already-executed ids are rejected with ``invalid_argument`` and the
-        plan is unchanged.
+        over ``plan.options`` and validated; only Stage-B negotiation keys
+        may change (structural Stage-A keys such as ``pitch_mm``,
+        ``track_width_mm``, ``clearance_mm`` or ``via_diameter_mm`` require
+        a fresh ``pcb_route_plan``), and invalid/structural options or
+        already-executed ids are rejected with ``invalid_argument`` leaving
+        the plan unchanged.
 
         Returns ``success``, ``plan_id``, ``pcb_path``,
         ``replanned_subnet_ids``, ``superseded_subnet_ids``,
@@ -7218,8 +7360,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             pcb_path: Board path the plan was created for.
             subnet_ids: Optional list of non-executed subnet ids to replan;
                 ``None`` selects all remaining entries.
-            options: Optional partial option overrides merged over the
-                plan's options (validated before use).
+            options: Optional partial Stage-B negotiation option overrides
+                merged over the plan's options (validated before use;
+                structural Stage-A options are rejected).
             ctx: MCP context (unused).
         """
         if not isinstance(plan_id, str) or not plan_id:
@@ -7236,9 +7379,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "invalid_argument",
                 "pcb_path must be a non-empty string",
             )
-        _prune_route_plans()
-        with _ROUTE_PLANS_LOCK:
-            plan = _ROUTE_PLANS.get(plan_id)
+        plan = _live_route_plan(plan_id)
         if plan is None:
             return _replan_error_payload(
                 plan_id,
@@ -7260,8 +7401,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         try:
             await _acquire_route_lock(lock)
             acquired = True
-            with _ROUTE_PLANS_LOCK:
-                plan = _ROUTE_PLANS.get(plan_id)
+            plan = _live_route_plan(plan_id)
             if plan is None:
                 return _replan_error_payload(
                     plan_id,

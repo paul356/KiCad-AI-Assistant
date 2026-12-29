@@ -216,8 +216,11 @@ instead of relying on any automatic repair:
      machine-readable `reason_code` (`no_region`, `pad_isolated`,
      `steiner_branch_incomplete`, `no_path`, `unrouted`), endpoint `pads`,
      `nearby_pads`, `nearby_refs`, linked `hotspots` (all matching overflow
-     edges), `failure_category`, normalized `failure_group`,
-     `suggested_action` and `failure_context`
+     edges), `failure_category`, normalized `failure_group` (only when
+     evidence supports a geometric/routing cause; operational
+     `postcheck_failed`, `write_failed`, `external_conflict` and
+     cancelled/rolled-back `cancelled` report `failure_group: null` with
+     operational suggestions), `suggested_action` and `failure_context`
      (`nets`/`pads`/`refs`/`hotspots`); unrouted corridor/allowed/preferred
      layers are empty and via budget is 0.  Synthetic Steiner branch legs
      are planned all-or-nothing per connected branch group: if any sibling
@@ -226,7 +229,11 @@ instead of relying on any automatic repair:
      never writes a dangling partial branch.  Large SMD and THT connector
      pads on grid lines gain access through every region cell their own
      copper overlaps when the centre cell is isolated by its clearance
-     buffer; a genuinely sealed pad reports `pad_isolated`.
+     buffer; a genuinely sealed pad reports `pad_isolated`.  Clearance and
+     obstacle PNS failures are classified before layer/via heuristics so
+     `No obstacle-avoiding path ... on layer F.Cu` -> `obstacle_blocked`
+     and final DRC/clearance messages -> `clearance_violation`; generic
+     layer names never imply `layer_via_restriction`.
    Dense `anchors` / `layer_sequence` / `via_points` / legacy `cost` are
    NOT in the default report; pass `include_detailed_guide=True`
    (`detail: "full"`) to opt into that legacy/debug view.  Required
@@ -251,8 +258,10 @@ instead of relying on any automatic repair:
    `actionable_constraint` or `None`), `blocking_reason`,
    `failure_category`/`failure_group`/`suggested_action`, corridor
    fields, pads/refs/hotspots and route evidence.  Invalid args, unknown
-   plans and stale plans return `success: false` with a stable reason and
-   write nothing.
+   plans, stale plans and cancellation (`reason: "cancelled"`, unchanged
+   hashes, empty results, no writes) return `success: false` with a stable
+   reason; the plan registry is never mutated or pruned (expired plans
+   are unavailable without eviction).
 3. **LLM review / adjustment**: inspect the plan/preflight report (and
    `export_pcb_layer_image` when vision is available), choose a
    net/subnet subset/order, and prepare overrides only where the evidence
@@ -287,9 +296,11 @@ instead of relying on any automatic repair:
    automatic re-negotiation, corridor retry, DRC→rework loop or automatic
    restore.  Successful subnets are written atomically with a `.bak`
    backup, single-writer lock and post-write connectivity validation;
-   failed subnets return structured evidence (`status`, `failure_category`,
-   `failure_group`, `suggested_action`, `failure_context`, `reason`,
-   `violated_waypoints`, `outside_point`, `disallowed_layers`,
+    failed subnets return structured evidence (`status`, `failure_category`,
+    `failure_group` (or `null` for operational `postcheck_failed`/
+    `write_failed`/`external_conflict`/`cancelled` outcomes),
+    `suggested_action`, `failure_context`, `reason`,
+    `violated_waypoints`, `outside_point`, `disallowed_layers`,
    `via_count`/`via_budget`, `via_violations`, `route`) and write no
    copper.  Responses include consistent `written_ids`/`written_subnets`,
    `failed_ids`/`failed_subnets`, `remaining_ids`/`remaining_subnet_ids`.
@@ -315,7 +326,14 @@ instead of relying on any automatic repair:
    `executed_subnet_ids`, `written_ids` (`[]`), `failed_ids`,
    `remaining_ids` and aliases.  Already-executed ids are rejected with
    `invalid_argument`; partial `options` are merged over `plan.options`
-   and validated (e.g. tune `max_iterations`/`stagnation_patience`).
+   and validated, but only Stage-B negotiation knobs may change
+   (`max_iterations`, `stagnation_patience`, `pres_fac_init`,
+   `pres_fac_mult`, `pres_fac_cap`, `history_growth`, `via_penalty_mm`).
+   Structural Stage-A options (`pitch_mm`, `track_width_mm`,
+   `clearance_mm`, `via_diameter_mm`) require a fresh `pcb_route_plan`
+   and are rejected before mutation; the existing map grid stays
+   authoritative so unselected corridors cannot shift.  Replan never
+   prunes the plan registry.
 6. **Review independently**: call **run_drc_check** (and `get_ratsnest` /
    `list_tracks`), then decide whether to replan, adjust selected
    nets/order or explicit overrides, delete bad copper with

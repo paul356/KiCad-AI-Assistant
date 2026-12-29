@@ -1432,6 +1432,10 @@ def test_execute_postcheck_failure_restores_board_and_backup(monkeypatch, tools,
     assert result["written"] is False
     assert result["results"][0]["status"] == "postcheck-failed"
     assert "connectivity" in result["results"][0]["reason"]
+    assert result["results"][0]["failure_category"] == "postcheck_failed"
+    assert result["results"][0]["failure_group"] is None
+    assert "restore_pcb_checkpoint" in result["results"][0]["suggested_action"]
+    assert "obstacle" not in result["results"][0]["suggested_action"].lower()
     assert Path(board_copy).read_bytes() == before_bytes
     assert Path(board_copy + ".bak").read_bytes() == sentinel_bak
 
@@ -1503,6 +1507,12 @@ def test_execute_cancellation_rolls_back_board_and_restores_bak(monkeypatch, too
     statuses = {record["subnet_id"]: record["status"] for record in result["results"]}
     assert statuses[subnets[0]["subnet_id"]] == "rolled-back"
     assert statuses[subnets[1]["subnet_id"]] == "not-attempted"
+    rolled_back = next(
+        record for record in result["results"] if record["subnet_id"] == subnets[0]["subnet_id"]
+    )
+    assert rolled_back["failure_category"] == "cancelled"
+    assert rolled_back["failure_group"] is None
+    assert "cancellation" in rolled_back["suggested_action"].lower()
     assert result["checkpoint_id"]
     assert result["checkpoint_sha256"] == hashlib.sha256(before_bytes).hexdigest()
     assert result["board_sha256_before"] == hashlib.sha256(before_bytes).hexdigest()
@@ -1548,6 +1558,12 @@ def test_execute_external_conflict_mid_call_preserves_external_save(monkeypatch,
     statuses = {record["subnet_id"]: record["status"] for record in result["results"]}
     assert statuses[subnets[0]["subnet_id"]] == "written"
     assert statuses[subnets[1]["subnet_id"]] == "external-conflict"
+    conflict_record = next(
+        record for record in result["results"] if record["subnet_id"] == subnets[1]["subnet_id"]
+    )
+    assert conflict_record["failure_category"] == "external_conflict"
+    assert conflict_record["failure_group"] is None
+    assert "external board change" in conflict_record["suggested_action"].lower()
     assert result["checkpoint_id"]
     assert result["checkpoint_sha256"] == before_hash
     assert result["board_sha256_before"] == before_hash
@@ -2303,6 +2319,8 @@ def test_mcp_transport_accepts_real_bool_flags(monkeypatch, board_copy):
 
     asyncio.run(scenario())
     assert len(calls) == 2
+
+
 # ---------------------------------------------------------------------------
 # Issue #543 P1: iteration control, preflight, taxonomy, replan, checkpoints
 # ---------------------------------------------------------------------------
@@ -2595,6 +2613,239 @@ def test_preflight_and_replan_reject_invalid_stale_and_changed_boards(
     assert not Path(board_copy + ".bak").exists()
 
 
+def test_preflight_route_cancelled_returns_structured_payload(monkeypatch, tools, board_copy):
+    plan = _plan(board_copy, nets=["VCC"], options=_options(max_iterations=1))
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    before_bytes = Path(board_copy).read_bytes()
+    before_hash = _sha256(board_copy)
+    before_mtime = _mtime_ns(board_copy)
+    before_entries = json.dumps(plan_obj.entries, sort_keys=True)
+    before_options = dict(plan_obj.options)
+    before_files = sorted(path.name for path in Path(board_copy).parent.iterdir())
+
+    def cancelling_route(req, data=None, *, cancel=None):
+        raise RouteCancelled("cancel requested by test")
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", cancelling_route)
+    result = _preflight(tools, plan["plan_id"], board_copy)
+    assert result["success"] is False
+    assert result["reason"] == "cancelled"
+    assert "cancelled" in result["error"].lower()
+    assert result["dry_run"] is True
+    assert result["written"] is False
+    assert result["results"] == []
+    assert result["summary"] == routing_tools._empty_preflight_summary()
+    assert result["board_sha256_before"] == before_hash
+    assert result["board_sha256_after"] == before_hash
+    assert result["board_unchanged"] is True
+    assert Path(board_copy).read_bytes() == before_bytes
+    assert _sha256(board_copy) == before_hash
+    assert _mtime_ns(board_copy) == before_mtime
+    assert sorted(path.name for path in Path(board_copy).parent.iterdir()) == before_files
+    assert not Path(board_copy + ".bak").exists()
+    assert plan_obj.executed == set()
+    assert plan_obj.options == before_options
+    assert json.dumps(plan_obj.entries, sort_keys=True) == before_entries
+
+    gate_plan = _plan(board_copy, nets=["VCC"], options=_options(max_iterations=1))
+    entry = gate_plan["subnets"][0]
+    subnet_id = entry["subnet_id"]
+
+    def via_route(req, data=None, *, cancel=None):
+        return _fake_route_follow(
+            req,
+            data,
+            extra_vias=[
+                OutputVia(
+                    x=50.0,
+                    y=29.5,
+                    diameter=0.6,
+                    drill=0.3,
+                    layers=("F.Cu", "B.Cu"),
+                    net=req.net,
+                )
+            ],
+        )
+
+    def cancelling_gate(pcb_path, vias, *, cancel=None):
+        raise RouteCancelled("gate cancelled")
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", via_route)
+    monkeypatch.setattr(routing_tools, "check_vias", cancelling_gate)
+    gate_result = _preflight(
+        tools,
+        gate_plan["plan_id"],
+        board_copy,
+        overrides={subnet_id: {"waypoints": []}},
+    )
+    assert gate_result["success"] is False
+    assert gate_result["reason"] == "cancelled"
+    assert gate_result["dry_run"] is True
+    assert gate_result["written"] is False
+    assert gate_result["results"] == []
+    assert gate_result["board_sha256_before"] == before_hash
+    assert gate_result["board_sha256_after"] == before_hash
+    assert gate_result["board_unchanged"] is True
+    assert Path(board_copy).read_bytes() == before_bytes
+    assert _sha256(board_copy) == before_hash
+    assert _mtime_ns(board_copy) == before_mtime
+    assert not Path(board_copy + ".bak").exists()
+
+
+def test_preflight_and_replan_do_not_prune_or_corrupt_registry(monkeypatch, tools, board_copy):
+    target_plan = _plan(
+        board_copy,
+        nets=["GND", "VCC"],
+        options=_options(max_iterations=1, pitch_mm=1.0),
+    )
+    target_id = target_plan["plan_id"]
+    entries_by_net = {entry["net"]: entry for entry in target_plan["subnets"]}
+    gnd_id = entries_by_net["GND"]["subnet_id"]
+    vcc_id = entries_by_net["VCC"]["subnet_id"]
+    target_obj = routing_tools._ROUTE_PLANS[target_id]
+    target_obj.executed.add(gnd_id)
+    other_plan = _plan(board_copy, nets=["GND"], options=_options(max_iterations=1))
+    expired_id = other_plan["plan_id"]
+    expired_obj = routing_tools._ROUTE_PLANS[expired_id]
+    expired_obj.created_at = time.time() - routing_tools._ROUTE_PLAN_TTL_SECONDS - 10.0
+
+    def snapshot(plan):
+        return (
+            plan.plan_id,
+            plan.pcb_path,
+            plan.identity,
+            json.dumps(plan.options, sort_keys=True),
+            json.dumps(plan.map_payload, sort_keys=True),
+            json.dumps(plan.entries, sort_keys=True),
+            plan.created_at,
+            sorted(plan.executed),
+        )
+
+    baseline = {pid: snapshot(obj) for pid, obj in routing_tools._ROUTE_PLANS.items()}
+    baseline_objects = dict(routing_tools._ROUTE_PLANS)
+    board_bytes = Path(board_copy).read_bytes()
+    board_hash = _sha256(board_copy)
+    checkpoint_dir = Path(board_copy).with_name("route-checkpoints")
+
+    def assert_registry_unchanged():
+        assert set(routing_tools._ROUTE_PLANS) == set(baseline)
+        for pid, value in baseline.items():
+            current = routing_tools._ROUTE_PLANS[pid]
+            assert current is baseline_objects[pid]
+            assert snapshot(current) == value
+        assert Path(board_copy).read_bytes() == board_bytes
+        assert _sha256(board_copy) == board_hash
+        assert not Path(board_copy + ".bak").exists()
+
+    try:
+        monkeypatch.setattr(
+            routing_tools,
+            "auto_route_pair",
+            lambda req, data=None, *, cancel=None: _fake_route_follow(req, data),
+        )
+        _allow_vias(monkeypatch)
+
+        ok = _preflight(tools, target_id, board_copy)
+        assert ok["success"] is True
+        assert_registry_unchanged()
+
+        for kwargs in (
+            {"selector": {"bogus": []}},
+            {"overrides": {"NOPE": {"skip": True}}},
+        ):
+            bad = _preflight(tools, target_id, board_copy, **kwargs)
+            assert bad["success"] is False
+            assert_registry_unchanged()
+
+        unknown_preflight = _preflight(tools, "missing-plan-543", board_copy)
+        assert unknown_preflight["reason"] == "plan_not_found"
+        assert_registry_unchanged()
+
+        expired_preflight = _preflight(tools, expired_id, board_copy)
+        assert expired_preflight["reason"] == "plan_not_found"
+        assert expired_id in routing_tools._ROUTE_PLANS
+        assert_registry_unchanged()
+
+        replan_errors = [
+            (_replan(tools, "missing-plan-543", board_copy), "plan_not_found"),
+            (
+                _replan(tools, expired_id, board_copy, subnet_ids=None),
+                "plan_not_found",
+            ),
+            (
+                _replan(tools, target_id, board_copy, subnet_ids=[gnd_id]),
+                "invalid_argument",
+            ),
+            (
+                _replan(
+                    tools,
+                    target_id,
+                    board_copy,
+                    subnet_ids=[vcc_id],
+                    options={"pitch_mm": 0.5},
+                ),
+                "invalid_argument",
+            ),
+            (
+                _replan(
+                    tools,
+                    target_id,
+                    board_copy,
+                    subnet_ids=[vcc_id],
+                    options={"bogus": 1},
+                ),
+                "invalid_argument",
+            ),
+            (
+                _replan(tools, target_id, board_copy, subnet_ids=[]),
+                "invalid_argument",
+            ),
+            (
+                _replan(
+                    tools,
+                    target_id,
+                    str(Path(board_copy).with_name("other.kicad_pcb")),
+                    subnet_ids=[vcc_id],
+                ),
+                "invalid_argument",
+            ),
+        ]
+        for payload, expected_reason in replan_errors:
+            assert payload["success"] is False
+            assert payload["reason"] == expected_reason
+            assert expired_id in routing_tools._ROUTE_PLANS
+            assert_registry_unchanged()
+
+        replanned = _replan(
+            tools,
+            target_id,
+            board_copy,
+            subnet_ids=[vcc_id],
+            options={"max_iterations": 2, "stagnation_patience": 1},
+        )
+        assert replanned["success"] is True, replanned
+        assert set(routing_tools._ROUTE_PLANS) == set(baseline)
+        assert expired_id in routing_tools._ROUTE_PLANS
+        assert routing_tools._ROUTE_PLANS[expired_id] is expired_obj
+        assert snapshot(expired_obj) == baseline[expired_id]
+        for pid, value in baseline.items():
+            if pid == target_id:
+                continue
+            assert routing_tools._ROUTE_PLANS[pid] is baseline_objects[pid]
+            assert snapshot(routing_tools._ROUTE_PLANS[pid]) == value
+        assert snapshot(target_obj) != baseline[target_id]
+        assert target_obj.options["max_iterations"] == 2
+        assert target_obj.options["stagnation_patience"] == 1
+        assert target_obj.executed == {gnd_id}
+        assert _sha256(board_copy) == board_hash
+        assert not Path(board_copy + ".bak").exists()
+        assert not (checkpoint_dir.exists() and list(checkpoint_dir.rglob("*.json")))
+    finally:
+        with routing_tools._ROUTE_PLANS_LOCK:
+            routing_tools._ROUTE_PLANS.pop(target_id, None)
+            routing_tools._ROUTE_PLANS.pop(expired_id, None)
+
+
 def test_failure_taxonomy_classifier_maps_all_groups_and_fallbacks():
     cases = [
         ("unrouted", "no region contains source pad U1.1 centre", "pad_escape_blocked"),
@@ -2643,6 +2894,242 @@ def test_failure_taxonomy_classifier_maps_all_groups_and_fallbacks():
         assert resolved_category == category
         assert group == expected_group
         assert suggestion
+
+
+@pytest.mark.parametrize(
+    ("reason", "detail", "category", "group"),
+    [
+        (
+            "No obstacle-avoiding path from U1.1 to U2.2 at 0.25mm track width on layer F.Cu.",
+            None,
+            "obstacle_blocked",
+            "obstacle_blocked",
+        ),
+        (
+            "Final DRC check failed for U1.1 -> U2.2 on F.Cu: final DRC audit: "
+            "track comes within 0.1000 mm of pad (needs 0.2 mm clearance)",
+            {"stage": "final-drc", "layer": "F.Cu"},
+            "clearance_violation",
+            "clearance_violation",
+        ),
+        (
+            "Final DRC check failed for U1.1 -> U2.2 on F.Cu: final DRC audit: "
+            "track comes within 0.1000 mm of pad (needs 0.2 mm clearance)",
+            None,
+            "clearance_violation",
+            "clearance_violation",
+        ),
+        ("PNS leg 2/3 on F.Cu is too deep", None, "route_failure", "route_failure"),
+        ("leg failed on layer=F.Cu", None, "route_failure", "route_failure"),
+        (
+            "layer_hint on F.Cu is not allowed",
+            None,
+            "layer_via_restriction",
+            "layer_via_restriction",
+        ),
+        (
+            "route failed: via_budget_exceeded",
+            None,
+            "layer_via_restriction",
+            "layer_via_restriction",
+        ),
+        (
+            "no DRC-clean via spot near requested (40.5, 30.5) within tolerance 1.5mm on F.Cu",
+            None,
+            "layer_via_restriction",
+            "layer_via_restriction",
+        ),
+        (
+            "leg failed through via_pairs",
+            None,
+            "layer_via_restriction",
+            "layer_via_restriction",
+        ),
+    ],
+)
+def test_failure_classifier_real_pns_messages(reason, detail, category, group):
+    resolved_category, resolved_group, suggestion = routing_tools._classify_failure(
+        "route-failure", reason=reason, detail=detail
+    )
+    assert resolved_category == category
+    assert resolved_group == group
+    assert suggestion
+
+
+@pytest.mark.parametrize(
+    ("reason", "detail", "expected"),
+    [
+        (
+            "No obstacle-avoiding path from U1.1 to U2.2 at 0.25mm track width on layer F.Cu.",
+            None,
+            "obstacle_blocked",
+        ),
+        (
+            "Final DRC check failed for U1.1 -> U2.2 on F.Cu: final DRC audit: "
+            "track comes within 0.1000 mm of pad (needs 0.2 mm clearance)",
+            {"stage": "final-drc", "layer": "F.Cu"},
+            "clearance_violation",
+        ),
+    ],
+)
+def test_execute_and_preflight_classify_real_pns_failures_consistently(
+    monkeypatch, tools, board_copy, reason, detail, expected
+):
+    plan = _plan(board_copy, nets=["VCC"], options=_options(max_iterations=1))
+
+    def failing_route(req, data=None, *, cancel=None):
+        raise RouteFailure(reason, detail=detail)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", failing_route)
+    before_hash = _sha256(board_copy)
+    executed = _execute(tools, plan["plan_id"], board_copy)
+    preflight = _preflight(tools, plan["plan_id"], board_copy)
+    assert executed["success"] is False
+    assert preflight["success"] is True
+    assert preflight["summary"]["blocked"] == 1
+    exec_record = executed["results"][0]
+    pre_record = preflight["results"][0]
+    for record in (exec_record, pre_record):
+        assert record["failure_category"] == expected
+        assert record["failure_group"] == expected
+        if expected == "obstacle_blocked":
+            assert "blocking copper" in record["suggested_action"].lower()
+        else:
+            assert "clearance" in record["suggested_action"].lower()
+    assert exec_record["suggested_action"] == pre_record["suggested_action"]
+    assert _sha256(board_copy) == before_hash
+    assert not Path(board_copy + ".bak").exists()
+
+
+def test_operational_failure_statuses_have_null_group_and_operational_actions():
+    expected = {
+        "postcheck-failed": ("postcheck_failed", "restore_pcb_checkpoint"),
+        "write-failed": ("write_failed", "permissions"),
+        "external-conflict": ("external_conflict", "review the external board change"),
+        "rolled-back": ("cancelled", "cancellation"),
+    }
+    for status, (category, phrase) in expected.items():
+        resolved_category, group, suggestion = routing_tools._classify_failure(status)
+        assert resolved_category == category
+        assert group is None
+        assert phrase in suggestion.lower()
+        assert "obstacle" not in suggestion.lower()
+        assert "corridor" not in suggestion.lower()
+        action = routing_tools._failure_action(status)
+        assert action["failure_category"] == category
+        assert action["failure_group"] is None
+        assert action["suggested_action"]
+    unknown_category, unknown_group, _ = routing_tools._classify_failure("mystery-status")
+    assert unknown_category == "mystery_status"
+    assert unknown_group is None
+
+
+def test_replan_rejects_stage_a_structural_options_and_preserves_corridors(
+    monkeypatch, tools, board_copy
+):
+    plan = _plan(
+        board_copy,
+        nets=["GND", "VCC"],
+        options=_options(max_iterations=1, pitch_mm=1.0),
+    )
+    entries = {entry["net"]: entry for entry in plan["subnets"]}
+    gnd_id = entries["GND"]["subnet_id"]
+    vcc_id = entries["VCC"]["subnet_id"]
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    options_before = dict(plan_obj.options)
+    map_before = json.dumps(plan_obj.map_payload, sort_keys=True)
+    entries_before = json.dumps(plan_obj.entries, sort_keys=True)
+    vcc_entry_before = next(entry for entry in plan_obj.entries if entry["subnet_id"] == vcc_id)
+    vcc_corridor_before = routing_tools._soft_corridor_payload(
+        vcc_entry_before, plan_obj.map_payload
+    )
+    vcc_path_before = vcc_entry_before["path"]
+    board_bytes = Path(board_copy).read_bytes()
+    board_hash = _sha256(board_copy)
+    board_mtime = _mtime_ns(board_copy)
+
+    for bad in (
+        {"pitch_mm": 0.5},
+        {"clearance_mm": 0.3},
+        {"track_width_mm": 0.3},
+        {"via_diameter_mm": 0.8},
+        {"max_iterations": 2, "pitch_mm": 0.5},
+    ):
+        rejected = _replan(tools, plan["plan_id"], board_copy, subnet_ids=[gnd_id], options=bad)
+        assert rejected["success"] is False
+        assert rejected["reason"] == "invalid_argument"
+        assert "structural" in rejected["error"].lower()
+        assert "fresh plan" in rejected["error"].lower()
+        assert "pcb_route_plan" in rejected["error"]
+        assert plan_obj.options == options_before
+        assert json.dumps(plan_obj.map_payload, sort_keys=True) == map_before
+        assert json.dumps(plan_obj.entries, sort_keys=True) == entries_before
+
+    unknown = _replan(
+        tools,
+        plan["plan_id"],
+        board_copy,
+        subnet_ids=[gnd_id],
+        options={"bogus": 1},
+    )
+    assert unknown["success"] is False
+    assert unknown["reason"] == "invalid_argument"
+    assert "unknown route option" in unknown["error"]
+    assert plan_obj.options == options_before
+    assert json.dumps(plan_obj.map_payload, sort_keys=True) == map_before
+    assert json.dumps(plan_obj.entries, sort_keys=True) == entries_before
+    assert Path(board_copy).read_bytes() == board_bytes
+    assert _sha256(board_copy) == board_hash
+    assert _mtime_ns(board_copy) == board_mtime
+    assert not Path(board_copy + ".bak").exists()
+
+    allowed = _replan(
+        tools,
+        plan["plan_id"],
+        board_copy,
+        subnet_ids=[gnd_id],
+        options={"max_iterations": 2, "stagnation_patience": 1, "via_penalty_mm": 1.5},
+    )
+    assert allowed["success"] is True, allowed
+    assert allowed["replanned_subnet_ids"] == [gnd_id]
+    assert allowed["superseded_subnet_ids"] == [gnd_id]
+    assert allowed["options"]["max_iterations"] == 2
+    assert allowed["options"]["stagnation_patience"] == 1
+    assert allowed["options"]["via_penalty_mm"] == 1.5
+    assert allowed["summary"]["max_iterations"] == 2
+    assert allowed["summary"]["pitch_mm"] == 1.0
+    assert "entries" not in allowed
+    assert json.dumps(plan_obj.map_payload, sort_keys=True) == map_before
+    assert allowed["summary"]["origin_mm"] == plan["summary"]["origin_mm"]
+    vcc_entry_after = next(entry for entry in plan_obj.entries if entry["subnet_id"] == vcc_id)
+    assert vcc_entry_after["path"] == vcc_path_before
+    assert (
+        routing_tools._soft_corridor_payload(vcc_entry_after, plan_obj.map_payload)
+        == vcc_corridor_before
+    )
+    assert Path(board_copy).read_bytes() == board_bytes
+    assert _sha256(board_copy) == board_hash
+    assert _mtime_ns(board_copy) == board_mtime
+    assert not Path(board_copy + ".bak").exists()
+
+    captured: list[dict] = []
+
+    def fake_route(req, data=None, *, cancel=None):
+        captured.append(req.soft_corridor)
+        return _fake_route_follow(req, data)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+    _allow_vias(monkeypatch)
+    preflight = _preflight(tools, plan["plan_id"], board_copy, selector={"subnet_ids": [vcc_id]})
+    assert preflight["success"] is True
+    assert preflight["results"][0]["corridor"] == vcc_corridor_before
+    assert captured[-1] == vcc_corridor_before
+    assert Path(board_copy).read_bytes() == board_bytes
+
+    executed = _execute(tools, plan["plan_id"], board_copy, selector={"subnet_ids": [vcc_id]})
+    assert executed["success"] is True, executed
+    assert executed["written_ids"] == [vcc_id]
+    assert captured[-1] == vcc_corridor_before
 
 
 def test_replan_preserves_successful_copper_and_replans_selected_only(

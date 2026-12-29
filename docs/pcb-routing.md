@@ -318,21 +318,27 @@ The report is deterministic and read-only:
 * Iteration control is deterministic and read-only: small-budget
   `plan -> review -> adjust -> plan` loops work by calling `pcb_route_plan`
   again with adjusted `max_iterations` / `stagnation_patience` (or other
-  options), and `pcb_route_replan` can adjust options for remaining
-  subnets without writing the board.
+  options), and `pcb_route_replan` can adjust Stage-B negotiation options
+  for remaining subnets without writing the board.  Structural Stage-A
+  options (`pitch_mm`, `track_width_mm`, `clearance_mm`, `via_diameter_mm`)
+  require a fresh `pcb_route_plan` instead of a partial replan.
 * Failure taxonomy: planning `unrouted` entries and execution/preflight
-  failures carry both a specific `failure_category` and a normalized
-  `failure_group` in one of six classes: `pad_escape_blocked`,
-  `planner_region_graph_gap`, `obstacle_blocked`, `clearance_violation`,
-  `layer_via_restriction`, `corridor_exhausted`.  Existing specific
-  execution categories are preserved (`outside_corridor` ->
-  `corridor_exhausted`; `layer_not_allowed`, `via_budget_exceeded`,
-  `via_site_unavailable`, `via_transition_not_allowed`, `via_violation` ->
+  failures carry both a specific `failure_category` and, when evidence
+  supports a geometric/routing cause, a normalized `failure_group` in one
+  of six classes: `pad_escape_blocked`, `planner_region_graph_gap`,
+  `obstacle_blocked`, `clearance_violation`, `layer_via_restriction`,
+  `corridor_exhausted`.  Existing specific execution categories are
+  preserved (`outside_corridor` -> `corridor_exhausted`;
+  `layer_not_allowed`, `via_budget_exceeded`, `via_site_unavailable`,
+  `via_transition_not_allowed`, `via_violation` ->
   `layer_via_restriction`; `waypoint_violation` -> `corridor_exhausted`);
   unknown planning/route failures fall back to `planning_unrouted` /
-  `route_failure`.  Every actionable record links `hotspots` plus
-  `failure_context` with affected `nets`/`pads`/`refs` and carries an
-  actionable `suggested_action`.
+  `route_failure`.  Operational/non-geometric outcomes (`postcheck_failed`,
+  `write_failed`, `external_conflict`, and cancelled/rolled-back entries
+  reported as `cancelled`) keep `failure_group: null` with operational
+  suggested actions instead of fabricating a geometry cause.  Every
+  actionable record links `hotspots` plus `failure_context` with affected
+  `nets`/`pads`/`refs` and carries an actionable `suggested_action`.
 
 Stage B also negotiates **region occupancy**: different nets are pushed out of
 shared interior region cells on the same layer while same-net subnets may
@@ -504,7 +510,13 @@ result = await pcb_route_execute(
     other route failures are classified from their `reason`/`detail`
     evidence into `pad_escape_blocked`, `planner_region_graph_gap`,
     `obstacle_blocked`, `clearance_violation`, `layer_via_restriction` or
-    `corridor_exhausted`, falling back to `route_failure`;
+    `corridor_exhausted`, falling back to `route_failure`.  Clearance
+    evidence (final DRC audit/clearance/spacing) and obstacle evidence
+    (`No obstacle-avoiding path`, blockers/keepouts/board edge) are
+    checked before any layer/via heuristic; generic layer names such as
+    `on layer F.Cu` / `layer=F.Cu` never imply `layer_via_restriction`.
+    Execute and preflight pass the same `RouteFailure.detail` evidence so
+    they classify identical router failures consistently;
   * unrouted plan entries return `status: "unrouted"` with the plan's
     `reason` and `reason_code` (including `steiner_branch_incomplete` for
     withheld Steiner siblings) plus taxonomy `failure_category` /
@@ -611,13 +623,19 @@ via/waypoint/via-check constraint), and `null` when feasible.  Top-level:
 `results`.  Invalid arguments/unknown plan/selector/stale plan return
 `success: false` with a stable reason (`invalid_argument`,
 `plan_not_found`, `stale_plan`, `board_changed`) and write nothing.
-Preflight catches known unrealizable guides (planning-unrouted or PNS
-failures) before any execute call writes partial copper.
+Route cancellation during the PNS dry-run or a gate returns the same
+structured `success: false`, `reason: "cancelled"`, `dry_run: true`,
+empty results, unchanged board hashes and no writes/plan mutation (protocol
+`asyncio.CancelledError` still propagates).  Preflight never prunes or
+mutates the plan registry: lookup of an expired plan is treated as
+unavailable (`plan_not_found`) without evicting any entry.  Preflight
+catches known unrealizable guides (planning-unrouted or PNS failures)
+before any execute call writes partial copper.
 
 ### Selective replan: `pcb_route_replan`
 
 `pcb_route_replan(plan_id, pcb_path, subnet_ids=None, options=None)` is a
-read-only Stage A/B selective replan for remaining/failed entries:
+read-only Stage B selective replan for remaining/failed entries:
 
 ```python
 replanned = await pcb_route_replan(
@@ -639,14 +657,19 @@ replanned = await pcb_route_replan(
   contain only strings known to the plan and may not include already
   executed ids (rejected with `invalid_argument` and no mutation).
 * `options` is an optional partial dict merged over `plan.options` and
-  validated before use (for example tuning `max_iterations`,
-  `stagnation_patience`, pitch/clearance or other board-stable knobs);
-  unknown/invalid values return `invalid_argument` with the plan
-  unchanged.  Stage A/B is recomputed for the selected entries on the
-  current board using `subnet_filter` (including Steiner endpoints); if
-  the new decomposition no longer matches a selected old subnet the call
-  fails with `reason: "replan_failed"` and leaves the plan unchanged — it
-  never silently drops an entry.
+  validated before use.  Only Stage-B negotiation knobs may change during
+  replan: `max_iterations`, `stagnation_patience`, `pres_fac_init`,
+  `pres_fac_mult`, `pres_fac_cap`, `history_growth` and `via_penalty_mm`.
+  Structural Stage-A options (`pitch_mm`, `track_width_mm`,
+  `clearance_mm`, `via_diameter_mm`) and unknown keys are rejected with
+  `invalid_argument` (actionable message to create a fresh plan with
+  `pcb_route_plan`) and leave the plan unchanged.  The existing plan grid
+  map is kept authoritative so unselected entries' corridors cannot shift.
+  Stage B is recomputed for the selected entries on the current board
+  using `subnet_filter` (including Steiner endpoints); if the new
+  decomposition no longer matches a selected old subnet the call fails
+  with `reason: "replan_failed"` and leaves the plan unchanged — it never
+  silently drops an entry.
 * Response: `success`, `plan_id`, `pcb_path`, `replanned_subnet_ids`,
   `superseded_subnet_ids` (all selected old entries replaced),
   `superseded_entries` (`subnet_id`, `old_status`/`new_status`,
@@ -657,7 +680,10 @@ replanned = await pcb_route_replan(
   `remaining_ids` and matching aliases `written_subnets` /
   `failed_subnets` / `remaining_subnet_ids`.  There is no automatic
   execute and no automatic DRC→rework/re-negotiation loop; the agent
-  chooses whether/when to replan or execute.
+  chooses whether/when to replan or execute.  Replan never prunes the plan
+  registry: error paths leave all plans unchanged (an expired plan is
+  reported `plan_not_found` without eviction) and a successful replan
+  mutates only the target plan after validation.
 
 ### Independent review
 

@@ -49,13 +49,16 @@ with its own evidence.
      inspection.
    - `pcb_route_preflight` (read-only, same selector/overrides as execute)
      evaluates each selected subnet through the same PNS dry-run and gates
-     without writing copper, `.bak` or checkpoints and without mutating the
-     plan.  It reports per-subnet feasibility and `blocking_class`
-     (`planning_unrouted` / `not_realizable_by_pns` /
+     without writing copper, `.bak` or checkpoints and without mutating or
+     pruning the plan registry.  It reports per-subnet feasibility and
+     `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
      `actionable_constraint`), blocking reason, corridor/layer/via/pad/ref
      evidence, `failure_category`/`failure_group`/`suggested_action` and
      board hashes before/after, catching unrealizable guides before any
-     partial copper write.
+     partial copper write.  Cancellation returns a structured
+     `reason: "cancelled"` payload with unchanged board hashes (never an
+     escaping worker exception); expired plans report `plan_not_found`
+     without evicting registry entries.
    - The agent reads the report, selects a subnet/net subset and supplies
      overrides only where the evidence requires it (explicit `waypoints`,
      `via_pairs`, or `skip`; `layer_hint` is accepted only together with
@@ -63,10 +66,15 @@ with its own evidence.
      layer set, `preferred_layers` its traversal order, and `via_budget`
      the planned corridor layer-transition count.  Unrouted entries and
      execution failures carry specific `failure_category`, normalized
-     `failure_group` (`pad_escape_blocked`, `planner_region_graph_gap`,
-     `obstacle_blocked`, `clearance_violation`, `layer_via_restriction`,
-     `corridor_exhausted`) and linked hotspots/pads/refs in
-     `failure_context`.
+     `failure_group` when supported by evidence (`pad_escape_blocked`,
+     `planner_region_graph_gap`, `obstacle_blocked`, `clearance_violation`,
+     `layer_via_restriction`, `corridor_exhausted`) and linked
+     hotspots/pads/refs in `failure_context`.  Operational statuses
+     (`postcheck_failed`, `write_failed`, `external_conflict`,
+     cancelled/rolled-back as `cancelled`) keep `failure_group: null` and
+     operational suggested actions; clearance/obstacle evidence is
+     classified before layer/via heuristics so real PNS failures map
+     correctly.
    - `pcb_route_execute` routes the reviewed selection through Stage C once
      per subnet using the soft corridor by default: PNS owns local path
      geometry, detours, waypoint-gate tolerance and via-site micro-shift,
@@ -84,7 +92,7 @@ with its own evidence.
      `checkpoint_failed` and writes nothing.  Responses include consistent
      `written_ids`/`failed_ids`/`remaining_ids` aliases.  There is no
      automatic DRC→rework loop and no automatic restore.
-   - `pcb_route_replan` selectively recomputes Stage A/B for requested
+   - `pcb_route_replan` selectively recomputes Stage B for requested
      remaining/failed subnet ids (or all remaining when `subnet_ids=None`)
      with optional partial `options` merged over `plan.options`, read-only:
      successful copper, `plan_id`, board binding, `created_at` and executed
@@ -93,6 +101,14 @@ with its own evidence.
      `replanned_subnet_ids`, `superseded_subnet_ids`, updated options/
      summary/selected subnets, `written_ids: []`, `failed_ids`, remaining
      ids and aliases; executed ids are rejected with `invalid_argument`.
+     Replan options are limited to Stage-B negotiation knobs
+     (`max_iterations`, `stagnation_patience`, `pres_fac_init`,
+     `pres_fac_mult`, `pres_fac_cap`, `history_growth`, `via_penalty_mm`);
+     structural Stage-A options (`pitch_mm`, `track_width_mm`,
+     `clearance_mm`, `via_diameter_mm`) require a fresh `pcb_route_plan`
+     and are rejected before any mutation.  The plan registry is never
+     pruned by preflight/replan; error paths and expired plans leave every
+     entry unchanged.
    - P1 (#543) covers preflight/dry-run, selective replan, automatic
      checkpoints/restore guidance, iteration control and the failure
      taxonomy.  P2 placement-routing feedback and extra Stage-C layer/via

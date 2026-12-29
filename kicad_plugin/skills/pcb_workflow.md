@@ -76,8 +76,11 @@ yet legally placed.  Continue with the placement/outline steps below.
    `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
    `actionable_constraint`), blocking reason, corridor/layer/via/pad/ref
    evidence, `failure_category`/`failure_group`/`suggested_action` and
-   `board_sha256_before`/`after` with no board write, `.bak`, checkpoint
-   or plan mutation.  The agent reads the report, selects a subnet/net
+   `board_sha256_before`/`after` with no board write, `.bak`, checkpoint,
+   or plan mutation/pruning; cancellation returns structured
+   `reason: "cancelled"` with unchanged hashes and no writes, and expired
+   plans are unavailable without eviction.  The agent reads the report,
+   selects a subnet/net
    subset/order and adjusts only what the evidence calls for (`via_pairs`
    to restrict transitions, explicit `waypoints` override, or skipping
    subnets; `layer_hint` is accepted only with explicit `waypoints`).
@@ -97,13 +100,20 @@ yet legally placed.  Continue with the placement/outline steps below.
    pre-execute checkpoint and returns `checkpoint_id`, checkpoint/board
    hashes and `restore_guidance`; checkpoint failure aborts with
    `checkpoint_failed` and writes nothing.  Responses include consistent
-   `written_ids`/`failed_ids`/`remaining_ids` aliases.  Read the evidence
-   before deciding the next call.  The deterministic reference board runs
-   its full multi-net batch cleanly (different nets are negotiated out of
-   shared same-layer region cells, with vias/B.Cu where needed); if a
-   subnet still fails, use **pcb_route_replan** to recompute only the
-   remaining/failed ids (read-only, preserves successful copper and
-   plan id) or keep the real result and repair explicit pad pairs with
+   `written_ids`/`failed_ids`/`remaining_ids` aliases.  Clearance/obstacle
+   PNS failures are classified before layer/via heuristics (real
+   `No obstacle-avoiding path ... on layer F.Cu` -> `obstacle_blocked`,
+   final DRC/clearance -> `clearance_violation`); operational
+   `postcheck_failed`/`write_failed`/`external_conflict`/cancelled entries
+   report `failure_group: null` with operational actions.  Read the
+   evidence before deciding the next call.  The deterministic reference
+   board runs its full multi-net batch cleanly (different nets are
+   negotiated out of shared same-layer region cells, with vias/B.Cu where
+   needed); if a subnet still fails, use **pcb_route_replan** to recompute
+   only the remaining/failed ids (read-only, preserves successful copper,
+   unselected corridors and plan id; options limited to Stage-B
+   negotiation knobs, structural Stage-A changes require a fresh plan) or
+   keep the real result and repair explicit pad pairs with
    **pcb_route_pad_to_pad** (PNS first, A* fallback when a path fails);
    pass `allow_same_net_contact=True` only for intentional same-net
    branches/merges.  Re-run DRC/review after repairs; do not hide failed
