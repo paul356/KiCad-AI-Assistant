@@ -280,11 +280,16 @@ def _get_net(node: list[Any]) -> str | None:
 
     KiCad 10 writes only the net name; the numeric form
     ``(net <id> "<name>")`` is the KiCad ≤9 dialect and is not supported.
+    Empty or whitespace-only names (netless NPTH/mounting-hole pads) are
+    reported as ``None``; valid non-empty names are preserved verbatim.
     """
     sub = _get_sub(node, "net")
     if sub is None or len(sub) < 2 or not isinstance(sub[1], str):
         return None
-    return _sym(sub[1])
+    name = _sym(sub[1])
+    if not name.strip():
+        return None
+    return name
 
 
 def _node_xy(node: list[Any], tag: str) -> tuple[float, float] | None:

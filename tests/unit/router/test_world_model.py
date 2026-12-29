@@ -549,6 +549,22 @@ class TestBareSymbolAtoms:
         assert name == "GND"
         assert type(name) is str
 
+    @pytest.mark.parametrize("name", ["", " ", "\t\n"])
+    def test_get_net_empty_or_whitespace_is_netless(self, name):
+        """Reproduces #558: empty/blank ``(net "")`` is netless, not a net."""
+        pad = [
+            _sym("pad"),
+            "",
+            _sym("np_thru_hole"),
+            [_sym("net"), name],
+        ]
+        assert _get_net(pad) is None
+
+    def test_get_net_preserves_valid_non_empty_names(self):
+        assert _get_net([_sym("pad"), [_sym("net"), "+3V3"]]) == "+3V3"
+        assert _get_net([_sym("pad"), [_sym("net"), "/USB/D+"]]) == "/USB/D+"
+        assert _get_net([_sym("pad"), [_sym("net"), "  GND"]]) == "  GND"
+
     def test_pad_copper_layers_bare_names_are_plain_str(self):
         """Reproduces #295: bare layer atoms must not leak Symbols."""
         layers = _pad_copper_layers([_sym("layers"), _sym("F.Cu"), _sym("B.Cu")])

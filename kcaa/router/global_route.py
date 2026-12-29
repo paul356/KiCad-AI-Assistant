@@ -455,7 +455,9 @@ def _collect_pads(data: list[Any], layer_index: dict[str, int]) -> list[_Pad]:
     """Collect one deterministic pad per logical pin from the footprints.
 
     Deduplication is scoped to one footprint node and only consumes a
-    net-connected, correctly positioned, copper-bearing pad.  Footprints
+    net-connected, correctly positioned, copper-bearing pad.  Empty/blank
+    net names are netless (``_get_net`` returns ``None``) and never enter
+    collection.  Footprints
     that declare several pads with the same number (mounting-hole thermal
     pads, connector shield pads, edge-connector fingers) therefore collapse
     one logical ``(footprint, pad_name)`` pin to the first valid same-net
@@ -1200,10 +1202,14 @@ def _logical_pads(pads: list[_Pad]) -> list[_Pad]:
 
     Real pads are identified by ``(ref, pad_name)``; synthetic Steiner points
     each have a unique centre-encoded name and pass through untouched.
+    Defensively skips pads with an empty/blank net so a netless pad can
+    never enter decomposition.
     """
     unique: list[_Pad] = []
     seen: set[tuple[str, str]] = set()
     for pad in sorted(pads, key=lambda point: point.order_key):
+        if not isinstance(pad.net, str) or not pad.net.strip():
+            continue
         if pad.endpoint_key in seen:
             continue
         seen.add(pad.endpoint_key)
@@ -1236,9 +1242,16 @@ def _decompose_net(
 
 
 def _select_nets(pads: list[_Pad], nets: list[str] | tuple[str, ...] | None) -> list[str]:
-    """Return the selected net names, sorted, or raise for unknown names."""
+    """Return the selected net names, sorted, or raise for unknown names.
+
+    Pads with an empty/blank net are netless and are excluded from both the
+    default selection and the known-net table, so an explicit blank net is
+    rejected as unknown instead of selecting netless pads.
+    """
     by_net: dict[str, list[_Pad]] = {}
     for pad in pads:
+        if not isinstance(pad.net, str) or not pad.net.strip():
+            continue
         by_net.setdefault(pad.net, []).append(pad)
 
     if nets is None:
@@ -1288,11 +1301,15 @@ def build_subnets(
     """
     by_net: dict[str, list[_Pad]] = {}
     for pad in pads:
+        if not isinstance(pad.net, str) or not pad.net.strip():
+            continue
         by_net.setdefault(pad.net, []).append(pad)
     cost = _corridor_cost(congestion_map) if congestion_map is not None else None
 
     subnets: list[_Subnet] = []
     for net in selected_nets:
+        if not isinstance(net, str) or not net.strip():
+            continue
         net_pads = _logical_pads(by_net[net])
         if len(net_pads) < 2:
             continue

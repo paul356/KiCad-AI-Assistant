@@ -302,7 +302,15 @@ No new dependencies and no `kicad-cli` are required.
 `subnet_id` is `<net>:<from_ref>.<from_pad>-><to_ref>.<to_pad>`.  A logical
 pin is one `(footprint, pad_number)` pair.  Deduplication is scoped to one
 footprint and consumes a candidate only after it has a net, a valid center
-and copper on at least one board copper layer.  Footprints that declare
+and copper on at least one board copper layer.  Empty/whitespace net names
+(`(net "")`, e.g. netless NPTH mounting-hole pads) are parsed as netless
+for plan scope, pad decomposition, reference connectivity and net
+selection; they never produce plan entries.  Their physical pad/drill
+obstacles remain in the world model but carry `net=None` and are not
+matched or filtered by a net filter, so they still block foreign-net
+routing.  An explicit `nets` filter must name a real non-empty net:
+`nets=[""]` (or another unknown/blank name) is rejected with the existing
+unknown-net error and no plan is created.  Footprints that declare
 several pads with the same number (mounting-hole thermal pads, connector
 shield pads, edge-connector fingers) collapse to the first valid same-net
 pad *instance*: a netless or malformed first pad never shadows a later
