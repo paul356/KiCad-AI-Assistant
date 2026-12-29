@@ -37,6 +37,7 @@ _TESTS_DIR = Path(__file__).resolve().parents[2]
 _TOOL_FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 _INTEGRATION_FIXTURE = _TESTS_DIR / "integration" / "fixtures" / "test_routing_board.kicad_pcb"
 _ADJACENT_FIXTURE = _TOOL_FIXTURE_DIR / "global_route_adjacent.kicad_pcb"
+_SELF_PAIR_FIXTURE = _TOOL_FIXTURE_DIR / "global_route_self_pair.kicad_pcb"
 
 
 class _MockMCP:
@@ -77,6 +78,12 @@ def _adjacent_board(tmp_path) -> str:
     dst = tmp_path / "adjacent.kicad_pcb"
     shutil.copy(_ADJACENT_FIXTURE, dst)
     shutil.copy(_INTEGRATION_FIXTURE.with_suffix(".kicad_pro"), dst.with_suffix(".kicad_pro"))
+    return str(dst)
+
+
+def _self_pair_board(tmp_path, name: str = "self_pair.kicad_pcb") -> str:
+    dst = tmp_path / name
+    shutil.copy(_SELF_PAIR_FIXTURE, dst)
     return str(dst)
 
 
@@ -4482,6 +4489,280 @@ def test_execute_checkpoint_race_discards_orphan_and_returns_external_conflict(
     assert Path(board_copy).read_bytes() == external_bytes
     assert not Path(board_copy + ".bak").exists()
     assert not list(Path(board_copy).with_name("route-checkpoints").rglob("*.json"))
+
+
+def test_plan_collapses_same_number_pads_into_unique_subnet_ids(tmp_path):
+    board = _self_pair_board(tmp_path)
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+    before_files = sorted(path.name for path in Path(board).parent.iterdir())
+    options = _options(max_iterations=1)
+
+    first = _plan(board, nets=None, options=options)
+    assert first["success"] is True, first
+    all_entries = [*first["subnets"], *first["unrouted"]]
+    ids = [entry["subnet_id"] for entry in all_entries]
+    assert len(ids) == len(set(ids))
+    assert not any(
+        entry["from"].get("ref") == entry["to"].get("ref")
+        and entry["from"].get("pad") == entry["to"].get("pad")
+        for entry in all_entries
+    )
+    assert not any(
+        entry["net"].startswith("unconnected-(J11-Shield-Pad6)") for entry in all_entries
+    )
+    assert [entry["subnet_id"] for entry in first["subnets"]] == [
+        "GND:H1.1->R1.2",
+        "GND:R1.2->R2.2",
+        "SIG:R1.1->R2.1",
+        "TREE:#steiner.24.0,10.0->T1.1",
+        "TREE:#steiner.24.0,10.0->T1.2",
+        "TREE:#steiner.24.0,10.0->T1.3",
+    ]
+    assert first["unrouted"] == []
+    assert first["summary"]["assigned"] == 6
+    assert first["summary"]["unassigned"] == 0
+    assert first["summary"]["all_routed"] is True
+    assert {entry["net"] for entry in first["nets"]} == {"GND", "SIG", "TREE"}
+    gnd = next(entry for entry in first["nets"] if entry["net"] == "GND")
+    assert gnd["subnets"] == ["GND:H1.1->R1.2", "GND:R1.2->R2.2"]
+    assert gnd["pads"] == ["H1.1", "R1.2", "R2.2"]
+    tree = next(entry for entry in first["nets"] if entry["net"] == "TREE")
+    assert tree["topology"]["steiner_points"] == [[24.0, 10.0]]
+    assert len(tree["subnets"]) == 3
+
+    # The fixture really does declare repeated same-number pads, so the
+    # uniqueness assertions above are a live regression guard.
+    data = load_pcb(board)
+    raw_pad_counts: dict[tuple[str, str], int] = {}
+    for node in data:
+        if not (isinstance(node, list) and node and str(node[0]) == "footprint"):
+            continue
+        ref = next(
+            (
+                str(sub[2])
+                for sub in node
+                if isinstance(sub, list)
+                and len(sub) >= 3
+                and str(sub[0]) == "property"
+                and str(sub[1]) == "Reference"
+            ),
+            None,
+        )
+        if ref is None:
+            continue
+        for sub in node:
+            if not (isinstance(sub, list) and sub and str(sub[0]) == "pad"):
+                continue
+            key = (ref, str(sub[1]))
+            raw_pad_counts[key] = raw_pad_counts.get(key, 0) + 1
+    assert raw_pad_counts[("H1", "1")] == 8
+    assert raw_pad_counts[("J11", "6")] == 5
+
+    second = _plan(board, nets=None, options=options)
+    assert second["success"] is True, second
+
+    def normalized(payload: dict) -> str:
+        return json.dumps(
+            {key: value for key, value in payload.items() if key != "plan_id"}, sort_keys=True
+        )
+
+    assert normalized(first) == normalized(second)
+    assert _sha256(board) == before_hash
+    assert _mtime_ns(board) == before_mtime
+    assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
+    assert not Path(board + ".bak").exists()
+
+
+def test_selective_replan_solo_and_steiner_group_preserves_executed_copper(
+    monkeypatch, tools, tmp_path
+):
+    board = _self_pair_board(tmp_path)
+    plan = _plan(board, nets=None, options=_options(max_iterations=1))
+    assert plan["success"] is True, plan
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    ids_by_net: dict[str, list[str]] = {}
+    for entry in plan_obj.entries:
+        ids_by_net.setdefault(entry["net"], []).append(entry["subnet_id"])
+    sig_id = ids_by_net["SIG"][0]
+    gnd_id = ids_by_net["GND"][0]
+    groups = routing_tools._plan_steiner_groups(plan_obj.entries)
+    assert len(groups) == 1
+    group_ids = groups[0]
+    assert len(group_ids) == 3
+
+    calls: list[str] = []
+
+    def fake_route(req, data=None, *, cancel=None):
+        calls.append(req.net)
+        return _fake_route_follow(req, data)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+    _allow_vias(monkeypatch)
+    executed = _execute(tools, plan["plan_id"], board, selector={"subnet_ids": [sig_id]})
+    assert executed["success"] is True, executed
+    assert executed["written_ids"] == [sig_id]
+    assert calls == ["SIG"]
+    assert plan_obj.executed == {sig_id}
+    sig_copper = _copper_nodes_for_net(load_pcb(board), "SIG")
+    assert sig_copper
+
+    board_bytes = Path(board).read_bytes()
+    board_hash = _sha256(board)
+    board_mtime = _mtime_ns(board)
+    checkpoint_dir = Path(board).with_name("route-checkpoints")
+    checkpoint_files = sorted(checkpoint_dir.rglob("*.json"))
+    calls_before = list(calls)
+
+    solo = _replan(tools, plan["plan_id"], board, subnet_ids=[gnd_id])
+    assert solo["success"] is True, solo
+    assert solo["replanned_subnet_ids"] == [gnd_id]
+    assert solo["written_ids"] == solo["written_subnets"] == []
+    assert solo["failed_ids"] == []
+    assert solo["executed_subnet_ids"] == [sig_id]
+    assert calls == calls_before
+    assert Path(board).read_bytes() == board_bytes
+    assert _sha256(board) == board_hash
+    assert _mtime_ns(board) == board_mtime
+    assert sorted(checkpoint_dir.rglob("*.json")) == checkpoint_files
+    assert plan_obj.executed == {sig_id}
+    assert _copper_nodes_for_net(load_pcb(board), "SIG") == sig_copper
+
+    group = _replan(tools, plan["plan_id"], board, subnet_ids=list(group_ids))
+    assert group["success"] is True, group
+    assert set(group["replanned_subnet_ids"]) == set(group_ids)
+    assert set(group["superseded_subnet_ids"]) == set(group_ids)
+    assert group["written_ids"] == []
+    assert group["failed_ids"] == []
+    assert group["executed_subnet_ids"] == [sig_id]
+    assert {entry["subnet_id"] for entry in group["subnets"]} == set(group_ids)
+    assert all(entry["steiner_branch"] is True for entry in group["subnets"])
+    assert calls == calls_before
+    assert Path(board).read_bytes() == board_bytes
+    assert _sha256(board) == board_hash
+    assert _mtime_ns(board) == board_mtime
+    assert sorted(checkpoint_dir.rglob("*.json")) == checkpoint_files
+    assert plan_obj.executed == {sig_id}
+    assert _copper_nodes_for_net(load_pcb(board), "SIG") == sig_copper
+    entry_ids = [entry["subnet_id"] for entry in plan_obj.entries]
+    assert len(entry_ids) == len(set(entry_ids))
+
+
+def test_plan_creation_rejects_duplicate_subnet_ids_with_structured_error(
+    monkeypatch, tools, tmp_path
+):
+    board = _self_pair_board(tmp_path)
+    base = _plan(board, nets=["SIG"], options=_options(max_iterations=1))
+    assert base["success"] is True, base
+    base_plan = routing_tools._ROUTE_PLANS[base["plan_id"]]
+    duplicated = json.loads(json.dumps(base_plan.assignment))
+    assert len(duplicated["subnets"]) == 1
+    duplicated["subnets"].append(json.loads(json.dumps(duplicated["subnets"][0])))
+    duplicated_id = "SIG:R1.1->R2.1"
+
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+    before_files = sorted(path.name for path in Path(board).parent.iterdir())
+    plans_before = set(routing_tools._ROUTE_PLANS)
+    monkeypatch.setattr(routing_tools, "assign_subnets", lambda *args, **kwargs: duplicated)
+    result = _plan(board, nets=["SIG"], options=_options(max_iterations=1))
+    assert result["success"] is False
+    assert result["reason"] == "duplicate_subnet_id"
+    assert "duplicate subnet_id" in result["error"]
+    assert duplicated_id in result["error"]
+    assert result["duplicate_subnet_ids"] == [duplicated_id]
+    assert result["duplicate_subnet_id_counts"] == {duplicated_id: 2}
+    assert result["duplicate_entry_count"] == 1
+    assert {
+        (error["code"], error["subnet_id"], error["count"])
+        for error in result["validation_errors"]
+        if error["code"] == "duplicate_subnet_id"
+    } == {("duplicate_subnet_id", duplicated_id, 2)}
+    assert "plan_id" not in result
+    assert set(routing_tools._ROUTE_PLANS) == plans_before
+    assert _sha256(board) == before_hash
+    assert _mtime_ns(board) == before_mtime
+    assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
+    assert not Path(board + ".bak").exists()
+
+    entry = json.loads(json.dumps(base_plan.entries[0]))
+    with pytest.raises(routing_tools._PlanValidationError) as excinfo:
+        routing_tools._plan_entries({"subnets": [entry, dict(entry)], "unrouted": []})
+    assert excinfo.value.reason == "duplicate_subnet_id"
+    assert excinfo.value.errors[0]["subnet_id"] == duplicated_id
+
+
+def test_replan_rejects_duplicate_existing_and_rebuilt_ids_without_mutation(
+    monkeypatch, tools, tmp_path
+):
+    board = _self_pair_board(tmp_path)
+    plan = _plan(board, nets=None, options=_options(max_iterations=1))
+    assert plan["success"] is True, plan
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    duplicate_entry = json.loads(json.dumps(plan_obj.entries[0]))
+    duplicate_id = duplicate_entry["subnet_id"]
+    plan_obj.entries.append(json.loads(json.dumps(duplicate_entry)))
+    entries_before = json.dumps(plan_obj.entries, sort_keys=True)
+    options_before = dict(plan_obj.options)
+    executed_before = set(plan_obj.executed)
+    assignment_before = json.dumps(plan_obj.assignment, sort_keys=True)
+    map_payload_before = json.dumps(plan_obj.map_payload, sort_keys=True)
+    created_at_before = plan_obj.created_at
+    identity_before = plan_obj.identity
+    before_bytes = Path(board).read_bytes()
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+
+    for kwargs in ({}, {"subnet_ids": [duplicate_id]}):
+        result = _replan(tools, plan["plan_id"], board, **kwargs)
+        assert result["success"] is False
+        assert result["reason"] == "replan_failed"
+        assert "duplicate subnet_id" in result["error"]
+        assert duplicate_id in result["error"]
+        assert "missing: )" not in result["error"]
+        assert result["duplicate_subnet_ids"] == [duplicate_id]
+        assert result["duplicate_subnet_id_counts"] == {duplicate_id: 2}
+        assert result["duplicate_entry_count"] == 1
+        assert any(
+            error["code"] == "duplicate_subnet_id" and error["subnet_id"] == duplicate_id
+            for error in result["validation_errors"]
+        )
+        assert json.dumps(plan_obj.entries, sort_keys=True) == entries_before
+        assert dict(plan_obj.options) == options_before
+        assert set(plan_obj.executed) == executed_before
+        assert json.dumps(plan_obj.assignment, sort_keys=True) == assignment_before
+        assert json.dumps(plan_obj.map_payload, sort_keys=True) == map_payload_before
+        assert plan_obj.created_at == created_at_before
+        assert plan_obj.identity == identity_before
+        assert Path(board).read_bytes() == before_bytes
+        assert _sha256(board) == before_hash
+        assert _mtime_ns(board) == before_mtime
+
+    plan_obj.entries.pop()
+    entries_restored = json.dumps(plan_obj.entries, sort_keys=True)
+    rebuilt = json.loads(json.dumps(plan_obj.assignment))
+    rebuilt["subnets"].append(json.loads(json.dumps(rebuilt["subnets"][0])))
+    rebuilt_id = routing_tools._plan_subnet_id(rebuilt["subnets"][0])
+    monkeypatch.setattr(routing_tools, "assign_subnets", lambda *args, **kwargs: rebuilt)
+    result = _replan(tools, plan["plan_id"], board, subnet_ids=[rebuilt_id])
+    assert result["success"] is False
+    assert result["reason"] == "replan_failed"
+    assert "duplicate subnet_id" in result["error"]
+    assert rebuilt_id in result["error"]
+    assert "missing: )" not in result["error"]
+    assert result["duplicate_subnet_ids"] == [rebuilt_id]
+    assert result["duplicate_subnet_id_counts"] == {rebuilt_id: 2}
+    assert json.dumps(plan_obj.entries, sort_keys=True) == entries_restored
+    assert dict(plan_obj.options) == options_before
+    assert set(plan_obj.executed) == executed_before
+    assert json.dumps(plan_obj.assignment, sort_keys=True) == assignment_before
+    assert json.dumps(plan_obj.map_payload, sort_keys=True) == map_payload_before
+    assert plan_obj.created_at == created_at_before
+    assert plan_obj.identity == identity_before
+    assert Path(board).read_bytes() == before_bytes
+    assert _sha256(board) == before_hash
+    assert not Path(board + ".bak").exists()
+    assert not Path(board).with_name("route-checkpoints").exists()
 
 
 def test_replan_rejects_existing_malformed_entry_without_mutation(tools, board_copy):

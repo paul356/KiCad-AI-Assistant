@@ -242,6 +242,19 @@ instead of relying on any automatic repair:
      `No obstacle-avoiding path ... on layer F.Cu` -> `obstacle_blocked`
      and final DRC/clearance messages -> `clearance_violation`; generic
      layer names never imply `layer_via_restriction`.
+   Plan `subnet_id`s are unique: a logical pin is `(ref, pad_number)`, so
+   footprints declaring several pads with the same number (mounting-hole
+   thermal pads, connector shields, edge-connector fingers) contribute one
+   deterministic representative (the first declared pad, matching
+   `_find_pad_center`) and Stage B never emits a degenerate self-pair
+   (`net:X.Y->X.Y`) or duplicate `subnet_id`.  A net whose pads collapse to
+   one logical pin is not planned; `summary.assigned`/`unassigned` and
+   per-net `subnets`/`pads` count unique logical subnets/pins.  Duplicate
+   `subnet_id` input is a structured validation error
+   (`success: false`, `reason: "duplicate_subnet_id"`, `validation_errors`,
+   `duplicate_subnet_ids`, `duplicate_subnet_id_counts`,
+   `duplicate_entry_count`) creating no plan and leaving the board
+   untouched.
    Dense `anchors` / `layer_sequence` / `via_points` / legacy `cost` are
    NOT in the default report; pass `include_detailed_guide=True`
    (`detail: "full"`) to opt into that legacy/debug view.  Required
@@ -378,11 +391,18 @@ instead of relying on any automatic repair:
    mixed Steiner group to all-withheld `steiner_branch_incomplete`; execute
    and preflight also refuse a planned Steiner leg whose plan-level group
    is incomplete, even with explicit waypoint overrides.  Existing plan
-   entries are validated before selection/filter building;
-   a malformed existing entry, incomplete/malformed rebuild or
-   inconsistent entry set fails with
-   `reason: "replan_failed"` and leaves the plan unchanged (create a fresh
-   plan with `pcb_route_plan`).  Replan never prunes the plan registry.
+   entries and rebuilt entries are validated as a full list before
+   selection/dict conversion; duplicate `subnet_id`s fail with
+   `reason: "replan_failed"`, an actionable error naming the duplicate
+   id/count, and structured `validation_errors`/`duplicate_subnet_ids`/
+   `duplicate_subnet_id_counts`/`duplicate_entry_count` (never an empty
+   `missing:` inconsistency), leaving plan/board/registry unchanged.  A
+   malformed existing entry, incomplete/malformed rebuild or inconsistent
+   entry set fails with `reason: "replan_failed"` and leaves the plan
+   unchanged (create a fresh plan with `pcb_route_plan`).  Valid unique-ID
+   solo non-Steiner subnets and complete Steiner branch groups replan
+   normally while preserving executed copper and never auto-executing.
+   Replan never prunes the plan registry.
 6. **Review independently**: call **run_drc_check** (and `get_ratsnest` /
    `list_tracks`), then decide whether to replan, adjust selected
    nets/order or explicit overrides, delete bad copper with

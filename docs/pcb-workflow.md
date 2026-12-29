@@ -56,7 +56,17 @@ plan executes as a no-op with no checkpoint.
      `null` and lists are rejected at the MCP boundary before planning.
      Dense per-node anchors/layer sequences/via coordinates are only
      returned with `include_detailed_guide=True` for debug/backward
-     inspection.
+     inspection.  Plan `subnet_id`s are unique: a logical pin is
+     `(ref, pad_number)`, so multi-pad same-number footprints (mounting
+     holes, connector shields, edge fingers) yield one deterministic
+     representative and never degenerate self-pair subnets
+     (`net:X.Y->X.Y`); a net collapsing to one logical pin is not planned.
+     `assigned`/`unassigned` and per-net `subnets`/`pads` count those
+     unique logical subnets/pins.  Duplicate `subnet_id`s are a structured
+     validation error (`success: false`, `reason: "duplicate_subnet_id"`,
+     `validation_errors`, `duplicate_subnet_ids`,
+     `duplicate_subnet_id_counts`, `duplicate_entry_count`) with no plan
+     created and the board untouched.
    - `pcb_route_preflight` (read-only, same selector/overrides as execute)
      evaluates each selected subnet through the same PNS dry-run and gates
      without writing copper, `.bak` or checkpoints and without mutating or
@@ -139,9 +149,16 @@ plan executes as a no-op with no checkpoint.
      `pres_fac_mult`, `pres_fac_cap`, `history_growth`, `via_penalty_mm`);
      structural Stage-A options (`pitch_mm`, `track_width_mm`,
      `clearance_mm`, `via_diameter_mm`) require a fresh `pcb_route_plan`
-     and are rejected before any mutation.  The plan registry is never
-     pruned by preflight/replan; error paths and expired plans leave every
-     entry unchanged.
+     and are rejected before any mutation.  Existing and rebuilt entries
+     are validated as a full list before selection/dict conversion;
+     duplicate `subnet_id`s fail with `reason: "replan_failed"`, explicit
+     duplicate fields/`validation_errors` and an actionable error naming
+     the duplicate id/count (never an empty `missing:` list), leaving the
+     plan/board/registry unchanged.  Valid unique-ID solo non-Steiner
+     subnets and complete Steiner branch groups replan successfully while
+     preserving executed copper and never auto-executing.  The plan
+     registry is never pruned by preflight/replan; error paths and expired
+     plans leave every entry unchanged.
    - Stage-C clearance propagation (#552): `pcb_route_preflight` and
      `pcb_route_execute` build every `RouteRequest` with the plan's
      `width=track_width_mm` and `clearance=clearance_mm`, including

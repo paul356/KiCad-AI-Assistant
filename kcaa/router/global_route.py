@@ -443,8 +443,19 @@ def _pitch_mm(value: Any, name: str = "pitch_mm") -> float:
 
 
 def _collect_pads(data: list[Any], layer_index: dict[str, int]) -> list[_Pad]:
-    """Collect net-connected pads from the board's footprints."""
+    """Collect one pad per logical pin from the board's footprints.
+
+    A footprint may declare several pads with the same number (mounting-hole
+    thermal pads, connector shield pads, edge-connector fingers).  KiCad
+    identifies a physical connection by ``(ref, pad_name)``, so those pads
+    are one logical pin and must not become separate routing endpoints or
+    degenerate self-pair subnets.  Keep the first declared pad per
+    ``(ref, pad_name)``: that is the same pad :func:`_find_pad_center`
+    resolves without a layer, and ``center`` deliberately comes from that
+    helper so Stage B and Stage C agree on the physical location.
+    """
     pads: list[_Pad] = []
+    seen_pins: set[tuple[str, str]] = set()
     for item in data:
         if not (isinstance(item, list) and item and sym_str(item[0]) == "footprint"):
             continue
@@ -454,10 +465,14 @@ def _collect_pads(data: list[Any], layer_index: dict[str, int]) -> list[_Pad]:
         for sub in item:
             if not (isinstance(sub, list) and sub and str(sub[0]) == "pad"):
                 continue
+            name = _get_pad_name(sub)
+            pin_key = (ref, name)
+            if pin_key in seen_pins:
+                continue
+            seen_pins.add(pin_key)
             net = _get_net(sub)
             if net is None:
                 continue
-            name = _get_pad_name(sub)
             center = _find_pad_center(data, ref, name)
             if center is None:
                 continue
@@ -616,6 +631,10 @@ def _mst_edges(
     candidates: list[tuple[float, tuple[Any, ...], tuple[Any, ...], int, int]] = []
     for left in range(count):
         for right in range(left + 1, count):
+            if pads[left].endpoint_key == pads[right].endpoint_key:
+                # One logical pin cannot connect to itself; duplicate pad
+                # instances must never produce a degenerate self-pair edge.
+                continue
             if cost is not None:
                 weight = cost(pads[left], pads[right])
             else:
@@ -834,6 +853,8 @@ def _tree_subnets(net: str, points: list[_Pad], edges: list[tuple[int, int]]) ->
     subnets: list[_Subnet] = []
     for left, right in edges:
         first, second = points[left], points[right]
+        if first.endpoint_key == second.endpoint_key:
+            continue
         if second.order_key < first.order_key:
             first, second = second, first
         subnets.append(_Subnet(net=net, a=first, b=second))
@@ -1078,19 +1099,40 @@ def _steiner_subnets(
     return _grid_steiner_subnets(net_pads, bounded_cost, layers, congestion_map)
 
 
+def _logical_pads(pads: list[_Pad]) -> list[_Pad]:
+    """Collapse duplicate logical pins deterministically (sorted order).
+
+    Real pads are identified by ``(ref, pad_name)``; synthetic Steiner points
+    each have a unique centre-encoded name and pass through untouched.
+    """
+    unique: list[_Pad] = []
+    seen: set[tuple[str, str]] = set()
+    for pad in sorted(pads, key=lambda point: point.order_key):
+        if pad.endpoint_key in seen:
+            continue
+        seen.add(pad.endpoint_key)
+        unique.append(pad)
+    return unique
+
+
 def _decompose_net(
     net_pads: list[_Pad],
     cost: Callable[[_Pad, _Pad], float] | None,
     congestion_map: dict[str, Any] | None,
 ) -> list[_Subnet]:
     """Decompose one net, preferring Steiner and falling back to the MST."""
-    steiner = _steiner_subnets(net_pads, cost, congestion_map)
+    logical_pads = _logical_pads(net_pads)
+    if len(logical_pads) < 2:
+        return []
+    steiner = _steiner_subnets(logical_pads, cost, congestion_map)
     if steiner is not None:
         return steiner
-    net = net_pads[0].net
+    net = logical_pads[0].net
     subnets: list[_Subnet] = []
-    for left, right in _mst_edges(net_pads, cost):
-        first, second = net_pads[left], net_pads[right]
+    for left, right in _mst_edges(logical_pads, cost):
+        first, second = logical_pads[left], logical_pads[right]
+        if first.endpoint_key == second.endpoint_key:
+            continue
         if second.order_key < first.order_key:
             first, second = second, first
         subnets.append(_Subnet(net=net, a=first, b=second))
@@ -1155,7 +1197,7 @@ def build_subnets(
 
     subnets: list[_Subnet] = []
     for net in selected_nets:
-        net_pads = sorted(by_net[net], key=lambda pad: pad.order_key)
+        net_pads = _logical_pads(by_net[net])
         if len(net_pads) < 2:
             continue
         subnets.extend(_decompose_net(net_pads, cost, congestion_map))

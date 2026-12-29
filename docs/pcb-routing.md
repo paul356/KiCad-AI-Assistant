@@ -295,6 +295,25 @@ stored and the board is untouched), and direct tool calls return
 `{"error": "include_... must be a JSON boolean (true/false); ..."}`.
 No new dependencies and no `kicad-cli` are required.
 
+**Subnet identity and uniqueness (#553).**  A plan entry's `subnet_id` is
+`<net>:<from_ref>.<from_pad>-><to_ref>.<to_pad>`.  A logical pin is
+`(ref, pad_number)`: footprints that declare several pads with the same
+number (mounting-hole thermal pads, connector shield pads, edge-connector
+fingers) contribute exactly one deterministic representative — the first
+declared pad, matching `_find_pad_center`'s layerless lookup — so Stage B
+never emits a degenerate self-pair (`net:X.Y->X.Y`) or duplicate
+`subnet_id`.  A net whose pads collapse to one logical pin (for example a
+shield net containing only repeated pad `6` instances) is not a multi-pad
+net and is not planned; distinct pad numbers and normal nets are
+unaffected.  `summary.assigned` / `summary.unassigned` and per-net
+`subnets` / `pads` count these unique logical subnets and pins honestly.
+Duplicate `subnet_id` entries are rejected by a shared validator before
+any dict conversion: `pcb_route_plan` returns `success: false`,
+`reason: "duplicate_subnet_id"`, an actionable `error`,
+`validation_errors` (`code: "duplicate_subnet_id"`, `subnet_id`, `count`,
+`message`), `duplicate_subnet_ids`, `duplicate_subnet_id_counts` and
+`duplicate_entry_count`, and creates no plan (board untouched).
+
 The result carries an opaque `plan_id` bound to the board file fingerprint,
 the validated options and the current assignment state, plus a concise
 self-contained LLM-readable report.  Default (`detail: "soft"`):
@@ -368,10 +387,14 @@ The report is deterministic and read-only:
   stable and derived from sorted keys; the input order of `nets` does not
   affect the report.  No timestamps or random values appear in the report.
 * Iteration control is deterministic and read-only: small-budget
-  `plan -> review -> adjust -> plan` loops work by calling `pcb_route_plan`
-  again with adjusted `max_iterations` / `stagnation_patience` (or other
-  options), and `pcb_route_replan` can adjust Stage-B negotiation options
-  for remaining subnets without writing the board.  Structural Stage-A
+  `plan -> review -> adjust -> plan` loops work by calling
+  `pcb_route_plan` again with adjusted `max_iterations` /
+  `stagnation_patience` (or other options), and `pcb_route_replan` can
+  adjust Stage-B negotiation options
+  for remaining subnets without writing the board.  Every plan entry has a
+  unique `subnet_id`: duplicate logical pins are collapsed before
+  decomposition (no self-pair subnets) and duplicate IDs are a structured
+  validation error rather than silently collapsed.  Structural Stage-A
   options (`pitch_mm`, `track_width_mm`, `clearance_mm`, `via_diameter_mm`)
   require a fresh `pcb_route_plan` instead of a partial replan.
 * Failure taxonomy: planning `unrouted` entries and execution/preflight
@@ -737,8 +760,19 @@ replanned = await pcb_route_replan(
   read-only: no copper writes, no `.bak` and no checkpoint; existing
   successful copper and the plan identity (`plan_id`, board binding,
   `created_at`, `executed` set, unselected/executed entries) are
-  preserved.  Only the selected entries are replaced; duplicate ids are
-  deduped in plan order.
+  preserved.  Only the selected entries are replaced; duplicate requested
+  ids are deduped in plan order.
+* Existing plan entries and rebuilt entries are validated as a full list
+  before selection/dict conversion.  A duplicate `subnet_id` is reported
+  explicitly with `reason: "replan_failed"`, actionable `error` naming the
+  duplicate id/count, `validation_errors` (`code: "duplicate_subnet_id"`,
+  `subnet_id`, `count`), `duplicate_subnet_ids`,
+  `duplicate_subnet_id_counts` and `duplicate_entry_count`; it is never
+  collapsed by dict conversion or reported as an empty `missing:` list.
+  Plan/board/registry stay unchanged (create a new plan with
+  `pcb_route_plan`).  Valid unique-ID solo non-Steiner subnets and
+  complete Steiner branch groups replan normally while preserving
+  executed copper and never auto-executing.
 * `subnet_ids=None` selects all remaining (non-executed) entries including
   previously failed/unrouted ones.  An explicit list must be non-empty,
   contain only strings known to the plan and may not include already
