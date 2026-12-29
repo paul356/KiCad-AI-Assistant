@@ -270,7 +270,8 @@ selectors and replanned plans.  Effective clearance precedence is strict:
   explicit clearance given: use the explicit clearance directly;
 * explicit clearance absent: preserve the design-rule lookup and fail
   loudly with an actionable error if rules are unavailable (the message
-  names `clearance=` and `options.clearance_mm`);
+  names `clearance=` on the manual tools, `options.clearance_mm` when
+  creating a plan with `pcb_route_plan`, and `RouteRequest.clearance`);
 * malformed/corrupt `.kicad_pro` (unreadable/non-UTF-8, invalid JSON,
   explicit `null` or non-object `board`/`design_settings`/`rules`, or
   non-numeric values for known numeric design rules such as `min_clearance`
@@ -290,11 +291,20 @@ section, e.g. a reference board copied without its project) the explicit
 value is used directly; a malformed/corrupt `.kicad_pro` still fails
 loudly (never silently bypassed).  Clearance stays a floor/fallback, not
 an unrestrained knob; via sizing, corner shape and shove behavior are
-unchanged.  Invalid values (bool, `<= 0`, NaN/inf, non-number/string)
-are rejected before any board lock/lookup/write, leaving the board
-byte-identical with no `.bak`/checkpoint.  The error message names the
-MCP parameters: `clearance=` on `pcb_route_pad_to_pad`/
-`pcb_route_points`, `options.clearance_mm` for route plans, and
+unchanged.  MCP schema validation rejects booleans and strings (for
+example `true` or `"0.2"`) before the handler with an MCP validation error
+(`ToolError`), not the structured error payload.  Admitted numeric values
+such as `0` or negative numbers reach the handler and return the
+structured `{"error": "clearance must be a positive finite number, got
+..."}` before any board lock/lookup/write, leaving the board
+byte-identical with no `.bak`/checkpoint.  Direct calls bypass MCP schema
+validation and return that structured error for all invalid values
+(booleans, `<= 0`, NaN/inf, non-number/string); standard JSON cannot
+represent NaN/inf (the FastMCP client sends `null`).  The error message
+names the MCP parameters: `clearance=` on `pcb_route_pad_to_pad`/
+`pcb_route_points`, `options.clearance_mm` when creating a plan with
+`pcb_route_plan` (`pcb_route_preflight`/`pcb_route_execute` use the plan's
+stored options, and `pcb_route_replan` cannot change Stage-A options), and
 `RouteRequest.clearance` for direct router use.  `pcb_route_diff_pair`
 stays unchanged: its `gap`/`via_gap` are coupled pair spacing, not board
 clearance, and board clearance still comes only from project design
@@ -1640,8 +1650,11 @@ Signature and inputs:
   effective clearance is `max(project_clearance, clearance)`; missing or
   unavailable rules use the explicit value directly; a malformed or
   corrupt `.kicad_pro` still fails loudly; invalid values are rejected
-  before any board lock/lookup/write.  Stage-C plan requests populate
-  `RouteRequest.clearance` from `options.clearance_mm`.
+  before any board lock/lookup/write using the same MCP-schema/direct-call
+  validation split as above (booleans/strings fail MCP schema validation
+  before the handler; admitted non-positive numbers return the structured
+  error).  Stage-C plan requests populate `RouteRequest.clearance` from
+  `options.clearance_mm`.
 * `algorithm=None` defaults to `"pns"` for vision-capable models and
   `"astar"` for text-only models.  `waypoints` uses the same schema and
   rules as `pcb_route_pad_to_pad` (soft `waypoint` and `via` anchors);
@@ -1921,11 +1934,11 @@ config and rare tweaks (``layer_hint``, ``via_pairs``,
 ``"shove"`` (the walkaround-only variant and the ``strategy`` /
 ``corner_mode`` / via-size / ``grid_resolution`` parameters were removed
 2026-10-10 — corner shape is fixed mitered45 and via sizes resolve from
-the board's design rules and netclasses.  `clearance` is an optional
+the board's design rules and netclasses).  `clearance` is an optional
 explicit floor/fallback (default `None` resolves from design rules;
 `max(project_clearance, explicit)` when project rules resolve; explicit
 only when rules are unavailable; malformed `.kicad_pro` still fails
-loudly), not an unrestricted knob; `pcb_route_diff_pair` is unchanged).
+loudly), not an unrestricted knob; `pcb_route_diff_pair` is unchanged.
 
 The router walks the pad-exit points of `R1.2` and `C1.2` and A*'s a
 visibility graph over the obstacle-free regions.  The track is added

@@ -59,9 +59,12 @@ rework — use its evidence to decide which explicit routing tool to call next.
    rules the effective clearance is ``max(project, explicit)`` — never
    smaller than either; without rules the explicit value is used
    directly; a malformed `.kicad_pro` still fails loudly; default
-   ``None`` keeps design-rule-only behavior.  Via sizing, corner shape
-   and shove depth remain fixed design-rule/engine values — no other
-   knobs.
+   ``None`` keeps design-rule-only behavior.  Invalid values are rejected
+   before board lock/write: MCP schema validation rejects booleans/strings
+   before the handler, while admitted non-positive numbers (and all
+   invalid direct-call values) return the structured error.  Via sizing,
+   corner shape and shove depth remain fixed design-rule/engine values —
+   no other knobs.
 4. On a route failure, read the error message, look at the latest layer
    render, and retry with a different ``options["layer_hint"]``, a
    different pair, or a via transition.  Do not silently repeat the

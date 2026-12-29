@@ -228,8 +228,12 @@ plan executes as a no-op with no checkpoint.
      invalid JSON, explicit `null`/non-object nested sections, or non-numeric
      known design-rule values) still fails loudly;
      if neither project rules nor explicit clearance is available, the
-     structured error names `clearance=` and `options.clearance_mm`.
-     Manual fallback on `.kicad_pcb`-only/reference boards:
+     structured error names `clearance=` on the manual tools,
+     `options.clearance_mm` when creating a plan with `pcb_route_plan`
+     (`pcb_route_preflight`/`pcb_route_execute` use the plan's stored
+     options, and `pcb_route_replan` cannot change Stage-A options), and
+     `RouteRequest.clearance`.  Manual fallback on
+     `.kicad_pcb`-only/reference boards:
      `pcb_route_pad_to_pad` and `pcb_route_points` accept optional
      top-level `clearance` (propagated to `RouteRequest.clearance`);
      supply `width` + `clearance` when project design rules are missing.
@@ -238,9 +242,12 @@ plan executes as a no-op with no checkpoint.
      either source, so thresholds are never silently relaxed; without
      rules the explicit value is used directly; a malformed `.kicad_pro`
      still fails loudly; default `None` preserves the design-rule-only
-     behavior and actionable missing-clearance error.  Invalid values
-     are rejected before any board lock/lookup/write (no `.bak`/
-     checkpoint).  `pcb_route_diff_pair` is unchanged: its `gap`/
+     behavior and actionable missing-clearance error.  Invalid clearance
+     values are rejected before any board lock/lookup/write (no `.bak`/
+     checkpoint): MCP schema validation rejects booleans/strings before
+     the handler, admitted non-positive numbers return the structured
+     error, and direct calls return that structured error for all invalid
+     values (including NaN/inf).  `pcb_route_diff_pair` is unchanged: its `gap`/
      `via_gap` are coupled spacing, not board clearance, and it still
      requires project design rules.  Stage A/B coarse planning is
      unchanged.

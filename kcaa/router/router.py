@@ -559,11 +559,12 @@ def auto_route_pair(
         if explicit_clearance is None:
             raise RouteFailure(
                 f"Cannot determine clearance: {exc}. "
-                "Pass clearance= on pcb_route_pad_to_pad/pcb_route_points, "
-                "options.clearance_mm in a route plan (pcb_route_plan/"
-                "pcb_route_preflight/pcb_route_replan/pcb_route_execute), or "
-                "RouteRequest.clearance for direct router use to route without "
-                "project design rules."
+                "Pass clearance= on pcb_route_pad_to_pad/pcb_route_points, set "
+                "options.clearance_mm when creating a route plan with "
+                "pcb_route_plan (pcb_route_preflight/pcb_route_execute use the "
+                "plan's stored options, and pcb_route_replan cannot change "
+                "Stage-A options), or set RouteRequest.clearance for direct "
+                "router use to route without project design rules."
             ) from exc
         clearance = explicit_clearance
     else:

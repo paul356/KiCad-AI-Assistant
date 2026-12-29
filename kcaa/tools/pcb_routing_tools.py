@@ -6707,6 +6707,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 no design-rules section) the explicit value is used
                 directly.  A malformed/corrupt ``.kicad_pro`` is never
                 bypassed.  Must be a positive finite non-boolean number.
+                MCP schema validation rejects boolean/string values before
+                this handler; admitted non-positive numbers and invalid
+                direct-call values (including NaN/inf) return the structured
+                ``clearance must be a positive finite number`` error before
+                any board lock/lookup/write.
             algorithm: ``pns`` (walkaround + shove engine) or ``astar``
                 (grid-based A* planner); ``None`` (default) auto-selects:
                 ``pns`` for vision-capable models, ``astar`` for
@@ -7142,7 +7147,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         applied in this tool).
 
         An invalid top-level ``clearance`` is rejected before any board
-        lock/lookup or write (nothing is written, no ``.bak``).
+        lock/lookup or write (nothing is written, no ``.bak``): MCP schema
+        validation rejects boolean/string values before this handler, while
+        admitted non-positive numbers and invalid direct-call values
+        (including NaN/inf) return the structured ``clearance must be a
+        positive finite number`` error.
 
         Endpoint validation (before routing and under the per-board lock;
         nothing is written and no ``.bak`` is created on rejection):
@@ -7266,7 +7275,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 project rules are unavailable (no ``.kicad_pro`` or no
                 design-rules section) the explicit value is used directly;
                 a malformed/corrupt ``.kicad_pro`` still fails loudly.  Must
-                be a positive finite non-boolean number.
+                be a positive finite non-boolean number.  MCP schema
+                validation rejects boolean/string values before this
+                handler; admitted non-positive numbers and invalid direct-call
+                values (including NaN/inf) return the structured ``clearance
+                must be a positive finite number`` error before any board
+                lock/lookup/write.
             algorithm: ``pns`` (walkaround + shove) or ``astar`` (grid
                 planner); ``None`` (default) auto-selects ``pns`` for
                 vision-capable models and ``astar`` otherwise.
@@ -7322,12 +7336,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             A rendered route image rides the image content block when
             rendering is enabled (JSON envelope has no ``route_png`` key).
             Failures return ``{"error": ...}`` (with ``failed_path`` when
-            the router reports one), invalid ``clearance`` or opt-in flags
-            return ``{"error": ...}`` before any board lock/lookup, endpoint
-            validation errors return a structured ``{"error": ..., "reason":
-            ..., "net": ..., "written": false, "backup_path": null}``
-            payload before any routing, and the connectivity guards return
-            the #482 shape (``already_connected`` / ``same_net_contact`` /
+            the router reports one).  Invalid ``clearance`` or opt-in flags
+            are rejected before any board lock/lookup: MCP schema validation
+            rejects boolean/string ``clearance`` before the handler, while
+            admitted non-positive numbers and direct-call invalid values
+            return structured ``{"error": ...}``; direct calls also return
+            ``{"error": ...}`` for invalid opt-in flags.  Endpoint validation
+            errors return a structured ``{"error": ..., "reason": ...,
+            "net": ..., "written": false, "backup_path": null}`` payload
+            before any routing, and the connectivity guards return the #482
+            shape (``already_connected`` / ``same_net_contact`` /
             ``connectivity_regression``).
         """
         if clearance is not None:

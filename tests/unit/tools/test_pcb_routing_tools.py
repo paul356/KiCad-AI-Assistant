@@ -878,6 +878,8 @@ class TestManualExplicitClearance:
         assert "pcb_route_pad_to_pad" in msg
         assert "pcb_route_points" in msg
         assert "options.clearance_mm" in msg
+        assert "pcb_route_plan" in msg
+        assert "pcb_route_replan" in msg
         assert board.read_bytes() == before
         assert not os.path.exists(str(board) + ".bak")
 
@@ -1040,6 +1042,81 @@ class TestManualClearanceMcpBoundary:
         asyncio.run(scenario())
         assert board.read_bytes() == before
         assert not os.path.exists(str(board) + ".bak")
+
+    def test_mcp_boundary_rejects_bool_and_string_zero_structured(
+        self, tmp_path, routable_board, isolated_project_search, monkeypatch
+    ):
+        from fastmcp import Client
+        from fastmcp.exceptions import ToolError
+
+        from kcaa.server import create_server
+
+        monkeypatch.delenv("KICAD_MCP_PROFILE", raising=False)
+        board = _no_pro_board(tmp_path, name="mcp_boundary")
+        before = board.read_bytes()
+        project_before = Path(routable_board).read_bytes()
+
+        calls = {
+            "pcb_route_pad_to_pad": {
+                "pcb_path": str(board),
+                "ref_a": "R1",
+                "pad_a": "1",
+                "ref_b": "C1",
+                "pad_b": "1",
+                "net": "VCC",
+                "width": 0.25,
+                "algorithm": "pns",
+                "dry_run": True,
+            },
+            "pcb_route_points": {
+                "pcb_path": str(board),
+                "net": "VCC",
+                "start": {"x": 29.5, "y": 30.0, "layer": "F.Cu"},
+                "end": {"x": 60.0, "y": 39.5, "layer": "F.Cu"},
+                "width": 0.25,
+                "algorithm": "pns",
+                "dry_run": True,
+            },
+        }
+
+        async def scenario():
+            server = create_server(profile="plugin")
+            async with Client(server) as client:
+                for name, base in calls.items():
+                    for invalid in (True, False, "0.2"):
+                        with pytest.raises(ToolError) as excinfo:
+                            await client.call_tool(name, {**base, "clearance": invalid})
+                        msg = str(excinfo.value)
+                        assert "clearance" in msg, (name, invalid, msg)
+                        assert (
+                            "validation error" in msg.lower()
+                            or "Input should be a valid number" in msg
+                        ), (name, invalid, msg)
+
+                    zero_result = await client.call_tool(name, {**base, "clearance": 0})
+                    zero_payload = _mcp_result_payload(zero_result)
+                    assert "clearance must be a positive finite number" in zero_payload.get(
+                        "error", ""
+                    ), (name, zero_payload)
+
+                for name, base in calls.items():
+                    project_call = dict(base, pcb_path=routable_board)
+                    for clearance_arg in ({}, {"clearance": None}):
+                        result = await client.call_tool(name, {**project_call, **clearance_arg})
+                        payload = _mcp_result_payload(result)
+                        assert "error" not in payload, (
+                            name,
+                            clearance_arg,
+                            payload,
+                        )
+                        assert payload["segment_count"] > 0
+                        assert payload["dry_run"] is True
+
+        asyncio.run(scenario())
+        assert board.read_bytes() == before
+        assert Path(routable_board).read_bytes() == project_before
+        assert not os.path.exists(str(board) + ".bak")
+        assert not os.path.exists(routable_board + ".bak")
 
 
 class TestPcbRouteStrategy:

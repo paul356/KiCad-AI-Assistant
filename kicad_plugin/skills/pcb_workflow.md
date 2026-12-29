@@ -81,7 +81,9 @@ yet legally placed.  Continue with the placement/outline steps below.
    `.kicad_pro` (unreadable/non-UTF-8, invalid JSON, explicit `null`/non-object
    nested sections, non-numeric known design-rule values) and a missing-both
    case still fail loudly (the error names `clearance=` on the manual
-   tools, `options.clearance_mm` for plans, and
+   tools, `options.clearance_mm` when creating a plan with
+   `pcb_route_plan` — preflight/execute use the plan's stored options,
+   and replan cannot change Stage-A options — and
    `RouteRequest.clearance`).  For `.kicad_pcb`-only/reference boards
    without `.kicad_pro`, manual fallback `pcb_route_pad_to_pad` /
    `pcb_route_points` must pass both `width` and `clearance`; with

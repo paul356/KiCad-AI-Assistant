@@ -541,6 +541,8 @@ class TestManualPointsExplicitClearance:
         assert "pcb_route_points" in msg
         assert "pcb_route_pad_to_pad" in msg
         assert "options.clearance_mm" in msg
+        assert "pcb_route_plan" in msg
+        assert "pcb_route_replan" in msg
         assert _bytes(board) == before
         assert not os.path.exists(board + ".bak")
 

@@ -1112,19 +1112,29 @@ incomplete/malformed, duplicated or inconsistent.
 `pcb_route_points(..., clearance=None)` accept an optional top-level
 `clearance` (`number | null`, default `null`) propagated to
 `RouteRequest.clearance`; the parameter is appended after existing
-parameters so positional/keyword callers stay compatible.  Validation
-rejects boolean, `<= 0`, NaN/inf and non-numeric values before any board
-lock/lookup/write with a structured error (`clearance must be a positive
-finite number, got ...`) and leaves the board byte-identical (no `.bak`/
-checkpoint).  `None` (default) preserves the existing design-rule-only
+parameters so positional/keyword callers stay compatible.  The schema is
+strict: MCP schema validation rejects booleans and strings (for example
+`true` or `"0.2"`) before the handler with an MCP validation error
+(`ToolError`), not the structured error payload.  Admitted numeric values
+such as `0` or negative numbers reach the handler and return the
+structured `{"error": "clearance must be a positive finite number, got
+..."}` before any board lock/lookup/write, leaving the board
+byte-identical (no `.bak`/checkpoint).  Direct calls bypass MCP schema
+coercion and return that same structured error for all invalid values
+(booleans, `<= 0`, NaN/inf, non-numeric/string); standard JSON cannot
+represent NaN/inf, and the FastMCP client sends `null` for them.  `None`/
+omitted (default) is accepted and preserves the existing design-rule-only
 lookup and actionable `Cannot determine clearance` error.  With resolvable
 project design rules the effective clearance is
 `max(project_clearance, explicit_clearance)` (never smaller than either);
 when project rules are unavailable (no `.kicad_pro` or no design-rules
 section) the explicit value is used directly; a malformed/corrupt
 `.kicad_pro` still fails loudly.  The missing-clearance error names
-`clearance=` on both manual tools, `options.clearance_mm` for route plans,
-and `RouteRequest.clearance` for direct router use.  The `options` contract
+`clearance=` on both manual tools, `options.clearance_mm` when creating a
+plan with `pcb_route_plan` (`pcb_route_preflight`/`pcb_route_execute` use
+the plan's stored options, and `pcb_route_replan` cannot change Stage-A
+options), and `RouteRequest.clearance` for direct router use.  The `options`
+contract
 (`via_pairs`, `turn_penalty`, `layer_hint`), connectivity guards,
 waypoint/dry-run behavior and write/backup semantics are unchanged.
 `pcb_route_diff_pair` is unchanged: its `gap`/`via_gap` are coupled pair

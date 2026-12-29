@@ -467,6 +467,9 @@ def test_auto_route_pair_explicit_width_still_needs_clearance_source(
     assert "clearance" in msg.lower()
     assert "clearance=" in msg
     assert "options.clearance_mm" in msg
+    assert "pcb_route_plan" in msg
+    assert "pcb_route_replan" in msg
+    assert "RouteRequest.clearance" in msg
 
 
 def test_auto_route_pair_routes_without_pro_using_explicit_clearance(
