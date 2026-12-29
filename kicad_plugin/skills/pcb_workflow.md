@@ -80,8 +80,16 @@ yet legally placed.  Continue with the placement/outline steps below.
    uses the explicit plan clearance directly, while a malformed/corrupt
    `.kicad_pro` (unreadable/non-UTF-8, invalid JSON, explicit `null`/non-object
    nested sections, non-numeric known design-rule values) and a missing-both
-   case still fail loudly (the error names `clearance=`
-   and `options.clearance_mm`).  Keep the selected
+   case still fail loudly (the error names `clearance=` on the manual
+   tools, `options.clearance_mm` for plans, and
+   `RouteRequest.clearance`).  For `.kicad_pcb`-only/reference boards
+   without `.kicad_pro`, manual fallback `pcb_route_pad_to_pad` /
+   `pcb_route_points` must pass both `width` and `clearance`; with
+   project rules effective clearance is `max(project, explicit)` (never
+   a silent relaxation), missing rules use explicit directly, malformed
+   `.kicad_pro` still fails loudly, and default `None` keeps
+   design-rule-only behavior.  `pcb_route_diff_pair` keeps its pair-gap
+   contract and still needs project design rules.  Keep the selected
    `pcb_route_plan` / `pcb_route_preflight` / `pcb_route_execute` evidence
    separate from later repairs; never report a failed execute as a pass.
 2. Call **pcb_route_preflight** (read-only, same selector/overrides

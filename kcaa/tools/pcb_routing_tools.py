@@ -63,12 +63,12 @@ import os
 import re
 import threading
 import time
-from typing import Any
+from typing import Annotated, Any
 import uuid
 
 from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
-from pydantic import StrictBool
+from pydantic import Field, StrictBool
 import sexpdata
 from shapely.geometry import LineString, Point, box
 from shapely.ops import nearest_points, unary_union
@@ -6637,6 +6637,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         options: dict | None = None,
         allow_redundant: bool = False,
         allow_same_net_contact: bool = False,
+        clearance: Annotated[float, Field(strict=True)] | None = None,
     ) -> tuple[str, Image] | str:
         """Connect two pads with an obstacle-avoiding track, optionally across layers.
 
@@ -6657,9 +6658,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         linearized (see plan §3.3).
 
         ``options`` bundles the optional tuning knobs; omit it (or pass
-        ``{}``) for defaults.  Board-stable config lives here;
-        clearing, via sizing, corner shape, and shove depth are NOT
-        knobs — they come from the board's design rules and netclasses.
+        ``{}``) for defaults.  Board-stable config lives here; via sizing,
+        corner shape, and shove depth are NOT knobs — they come from the
+        board's design rules and netclasses.  Clearance resolves from the
+        board's design rules; the optional top-level ``clearance`` is an
+        explicit minimum/fallback, not an unrestrained knob (see below).
 
         Interface v3: the VLM control surface — ``waypoints``, ``dry_run``
         — lives at the TOP LEVEL (the caller touches these often);
@@ -6672,7 +6675,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         The track's width defaults to the net's netclass ``track_width`` from
         the matching ``.kicad_pro`` (or 0.25 mm if no project file is
         found).  Clearance is taken from the board's effective design rules
-        (see :mod:`kcaa.utils.pcb_design_rules`).
+        (see :mod:`kcaa.utils.pcb_design_rules`) unless an explicit
+        top-level ``clearance`` is supplied: with resolvable project rules
+        the effective clearance is ``max(project_clearance, clearance)``;
+        when project rules are unavailable (no ``.kicad_pro`` or no
+        design-rules section) the explicit value is used directly; a
+        malformed/corrupt ``.kicad_pro`` still fails loudly.  ``None``
+        (default) preserves the design-rule-only behavior and the existing
+        actionable error when rules are missing.
 
         Layer selection is automatic: SMD pads use their fixed layer;
         thru-hole pads pick a shared copper layer, preferring the
@@ -6688,6 +6698,15 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             ctx: MCP context (unused).
             width: Override the netclass track width (mm).  ``None`` uses the
                 DRC default for the net.
+            clearance: Optional explicit minimum clearance (mm).  ``None``
+                (default) uses the board's design rules only.  When project
+                design rules resolve, effective clearance is
+                ``max(project_clearance, clearance)`` (never smaller than
+                either); when rules are unavailable (for example a reference
+                board copied without its ``.kicad_pro``, or a project with
+                no design-rules section) the explicit value is used
+                directly.  A malformed/corrupt ``.kicad_pro`` is never
+                bypassed.  Must be a positive finite non-boolean number.
             algorithm: ``pns`` (walkaround + shove engine) or ``astar``
                 (grid-based A* planner); ``None`` (default) auto-selects:
                 ``pns`` for vision-capable models, ``astar`` for
@@ -6818,6 +6837,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             — same convention as ``export_pcb_layer_image``.  When the
             render is unavailable the result is the bare JSON text.
         """
+        if clearance is not None:
+            try:
+                clearance = _positive_float(clearance, "clearance")
+            except ValueError as exc:
+                return {"error": str(exc)}
         if not isinstance(allow_redundant, bool):
             return {"error": "allow_redundant must be a bool"}
         if not isinstance(allow_same_net_contact, bool):
@@ -6845,6 +6869,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             net=net,
             layer_hint=layer_hint,
             width=width,
+            clearance=clearance,
             via_pairs=via_pairs,
             turn_penalty=turn_penalty,
             algorithm=algorithm,
@@ -7100,6 +7125,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         options: dict | None = None,
         allow_redundant: bool = False,
         allow_same_net_contact: bool = False,
+        clearance: Annotated[float, Field(strict=True)] | None = None,
     ) -> tuple[str, Image] | str:
         """Route a track between two arbitrary points on a net's existing copper.
 
@@ -7114,6 +7140,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         PCB coordinates: mm, +X right, **+Y down**, rotation
         **CCW-positive on screen** (KiCad PCB convention; no rotation math is
         applied in this tool).
+
+        An invalid top-level ``clearance`` is rejected before any board
+        lock/lookup or write (nothing is written, no ``.bak``).
 
         Endpoint validation (before routing and under the per-board lock;
         nothing is written and no ``.bak`` is created on rejection):
@@ -7210,9 +7239,13 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
         Locking, atomic write, ``.bak`` backup, cancellation, external-change
         conflict detection and PNS shove semantics reuse the exact
-        ``pcb_route_pad_to_pad`` machinery.  ``dry_run=True`` computes the
-        same route and split preview in memory (including the guards) but
-        never writes the board and never creates a ``.bak``.
+        ``pcb_route_pad_to_pad`` machinery.  Clearance resolves like
+        ``pcb_route_pad_to_pad``: design rules by default, optional explicit
+        top-level floor/fallback (``max(project, explicit)`` with rules,
+        explicit directly when rules are unavailable, malformed project still
+        loud).  ``dry_run=True`` computes the same route and split preview in
+        memory (including the guards) but never writes the board and never
+        creates a ``.bak``.
 
         Args:
             pcb_path: Absolute path to the ``.kicad_pcb`` file.
@@ -7223,8 +7256,17 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             ctx: MCP context (unused).
             width: Override the netclass track width (mm); ``None``
                 resolves from the netclass/default like
-                ``pcb_route_pad_to_pad``.  Clearance and via sizing always
-                come from the board's design rules.
+                ``pcb_route_pad_to_pad``.  Via sizing resolves from the
+                board's design rules/netclasses.
+            clearance: Optional explicit minimum clearance (mm), with the
+                same validation and precedence/fallback contract as
+                ``pcb_route_pad_to_pad``: ``None`` (default) uses the design
+                rules only; with resolvable project rules the effective
+                clearance is ``max(project_clearance, clearance)``; when
+                project rules are unavailable (no ``.kicad_pro`` or no
+                design-rules section) the explicit value is used directly;
+                a malformed/corrupt ``.kicad_pro`` still fails loudly.  Must
+                be a positive finite non-boolean number.
             algorithm: ``pns`` (walkaround + shove) or ``astar`` (grid
                 planner); ``None`` (default) auto-selects ``pns`` for
                 vision-capable models and ``astar`` otherwise.
@@ -7280,13 +7322,19 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             A rendered route image rides the image content block when
             rendering is enabled (JSON envelope has no ``route_png`` key).
             Failures return ``{"error": ...}`` (with ``failed_path`` when
-            the router reports one), endpoint/parameter validation errors
-            return a structured ``{"error": ..., "reason": ..., "net": ...,
-            "written": false, "backup_path": null}`` payload before any
-            routing, and the connectivity guards return the #482 shape
-            (``already_connected`` / ``same_net_contact`` /
+            the router reports one), invalid ``clearance`` or opt-in flags
+            return ``{"error": ...}`` before any board lock/lookup, endpoint
+            validation errors return a structured ``{"error": ..., "reason":
+            ..., "net": ..., "written": false, "backup_path": null}``
+            payload before any routing, and the connectivity guards return
+            the #482 shape (``already_connected`` / ``same_net_contact`` /
             ``connectivity_regression``).
         """
+        if clearance is not None:
+            try:
+                clearance = _positive_float(clearance, "clearance")
+            except ValueError as exc:
+                return {"error": str(exc)}
         if not isinstance(allow_redundant, bool):
             return {"error": "allow_redundant must be a bool"}
         if not isinstance(allow_same_net_contact, bool):
@@ -7351,6 +7399,7 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 net=net,
                 layer_hint=layer_hint,
                 width=width,
+                clearance=clearance,
                 via_pairs=via_pairs,
                 turn_penalty=turn_penalty,
                 algorithm=algorithm,
@@ -7614,7 +7663,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         the coupling.
 
         Read-only inputs otherwise: netclass values are author-owned, and
-        nothing is written until the whole pair validates.
+        nothing is written until the whole pair validates.  ``gap`` and
+        ``via_gap`` are coupled pair spacing, not board clearance: board
+        clearance still resolves from the project design rules only (no
+        explicit clearance override), so a board without project design
+        rules still fails loudly for pair routing.
 
         ``options``:
 

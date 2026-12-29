@@ -1106,6 +1106,32 @@ plan unchanged (entries, options, executed set, assignment, map payload,
 `created_at`, identity) if existing/selected entries are missing,
 incomplete/malformed, duplicated or inconsistent.
 
+### 3.9 Manual PCB routing primitives (issue #561)
+
+`pcb_route_pad_to_pad(..., clearance=None)` and
+`pcb_route_points(..., clearance=None)` accept an optional top-level
+`clearance` (`number | null`, default `null`) propagated to
+`RouteRequest.clearance`; the parameter is appended after existing
+parameters so positional/keyword callers stay compatible.  Validation
+rejects boolean, `<= 0`, NaN/inf and non-numeric values before any board
+lock/lookup/write with a structured error (`clearance must be a positive
+finite number, got ...`) and leaves the board byte-identical (no `.bak`/
+checkpoint).  `None` (default) preserves the existing design-rule-only
+lookup and actionable `Cannot determine clearance` error.  With resolvable
+project design rules the effective clearance is
+`max(project_clearance, explicit_clearance)` (never smaller than either);
+when project rules are unavailable (no `.kicad_pro` or no design-rules
+section) the explicit value is used directly; a malformed/corrupt
+`.kicad_pro` still fails loudly.  The missing-clearance error names
+`clearance=` on both manual tools, `options.clearance_mm` for route plans,
+and `RouteRequest.clearance` for direct router use.  The `options` contract
+(`via_pairs`, `turn_penalty`, `layer_hint`), connectivity guards,
+waypoint/dry-run behavior and write/backup semantics are unchanged.
+`pcb_route_diff_pair` is unchanged: its `gap`/`via_gap` are coupled pair
+spacing, not board clearance, and its board clearance still resolves only
+from project design rules (no explicit fallback; no-project boards remain
+unsupported for pair routing).
+
 ---
 
 ## 4. Deferred Capabilities
