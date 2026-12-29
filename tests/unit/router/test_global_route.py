@@ -17,6 +17,7 @@ from kcaa.router.congestion import build_congestion_map
 from kcaa.router.global_route import (
     _collect_pads,
     _find_path,
+    _Pad,
     _SearchGraph,
     assign_subnets,
     build_subnets,
@@ -1057,6 +1058,29 @@ class TestCongestionAwareDecomposition:
 
 
 class TestSubnetCount:
+    def test_same_number_pads_collapse_to_one_logical_pin_and_never_self_pair(self):
+        fixture = (
+            Path(__file__).resolve().parents[1]
+            / "tools"
+            / "fixtures"
+            / "global_route_self_pair.kicad_pcb"
+        )
+        data = load_pcb(str(fixture))
+        pads = _collect_pads(data, {"F.Cu": 0, "B.Cu": 1})
+        keys = [(pad.ref, pad.name) for pad in pads]
+        assert len(keys) == len(set(keys))
+        assert keys.count(("H1", "1")) == 1
+        assert keys.count(("J11", "6")) == 1
+        assert ("H1", "1") in keys
+        assert {pad.net for pad in pads if pad.ref == "H1"} == {"GND"}
+
+        duplicate_a = _Pad("X", "1", (10.0, 10.0), ("F.Cu",), "N")
+        duplicate_b = _Pad("X", "1", (10.0, 10.0), ("F.Cu",), "N")
+        other = _Pad("Y", "1", (20.0, 10.0), ("F.Cu",), "N")
+        subnets = build_subnets([duplicate_a, duplicate_b, other], ["N"])
+        assert len(subnets) == 1
+        assert all(subnet.a.endpoint_key != subnet.b.endpoint_key for subnet in subnets)
+
     def test_nets_none_covers_every_multi_pad_net(self):
         payload = _assign(_INTEGRATION_FIXTURE, nets=None, max_iterations=1)
         routed = {subnet["net"] for subnet in payload["subnets"]}

@@ -66,6 +66,7 @@ from kcaa.router.congestion import _copper_layers, _positive_float, build_conges
 from kcaa.router.global_route import (
     DEFAULT_MAX_ITERATIONS,
     DEFAULT_STAGNATION_PATIENCE,
+    PadResolutionError,
     _collect_pads,
     _non_negative_float,
     _pitch_mm,
@@ -1264,6 +1265,98 @@ def _plan_entry_validation_issues(entry: Any) -> list[str]:
     return issues
 
 
+class _PlanValidationError(ValueError):
+    """Structured validation failure for route-plan entry lists."""
+
+    def __init__(self, errors: list[dict[str, Any]], *, context: str) -> None:
+        self.errors = errors
+        self.reason = (
+            "duplicate_subnet_id"
+            if any(error.get("code") == "duplicate_subnet_id" for error in errors)
+            else "invalid_plan_entry"
+        )
+        messages = "; ".join(str(error.get("message", "")) for error in errors)
+        super().__init__(f"{context}: {messages}")
+
+
+def _plan_duplicate_subnet_id_errors(entries: list[Any]) -> list[dict[str, Any]]:
+    """Return structured duplicate-``subnet_id`` errors without dict collapse."""
+    counts: dict[str, int] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        subnet_id = entry.get("subnet_id")
+        if isinstance(subnet_id, str) and subnet_id:
+            counts[subnet_id] = counts.get(subnet_id, 0) + 1
+    errors: list[dict[str, Any]] = []
+    for subnet_id in sorted(counts):
+        count = counts[subnet_id]
+        if count <= 1:
+            continue
+        errors.append(
+            {
+                "code": "duplicate_subnet_id",
+                "subnet_id": subnet_id,
+                "count": count,
+                "message": (
+                    f"duplicate subnet_id {subnet_id!r} appears {count} times "
+                    f"({count - 1} duplicate entry/entries); each plan entry must have a "
+                    "unique subnet_id"
+                ),
+            }
+        )
+    return errors
+
+
+def _plan_entry_list_errors(entries: list[Any]) -> list[dict[str, Any]]:
+    """Validate a plan entry list and report structured issues in order."""
+    errors: list[dict[str, Any]] = []
+    for index, entry in enumerate(entries):
+        issues = _plan_entry_validation_issues(entry)
+        if not issues:
+            continue
+        subnet_id = entry.get("subnet_id") if isinstance(entry, dict) else None
+        label = subnet_id if isinstance(subnet_id, str) and subnet_id else f"entry[{index}]"
+        errors.append(
+            {
+                "code": "invalid_plan_entry",
+                "index": index,
+                "subnet_id": subnet_id if isinstance(subnet_id, str) and subnet_id else None,
+                "issues": issues,
+                "message": f"{label}: {'; '.join(issues)}",
+            }
+        )
+    errors.extend(_plan_duplicate_subnet_id_errors(entries))
+    return errors
+
+
+def _pad_resolution_error_payload(exc: PadResolutionError, *, context: str) -> dict[str, Any]:
+    """Return a structured, actionable payload for a pad-resolution error."""
+    payload: dict[str, Any] = {
+        "success": False,
+        "reason": exc.reason,
+        "error": f"{exc}; {context}",
+        "validation_errors": [{"code": exc.reason, "message": str(exc)}],
+    }
+    payload.update(exc.details)
+    return payload
+
+
+def _plan_validation_payload_fields(errors: list[dict[str, Any]]) -> dict[str, Any]:
+    """JSON-safe structured fields describing plan validation issues."""
+    duplicate_counts = {
+        str(error["subnet_id"]): int(error["count"])
+        for error in errors
+        if error.get("code") == "duplicate_subnet_id" and isinstance(error.get("subnet_id"), str)
+    }
+    return {
+        "validation_errors": errors,
+        "duplicate_subnet_ids": sorted(duplicate_counts),
+        "duplicate_subnet_id_counts": duplicate_counts,
+        "duplicate_entry_count": sum(count - 1 for count in duplicate_counts.values()),
+    }
+
+
 def _plan_sort_key(entry: dict[str, Any]) -> tuple[str, str, str, str, str]:
     return (
         str(entry["net"]),
@@ -1274,7 +1367,62 @@ def _plan_sort_key(entry: dict[str, Any]) -> tuple[str, str, str, str, str]:
     )
 
 
+def _raw_assignment_entry_issues(entry: Any) -> list[str]:
+    """Return structural issues needed before ``subnet_id``/sort derivation."""
+    if not isinstance(entry, dict):
+        return ["plan assignment entry is not a dict"]
+    issues: list[str] = []
+    if not isinstance(entry.get("net"), str) or not entry.get("net"):
+        issues.append("missing net")
+    issues.extend(_endpoint_validation_issues(entry.get("from"), "from"))
+    issues.extend(_endpoint_validation_issues(entry.get("to"), "to"))
+    return issues
+
+
 def _plan_entries(assignment: dict[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(assignment, dict):
+        raise _PlanValidationError(
+            [
+                {
+                    "code": "invalid_plan_entry",
+                    "issues": ["assignment is not a dict"],
+                    "message": "assignment is not a dict",
+                }
+            ],
+            context="route plan assignment failed validation",
+        )
+    raw_errors: list[dict[str, Any]] = []
+    for section in ("subnets", "unrouted"):
+        raw_entries = assignment.get(section, []) or []
+        if not isinstance(raw_entries, list):
+            raw_errors.append(
+                {
+                    "code": "invalid_plan_entry",
+                    "section": section,
+                    "index": None,
+                    "issues": ["assignment section must be a list"],
+                    "message": f"{section} must be a list of plan entries",
+                }
+            )
+            continue
+        for index, entry in enumerate(raw_entries):
+            issues = _raw_assignment_entry_issues(entry)
+            if not issues:
+                continue
+            raw_errors.append(
+                {
+                    "code": "invalid_plan_entry",
+                    "section": section,
+                    "index": index,
+                    "issues": issues,
+                    "message": f"{section}[{index}]: {'; '.join(issues)}",
+                }
+            )
+    if raw_errors:
+        raise _PlanValidationError(
+            raw_errors,
+            context="route plan assignment contains malformed entry/entries",
+        )
     entries: list[dict[str, Any]] = []
     for entry in assignment.get("subnets", []) or []:
         item = {**entry, "status": "planned"}
@@ -1285,6 +1433,12 @@ def _plan_entries(assignment: dict[str, Any]) -> list[dict[str, Any]]:
         item["subnet_id"] = _plan_subnet_id(item)
         entries.append(item)
     entries.sort(key=_plan_sort_key)
+    duplicate_errors = _plan_duplicate_subnet_id_errors(entries)
+    if duplicate_errors:
+        raise _PlanValidationError(
+            duplicate_errors,
+            context="route plan contains duplicate subnet_id entries",
+        )
     return entries
 
 
@@ -2135,6 +2289,9 @@ def _build_plan_report(
     list[dict[str, Any]],
 ]:
     entries = _plan_entries(assignment)
+    entry_errors = _plan_entry_list_errors(entries)
+    if entry_errors:
+        raise _PlanValidationError(entry_errors, context="route plan entries failed validation")
     layer_names = [str(name) for name in map_payload["layers"]]
     pads = (
         _collect_pads(tree, {name: index for index, name in enumerate(layer_names)})
@@ -2418,11 +2575,14 @@ def _route_coverage_issue(tree: list[Any]) -> dict[str, Any] | None:
     if coverage["malformed_net_refs"] > 0 or coverage["numbered_net_refs"] > 0:
         return net_coverage_issue(tree)
     layer_names = _copper_layers(tree)
-    extracted = [
-        pad
-        for pad in _collect_pads(tree, {name: index for index, name in enumerate(layer_names)})
-        if pad.net
-    ]
+    try:
+        extracted = [
+            pad
+            for pad in _collect_pads(tree, {name: index for index, name in enumerate(layer_names)})
+            if pad.net
+        ]
+    except PadResolutionError:
+        return None
     if not extracted:
         return net_coverage_issue(tree)
     return None
@@ -2477,18 +2637,45 @@ def _build_route_plan_sync(
         check_cancel(cancel, "route-plan")
     except RouteCancelled:
         return {"error": "route planning cancelled", "cancelled": True}
+    except PadResolutionError as exc:
+        return _pad_resolution_error_payload(exc, context="no plan was created")
     except ValueError as exc:
         return {"error": str(exc)}
     if _board_identity(pcb_path) != identity:
         return {"error": "board changed during route planning; no plan created"}
-    summary, net_intents, subnets, unrouted, entries = _build_plan_report(
-        assignment,
-        map_payload,
-        max_hotspots,
-        tree=tree,
-        include_detailed_guide=include_detailed_guide,
-        options=options,
-    )
+    try:
+        summary, net_intents, subnets, unrouted, entries = _build_plan_report(
+            assignment,
+            map_payload,
+            max_hotspots,
+            tree=tree,
+            include_detailed_guide=include_detailed_guide,
+            options=options,
+        )
+    except PadResolutionError as exc:
+        return _pad_resolution_error_payload(exc, context="no plan was created")
+    except _PlanValidationError as exc:
+        payload: dict[str, Any] = {
+            "success": False,
+            "reason": exc.reason,
+            "error": f"{exc}; no plan was created",
+        }
+        payload.update(_plan_validation_payload_fields(exc.errors))
+        return payload
+    except (KeyError, TypeError, ValueError, IndexError) as exc:
+        message = f"route plan assignment is malformed ({exc})"
+        error = {
+            "code": "invalid_plan_entry",
+            "issues": [str(exc)],
+            "message": message,
+        }
+        payload = {
+            "success": False,
+            "reason": "invalid_plan_entry",
+            "error": f"{message}; no plan was created",
+        }
+        payload.update(_plan_validation_payload_fields([error]))
+        return payload
     plan_id = uuid.uuid4().hex
     plan = _RoutePlan(
         plan_id=plan_id,
@@ -4621,24 +4808,18 @@ def _replan_route_plan_sync(
             "route plan is stale: board changed since plan; create a new plan",
         )
 
-    malformed_existing: list[str] = []
-    for index, entry in enumerate(plan.entries):
-        entry_issues = _plan_entry_validation_issues(entry)
-        if not entry_issues:
-            continue
-        label = entry.get("subnet_id") if isinstance(entry, dict) else None
-        if not isinstance(label, str) or not label:
-            label = f"entry[{index}]"
-        malformed_existing.append(f"{label}: {'; '.join(entry_issues)}")
-    if malformed_existing:
-        return _replan_error_payload(
+    existing_errors = _plan_entry_list_errors(plan.entries)
+    if existing_errors:
+        payload = _replan_error_payload(
             plan_id,
             pcb_path,
             "replan_failed",
             "existing plan entry/entries are malformed: "
-            + "; ".join(malformed_existing)
+            + "; ".join(str(error["message"]) for error in existing_errors)
             + "; plan unchanged (create a new plan with pcb_route_plan)",
         )
+        payload.update(_plan_validation_payload_fields(existing_errors))
+        return payload
 
     if requested_subnet_ids is None:
         selected_entries = [
@@ -4819,15 +5000,32 @@ def _replan_route_plan_sync(
         check_cancel(cancel, "pcb-route-replan")
     except RouteCancelled:
         return _replan_error_payload(plan_id, pcb_path, "cancelled", "route replan cancelled")
+    except PadResolutionError as exc:
+        payload = _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            f"{exc}; plan unchanged (create a new plan with pcb_route_plan)",
+        )
+        payload["cause_reason"] = exc.reason
+        payload["validation_errors"] = [{"code": exc.reason, "message": str(exc)}]
+        payload.update(exc.details)
+        return payload
     except ValueError as exc:
         return _replan_error_payload(plan_id, pcb_path, "invalid_argument", str(exc))
 
     try:
-        new_entries_by_id = {
-            str(entry["subnet_id"]): entry
-            for entry in _plan_entries(new_assignment)
-            if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
-        }
+        new_plan_entries = _plan_entries(new_assignment)
+    except _PlanValidationError as exc:
+        payload = _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            f"replan produced invalid plan entries ({exc}); "
+            "plan unchanged (create a new plan with pcb_route_plan)",
+        )
+        payload.update(_plan_validation_payload_fields(exc.errors))
+        return payload
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         return _replan_error_payload(
             plan_id,
@@ -4836,6 +5034,19 @@ def _replan_route_plan_sync(
             f"replan produced malformed plan entries ({exc}); "
             "plan unchanged (create a new plan with pcb_route_plan)",
         )
+    new_plan_entry_errors = _plan_entry_list_errors(new_plan_entries)
+    if new_plan_entry_errors:
+        payload = _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            "replan produced malformed/invalid plan entry/entries: "
+            + "; ".join(str(error["message"]) for error in new_plan_entry_errors)
+            + "; plan unchanged (create a new plan with pcb_route_plan)",
+        )
+        payload.update(_plan_validation_payload_fields(new_plan_entry_errors))
+        return payload
+    new_entries_by_id = {str(entry["subnet_id"]): entry for entry in new_plan_entries}
     selected_ids = [entry["subnet_id"] for entry in selected_entries]
     missing = [sid for sid in selected_ids if sid not in new_entries_by_id]
     if missing:
@@ -4921,6 +5132,28 @@ def _replan_route_plan_sync(
             include_detailed_guide=False,
             options=validated_options,
         )
+    except PadResolutionError as exc:
+        payload = _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            f"replan could not rebuild complete plan entries ({exc}); "
+            "plan unchanged (create a new plan with pcb_route_plan)",
+        )
+        payload["cause_reason"] = exc.reason
+        payload["validation_errors"] = [{"code": exc.reason, "message": str(exc)}]
+        payload.update(exc.details)
+        return payload
+    except _PlanValidationError as exc:
+        payload = _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            f"replan could not rebuild complete plan entries ({exc}); "
+            "plan unchanged (create a new plan with pcb_route_plan)",
+        )
+        payload.update(_plan_validation_payload_fields(exc.errors))
+        return payload
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         return _replan_error_payload(
             plan_id,
@@ -4929,6 +5162,18 @@ def _replan_route_plan_sync(
             f"replan could not rebuild complete plan entries ({exc}); "
             "plan unchanged (create a new plan with pcb_route_plan)",
         )
+    merged_entry_errors = _plan_entry_list_errors(merged_entries)
+    if merged_entry_errors:
+        payload = _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            "replan produced duplicate/invalid plan entry/entries: "
+            + "; ".join(str(error["message"]) for error in merged_entry_errors)
+            + "; plan unchanged (create a new plan with pcb_route_plan)",
+        )
+        payload.update(_plan_validation_payload_fields(merged_entry_errors))
+        return payload
     final_entries_by_id = {
         entry["subnet_id"]: entry
         for entry in merged_entries
@@ -4947,13 +5192,19 @@ def _replan_route_plan_sync(
         if _plan_entry_validation_issues(final_entries_by_id[sid])
     ]
     if len(final_entries_by_id) != len(merged_entries) or missing_final or missing_existing:
+        missing_ids = [*missing_final, *missing_existing]
+        detail = (
+            "missing: " + ", ".join(missing_ids)
+            if missing_ids
+            else f"entry count mismatch ({len(final_entries_by_id)} unique vs "
+            f"{len(merged_entries)} entries)"
+        )
         return _replan_error_payload(
             plan_id,
             pcb_path,
             "replan_failed",
-            "replan produced an inconsistent entry set (missing: "
-            + ", ".join([*missing_final, *missing_existing])
-            + "); plan unchanged (create a new plan with pcb_route_plan)",
+            f"replan produced an inconsistent entry set ({detail}); "
+            "plan unchanged (create a new plan with pcb_route_plan)",
         )
     if malformed_final:
         return _replan_error_payload(
@@ -7743,6 +7994,35 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         is isolated by the pad's clearance-buffered obstacle (common for large
         SMD and THT connector pads on a grid line).
 
+        Plan subnet IDs are unique (#553): deduplication is scoped per
+        footprint, and one logical ``(footprint, pad_number)`` pin collapses
+        only to the first valid net-connected center/copper-bearing pad
+        instance.  A netless or malformed first same-number pad never
+        shadows a later connected pad; its exact center/layers are used by
+        Stage B and net-aware Stage C lookups, so multi-pad same-number
+        footprints never emit self-pair subnets or duplicate IDs, and a net
+        collapsing to one logical pin is not planned.  ``assigned``/
+        ``unassigned`` and per-net ``subnets``/``pads`` count unique
+        logical subnets/pins.  Same-number pads assigned to different nets
+        in one footprint are not disambiguated: the call returns
+        ``success: false``, ``reason: "conflicting_duplicate_pad_numbers"``,
+        ``conflicts`` (``ref``/``pad``/``nets``), ``conflict_count`` and
+        ``validation_errors`` without silently dropping a net.  Reference
+        tracking covers all footprints with non-empty references, including
+        padless footprints: duplicate references fail when any group member
+        has a net-connected pad (all-netless groups remain allowed), and
+        missing/empty references fail for net-connected footprints, returning
+        ``success: false``, ``reason: "ambiguous_footprint_reference"``,
+        ``footprint_reference_errors`` and
+        ``footprint_reference_error_count``.  Duplicate ``subnet_id``
+        assignment entries return ``success: false``,
+        ``reason: "duplicate_subnet_id"``, ``validation_errors``,
+        ``duplicate_subnet_ids``, ``duplicate_subnet_id_counts`` and
+        ``duplicate_entry_count``; malformed raw assignment entries return
+        ``success: false``, ``reason: "invalid_plan_entry"`` with
+        section/index/issues validation details.  Every error creates no
+        plan and leaves the board untouched.
+
         Dense legacy detail is opt-in with ``include_detailed_guide=True``
         (``detail: "full"``): it adds millimetre ``anchors`` (guide anchor
         chain), ``layer_sequence``, ``via_points`` and legacy ``cost`` to
@@ -8268,11 +8548,17 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         plan entries are replaced and superseded entries are reported.  The
         board is read-only: no copper, ``.bak`` or checkpoint is written,
         the plan registry is not pruned, and no automatic execute or
-        DRC-to-rework loop runs.  Existing plan entries and rebuilt entries
-        are validated for endpoint/path/status/via/cost completeness before
-        filter building and commit; if an existing entry is malformed, the
-        new decomposition no longer matches selected/old subnet ids, is
-        incomplete/malformed, or the rebuilt entry set is inconsistent, the
+        DRC-to-rework loop runs.  Existing plan entries, raw assignment
+        entries and rebuilt entries are validated before selection/filter
+        building and dict conversion, including explicit duplicate
+        ``subnet_id`` detection (structured ``validation_errors``/
+        ``duplicate_subnet_ids``/``duplicate_subnet_id_counts``/
+        ``duplicate_entry_count``; never an empty ``missing:``
+        inconsistency) and structural assignment issues (section/index/
+        issues) instead of raw key errors.  If an existing entry is
+        malformed, duplicate, the new decomposition no longer matches
+        selected/old subnet ids, is incomplete/malformed, or the rebuilt
+        entry set is inconsistent, the
         call fails with ``success: false``, ``reason: "replan_failed"`` and
         leaves the plan unchanged (entries, options, executed set,
         assignment, map payload, ``created_at`` and identity; create a fresh
@@ -9130,7 +9416,7 @@ def _route_anchors(pcb_path: str, req: RouteRequest) -> list[tuple[float, float]
         if data is None:
             continue
         try:
-            center = _find_pad_center(data, ref, pad)
+            center = _find_pad_center(data, ref, pad, net=req.net)
         except Exception:  # noqa: BLE001
             continue  # nosec B112 — pad lookup failed; skip anchor, evidence must not mask the route failure
         if center is not None:

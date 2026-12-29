@@ -439,14 +439,14 @@ def auto_route_pair(
         pad_a0 = (
             req.start_xy
             if req.start_xy is not None
-            else _find_pad_center(data0, req.ref_a, req.pad_a, start_layer0)
+            else _find_pad_center(data0, req.ref_a, req.pad_a, start_layer0, net=req.net)
         )
         # A virtual end has exactly one landing point; there is no
         # same-named real-pad candidate to retry.
         candidates = (
             []
             if req.end_xy is not None
-            else _collect_pad_candidates(data0, req.ref_b, req.pad_b, end_layer0)
+            else _collect_pad_candidates(data0, req.ref_b, req.pad_b, end_layer0, net=req.net)
         )
         if len(candidates) > 1:
             ranked = _rank_pad_candidates(candidates, pad_a0)
@@ -578,7 +578,7 @@ def auto_route_pair(
     if req.start_xy is not None:
         pad_a_xy: tuple[float, float] | None = req.start_xy
     else:
-        pad_a_xy = _find_pad_center(data, req.ref_a, req.pad_a, start_layer)
+        pad_a_xy = _find_pad_center(data, req.ref_a, req.pad_a, start_layer, net=req.net)
     if req.end_xy is not None:
         pad_b_xy: tuple[float, float] | None = req.end_xy
         pad_b_size_override = None
@@ -597,20 +597,20 @@ def auto_route_pair(
         pad_b_rot_override = req.pad_b_override[4]
     else:
         # Regular (single-pad or first-of-multi) resolution.
-        pad_b_xy = _find_pad_center(data, req.ref_b, req.pad_b, end_layer)
+        pad_b_xy = _find_pad_center(data, req.ref_b, req.pad_b, end_layer, net=req.net)
         pad_b_size_override = None
         pad_b_net_override = None
         pad_b_layers_override = None
         pad_b_rot_override = None
     if pad_a_xy is None:
-        if _find_pad_center(data, req.ref_a, req.pad_a) is None:
+        if _find_pad_center(data, req.ref_a, req.pad_a, net=req.net) is None:
             raise RouteFailure(f"Pad {req.ref_a}/{req.pad_a} not found")
         raise RouteFailure(
             f"Pad {req.ref_a}/{req.pad_a} has no copper shape on layer "
             f"{start_layer!r}; cannot route from there."
         )
     if pad_b_xy is None:
-        if _find_pad_center(data, req.ref_b, req.pad_b) is None:
+        if _find_pad_center(data, req.ref_b, req.pad_b, net=req.net) is None:
             raise RouteFailure(f"Pad {req.ref_b}/{req.pad_b} not found")
         raise RouteFailure(
             f"Pad {req.ref_b}/{req.pad_b} has no copper shape on layer "
@@ -622,7 +622,7 @@ def auto_route_pair(
     # A virtual endpoint has no pad shape: it is a point anchor, so the
     # track starts/ends exactly at its coordinate (size None).
     if req.start_xy is None:
-        pad_a_size_from_board = _find_pad_size(data, req.ref_a, req.pad_a, start_layer)
+        pad_a_size_from_board = _find_pad_size(data, req.ref_a, req.pad_a, start_layer, net=req.net)
         if pad_a_size_from_board is None:
             raise RouteFailure(
                 f"Pad {req.ref_a}/{req.pad_a} has no copper shape on layer "
@@ -634,7 +634,7 @@ def auto_route_pair(
         pad_b_size_from_board = None
         pad_b_size = None
     else:
-        pad_b_size_from_board = _find_pad_size(data, req.ref_b, req.pad_b, end_layer)
+        pad_b_size_from_board = _find_pad_size(data, req.ref_b, req.pad_b, end_layer, net=req.net)
         if req.pad_b_override is not None:
             if pad_b_size_override is None:
                 # Candidate pinned by retry: it must carry its OWN size.  A
@@ -673,7 +673,11 @@ def auto_route_pair(
     ):
         if virtual:
             continue
-        pad_net = override_net if override_net is not None else _find_pad_net(data, ref, pad, layer)
+        pad_net = (
+            override_net
+            if override_net is not None
+            else _find_pad_net(data, ref, pad, layer, net=req.net)
+        )
         if pad_net is not None and pad_net != req.net:
             raise RouteFailure(
                 f"Pad {ref}/{pad} is on net {pad_net!r}, not the requested "
@@ -772,14 +776,14 @@ def auto_route_pair(
     pad_a_rot = (
         0.0
         if req.start_xy is not None
-        else _find_pad_rotation(data, req.ref_a, req.pad_a, start_layer)
+        else _find_pad_rotation(data, req.ref_a, req.pad_a, start_layer, net=req.net)
     )
     if req.end_xy is not None:
         pad_b_rot = 0.0
     elif req.pad_b_override is not None:
         pad_b_rot = pad_b_rot_override
     else:
-        pad_b_rot = _find_pad_rotation(data, req.ref_b, req.pad_b, end_layer)
+        pad_b_rot = _find_pad_rotation(data, req.ref_b, req.pad_b, end_layer, net=req.net)
 
     # For multi-layer routing, clear the start/end pad areas from the
     # obstacle grid so A* can start from / end at the pad centres.
@@ -2190,7 +2194,8 @@ def auto_route_pair(
                         pad_b_has_pending = pending_layer == end_layer
                     else:
                         pad_b_has_pending = (
-                            _find_pad_center(data, req.ref_b, req.pad_b, pending_layer) is not None
+                            _find_pad_center(data, req.ref_b, req.pad_b, pending_layer, net=req.net)
+                            is not None
                         )
                     if not pad_b_has_pending:
                         raise RouteFailure(
@@ -4220,30 +4225,74 @@ def _pcb_layer_names(data: list) -> list[str]:
     return []
 
 
+def _matching_pad_nodes(
+    fp: list,
+    pad_name: str,
+    *,
+    layer: str | None = None,
+    net: str | None = None,
+) -> list[list]:
+    """Valid same-named pads in *fp*, optionally narrowed by net and layer.
+
+    A footprint may declare several pads with one number/name (mounting
+    holes, connector shields, edge-connector fingers, jumper pads).  Net
+    preference is applied across ALL same-named pads before the layer
+    filter: when *net* is supplied and at least one same-named pad carries
+    that net, only net-matching pads remain, so a netless/foreign pad on
+    the requested layer can never shadow the real net pad on another
+    layer.  The fallback to all same-named pads keeps legacy manual
+    lookups working when the requested net is absent from the footprint.
+    Malformed pads without a resolvable center are skipped consistently so
+    center, size, rotation, net and raw-node lookups all resolve the SAME
+    physical pad instance.
+    """
+    nodes = [
+        sub
+        for sub in fp
+        if _is_list(sub) and str(sub[0]) == "pad" and _get_pad_name(sub) == pad_name
+    ]
+    if net is not None:
+        matching_net = [sub for sub in nodes if _get_net(sub) == net]
+        if matching_net:
+            nodes = matching_net
+    if layer is not None:
+        nodes = [sub for sub in nodes if layer in _pad_layers(sub)]
+    return [sub for sub in nodes if _pad_node_center(fp, sub) is not None]
+
+
+def _pad_node_center(fp: list, pad_node: list) -> tuple[float, float] | None:
+    """World-space center of one exact pad node (footprint local -> world)."""
+    fp_x, fp_y, fp_rot = _node_at3(fp)
+    at = _get_sub(pad_node, "at")
+    if at is None or len(at) < 3:
+        return None
+    try:
+        px, py = float(at[1]), float(at[2])
+    except (TypeError, ValueError):
+        return None
+    wx, wy = _rotate(px, py, fp_rot)
+    return fp_x + wx, fp_y + wy
+
+
 def _find_pad_net(
     data: list,
     ref: str,
     pad_name: str,
     layer: str | None = None,
+    *,
+    net: str | None = None,
 ) -> str | None:
     """Return the net name of the named pad on the given footprint ref.
 
     When ``layer`` is given, only pads whose copper covers that layer are
     considered, matching :func:`_find_pad_center` semantics for footprints
-    that declare several pads with the same name.
+    that declare several pads with the same name.  When ``net`` is given,
+    same-named pads on that net are preferred over netless/foreign pads.
     """
     fp = _find_footprint(data, ref)
     if fp is None:
         return None
-    for sub in fp:
-        if not _is_list(sub):
-            continue
-        if str(sub[0]) != "pad":
-            continue
-        if _get_pad_name(sub) != pad_name:
-            continue
-        if layer is not None and layer not in _pad_layers(sub):
-            continue
+    for sub in _matching_pad_nodes(fp, pad_name, layer=layer, net=net):
         return _get_net(sub)
     return None
 
@@ -4253,40 +4302,26 @@ def _find_pad_center(
     ref: str,
     pad_name: str,
     layer: str | None = None,
+    *,
+    net: str | None = None,
 ) -> tuple[float, float] | None:
     """Return the (x, y) center of the named pad on the given footprint ref.
 
     When ``layer`` is given, only pads whose copper covers that layer are
     considered -- a footprint may declare several pads with the same name
     (e.g. edge-connector fingers sharing a net), and the center must match
-    the pad whose shape :func:`_find_pad_size` would return.
+    the pad whose shape :func:`_find_pad_size` would return.  When ``net``
+    is given, pads carrying that net are preferred so a netless or foreign
+    same-number pad cannot shadow the planned endpoint; malformed pads are
+    skipped deterministically.
     """
     fp = _find_footprint(data, ref)
     if fp is None:
         return None
-    fp_x, fp_y, fp_rot = _node_at3(fp)
-    for sub in fp:
-        if not _is_list(sub):
-            continue
-        if str(sub[0]) != "pad":
-            continue
-        name = _get_pad_name(sub)
-        if name != pad_name:
-            continue
-        if layer is not None and layer not in _pad_layers(sub):
-            continue
-        # Pad ``at`` is in footprint-local coords.
-        at = _get_sub(sub, "at")
-        if at is None or len(at) < 3:
-            return None
-        try:
-            px, py = float(at[1]), float(at[2])
-        except (TypeError, ValueError):
-            return None
-        # Transform local -> world (only translation + rotation; pads don't
-        # scale).
-        wx, wy = _rotate(px, py, fp_rot)
-        return fp_x + wx, fp_y + wy
+    for sub in _matching_pad_nodes(fp, pad_name, layer=layer, net=net):
+        center = _pad_node_center(fp, sub)
+        if center is not None:
+            return center
     return None
 
 
@@ -4295,26 +4330,21 @@ def _find_pad_size(
     ref: str,
     pad_name: str,
     layer: str,
+    *,
+    net: str | None = None,
 ) -> tuple[float, float] | None:
     """Return the (w, h) of the pad shape, for the requested copper layer.
 
     A footprint may declare several pads with the same name (e.g. edge-
-    connector fingers sharing a net). Returns the first pad whose copper
-    covers ``layer``, and ``None`` only if no same-named pad is on it.
+    connector fingers sharing a net). Returns the first valid pad whose
+    copper covers ``layer`` after net preference (same-named pads on
+    ``net`` win across all layers), and ``None`` only if no valid
+    same-named pad is on it.
     """
     fp = _find_footprint(data, ref)
     if fp is None:
         return None
-    for sub in fp:
-        if not _is_list(sub):
-            continue
-        if str(sub[0]) != "pad":
-            continue
-        if _get_pad_name(sub) != pad_name:
-            continue
-        if layer not in _pad_layers(sub):
-            # Another pad with this name may carry the requested layer.
-            continue
+    for sub in _matching_pad_nodes(fp, pad_name, layer=layer, net=net):
         size_sub = _get_sub(sub, "size")
         if size_sub is None or len(size_sub) < 3:
             continue
@@ -4330,6 +4360,8 @@ def _find_pad_rotation(
     ref: str,
     pad_name: str,
     layer: str,
+    *,
+    net: str | None = None,
 ) -> float:
     """Return the named pad's own absolute board-space rotation (``at`` rot).
 
@@ -4339,23 +4371,14 @@ def _find_pad_rotation(
     pad's rectangle directly -- the footprint rotation is NOT added.
     ``0.0`` when the pad's ``at`` node has no explicit rotation.
 
-    Matching mirrors :func:`_find_pad_size`: the first same-named pad
-    whose copper covers ``layer`` wins, so size and rotation always come
-    from the SAME pad.
+    Matching mirrors :func:`_find_pad_size`: the first valid same-named
+    pad surviving net preference and the ``layer`` filter wins, so size
+    and rotation always come from the SAME pad.
     """
     fp = _find_footprint(data, ref)
     if fp is None:
         return 0.0
-    for sub in fp:
-        if not _is_list(sub):
-            continue
-        if str(sub[0]) != "pad":
-            continue
-        if _get_pad_name(sub) != pad_name:
-            continue
-        if layer not in _pad_layers(sub):
-            # Another pad with this name may carry the requested layer.
-            continue
+    for sub in _matching_pad_nodes(fp, pad_name, layer=layer, net=net):
         _, _, rot = _node_at3(sub)
         return rot
     return 0.0
@@ -4371,6 +4394,13 @@ def _fp_rotation(data: list, ref: str) -> float:
 
 
 def _find_footprint(data: list, ref: str) -> list | None:
+    """Return the footprint node for *ref*, preferring one with pads.
+
+    A padless footprint carrying the same reference must not shadow the
+    actual component during pad lookup; if every match is padless, keep
+    the historical first-match fallback.
+    """
+    first_match = None
     for item in data:
         if not _is_list(item) or str(item[0]) != "footprint":
             continue
@@ -4383,8 +4413,12 @@ def _find_footprint(data: list, ref: str) -> list | None:
                 v = sub[2]
                 val = _sym(v)
                 if val == ref:
-                    return item
-    return None
+                    if first_match is None:
+                        first_match = item
+                    if any(_is_list(child) and str(child[0]) == "pad" for child in item):
+                        return item
+                    break
+    return first_match
 
 
 def _get_pad_name(pad_node: list) -> str:
@@ -4406,24 +4440,20 @@ def _find_pad_node(
     ref: str,
     pad_name: str,
     layer: str | None = None,
+    *,
+    net: str | None = None,
 ) -> list | None:
     """Return the raw pad node for ``ref``/``pad_name``.
 
     When ``layer`` is given, only pads whose copper covers that layer
-    are considered (same logic as :func:`_find_pad_center`).
+    are considered; when ``net`` is given, pads carrying that net are
+    preferred (same logic as :func:`_find_pad_center`).
     """
     fp = _find_footprint(data, ref)
     if fp is None:
         return None
-    for sub in fp:
-        if not _is_list(sub) or str(sub[0]) != "pad":
-            continue
-        if _get_pad_name(sub) != pad_name:
-            continue
-        if layer is not None and layer not in _pad_layers(sub):
-            continue
-        return sub
-    return None
+    nodes = _matching_pad_nodes(fp, pad_name, layer=layer, net=net)
+    return nodes[0] if nodes else None
 
 
 _ALL_COPPER = ("F.Cu", "B.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu")
@@ -4569,6 +4599,8 @@ def _pad_layer_choice(
     ref: str,
     pad_name: str,
     layer_hint: str | None,
+    *,
+    net: str | None = None,
 ) -> str:
     """Copper layer for one real pad paired with a virtual endpoint.
 
@@ -4576,12 +4608,15 @@ def _pad_layer_choice(
     pad uses its fixed layer; a thru-hole pad prefers ``layer_hint`` and
     otherwise falls back to its first copper layer.  The pad-vs-pad
     shared-layer negotiation is irrelevant here because the other end is
-    a coordinate that accepts any copper layer.
+    a coordinate that accepts any copper layer.  Net preference matches
+    :func:`_matching_pad_nodes`, so a virtual/Steiner endpoint lands on a
+    pad carrying the routed net rather than a netless/foreign same-name
+    pad on another layer.
     """
     fp = _find_footprint(data, ref)
     if fp is None:
         raise RouteFailure(f"Pad {ref}/{pad_name} not found")
-    nodes = [s for s in fp if _is_list(s) and str(s[0]) == "pad" and _get_pad_name(s) == pad_name]
+    nodes = _matching_pad_nodes(fp, pad_name, net=net)
     if not nodes:
         raise RouteFailure(f"Pad {ref}/{pad_name} not found")
     pcb_copper = [layer for layer in _pcb_layer_names(data) if layer.endswith(".Cu")]
@@ -4616,9 +4651,10 @@ def _resolve_layers(
     ``layer_hint`` when it is among the pad's copper layers.
 
     When a footprint declares several pads with the same name (edge
-    connectors), the union of all same-named pads' copper layers is
-    used -- a THT pad named ``3v3`` makes the pad flexible across all
-    copper layers even if the first same-named pad is SMD.
+    connectors), the union of the net-matching (or, when no pad carries
+    the request net, all valid) same-named pads' copper layers is used --
+    a THT pad named ``3v3`` makes the pad flexible across all copper
+    layers even if the first same-named pad is SMD.
 
     A virtual endpoint (``start_xy``/``end_xy``) is not a pad: its layer
     comes from the explicit ``start_layer``/``end_layer`` and the real
@@ -4637,13 +4673,13 @@ def _resolve_layers(
                 raise RouteFailure("start_layer is required when start_xy is set")
             start_layer = req.start_layer
         else:
-            start_layer = _pad_layer_choice(data, req.ref_a, req.pad_a, req.layer_hint)
+            start_layer = _pad_layer_choice(data, req.ref_a, req.pad_a, req.layer_hint, net=req.net)
         if req.end_xy is not None:
             if req.end_layer is None:
                 raise RouteFailure("end_layer is required when end_xy is set")
             end_layer = req.end_layer
         else:
-            end_layer = _pad_layer_choice(data, req.ref_b, req.pad_b, req.layer_hint)
+            end_layer = _pad_layer_choice(data, req.ref_b, req.pad_b, req.layer_hint, net=req.net)
         return start_layer, end_layer
 
     fp_a = _find_footprint(data, req.ref_a)
@@ -4653,14 +4689,12 @@ def _resolve_layers(
     if fp_b is None:
         raise RouteFailure(f"Pad {req.ref_b}/{req.pad_b} not found")
 
-    # Collect ALL same-named pad nodes (a footprint may declare several
-    # pads with one name -- edge-connector fingers + a THT pad).
-    a_nodes = [
-        s for s in fp_a if _is_list(s) and str(s[0]) == "pad" and _get_pad_name(s) == req.pad_a
-    ]
-    b_nodes = [
-        s for s in fp_b if _is_list(s) and str(s[0]) == "pad" and _get_pad_name(s) == req.pad_b
-    ]
+    # Collect same-named pad nodes (a footprint may declare several pads
+    # with one name -- edge-connector fingers + a THT pad).  When one of
+    # them carries the requested net, prefer only net-matching pads so a
+    # netless/foreign same-number pad cannot dictate the route layer.
+    a_nodes = _matching_pad_nodes(fp_a, req.pad_a, net=req.net)
+    b_nodes = _matching_pad_nodes(fp_b, req.pad_b, net=req.net)
     if not a_nodes:
         raise RouteFailure(f"Pad {req.ref_a}/{req.pad_a} not found")
     if not b_nodes:
@@ -4749,6 +4783,8 @@ def _collect_pad_candidates(
     ref: str,
     pad_name: str,
     layer: str,
+    *,
+    net: str | None = None,
 ) -> list[
     tuple[
         tuple[float, float],  # world center (x, y)
@@ -4758,14 +4794,17 @@ def _collect_pad_candidates(
         float,  # pad's own absolute board-space rotation (KiCad 10)
     ]
 ]:
-    """All same-named pads on ``ref`` whose copper covers ``layer``.
+    """Same-named pads on ``ref`` whose copper covers ``layer``.
 
     A footprint may declare several pads with one name (edge-connector
     fingers sharing a net, or a THT pad next to SMD fingers).  The
     first-declared pad may sit in a dead zone while a later one is
     trivially routable, so candidate routing tries every member; this
     helper lists them (order = declaration order, so the caller can
-    rank by proximity itself).
+    rank by proximity itself).  When ``net`` is supplied and any
+    same-named pad carries it, only valid net-matching pads remain (net
+    preference is applied before the layer filter), so a route for
+    ``net`` can never land on a different, unassigned or wrong-layer pad.
     """
     fp = _find_footprint(data, ref)
     if fp is None:
@@ -4774,14 +4813,8 @@ def _collect_pad_candidates(
     out: list[
         tuple[tuple[float, float], tuple[float, float], str | None, frozenset[str], float]
     ] = []
-    for sub in fp:
-        if not _is_list(sub) or str(sub[0]) != "pad":
-            continue
-        if _get_pad_name(sub) != pad_name:
-            continue
+    for sub in _matching_pad_nodes(fp, pad_name, layer=layer, net=net):
         copper = frozenset(_pad_layers(sub))
-        if layer not in copper:
-            continue
         at = _get_sub(sub, "at")
         if at is None or len(at) < 3:
             continue

@@ -117,7 +117,7 @@ from kcaa.router.congestion import (
     blocked_area,
     build_congestion_map,
 )
-from kcaa.router.router import _find_pad_center, _get_pad_name, _pad_layers
+from kcaa.router.router import _get_pad_name, _pad_layers, _pad_node_center
 from kcaa.router.world_model import _footprint_ref, _get_net, build_world_model
 from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.pcb_sexp_utils import load_pcb
@@ -442,42 +442,153 @@ def _pitch_mm(value: Any, name: str = "pitch_mm") -> float:
     return result
 
 
+class PadResolutionError(ValueError):
+    """Structured board-pad ambiguity/conflict detected before planning."""
+
+    def __init__(self, reason: str, message: str, details: dict[str, Any]) -> None:
+        self.reason = reason
+        self.details = dict(details)
+        super().__init__(message)
+
+
 def _collect_pads(data: list[Any], layer_index: dict[str, int]) -> list[_Pad]:
-    """Collect net-connected pads from the board's footprints."""
-    pads: list[_Pad] = []
-    for item in data:
+    """Collect one deterministic pad per logical pin from the footprints.
+
+    Deduplication is scoped to one footprint node and only consumes a
+    net-connected, correctly positioned, copper-bearing pad.  Footprints
+    that declare several pads with the same number (mounting-hole thermal
+    pads, connector shield pads, edge-connector fingers) therefore collapse
+    one logical ``(footprint, pad_name)`` pin to the first valid same-net
+    pad *instance*: a netless or malformed first pad never shadows a later
+    connected pad, and center/layers come from that exact instance.
+
+    Same-number pads in one footprint assigned to different nets are
+    ambiguous for the ``(ref, pad)`` endpoint contract and raise
+    :class:`PadResolutionError` instead of silently dropping a net.
+    Reference tracking includes every footprint carrying a non-empty
+    reference (including padless footprints): a duplicate group is an
+    error when any member has a net-connected pad, while all-netless
+    duplicate groups remain allowed.  Missing/empty references are
+    errors when a footprint has net-connected pads.
+    """
+    footprints: list[tuple[int, list[Any], str | None, list[Any], bool]] = []
+    for board_index, item in enumerate(data):
         if not (isinstance(item, list) and item and sym_str(item[0]) == "footprint"):
             continue
+        pad_nodes = [sub for sub in item if isinstance(sub, list) and sub and str(sub[0]) == "pad"]
         ref = _footprint_ref(item)
-        if ref is None:
+        has_net_pad = any(_get_net(sub) is not None for sub in pad_nodes)
+        footprints.append((board_index, item, ref, pad_nodes, has_net_pad))
+
+    ref_occurrences: dict[str, list[int]] = {}
+    for board_index, _item, ref, _pad_nodes, _has_net_pad in footprints:
+        if isinstance(ref, str) and ref.strip():
+            ref_occurrences.setdefault(ref, []).append(board_index)
+
+    reference_errors: list[dict[str, Any]] = []
+    for board_index, _item, ref, _pad_nodes, has_net_pad in footprints:
+        if not has_net_pad:
             continue
-        for sub in item:
-            if not (isinstance(sub, list) and sub and str(sub[0]) == "pad"):
-                continue
-            net = _get_net(sub)
-            if net is None:
-                continue
-            name = _get_pad_name(sub)
-            center = _find_pad_center(data, ref, name)
-            if center is None:
-                continue
-            layers = tuple(
-                sorted(
-                    {layer for layer in _pad_layers(sub) if layer in layer_index},
-                    key=lambda layer: layer_index[layer],
-                )
+        if ref is None or not isinstance(ref, str) or not ref.strip():
+            code = "missing_reference" if ref is None else "empty_reference"
+            reference_errors.append(
+                {
+                    "code": code,
+                    "footprint_index": board_index,
+                    "reference": "" if ref is None else ref,
+                    "message": (
+                        f"footprint at board index {board_index} with net-connected pads "
+                        f"has a {code.replace('_', ' ')}; endpoint identity requires a "
+                        "non-empty unique reference"
+                    ),
+                }
             )
-            if not layers:
+    for ref in sorted(ref_occurrences):
+        indices = ref_occurrences[ref]
+        if len(indices) <= 1:
+            continue
+        if not any(
+            has_net_pad
+            for board_index, _item, _ref, _pad_nodes, has_net_pad in footprints
+            if board_index in indices
+        ):
+            continue
+        reference_errors.append(
+            {
+                "code": "duplicate_reference",
+                "reference": ref,
+                "footprint_indices": list(indices),
+                "message": (
+                    f"duplicate footprint reference {ref!r} appears in {len(indices)} "
+                    f"footprints (indices {indices}); references must be unique for "
+                    "deterministic pad resolution"
+                ),
+            }
+        )
+    if reference_errors:
+        message = "; ".join(str(error["message"]) for error in reference_errors)
+        raise PadResolutionError(
+            "ambiguous_footprint_reference",
+            f"ambiguous footprint reference: {message}",
+            {
+                "footprint_reference_errors": reference_errors,
+                "footprint_reference_error_count": len(reference_errors),
+            },
+        )
+
+    pads: list[_Pad] = []
+    conflicts: list[dict[str, Any]] = []
+    for _board_index, item, ref, pad_nodes, has_net_pad in footprints:
+        if not has_net_pad or not isinstance(ref, str):
+            continue
+        by_name: dict[str, list[list[Any]]] = {}
+        for sub in pad_nodes:
+            if _get_net(sub) is None:
                 continue
-            pads.append(
-                _Pad(
-                    ref=ref,
-                    name=name,
-                    center=center,
-                    layers=layers,
-                    net=net,
+            by_name.setdefault(_get_pad_name(sub), []).append(sub)
+        for name in sorted(by_name):
+            candidates = by_name[name]
+            nets = sorted({str(_get_net(sub)) for sub in candidates})
+            if len(nets) > 1:
+                conflicts.append({"ref": ref, "pad": name, "nets": nets})
+                continue
+            for sub in candidates:
+                center = _pad_node_center(item, sub)
+                if center is None:
+                    continue
+                layers = tuple(
+                    sorted(
+                        {layer for layer in _pad_layers(sub) if layer in layer_index},
+                        key=lambda layer: layer_index[layer],
+                    )
                 )
-            )
+                if not layers:
+                    continue
+                pads.append(
+                    _Pad(
+                        ref=ref,
+                        name=name,
+                        center=center,
+                        layers=layers,
+                        net=nets[0],
+                    )
+                )
+                break
+
+    if conflicts:
+        conflicts.sort(key=lambda conflict: (conflict["ref"], conflict["pad"]))
+        message = "; ".join(
+            f"footprint {conflict['ref']} pad {conflict['pad']} has multiple nets "
+            f"({', '.join(conflict['nets'])})"
+            for conflict in conflicts
+        )
+        raise PadResolutionError(
+            "conflicting_duplicate_pad_numbers",
+            "conflicting duplicate pad numbers: "
+            f"{message}; same-number pads with different nets are not supported",
+            {"conflicts": conflicts, "conflict_count": len(conflicts)},
+        )
+
     pads.sort(key=lambda pad: pad.order_key)
     return pads
 
@@ -616,6 +727,10 @@ def _mst_edges(
     candidates: list[tuple[float, tuple[Any, ...], tuple[Any, ...], int, int]] = []
     for left in range(count):
         for right in range(left + 1, count):
+            if pads[left].endpoint_key == pads[right].endpoint_key:
+                # One logical pin cannot connect to itself; duplicate pad
+                # instances must never produce a degenerate self-pair edge.
+                continue
             if cost is not None:
                 weight = cost(pads[left], pads[right])
             else:
@@ -834,6 +949,8 @@ def _tree_subnets(net: str, points: list[_Pad], edges: list[tuple[int, int]]) ->
     subnets: list[_Subnet] = []
     for left, right in edges:
         first, second = points[left], points[right]
+        if first.endpoint_key == second.endpoint_key:
+            continue
         if second.order_key < first.order_key:
             first, second = second, first
         subnets.append(_Subnet(net=net, a=first, b=second))
@@ -1078,19 +1195,40 @@ def _steiner_subnets(
     return _grid_steiner_subnets(net_pads, bounded_cost, layers, congestion_map)
 
 
+def _logical_pads(pads: list[_Pad]) -> list[_Pad]:
+    """Collapse duplicate logical pins deterministically (sorted order).
+
+    Real pads are identified by ``(ref, pad_name)``; synthetic Steiner points
+    each have a unique centre-encoded name and pass through untouched.
+    """
+    unique: list[_Pad] = []
+    seen: set[tuple[str, str]] = set()
+    for pad in sorted(pads, key=lambda point: point.order_key):
+        if pad.endpoint_key in seen:
+            continue
+        seen.add(pad.endpoint_key)
+        unique.append(pad)
+    return unique
+
+
 def _decompose_net(
     net_pads: list[_Pad],
     cost: Callable[[_Pad, _Pad], float] | None,
     congestion_map: dict[str, Any] | None,
 ) -> list[_Subnet]:
     """Decompose one net, preferring Steiner and falling back to the MST."""
-    steiner = _steiner_subnets(net_pads, cost, congestion_map)
+    logical_pads = _logical_pads(net_pads)
+    if len(logical_pads) < 2:
+        return []
+    steiner = _steiner_subnets(logical_pads, cost, congestion_map)
     if steiner is not None:
         return steiner
-    net = net_pads[0].net
+    net = logical_pads[0].net
     subnets: list[_Subnet] = []
-    for left, right in _mst_edges(net_pads, cost):
-        first, second = net_pads[left], net_pads[right]
+    for left, right in _mst_edges(logical_pads, cost):
+        first, second = logical_pads[left], logical_pads[right]
+        if first.endpoint_key == second.endpoint_key:
+            continue
         if second.order_key < first.order_key:
             first, second = second, first
         subnets.append(_Subnet(net=net, a=first, b=second))
@@ -1155,7 +1293,7 @@ def build_subnets(
 
     subnets: list[_Subnet] = []
     for net in selected_nets:
-        net_pads = sorted(by_net[net], key=lambda pad: pad.order_key)
+        net_pads = _logical_pads(by_net[net])
         if len(net_pads) < 2:
             continue
         subnets.extend(_decompose_net(net_pads, cost, congestion_map))
