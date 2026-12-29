@@ -55,7 +55,12 @@ with its own evidence.
      `actionable_constraint`), blocking reason, corridor/layer/via/pad/ref
      evidence, `failure_category`/`failure_group`/`suggested_action` and
      board hashes before/after, catching unrealizable guides before any
-     partial copper write.  Cancellation returns a structured
+     partial copper write.  Malformed/incomplete plan entries return a
+     structured blocked result with `reason_code`/`failure_category`
+     `invalid_plan_entry` and `failure_group: null`; unexpected router
+     exceptions become structured blocked results (`failure_kind:
+     "internal-error"`) instead of escaping; neither aborts sibling
+     results.  Cancellation returns a structured
      `reason: "cancelled"` payload with unchanged board hashes (never an
      escaping worker exception); expired plans report `plan_not_found`
      without evicting registry entries.
@@ -74,7 +79,10 @@ with its own evidence.
      cancelled/rolled-back as `cancelled`) keep `failure_group: null` and
      operational suggested actions; clearance/obstacle evidence is
      classified before layer/via heuristics so real PNS failures map
-     correctly.
+     correctly.  `invalid_plan_entry` is operational (`failure_group:
+     null`) and reported per malformed subnet (including non-finite/huge
+     numeric path/via/endpoint values) by both preflight and execute
+     without aborting sibling subnets.
    - `pcb_route_execute` routes the reviewed selection through Stage C once
      per subnet using the soft corridor by default: PNS owns local path
      geometry, detours, waypoint-gate tolerance and via-site micro-shift,
@@ -86,10 +94,21 @@ with its own evidence.
      include `failure_group`/`suggested_action`/`failure_context` and write
      no copper; planning-unrouted entries also carry `reason_code`, and
      withheld incomplete Steiner branches return `status: "unrouted"` and
-     write nothing.  Before any batch write, execute saves a byte-exact
-     automatic checkpoint and returns `checkpoint_id`, checkpoint/board
-     hashes and `restore_guidance`; checkpoint save failure aborts with
-     `checkpoint_failed` and writes nothing.  Responses include consistent
+     write nothing.  Malformed/incomplete plan entries return a
+     structured `route-failure` with `failure_category:
+     "invalid_plan_entry"`, `failure_group: null` and `suggested_action`;
+     unexpected router exceptions return `failure_kind: "internal-error"`;
+     neither aborts the selected sibling subnets.  Execute lazily saves a
+     byte-exact automatic checkpoint immediately before the first actual
+     copper write and returns `checkpoint_id`, checkpoint/board hashes and
+     `restore_guidance`; calls that write no copper create no checkpoint
+     and report `checkpoint_id: null` with no-checkpoint guidance.  The
+     board identity is re-checked immediately before checkpoint creation;
+     if a foreign change lands before/during the checkpoint read, any
+     just-created checkpoint file is discarded and the call returns
+     `external_conflict` with `checkpoint_id: null`.  Checkpoint save
+     failure aborts before the write with `checkpoint_failed` and writes
+     nothing.  Responses include consistent
      `written_ids`/`failed_ids`/`remaining_ids` aliases.  There is no
      automatic DRC→rework loop and no automatic restore.
    - `pcb_route_replan` reuses the existing Stage-A grid/map and selectively
@@ -131,13 +150,20 @@ with its own evidence.
        `pcb_route_points`.
    - Never skip review/evidence and reroute directly.
 4. **Checkpoint each round**
-   - `pcb_route_execute` automatically creates a byte-exact pre-execute
-     checkpoint (`label="pcb_route_execute"`) before writing copper and
-     reports `checkpoint_id`, `checkpoint_sha256`,
+   - `pcb_route_execute` lazily creates a byte-exact automatic checkpoint
+     (`label="pcb_route_execute"`) immediately before the first actual
+     copper write and reports `checkpoint_id`, `checkpoint_sha256`,
      `board_sha256_before`/`board_sha256_after` and `restore_guidance`;
-     partial failures/cancellation/errors keep the checkpoint and remaining
-     state for explicit review/rollback.  External conflicts warn to review
-     the external save first and never auto-restore over it.
+     calls that write no copper (all selected subnets skipped/unrouted/
+     malformed/failed before a commit) create no checkpoint and report
+     `checkpoint_id: null` with no-checkpoint guidance; a foreign change
+     before/during the checkpoint read discards any orphan checkpoint and
+     returns `external_conflict` with `checkpoint_id: null`.  Checkpoint
+     save failure aborts before any board write with `reason:
+     "checkpoint_failed"`.  Partial failures/cancellation/errors after a
+     write keep the checkpoint and remaining state for explicit
+     review/rollback.  External conflicts warn to review the external save
+     first and never auto-restore over it.
    - `save_pcb_checkpoint` stores additional explicit round checkpoints of
      exact board bytes bound to their SHA-256, with optional `label`, `note`
      (round plan id, review summary, decision reason) and `iteration`.
@@ -281,9 +307,12 @@ nets connected to the listed moved footprints' pads.
   ids, invalid ids, corrupted files and hash mismatches return structured
   errors and write nothing.  Restore is explicit — there is no automatic
   best-round selection or automatic rollback.
-* **Route execution integration:** `pcb_route_execute` calls the same
-  checkpoint manager automatically before any batch write; its response
-  returns `checkpoint_id`, `checkpoint_sha256`, board hashes and
+* **Route execution integration:** `pcb_route_execute` lazily calls the
+  same checkpoint manager automatically immediately before the first
+  actual batch write; calls that write no copper create no checkpoint and
+  return `checkpoint_id: null` with no-checkpoint guidance, while a
+  checkpoint save failure aborts before any board write.  Responses with a
+  checkpoint return `checkpoint_id`, `checkpoint_sha256`, board hashes and
   `restore_tool`/`restore_guidance` so a partial or failed attempt can be
   rolled back with `restore_pcb_checkpoint`.  `pcb_route_preflight` and
   `pcb_route_replan` never create checkpoints or write the board.

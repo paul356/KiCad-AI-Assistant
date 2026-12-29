@@ -149,6 +149,16 @@ def _call_save_checkpoint(*args: Any, **kwargs: Any) -> dict[str, Any]:
     return _checkpoint_manager.save_checkpoint(*args, **kwargs)
 
 
+def _discard_checkpoint_file(checkpoint_meta: dict[str, Any]) -> None:
+    """Best-effort removal of a just-created checkpoint that cannot be used."""
+    path = checkpoint_meta.get("checkpoint_path")
+    if isinstance(path, str) and path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 # Stable rejection reasons for the pre-routing / post-routing connectivity
 # guards.  Callers branch on these instead of parsing the human message.
 REASON_ALREADY_CONNECTED = "already_connected"
@@ -379,12 +389,18 @@ def _virtual_endpoint(entry: dict[str, Any]) -> tuple[float, float] | None:
     """Explicit coordinate of a synthetic Steiner endpoint, if any.
 
     Stage B carries it as ``xy``; a real pad has no such key and keeps the
-    pad-lookup path.
+    pad-lookup path.  Malformed coordinates return ``None`` instead of
+    raising an index error from a truncated pair.
     """
-    xy = entry.get("xy")
-    if xy is None:
+    if not isinstance(entry, dict):
         return None
-    return float(xy[0]), float(xy[1])
+    xy = entry.get("xy")
+    if not isinstance(xy, (list, tuple)) or len(xy) < 2:
+        return None
+    try:
+        return float(xy[0]), float(xy[1])
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _stage_c_route_request(
@@ -1123,6 +1139,101 @@ def _plan_subnet_id(entry: dict[str, Any]) -> str:
     )
 
 
+_MAX_PLAN_NUMERIC_ABS = 1e9
+
+
+def _is_finite_plan_number(value: Any) -> bool:
+    """Return True for a finite, usable non-bool number in a plan record."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(number) and abs(number) <= _MAX_PLAN_NUMERIC_ABS
+
+
+def _endpoint_validation_issues(endpoint: Any, label: str) -> list[str]:
+    """Return structural problems for one plan endpoint record."""
+    if not isinstance(endpoint, dict):
+        return [f"missing {label} endpoint"]
+    issues: list[str] = []
+    ref = endpoint.get("ref")
+    if not isinstance(ref, str) or not ref:
+        issues.append(f"{label} endpoint missing ref")
+    if not isinstance(endpoint.get("pad"), str):
+        issues.append(f"{label} endpoint missing pad")
+    if "xy" in endpoint and endpoint.get("xy") is not None:
+        xy = endpoint["xy"]
+        if not isinstance(xy, (list, tuple)) or len(xy) < 2:
+            issues.append(f"{label} endpoint xy must be a 2-element [x, y] pair")
+        else:
+            values = xy[:2]
+            if not all(_is_finite_plan_number(value) for value in values):
+                issues.append(f"{label} endpoint xy must be a finite [x, y] pair")
+    return issues
+
+
+def _plan_entry_validation_issues(entry: Any) -> list[str]:
+    """Validate the entry fields used by preflight/execute lookup.
+
+    Plan entries are internal registry records, but they are persisted for
+    an hour and copied through replan/Steiner normalization.  Checking the
+    fields before indexing prevents malformed entries from surfacing as a
+    raw ``IndexError``/``KeyError`` or aborting a selected batch.
+    """
+    if not isinstance(entry, dict):
+        return ["plan entry is not a dict"]
+    issues: list[str] = []
+    if not isinstance(entry.get("subnet_id"), str) or not entry.get("subnet_id"):
+        issues.append("missing subnet_id")
+    if not isinstance(entry.get("net"), str) or not entry.get("net"):
+        issues.append("missing net")
+    issues.extend(_endpoint_validation_issues(entry.get("from"), "from"))
+    issues.extend(_endpoint_validation_issues(entry.get("to"), "to"))
+    status = entry.get("status")
+    if status not in ("planned", "unrouted"):
+        issues.append(f"invalid status {status!r}")
+    elif status == "planned":
+        path = entry.get("path")
+        if not isinstance(path, list) or not path:
+            issues.append("planned entry missing path")
+        else:
+            for index, node in enumerate(path):
+                if not isinstance(node, dict):
+                    issues.append(f"path[{index}] is not a dict")
+                    break
+                layer = node.get("layer")
+                if not isinstance(layer, str) or not layer:
+                    issues.append(f"path[{index}] missing layer")
+                    break
+                invalid_key = next(
+                    (key for key in ("col", "row") if not _is_finite_plan_number(node.get(key))),
+                    None,
+                )
+                if invalid_key is not None:
+                    issues.append(f"path[{index}] invalid {invalid_key}")
+                    break
+        vias = entry.get("vias")
+        if not isinstance(vias, list):
+            issues.append("planned entry missing vias list")
+        else:
+            for index, via in enumerate(vias):
+                if not isinstance(via, dict):
+                    issues.append(f"vias[{index}] is not a dict")
+                    break
+                invalid_key = next(
+                    (key for key in ("col", "row") if not _is_finite_plan_number(via.get(key))),
+                    None,
+                )
+                if invalid_key is not None:
+                    issues.append(f"vias[{index}] invalid {invalid_key}")
+                    break
+        if not _is_finite_plan_number(entry.get("cost")):
+            issues.append("planned entry invalid cost")
+    return issues
+
+
 def _plan_sort_key(entry: dict[str, Any]) -> tuple[str, str, str, str, str]:
     return (
         str(entry["net"]),
@@ -1157,7 +1268,7 @@ def _synthetic_endpoint_xy(endpoint: Any) -> tuple[float, float] | None:
     try:
         x = float(xy[0])
         y = float(xy[1])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(x) or not math.isfinite(y):
         return None
@@ -1182,8 +1293,13 @@ def _plan_steiner_groups(entries: list[dict[str, Any]]) -> list[list[str]]:
             parent[root_right] = root_left
 
     for entry in entries:
+        if not isinstance(entry, dict):
+            continue
         net = str(entry.get("net", ""))
-        subnet_id = str(entry.get("subnet_id") or _plan_subnet_id(entry))
+        try:
+            subnet_id = str(entry.get("subnet_id") or _plan_subnet_id(entry))
+        except (KeyError, TypeError):
+            continue
         synthetic: list[tuple[str, float, float]] = []
         for endpoint_key in ("from", "to"):
             xy = _synthetic_endpoint_xy(entry.get(endpoint_key))
@@ -1269,7 +1385,11 @@ def _steiner_group_incomplete_reason(
 def _plan_steiner_group_index(
     entries: list[dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
-    entries_by_id = {str(entry["subnet_id"]): entry for entry in entries}
+    entries_by_id = {
+        str(entry["subnet_id"]): entry
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+    }
     groups = _plan_steiner_groups(entries)
     group_by_id = {sid: group for group in groups for sid in group}
     return entries_by_id, group_by_id
@@ -1418,6 +1538,32 @@ def _guide_anchor_report(
     return anchors, layer_sequence, via_points
 
 
+def _safe_soft_corridor_payload(
+    entry: dict[str, Any], map_payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Corridor payload fallback for malformed/unusable plan entries."""
+    try:
+        return _soft_corridor_payload(entry if isinstance(entry, dict) else {}, map_payload)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError):
+        origin = map_payload.get("origin") or [0.0, 0.0]
+        try:
+            pitch = float(map_payload.get("pitch_mm", 0.0) or 0.0)
+            origin_xy = [float(origin[0]), float(origin[1])]
+        except (TypeError, ValueError, IndexError, OverflowError):
+            pitch = 0.0
+            origin_xy = [0.0, 0.0]
+        return {
+            "pitch_mm": pitch,
+            "origin_mm": origin_xy,
+            "regions": [],
+            "allowed_layers": [],
+            "preferred_layers": [],
+            "via_budget": 0,
+            "via_preference": "minimize",
+            "soft_margin_mm": round(pitch * _SOFT_CORRIDOR_MARGIN_PITCHES, 6),
+        }
+
+
 def _soft_corridor_payload(entry: dict[str, Any], map_payload: dict[str, Any]) -> dict[str, Any]:
     """Coarse soft corridor payload shared by the plan report and execute.
 
@@ -1504,18 +1650,27 @@ def _hotspot_report(
     pad_list = pads or []
     nets_by_edge: dict[tuple[str, tuple[int, int], tuple[int, int]], set[str]] = {}
     for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
         net = str(entry.get("net", ""))
         if not net:
             continue
-        path = entry.get("path") or []
-        for before, after in zip(path, path[1:]):
-            layer = str(before.get("layer"))
-            if layer != str(after.get("layer")):
-                continue
-            ca = (int(before["col"]), int(before["row"]))
-            cb = (int(after["col"]), int(after["row"]))
-            key = (layer, min(ca, cb), max(ca, cb))
-            nets_by_edge.setdefault(key, set()).add(net)
+        path = entry.get("path")
+        if not isinstance(path, list):
+            continue
+        try:
+            for before, after in zip(path, path[1:]):
+                if not isinstance(before, dict) or not isinstance(after, dict):
+                    continue
+                layer = str(before.get("layer"))
+                if layer != str(after.get("layer")):
+                    continue
+                ca = (int(before["col"]), int(before["row"]))
+                cb = (int(after["col"]), int(after["row"]))
+                key = (layer, min(ca, cb), max(ca, cb))
+                nets_by_edge.setdefault(key, set()).add(net)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
     hotspots: list[dict[str, Any]] = []
     near_radius = max(2.0 * pitch, 1e-6)
     for edge in assignment.get("overflow_edges", []) or []:
@@ -1525,9 +1680,12 @@ def _hotspot_report(
             continue
         if overflow <= 0.0:
             continue
-        layer = str(edge["layer"])
-        a = [int(edge["a"][0]), int(edge["a"][1])]
-        b = [int(edge["b"][0]), int(edge["b"][1])]
+        try:
+            layer = str(edge["layer"])
+            a = [int(edge["a"][0]), int(edge["a"][1])]
+            b = [int(edge["b"][0]), int(edge["b"][1])]
+        except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+            continue
         ax = origin_x + (a[0] + 0.5) * pitch
         ay = origin_y + (a[1] + 0.5) * pitch
         bx = origin_x + (b[0] + 0.5) * pitch
@@ -1605,6 +1763,7 @@ _FAILURE_GROUP_BY_CATEGORY: dict[str, str | None] = {
     "outside_corridor": "corridor_exhausted",
     "waypoint_violation": "corridor_exhausted",
     "postcheck_failed": None,
+    "invalid_plan_entry": None,
     "write_failed": None,
     "external_conflict": None,
     "cancelled": None,
@@ -1682,6 +1841,10 @@ _FAILURE_SUGGESTIONS = {
     "postcheck_failed": (
         "review the post-write connectivity failure and retry; if the board was left "
         "partially written, restore the pre-execute checkpoint with restore_pcb_checkpoint"
+    ),
+    "invalid_plan_entry": (
+        "the route plan entry is malformed or incomplete; replan the subnet with "
+        "pcb_route_replan or create a fresh plan with pcb_route_plan and retry"
     ),
     "write_failed": "check board file permissions/locking and retry",
     "external_conflict": (
@@ -2309,8 +2472,16 @@ def _validate_plan_selector(
     if unknown_keys:
         names = ", ".join(repr(key) for key in unknown_keys)
         return None, f"unknown selector key(s): {names}"
-    known_ids = {entry["subnet_id"] for entry in entries}
-    known_nets = {entry["net"] for entry in entries}
+    known_ids = {
+        entry["subnet_id"]
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+    }
+    known_nets = {
+        entry["net"]
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("net"), str)
+    }
     nets = selector.get("nets")
     subnet_ids = selector.get("subnet_ids")
     if nets is not None:
@@ -2332,8 +2503,9 @@ def _validate_plan_selector(
     selected = [
         entry
         for entry in entries
-        if (net_set is None or entry["net"] in net_set)
-        and (id_set is None or entry["subnet_id"] in id_set)
+        if isinstance(entry, dict)
+        and (net_set is None or entry.get("net") in net_set)
+        and (id_set is None or entry.get("subnet_id") in id_set)
     ]
     if not selected:
         return None, "selector matched no subnets in the plan"
@@ -2354,7 +2526,11 @@ def _normalize_route_overrides(plan: _RoutePlan, raw: Any) -> dict[str, dict[str
         return {}
     if not isinstance(raw, dict):
         raise ValueError("'overrides' must be a dict keyed by subnet_id")
-    known_ids = {entry["subnet_id"] for entry in plan.entries}
+    known_ids = {
+        entry["subnet_id"]
+        for entry in plan.entries
+        if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+    }
     normalized: dict[str, dict[str, Any]] = {}
     for subnet_id, spec in raw.items():
         if not isinstance(subnet_id, str) or subnet_id not in known_ids:
@@ -2461,28 +2637,42 @@ def _execute_route_request(
     *,
     soft_corridor: dict[str, Any] | None = None,
 ) -> RouteRequest:
-    path = entry.get("path") or []
-    from_entry = entry["from"]
-    to_entry = entry["to"]
+    path = entry.get("path") if isinstance(entry, dict) else []
+    if not isinstance(path, list):
+        path = []
+    from_entry = entry.get("from") if isinstance(entry, dict) else None
+    to_entry = entry.get("to") if isinstance(entry, dict) else None
+    if not isinstance(from_entry, dict) or not isinstance(to_entry, dict):
+        raise ValueError("malformed plan entry: missing endpoint")
+    if not isinstance(path[0] if path else None, dict) and path:
+        raise ValueError("malformed plan entry: invalid path node")
     start_xy = _virtual_endpoint(from_entry)
     end_xy = _virtual_endpoint(to_entry)
     override_layer_hint = override.get("layer_hint") if override else None
     layer_hint = override_layer_hint
+
+    def _path_layer(index: int) -> str | None:
+        node = path[index] if path and -len(path) <= index < len(path) else None
+        if not isinstance(node, dict):
+            return None
+        layer = node.get("layer")
+        return str(layer) if layer is not None else None
+
     if layer_hint is None:
         if start_xy is not None and end_xy is None:
-            layer_hint = str(path[-1]["layer"]) if path else None
+            layer_hint = _path_layer(-1)
         else:
-            layer_hint = str(path[0]["layer"]) if path else None
+            layer_hint = _path_layer(0)
     if override is not None and "via_pairs" in override:
         via_pairs = tuple(override["via_pairs"])
     else:
         via_pairs = _stage_c_via_pairs(plan.map_payload)
     start_layer = None
     if start_xy is not None:
-        start_layer = str(path[0]["layer"]) if path else override_layer_hint
+        start_layer = _path_layer(0) or override_layer_hint
     end_layer = None
     if end_xy is not None:
-        end_layer = str(path[-1]["layer"]) if path else override_layer_hint
+        end_layer = _path_layer(-1) or override_layer_hint
     return RouteRequest(
         pcb_path=plan.pcb_path,
         ref_a=str(from_entry["ref"]),
@@ -2599,8 +2789,9 @@ def _entry_failure_context(
             "ref": str(endpoint.get("ref", "")),
             "pad": str(endpoint.get("pad", "")),
         }
-        if endpoint.get("xy") is not None:
-            descriptor["xy"] = list(endpoint["xy"])
+        xy = endpoint.get("xy")
+        if isinstance(xy, (list, tuple)):
+            descriptor["xy"] = list(xy)
         key = (descriptor["ref"], descriptor["pad"])
         if key not in seen_pads:
             seen_pads.add(key)
@@ -2651,15 +2842,17 @@ def _failure_action(
 
 def _execution_result_stub(entry: dict[str, Any], status: str, **extra: Any) -> dict[str, Any]:
     detail = extra.pop("detail", None)
+    source = entry if isinstance(entry, dict) else {}
     record: dict[str, Any] = {
-        "subnet_id": entry["subnet_id"],
-        "net": entry["net"],
+        "subnet_id": source.get("subnet_id", ""),
+        "net": source.get("net", ""),
         "status": status,
     }
     if status in _ACTIONABLE_FAILURE_STATUSES:
         record.update(
             _failure_action(
                 status,
+                category=extra.get("failure_category"),
                 reason=str(extra.get("reason", "")),
                 reason_code=extra.get("reason_code"),
                 failure_kind=extra.get("failure_kind"),
@@ -2667,7 +2860,7 @@ def _execution_result_stub(entry: dict[str, Any], status: str, **extra: Any) -> 
             )
         )
         if "failure_context" not in extra:
-            record["failure_context"] = _entry_failure_context(entry)
+            record["failure_context"] = _entry_failure_context(source)
     record.update(extra)
     return record
 
@@ -2675,11 +2868,11 @@ def _execution_result_stub(entry: dict[str, Any], status: str, **extra: Any) -> 
 def _not_attempted_results(
     selected: list[dict[str, Any]], results: list[dict[str, Any]], reason: str
 ) -> list[dict[str, Any]]:
-    done = {record["subnet_id"] for record in results}
+    done = {record.get("subnet_id") for record in results}
     return [
         _execution_result_stub(entry, "not-attempted", reason=reason)
         for entry in selected
-        if entry["subnet_id"] not in done
+        if entry.get("subnet_id") not in done
     ]
 
 
@@ -2733,7 +2926,13 @@ def _execution_remaining_ids(plan: _RoutePlan | None, executed_ids: list[str]) -
     if plan is None:
         return []
     executed = set(executed_ids)
-    return [entry["subnet_id"] for entry in plan.entries if entry["subnet_id"] not in executed]
+    return [
+        entry["subnet_id"]
+        for entry in plan.entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("subnet_id"), str)
+        and entry["subnet_id"] not in executed
+    ]
 
 
 def _restore_guidance(
@@ -2744,10 +2943,16 @@ def _restore_guidance(
     remaining_ids: list[str] | None = None,
 ) -> str:
     if not checkpoint_id:
-        return (
-            "no checkpoint was created because the call stopped before any copper write; "
+        message = (
+            "no checkpoint was created because no copper write occurred; "
             "the board and .bak state are unchanged"
         )
+        if status == "external_conflict":
+            return (
+                message + "; an external board save was detected, so review that save first "
+                "and never auto-restore over it"
+            )
+        return message
     guidance = (
         "rollback available: call restore_pcb_checkpoint("
         f"checkpoint_id={checkpoint_id!r}, pcb_path={pcb_path!r}) to restore the "
@@ -2866,7 +3071,11 @@ def _enrich_execution_results(
     """Attach linked plan hotspots/pads/refs to actionable failure results."""
     if not any(record.get("status") in _ACTIONABLE_FAILURE_STATUSES for record in results):
         return results
-    entries_by_id = {entry["subnet_id"]: entry for entry in plan.entries}
+    entries_by_id = {
+        str(entry["subnet_id"]): entry
+        for entry in plan.entries
+        if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+    }
     try:
         all_hotspots = _hotspot_report(
             plan.assignment, plan.map_payload, None, entries=plan.entries
@@ -2983,9 +3192,13 @@ def _execute_route_plan_sync(
         )
         return payload
     pcb_path = plan.pcb_path
-    entry_by_id = {entry["subnet_id"]: entry for entry in plan.entries}
+    entry_by_id = {
+        str(entry["subnet_id"]): entry
+        for entry in plan.entries
+        if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+    }
     _, steiner_group_by_id = _plan_steiner_group_index(plan.entries)
-    selected = [entry_by_id[sid] for sid in selected_ids if sid in entry_by_id]
+    selected = [entry_by_id.get(sid, {"subnet_id": sid}) for sid in selected_ids]
     if _board_identity(pcb_path) != plan.identity:
         executed_ids = sorted(plan.executed)
         remaining_ids = _execution_remaining_ids(plan, executed_ids)
@@ -3019,7 +3232,14 @@ def _execute_route_plan_sync(
     committed_any = False
     executed_ids_before = sorted(plan.executed)
     remaining_before = _execution_remaining_ids(plan, executed_ids_before)
-    try:
+    checkpoint_id: str | None = None
+    checkpoint_sha256: str | None = None
+
+    def ensure_checkpoint() -> dict[str, Any] | None:
+        """Create the byte-exact pre-write checkpoint on first real write."""
+        nonlocal checkpoint_id, checkpoint_sha256
+        if checkpoint_id is not None:
+            return None
         checkpoint_meta = _call_save_checkpoint(
             pcb_path,
             label="pcb_route_execute",
@@ -3029,45 +3249,14 @@ def _execute_route_plan_sync(
             ),
             iteration=len(plan.executed),
         )
-    except Exception as exc:  # noqa: BLE001 - checkpoint failure aborts before writes
-        payload = {
-            "success": False,
-            "error": f"failed to save pre-execute checkpoint: {exc}",
-            "reason": "checkpoint_failed",
-            "plan_id": plan_id,
-            "pcb_path": pcb_path,
-            "written": False,
-            "backup_path": _board_backup_path(pcb_path),
-            "results": [],
-        }
-        payload.update(
-            _checkpoint_fields(
-                checkpoint_id=None,
-                checkpoint_sha256=None,
-                board_sha256_before=board_sha256_before,
-                board_sha256_after=board_sha256_before,
-                pcb_path=pcb_path,
-                status="checkpoint_failed",
-                remaining_ids=remaining_before,
-            )
-        )
-        payload.update(
-            _execution_id_aliases(
-                written_ids=[],
-                failed_ids=[],
-                skipped_ids=[],
-                executed_ids=executed_ids_before,
-                remaining_ids=remaining_before,
-            )
-        )
-        return payload
-    checkpoint_id = str(checkpoint_meta.get("checkpoint_id"))
-    checkpoint_sha256 = str(checkpoint_meta.get("sha256"))
+        checkpoint_id = str(checkpoint_meta.get("checkpoint_id"))
+        checkpoint_sha256 = str(checkpoint_meta.get("sha256"))
+        return checkpoint_meta
 
     try:
         for entry in selected:
             check_cancel(cancel, "pcb-route-execute")
-            sid = entry["subnet_id"]
+            sid = str(entry.get("subnet_id", "")) if isinstance(entry, dict) else ""
             override = overrides.get(sid)
             if override is not None and override.get("skip"):
                 results.append(
@@ -3078,6 +3267,20 @@ def _execute_route_plan_sync(
             if sid in plan.executed:
                 results.append(_execution_result_stub(entry, "skipped", reason="already_executed"))
                 skipped_ids.append(sid)
+                continue
+            entry_issues = _plan_entry_validation_issues(entry)
+            if entry_issues:
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "route-failure",
+                        reason="malformed plan entry: " + "; ".join(entry_issues),
+                        reason_code="invalid_plan_entry",
+                        failure_kind="invalid-plan-entry",
+                        failure_category="invalid_plan_entry",
+                    )
+                )
+                failed_ids.append(sid)
                 continue
             # Withheld/unrouted entries have no route guide and must never
             # be routed, including through an explicit waypoint override:
@@ -3118,16 +3321,9 @@ def _execute_route_plan_sync(
                 use_soft_corridor = False
             else:
                 waypoints = []
-                soft_corridor = _soft_corridor_payload(entry, plan.map_payload)
+                soft_corridor = _safe_soft_corridor_payload(entry, plan.map_payload)
                 use_soft_corridor = True
 
-            request = _execute_route_request(
-                plan,
-                entry,
-                override,
-                waypoints,
-                soft_corridor=soft_corridor,
-            )
             current_data, digest = _load_with_identity_sync(pcb_path)
             if digest != expected_identity:
                 results.append(
@@ -3156,6 +3352,13 @@ def _execute_route_plan_sync(
                 )
             check_cancel(cancel, "pcb-route-execute")
             try:
+                request = _execute_route_request(
+                    plan,
+                    entry,
+                    override,
+                    waypoints,
+                    soft_corridor=soft_corridor,
+                )
                 route_result = auto_route_pair(request, data=current_data, cancel=cancel)
             except RouteCancelled:
                 raise
@@ -3210,6 +3413,18 @@ def _execute_route_plan_sync(
                         "route-failure",
                         reason=f"Routing input error: {exc}",
                         failure_kind="input-error",
+                        route={"waypoints": waypoints},
+                    )
+                )
+                failed_ids.append(sid)
+                continue
+            except Exception as exc:
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "route-failure",
+                        reason=f"Unexpected routing failure ({type(exc).__name__}): {exc}",
+                        failure_kind="internal-error",
                         route={"waypoints": waypoints},
                     )
                 )
@@ -3401,6 +3616,106 @@ def _execute_route_plan_sync(
             for via in route_result.vias:
                 new_data.append(_via_to_sexp(via))
             _apply_shoved_tracks(new_data, route_result.moved_pairs)
+
+            # Final identity check immediately before creating the lazy
+            # checkpoint: a foreign save during path computation must return
+            # external_conflict without capturing the external board bytes.
+            if _board_identity(pcb_path) != expected_identity:
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "external-conflict",
+                        reason="board changed externally; refusing to write",
+                    )
+                )
+                results.extend(
+                    _not_attempted_results(selected, results, "board changed externally")
+                )
+                return _execute_conflict_payload(
+                    plan_id,
+                    pcb_path,
+                    results,
+                    written_ids,
+                    failed_ids,
+                    skipped_ids,
+                    committed_any,
+                    "board changed externally during route execution; refusing to write",
+                    plan=plan,
+                    checkpoint_id=checkpoint_id,
+                    checkpoint_sha256=checkpoint_sha256,
+                    board_sha256_before=board_sha256_before,
+                )
+
+            # Lazy byte-exact checkpoint: created under the route lock right
+            # before the first actual board write so failed/skipped/no-write
+            # calls leave no checkpoint behind.  A checkpoint failure still
+            # aborts before any board byte is written.
+            try:
+                checkpoint_meta = ensure_checkpoint()
+            except Exception as exc:
+                payload = {
+                    "success": False,
+                    "error": f"failed to save pre-execute checkpoint: {exc}",
+                    "reason": "checkpoint_failed",
+                    "plan_id": plan_id,
+                    "pcb_path": pcb_path,
+                    "written": False,
+                    "backup_path": _board_backup_path(pcb_path),
+                    "results": list(results),
+                }
+                payload.update(
+                    _checkpoint_fields(
+                        checkpoint_id=None,
+                        checkpoint_sha256=None,
+                        board_sha256_before=board_sha256_before,
+                        board_sha256_after=board_sha256_before,
+                        pcb_path=pcb_path,
+                        status="checkpoint_failed",
+                        remaining_ids=remaining_before,
+                    )
+                )
+                payload.update(
+                    _execution_id_aliases(
+                        written_ids=[],
+                        failed_ids=failed_ids,
+                        skipped_ids=skipped_ids,
+                        executed_ids=executed_ids_before,
+                        remaining_ids=remaining_before,
+                    )
+                )
+                return payload
+
+            if checkpoint_meta is not None and checkpoint_sha256 != board_sha256_before:
+                # A foreign save landed between the identity check and the
+                # checkpoint read: discard the orphan checkpoint and report
+                # external_conflict with no rollback checkpoint.
+                _discard_checkpoint_file(checkpoint_meta)
+                checkpoint_id = None
+                checkpoint_sha256 = None
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "external-conflict",
+                        reason="board changed externally; refusing to write",
+                    )
+                )
+                results.extend(
+                    _not_attempted_results(selected, results, "board changed externally")
+                )
+                return _execute_conflict_payload(
+                    plan_id,
+                    pcb_path,
+                    results,
+                    written_ids,
+                    failed_ids,
+                    skipped_ids,
+                    committed_any,
+                    "board changed externally during route execution; refusing to write",
+                    plan=plan,
+                    checkpoint_id=None,
+                    checkpoint_sha256=None,
+                    board_sha256_before=board_sha256_before,
+                )
 
             commit = _commit_board_with_postcheck(
                 pcb_path,
@@ -3743,9 +4058,13 @@ def _preflight_route_plan_evaluate(
             pcb_path,
         )
     board_sha256_before = digest[1]
-    entry_by_id = {entry["subnet_id"]: entry for entry in plan.entries}
+    entry_by_id = {
+        str(entry["subnet_id"]): entry
+        for entry in plan.entries
+        if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+    }
     _, steiner_group_by_id = _plan_steiner_group_index(plan.entries)
-    selected = [entry_by_id[sid] for sid in selected_ids if sid in entry_by_id]
+    selected = [entry_by_id.get(sid, {"subnet_id": sid}) for sid in selected_ids]
     layer_names = [str(name) for name in plan.map_payload["layers"]]
     board_pads = _collect_pads(
         current_data, {name: index for index, name in enumerate(layer_names)}
@@ -3770,16 +4089,16 @@ def _preflight_route_plan_evaluate(
             or bool(refs & set(hotspot.get("nearby_refs", [])))
         ]
 
-    def base_result(entry: dict[str, Any]) -> dict[str, Any]:
+    def base_result(entry: dict[str, Any], *, include_path: bool = True) -> dict[str, Any]:
         linked = linked_hotspots(entry)
         extra_pads: list[dict[str, Any]] = []
         for hotspot in linked:
             extra_pads.extend(hotspot.get("pads") or [])
         context = _entry_failure_context(entry, hotspots=linked, pads=extra_pads)
-        corridor = _soft_corridor_payload(entry, plan.map_payload)
+        corridor = _safe_soft_corridor_payload(entry if include_path else {}, plan.map_payload)
         return {
-            "subnet_id": entry["subnet_id"],
-            "net": entry["net"],
+            "subnet_id": str(entry.get("subnet_id", "")),
+            "net": str(entry.get("net", "")),
             "feasible": False,
             "status": "blocked",
             "blocking_class": None,
@@ -3802,9 +4121,13 @@ def _preflight_route_plan_evaluate(
     results: list[dict[str, Any]] = []
     for entry in selected:
         check_cancel(cancel, "pcb-route-preflight")
-        sid = entry["subnet_id"]
+        sid = str(entry.get("subnet_id", "")) if isinstance(entry, dict) else ""
         override = overrides.get(sid)
-        record = base_result(entry)
+        entry_issues = _plan_entry_validation_issues(entry)
+        record = base_result(
+            entry if isinstance(entry, dict) else {},
+            include_path=not entry_issues,
+        )
         if override is not None and override.get("skip"):
             record.update(
                 {
@@ -3819,6 +4142,26 @@ def _preflight_route_plan_evaluate(
                 {
                     "status": "skipped",
                     "blocking_reason": "already_executed",
+                }
+            )
+            results.append(record)
+            continue
+        if entry_issues:
+            reason = "malformed plan entry: " + "; ".join(entry_issues)
+            category, group, suggestion = _classify_failure(
+                "route-failure",
+                reason=reason,
+                reason_code="invalid_plan_entry",
+                category="invalid_plan_entry",
+            )
+            record.update(
+                {
+                    "blocking_class": "planning_unrouted",
+                    "blocking_reason": reason,
+                    "reason_code": "invalid_plan_entry",
+                    "failure_category": category,
+                    "failure_group": group,
+                    "suggested_action": suggestion,
                 }
             )
             results.append(record)
@@ -3868,18 +4211,18 @@ def _preflight_route_plan_evaluate(
             use_soft_corridor = False
         else:
             waypoints = []
-            soft_corridor = _soft_corridor_payload(entry, plan.map_payload)
+            soft_corridor = _safe_soft_corridor_payload(entry, plan.map_payload)
             use_soft_corridor = True
 
-        request = _execute_route_request(
-            plan,
-            entry,
-            override,
-            waypoints,
-            soft_corridor=soft_corridor,
-        )
         check_cancel(cancel, "pcb-route-preflight")
         try:
+            request = _execute_route_request(
+                plan,
+                entry,
+                override,
+                waypoints,
+                soft_corridor=soft_corridor,
+            )
             route_result = auto_route_pair(request, data=current_data, cancel=cancel)
         except RouteCancelled:
             raise
@@ -3926,6 +4269,24 @@ def _preflight_route_plan_evaluate(
                     "failure_group": group,
                     "suggested_action": suggestion,
                     "failure_kind": "input-error",
+                    "route": {"waypoints": waypoints},
+                }
+            )
+            results.append(record)
+            continue
+        except Exception as exc:
+            reason = f"Unexpected routing failure ({type(exc).__name__}): {exc}"
+            category, group, suggestion = _classify_failure(
+                "route-failure", reason=reason, failure_kind="internal-error"
+            )
+            record.update(
+                {
+                    "blocking_class": "not_realizable_by_pns",
+                    "blocking_reason": reason,
+                    "failure_category": category,
+                    "failure_group": group,
+                    "suggested_action": suggestion,
+                    "failure_kind": "internal-error",
                     "route": {"waypoints": waypoints},
                 }
             )
@@ -4127,7 +4488,7 @@ def _preflight_route_plan_sync(
     overrides: dict[str, dict[str, Any]],
     cancel: CancelToken,
 ) -> dict[str, Any]:
-    """Run preflight evaluation, returning a structured payload on cancellation."""
+    """Run preflight evaluation, returning a structured payload on errors."""
     try:
         return _preflight_route_plan_evaluate(plan_id, selected_ids, overrides, cancel)
     except RouteCancelled:
@@ -4135,6 +4496,14 @@ def _preflight_route_plan_sync(
         if plan is None:
             return _preflight_cancelled_payload(plan_id, None)
         return _preflight_cancelled_payload(plan_id, plan.pcb_path, plan.identity[1])
+    except Exception as exc:
+        plan = _live_route_plan(plan_id)
+        return _preflight_error_payload(
+            plan_id,
+            "error",
+            f"route preflight failed: {type(exc).__name__}: {exc}",
+            plan.pcb_path if plan is not None else None,
+        )
 
 
 def _replan_error_payload(
@@ -4183,9 +4552,32 @@ def _replan_route_plan_sync(
             "route plan is stale: board changed since plan; create a new plan",
         )
 
+    malformed_existing: list[str] = []
+    for index, entry in enumerate(plan.entries):
+        entry_issues = _plan_entry_validation_issues(entry)
+        if not entry_issues:
+            continue
+        label = entry.get("subnet_id") if isinstance(entry, dict) else None
+        if not isinstance(label, str) or not label:
+            label = f"entry[{index}]"
+        malformed_existing.append(f"{label}: {'; '.join(entry_issues)}")
+    if malformed_existing:
+        return _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            "existing plan entry/entries are malformed: "
+            + "; ".join(malformed_existing)
+            + "; plan unchanged (create a new plan with pcb_route_plan)",
+        )
+
     if requested_subnet_ids is None:
         selected_entries = [
-            entry for entry in plan.entries if entry["subnet_id"] not in plan.executed
+            entry
+            for entry in plan.entries
+            if isinstance(entry, dict)
+            and isinstance(entry.get("subnet_id"), str)
+            and entry["subnet_id"] not in plan.executed
         ]
         if not selected_entries:
             return _replan_error_payload(
@@ -4209,7 +4601,11 @@ def _replan_route_plan_sync(
                 "invalid_argument",
                 "subnet_ids must contain only strings",
             )
-        known_ids = {entry["subnet_id"] for entry in plan.entries}
+        known_ids = {
+            entry["subnet_id"]
+            for entry in plan.entries
+            if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+        }
         unknown = sorted(set(requested_subnet_ids) - known_ids)
         if unknown:
             return _replan_error_payload(
@@ -4243,7 +4639,11 @@ def _replan_route_plan_sync(
                 f"cannot replan already-executed subnet_id(s): {', '.join(executed_requested)}",
             )
         wanted = set(requested_subnet_ids)
-        selected_entries = [entry for entry in plan.entries if entry["subnet_id"] in wanted]
+        selected_entries = [
+            entry
+            for entry in plan.entries
+            if isinstance(entry, dict) and entry.get("subnet_id") in wanted
+        ]
 
     selected_id_set = {entry["subnet_id"] for entry in selected_entries}
     for group_ids in _plan_steiner_groups(plan.entries):
@@ -4346,7 +4746,20 @@ def _replan_route_plan_sync(
     except ValueError as exc:
         return _replan_error_payload(plan_id, pcb_path, "invalid_argument", str(exc))
 
-    new_entries_by_id = {entry["subnet_id"]: entry for entry in _plan_entries(new_assignment)}
+    try:
+        new_entries_by_id = {
+            str(entry["subnet_id"]): entry
+            for entry in _plan_entries(new_assignment)
+            if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+        }
+    except (KeyError, TypeError, ValueError, IndexError) as exc:
+        return _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            f"replan produced malformed plan entries ({exc}); "
+            "plan unchanged (create a new plan with pcb_route_plan)",
+        )
     selected_ids = [entry["subnet_id"] for entry in selected_entries]
     missing = [sid for sid in selected_ids if sid not in new_entries_by_id]
     if missing:
@@ -4358,6 +4771,20 @@ def _replan_route_plan_sync(
             + ", ".join(missing)
             + "; plan unchanged (create a new plan with pcb_route_plan)",
         )
+    malformed_new = [
+        f"{sid}: {', '.join(_plan_entry_validation_issues(new_entries_by_id[sid]))}"
+        for sid in selected_ids
+        if _plan_entry_validation_issues(new_entries_by_id[sid])
+    ]
+    if malformed_new:
+        return _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            "replan produced malformed plan entry/entries: "
+            + "; ".join(malformed_new)
+            + "; plan unchanged (create a new plan with pcb_route_plan)",
+        )
     if _board_identity(pcb_path) != plan.identity:
         return _replan_error_payload(
             plan_id,
@@ -4366,60 +4793,103 @@ def _replan_route_plan_sync(
             "board changed during replan; plan unchanged",
         )
 
-    old_assignment = plan.assignment
-    selected_set = set(selected_ids)
-    merged_subnets = [
-        entry
-        for entry in (old_assignment.get("subnets") or [])
-        if _plan_subnet_id(entry) not in selected_set
-    ] + [
-        entry
-        for entry in (new_assignment.get("subnets") or [])
-        if _plan_subnet_id(entry) in selected_set
-    ]
-    merged_unrouted = [
-        entry
-        for entry in (old_assignment.get("unrouted") or [])
-        if _plan_subnet_id(entry) not in selected_set
-    ] + [
-        entry
-        for entry in (new_assignment.get("unrouted") or [])
-        if _plan_subnet_id(entry) in selected_set
-    ]
-    merged_subnets, merged_unrouted = _normalize_incomplete_steiner_assignment(
-        merged_subnets, merged_unrouted
-    )
-    merged_assignment = dict(old_assignment)
-    merged_assignment["congestion_map"] = new_map
-    merged_assignment["subnets"] = merged_subnets
-    merged_assignment["unrouted"] = merged_unrouted
-    for key in (
-        "iterations",
-        "converged",
-        "stopped_reason",
-        "overflow_trend",
-        "iteration_history",
-        "total_overflow",
-        "overflow_edges",
-        "pres_fac_final",
-        "history",
-        "net_selection",
-    ):
-        if key in new_assignment:
-            merged_assignment[key] = new_assignment[key]
-    merged_assignment["all_routed"] = not merged_unrouted
+    try:
+        old_assignment = plan.assignment
+        selected_set = set(selected_ids)
+        merged_subnets = [
+            entry
+            for entry in (old_assignment.get("subnets") or [])
+            if _plan_subnet_id(entry) not in selected_set
+        ] + [
+            entry
+            for entry in (new_assignment.get("subnets") or [])
+            if _plan_subnet_id(entry) in selected_set
+        ]
+        merged_unrouted = [
+            entry
+            for entry in (old_assignment.get("unrouted") or [])
+            if _plan_subnet_id(entry) not in selected_set
+        ] + [
+            entry
+            for entry in (new_assignment.get("unrouted") or [])
+            if _plan_subnet_id(entry) in selected_set
+        ]
+        merged_subnets, merged_unrouted = _normalize_incomplete_steiner_assignment(
+            merged_subnets, merged_unrouted
+        )
+        merged_assignment = dict(old_assignment)
+        merged_assignment["congestion_map"] = new_map
+        merged_assignment["subnets"] = merged_subnets
+        merged_assignment["unrouted"] = merged_unrouted
+        for key in (
+            "iterations",
+            "converged",
+            "stopped_reason",
+            "overflow_trend",
+            "iteration_history",
+            "total_overflow",
+            "overflow_edges",
+            "pres_fac_final",
+            "history",
+            "net_selection",
+        ):
+            if key in new_assignment:
+                merged_assignment[key] = new_assignment[key]
+        merged_assignment["all_routed"] = not merged_unrouted
 
-    summary, net_intents, all_subnets, all_unrouted, merged_entries = _build_plan_report(
-        merged_assignment,
-        new_map,
-        5,
-        tree=tree,
-        include_detailed_guide=False,
-        options=validated_options,
-    )
+        summary, net_intents, all_subnets, all_unrouted, merged_entries = _build_plan_report(
+            merged_assignment,
+            new_map,
+            5,
+            tree=tree,
+            include_detailed_guide=False,
+            options=validated_options,
+        )
+    except (KeyError, TypeError, ValueError, IndexError) as exc:
+        return _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            f"replan could not rebuild complete plan entries ({exc}); "
+            "plan unchanged (create a new plan with pcb_route_plan)",
+        )
+    final_entries_by_id = {
+        entry["subnet_id"]: entry
+        for entry in merged_entries
+        if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+    }
+    expected_ids = {
+        entry["subnet_id"]
+        for entry in plan.entries
+        if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+    }
+    missing_final = [sid for sid in selected_ids if sid not in final_entries_by_id]
+    missing_existing = sorted(expected_ids - set(final_entries_by_id))
+    malformed_final = [
+        f"{sid}: {', '.join(_plan_entry_validation_issues(final_entries_by_id[sid]))}"
+        for sid in sorted(final_entries_by_id)
+        if _plan_entry_validation_issues(final_entries_by_id[sid])
+    ]
+    if len(final_entries_by_id) != len(merged_entries) or missing_final or missing_existing:
+        return _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            "replan produced an inconsistent entry set (missing: "
+            + ", ".join([*missing_final, *missing_existing])
+            + "); plan unchanged (create a new plan with pcb_route_plan)",
+        )
+    if malformed_final:
+        return _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            "replan produced incomplete plan entry/entries: "
+            + "; ".join(malformed_final)
+            + "; plan unchanged (create a new plan with pcb_route_plan)",
+        )
     selected_subnet_reports = [item for item in all_subnets if item["subnet_id"] in selected_set]
     selected_unrouted_reports = [item for item in all_unrouted if item["subnet_id"] in selected_set]
-    final_entries_by_id = {entry["subnet_id"]: entry for entry in merged_entries}
     superseded_entries: list[dict[str, Any]] = []
     for old_entry in selected_entries:
         sid = old_entry["subnet_id"]
@@ -7342,20 +7812,40 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
           contract.
 
         Write semantics: after validation and the stale check, under the
-        route lock and before any copper write, execute captures
-        ``board_sha256_before`` and saves a byte-exact automatic checkpoint
-        through the checkpoint manager (``label="pcb_route_execute"``,
-        default storage outside the project).  A checkpoint failure aborts
-        with ``success: false``, ``reason: "checkpoint_failed"``, empty
-        results and no board/``.bak`` write.  Each successful subnet is
-        then committed atomically in selection order under the per-board
-        single-writer route lock, with a pre-write identity check, a
-        ``.bak`` backup, post-write copper island/connectivity validation
-        (restored on failure) and the shared
-        ``_commit_board_with_postcheck`` rollback semantics.  Unselected
+        route lock execute captures ``board_sha256_before`` from the
+        pre-call board bytes and lazily saves a byte-exact automatic
+        checkpoint through the checkpoint manager
+        (``label="pcb_route_execute"``, default storage outside the project)
+        immediately before the first actual board write.  Calls that write
+        no copper (all selected subnets skipped, unrouted, malformed,
+        pre-write route-failure/corridor-violation or no-write batches)
+        create no checkpoint and report ``checkpoint_id: null`` with
+        no-checkpoint ``restore_guidance``.  The board identity is
+        re-checked immediately before checkpoint creation; a foreign change
+        before/during the checkpoint read discards any just-created
+        checkpoint file and returns ``success: false``,
+        ``reason: "external_conflict"`` with ``checkpoint_id: null`` and
+        no-checkpoint/external-save guidance.  A checkpoint failure aborts
+        the call before the write with ``success: false``,
+        ``reason: "checkpoint_failed"``, no board/``.bak`` change and no
+        checkpoint file.  Each successful subnet is then committed
+        atomically in selection order under the per-board single-writer
+        route lock, with a pre-write identity check, a ``.bak`` backup,
+        post-write copper island/connectivity validation (restored on
+        failure) and the shared ``_commit_board_with_postcheck`` rollback
+        semantics.  Unselected
         subnets and all existing copper not displaced by the PNS shove stay
         untouched.  A failed subnet writes no copper and the remaining
-        selected subnets still run (report-and-continue).  Cancellation
+        selected subnets still run (report-and-continue).  Malformed or
+        incomplete plan entries (including non-finite/huge numeric path/via
+        cells or endpoints) never raise a raw exception or abort the
+        batch: each affected selected subnet returns a structured
+        ``route-failure`` result with ``failure_category:
+        "invalid_plan_entry"``, ``reason_code: "invalid_plan_entry"``,
+        ``failure_group: null`` and actionable ``suggested_action``, while
+        sibling subnets continue.  Unexpected router errors are likewise
+        converted to per-subnet ``route-failure`` records with
+        ``failure_kind: "internal-error"``.  Cancellation
         rolls the whole call back to its pre-call bytes and ``.bak`` state
         and returns ``cancelled: True``.  If an external writer changes the
         board during execution, that save is never overwritten or rolled
@@ -7471,7 +7961,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 pcb_path=plan.pcb_path,
                 plan=plan,
             )
-        selected_ids = [entry["subnet_id"] for entry in selected]
+        selected_ids = [
+            str(entry["subnet_id"])
+            for entry in selected
+            if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+        ]
 
         lock = route_lock_for(plan.pcb_path)
         cancel = CancelToken()
@@ -7548,7 +8042,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``actionable_constraint`` or ``None``), ``blocking_reason``,
         ``failure_category`` / ``failure_group`` / ``suggested_action``,
         corridor fields, pads/refs/hotspots and route evidence when
-        available.  The top-level ``summary`` counts total/feasible/blocked/
+        available.  Malformed/incomplete plan entries (including
+        non-finite/huge numeric path/via cells or endpoints) return a
+        structured ``blocked`` record with
+        ``blocking_class: "planning_unrouted"``,
+        ``reason_code``/``failure_category: "invalid_plan_entry"``,
+        ``failure_group: null`` and actionable ``suggested_action`` without
+        aborting sibling results; unexpected router exceptions become
+        ``blocked`` records with ``failure_kind: "internal-error"`` rather
+        than leaking raw exceptions/tracebacks.  The top-level ``summary``
+        counts total/feasible/blocked/
         skipped/planning_unrouted/not_realizable_by_pns/
         actionable_constraint; top-level ``board_sha256_before`` /
         ``board_sha256_after`` prove the dry-run did not mutate the board.
@@ -7603,7 +8106,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "selector matched no subnets in the plan",
                 plan.pcb_path,
             )
-        selected_ids = [entry["subnet_id"] for entry in selected]
+        selected_ids = [
+            str(entry["subnet_id"])
+            for entry in selected
+            if isinstance(entry, dict) and isinstance(entry.get("subnet_id"), str)
+        ]
         lock = route_lock_for(plan.pcb_path)
         cancel = CancelToken()
         owner = _RouteLockOwner(lock)
@@ -7665,7 +8172,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         plan entries are replaced and superseded entries are reported.  The
         board is read-only: no copper, ``.bak`` or checkpoint is written,
         the plan registry is not pruned, and no automatic execute or
-        DRC-to-rework loop runs.  Optional partial ``options`` are merged
+        DRC-to-rework loop runs.  Existing plan entries and rebuilt entries
+        are validated for endpoint/path/status/via/cost completeness before
+        filter building and commit; if an existing entry is malformed, the
+        new decomposition no longer matches selected/old subnet ids, is
+        incomplete/malformed, or the rebuilt entry set is inconsistent, the
+        call fails with ``success: false``, ``reason: "replan_failed"`` and
+        leaves the plan unchanged (entries, options, executed set,
+        assignment, map payload, ``created_at`` and identity; create a fresh
+        plan with ``pcb_route_plan``).  Optional
+        partial ``options`` are merged
         over ``plan.options`` and validated; only Stage-B negotiation keys
         may change (structural Stage-A keys such as ``pitch_mm``,
         ``track_width_mm``, ``clearance_mm`` or ``via_diameter_mm`` require

@@ -334,11 +334,17 @@ The report is deterministic and read-only:
   `layer_via_restriction`; `waypoint_violation` -> `corridor_exhausted`);
   unknown planning/route failures fall back to `planning_unrouted` /
   `route_failure`.  Operational/non-geometric outcomes (`postcheck_failed`,
-  `write_failed`, `external_conflict`, and cancelled/rolled-back entries
-  reported as `cancelled`) keep `failure_group: null` with operational
-  suggested actions instead of fabricating a geometry cause.  Every
-  actionable record links `hotspots` plus `failure_context` with affected
-  `nets`/`pads`/`refs` and carries an actionable `suggested_action`.
+  `write_failed`, `external_conflict`, `invalid_plan_entry`, and
+  cancelled/rolled-back entries reported as `cancelled`) keep
+  `failure_group: null` with operational suggested actions instead of
+  fabricating a geometry cause.  `invalid_plan_entry` is reported per
+  affected subnet when a route plan entry is malformed or incomplete;
+  preflight and execute never leak a raw `IndexError`/`KeyError`/traceback
+  or abort selected sibling subnets.  Unexpected router exceptions are
+  likewise converted to structured per-subnet `route-failure` records with
+  `failure_kind: "internal-error"`.  Every actionable record links
+  `hotspots` plus `failure_context` with affected `nets`/`pads`/`refs` and
+  carries an actionable `suggested_action`.
 
 Stage B also negotiates **region occupancy**: different nets are pushed out of
 shared interior region cells on the same layer while same-net subnets may
@@ -525,29 +531,47 @@ result = await pcb_route_execute(
   * explicit-waypoint overrides keep the historical `waypoint-violation`
     status (category `waypoint_violation`, group `corridor_exhausted`)
     with `violated_waypoints` and `route` evidence.
+  * malformed/incomplete plan entries (missing/invalid `from`/`to`, path,
+    status, via or cost fields, including non-finite/out-of-range numeric
+    path/via cells or endpoint coordinates) return a structured
+    `route-failure` with `reason_code`/`failure_category:
+    "invalid_plan_entry"`, `failure_group: null` and `suggested_action`;
+    unexpected router exceptions return `route-failure` with `failure_kind:
+    "internal-error"`.  Neither aborts the selected sibling subnets.
   Failed subnets write no copper; other selected subnets still run
   (report-and-continue) so the agent decides whether to change the plan,
   adjust overrides, retry, or replan.  No automatic DRC→rework loop exists.
-* **Automatic checkpoint before batch writes.**  After validation and the
-  stale-plan check, under the per-board route lock and before any copper
-  write, `pcb_route_execute` captures `board_sha256_before` from the actual
-  board bytes and calls the checkpoint manager's `save_checkpoint`
-  (`label: "pcb_route_execute"`, note naming the plan id, default storage
-  outside the project via `KCAA_PCB_CHECKPOINT_DIR`/XDG).  If that save
-  fails the call aborts with `success: false`,
-  `reason: "checkpoint_failed"`, empty results and no board/`.bak` change.
-  Every completed/partial/cancelled/error/external-conflict response
-  carries `checkpoint_id`, `checkpoint_sha256`,
-  `board_sha256_before`/`board_sha256_after` (and `board_hash_*` aliases),
-  `restore_tool: "restore_pcb_checkpoint"` and actionable
-  `restore_guidance` naming the checkpoint id and tool.  Early
-  validation/stale failures report `checkpoint_id: null` and guidance
-  explaining that no checkpoint was created.  For external conflicts the
-  guidance says to review the external save first and never auto-restore
-  over it; cancellation/error/partial failures include rollback/remaining
-  guidance.  Rollback is always explicit via the existing
-  `restore_pcb_checkpoint` tool; nothing restores automatically and the
-  existing `.bak`/internal rollback semantics are unchanged.
+* **Lazy automatic checkpoint before the first batch write.**
+  `pcb_route_execute` captures `board_sha256_before` from the actual
+  pre-call board bytes after validation and the stale-plan check, then
+  saves the byte-exact automatic checkpoint through the checkpoint
+  manager (`label: "pcb_route_execute"`, note naming the plan id, default
+  storage outside the project via `KCAA_PCB_CHECKPOINT_DIR`/XDG) under the
+  per-board route lock **immediately before the first actual copper
+  write**.  Calls that write no copper (all selected subnets skipped,
+  unrouted, malformed, or failing route/corridor/via gates before any
+  commit; empty/no-write batches) create no checkpoint and report
+  `checkpoint_id: null` with `restore_guidance` explaining that no
+  checkpoint was created because no copper write occurred.  The board
+  identity is re-checked immediately before checkpoint creation; if a
+  foreign save modifies the board before or during the checkpoint read
+  (the checkpoint's recorded SHA-256 no longer equals
+  `board_sha256_before`), any just-created checkpoint file is discarded
+  and the call returns `reason: "external_conflict"` with
+  `checkpoint_id: null` and no-checkpoint/external-save guidance.  If the
+  checkpoint save fails, the call aborts before writing with
+  `success: false`, `reason: "checkpoint_failed"`, no board/`.bak` change
+  and no checkpoint file.  Every completed/partial/cancelled/error/
+  external-conflict response with a write carries `checkpoint_id`,
+  `checkpoint_sha256`, `board_sha256_before`/`board_sha256_after` (and
+  `board_hash_*` aliases), `restore_tool: "restore_pcb_checkpoint"` and
+  actionable `restore_guidance` naming the checkpoint id and tool.  For
+  external conflicts the guidance says to review the external save first
+  and never auto-restore over it; cancellation/error/partial failures
+  include rollback/remaining guidance.  Rollback is always explicit via
+  the existing `restore_pcb_checkpoint` tool; nothing restores
+  automatically and the existing `.bak`/internal rollback semantics are
+  unchanged.
 * Each successful subnet is committed atomically in order: per-board
   single-writer route lock, pre-write board identity check, `.bak` backup,
   and post-write copper-island / endpoint connectivity validation (a
@@ -624,8 +648,14 @@ via/waypoint/via-check constraint), and `null` when feasible.  Top-level:
 `board_sha256_before`, `board_sha256_after`, `board_unchanged: true`,
 `summary` counts (`total`, `feasible`, `blocked`, `skipped`,
 `planning_unrouted`, `not_realizable_by_pns`, `actionable_constraint`) and
-`results`.  Invalid arguments/unknown plan/selector/stale plan return
-`success: false` with a stable reason (`invalid_argument`,
+`results`.  Malformed/incomplete plan entries return a structured
+`blocked` result with `blocking_class: "planning_unrouted"`,
+`reason_code`/`failure_category: "invalid_plan_entry"`,
+`failure_group: null` and `suggested_action`; unexpected router
+exceptions return a structured `blocked` result with `failure_kind:
+"internal-error"`.  Neither aborts sibling results or leaks a raw
+exception/traceback.  Invalid arguments/unknown plan/selector/stale plan
+return `success: false` with a stable reason (`invalid_argument`,
 `plan_not_found`, `stale_plan`, `board_changed`) and write nothing.
 Route cancellation during the PNS dry-run or a gate returns the same
 structured `success: false`, `reason: "cancelled"`, `dry_run: true`,
@@ -676,10 +706,16 @@ replanned = await pcb_route_replan(
   map is kept authoritative so unselected entries' corridors cannot shift.
   Selective replan reuses the existing Stage-A grid/map and recomputes
   Stage B only for selected remaining entries on the current board using
-  `subnet_filter` (including Steiner endpoints); if the new decomposition
-  no longer matches a selected old subnet the call fails with
-  `reason: "replan_failed"` and leaves the plan unchanged — it never
-  silently drops an entry.  The merged assignment is normalized so every
+  `subnet_filter` (including Steiner endpoints); existing plan entries are
+  validated before selection/filter building, and if any existing entry is
+  malformed, the new decomposition no longer matches a selected old
+  subnet, rebuilt entries are incomplete/malformed, or the merged entry
+  set is inconsistent, the call fails with `reason: "replan_failed"` and
+  leaves the plan unchanged (entries, options, executed set, assignment,
+  map payload, `created_at` and identity are preserved) — it never
+  silently drops or corrupts an entry.  Every returned plan entry
+  carries complete endpoint/status/path/via/cost fields.  The merged
+  assignment is normalized so every
   Steiner branch is either completely planned or completely withheld with
   `reason_code: "steiner_branch_incomplete"`.  Execute and preflight also
   refuse to route or dry-run a Steiner leg whose plan-level branch group is

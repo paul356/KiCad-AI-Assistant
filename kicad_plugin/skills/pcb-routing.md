@@ -265,7 +265,13 @@ instead of relying on any automatic repair:
    plans, stale plans and cancellation (`reason: "cancelled"`, unchanged
    hashes, empty results, no writes) return `success: false` with a stable
    reason; the plan registry is never mutated or pruned (expired plans
-   are unavailable without eviction).
+   are unavailable without eviction).  Malformed/incomplete plan entries
+   return a structured `blocked` result with `blocking_class:
+   "planning_unrouted"`, `reason_code`/`failure_category:
+   "invalid_plan_entry"`, `failure_group: null` and `suggested_action`;
+   unexpected router exceptions become structured `blocked` results with
+   `failure_kind: "internal-error"`.  Neither aborts sibling results or
+   leaks a raw exception/traceback.
 3. **LLM review / adjustment**: inspect the plan/preflight report (and
    `export_pcb_layer_image` when vision is available), choose a
    net/subnet subset/order, and prepare overrides only where the evidence
@@ -292,21 +298,33 @@ instead of relying on any automatic repair:
    `via_transition_not_allowed`, `failure_group`
    `layer_via_restriction` and `suggested_action`.  Supplying `waypoints`
    replaces the soft corridor with the explicit anchor-chain contract.
-   Before any batch write, execute saves a byte-exact automatic checkpoint
-   (`checkpoint_id`, `checkpoint_sha256`, `board_sha256_before`,
-   `board_sha256_after`, `restore_tool: "restore_pcb_checkpoint"` and
-   `restore_guidance`); on checkpoint failure it aborts with
-   `reason: "checkpoint_failed"` and writes nothing.  There is no
-   automatic re-negotiation, corridor retry, DRC→rework loop or automatic
-   restore.  Successful subnets are written atomically with a `.bak`
-   backup, single-writer lock and post-write connectivity validation;
-    failed subnets return structured evidence (`status`, `failure_category`,
-    `failure_group` (or `null` for operational `postcheck_failed`/
-    `write_failed`/`external_conflict`/`cancelled` outcomes),
-    `suggested_action`, `failure_context`, `reason`,
-    `violated_waypoints`, `outside_point`, `disallowed_layers`,
+   Execute lazily saves a byte-exact automatic checkpoint immediately
+   before the first actual copper write (`checkpoint_id`,
+   `checkpoint_sha256`, `board_sha256_before`, `board_sha256_after`,
+   `restore_tool: "restore_pcb_checkpoint"` and `restore_guidance`); calls
+   that write no copper create no checkpoint and report `checkpoint_id:
+   null` with no-checkpoint guidance, and on checkpoint failure execute
+   aborts before any write with `reason: "checkpoint_failed"`.  There is
+   no automatic re-negotiation, corridor retry, DRC→rework loop or
+   automatic restore.  Successful subnets are written atomically with a
+   `.bak` backup, single-writer lock and post-write connectivity
+   validation; malformed/incomplete plan entries return a structured
+   `route-failure` with `failure_category: "invalid_plan_entry"`,
+   `failure_group: null` and `suggested_action`, unexpected router
+   exceptions return `failure_kind: "internal-error"`, and neither aborts
+   the remaining selected subnets.  Failed subnets return structured
+   evidence (`status`, `failure_category`,
+   `failure_group` (or `null` for operational `postcheck_failed`/
+   `write_failed`/`external_conflict`/`cancelled` outcomes),
+   `suggested_action`, `failure_context`, `reason`,
+   `violated_waypoints`, `outside_point`, `disallowed_layers`,
    `via_count`/`via_budget`, `via_violations`, `route`) and write no
-   copper.  Responses include consistent `written_ids`/`written_subnets`,
+   copper.  Malformed numeric fields (non-finite/huge path/via cells or
+   endpoint coordinates) are rejected as `invalid_plan_entry` before any
+   geometry is built; a foreign change before/during the lazy checkpoint
+   read discards any orphan checkpoint and returns `external_conflict`
+   with `checkpoint_id: null` and no-checkpoint guidance.  Responses
+   include consistent `written_ids`/`written_subnets`,
    `failed_ids`/`failed_subnets`, `remaining_ids`/`remaining_subnet_ids`.
    A plan becomes stale as soon as the board file changes externally;
    execute refuses with `reason: "stale_plan"`.  `selector` filters by
@@ -343,8 +361,12 @@ instead of relying on any automatic repair:
    entries so unselected corridors cannot shift.  Replan normalizes any
    mixed Steiner group to all-withheld `steiner_branch_incomplete`; execute
    and preflight also refuse a planned Steiner leg whose plan-level group
-   is incomplete, even with explicit waypoint overrides.  Replan never
-   prunes the plan registry.
+   is incomplete, even with explicit waypoint overrides.  Existing plan
+   entries are validated before selection/filter building;
+   a malformed existing entry, incomplete/malformed rebuild or
+   inconsistent entry set fails with
+   `reason: "replan_failed"` and leaves the plan unchanged (create a fresh
+   plan with `pcb_route_plan`).  Replan never prunes the plan registry.
 6. **Review independently**: call **run_drc_check** (and `get_ratsnest` /
    `list_tracks`), then decide whether to replan, adjust selected
    nets/order or explicit overrides, delete bad copper with
@@ -377,14 +399,15 @@ zero unconnected pads.
   `allow_same_net_contact=True` only for an intentional same-net
   branch/merge (as needed when connecting a pin to existing same-net copper);
   never bypass DRC thresholds or route topology rules.
-- The agent owns link/net choices and repair decisions; routing tools never
-  change the netlist automatically.  `pcb_route_execute` already creates an
-  automatic pre-execute checkpoint (`checkpoint_id`, hashes and
-  `restore_guidance` in its result); save additional round checkpoints with
-  `save_pcb_checkpoint`, list with `list_pcb_checkpoints`, and restore
-  explicitly with `restore_pcb_checkpoint` (never automatically).  Stop only
-  on clean DRC and clean routing review, with the real evidence recorded
-  without local absolute paths.
+ - The agent owns link/net choices and repair decisions; routing tools never
+   change the netlist automatically.  `pcb_route_execute` lazily creates an
+   automatic pre-write checkpoint on the first actual copper write
+   (`checkpoint_id`, hashes and `restore_guidance` in its result; no
+   checkpoint when nothing is written); save additional round checkpoints
+   with `save_pcb_checkpoint`, list with `list_pcb_checkpoints`, and
+   restore explicitly with `restore_pcb_checkpoint` (never automatically).
+   Stop only on clean DRC and clean routing review, with the real evidence
+   recorded without local absolute paths.
 
 ## Differential pairs and length tuning
 

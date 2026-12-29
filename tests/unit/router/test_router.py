@@ -1156,6 +1156,162 @@ def test_leg_boundary_merge_result_drives_the_emitted_segments(
     assert (mutilated.segments[0].x2, mutilated.segments[0].y2) == pytest.approx((40.0, 31.0))
 
 
+def _issue548_replanned_soft_corridor() -> dict:
+    """Short single-layer corridor whose anchors cut merged segments.
+
+    ``_soft_corridor_waypoints`` turns the 14 cell centres into 12 waypoint
+    gates.  PNS routes the chain as a staircase; the leg-boundary merge
+    collapses that staircase and ``_insert_collinear_anchors`` re-adds the
+    anchors as collinear split vertices, producing a replacement run longer
+    than the original node slice.
+    """
+    path = [(9 + i, 9 + int(i / 2)) for i in range(14)]
+    return {
+        "pitch_mm": 1.0,
+        "origin_mm": [20.0, 20.0],
+        "regions": [{"layer": "F.Cu", "col": col, "row": row} for col, row in path],
+        "allowed_layers": ["F.Cu"],
+        "preferred_layers": ["F.Cu"],
+        "via_budget": 0,
+        "soft_margin_mm": 1.0,
+        "via_preference": "minimize",
+    }
+
+
+def _make_issue548_anchor_split_board(tmp_path: Path) -> str:
+    pcb_path = tmp_path / "anchor_splice.kicad_pcb"
+    pcb_path.write_text(
+        """(kicad_pcb
+	(version 20260206)
+	(generator "test")
+	(layers
+		(0 "F.Cu" signal)
+		(44 "Edge.Cuts" user)
+	)
+	(net "VCC")
+	(footprint "R"
+		(layer "F.Cu")
+		(at 29.5 29.5 0.0)
+		(property "Reference" "R1")
+		(pad "1" smd rect
+			(at 0.0 0.0)
+			(size 0.5 0.5)
+			(layers "F.Cu" "F.Mask")
+			(net "VCC")
+		)
+	)
+	(footprint "C"
+		(layer "F.Cu")
+		(at 42.5 35.5 0.0)
+		(property "Reference" "C1")
+		(pad "1" smd rect
+			(at 0.0 0.0)
+			(size 0.5 0.5)
+			(layers "F.Cu" "F.Mask")
+			(net "VCC")
+		)
+	)
+	(gr_rect
+		(start 10.0 10.0)
+		(end 70.0 60.0)
+		(stroke (width 0.1) (type solid))
+		(fill none)
+		(layer "Edge.Cuts")
+	)
+)
+""",
+        encoding="utf-8",
+    )
+    _write_min_pro(pcb_path)
+    return str(pcb_path)
+
+
+def test_anchor_split_merge_replaces_longer_soft_corridor_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Anchor splits can make the merged run longer than the old node slice.
+
+    Regression for #548: splicing the merged polyline into the leg node list
+    must tolerate a replacement longer than ``nodes[start:stop+1]`` while
+    preserving endpoints, anchors, layer order and unique node ids.
+    """
+    import kcaa.router.router as router_module
+
+    corridor = _issue548_replanned_soft_corridor()
+    pcb = _make_issue548_anchor_split_board(tmp_path)
+    splice_lengths: list[tuple[int, int]] = []
+    real_replacement = getattr(router_module, "_merge_run_replacement", None)
+    if real_replacement is not None:
+
+        def recording_replacement(old_nodes, merged, layer, next_node_id):
+            replacement, next_id = real_replacement(old_nodes, merged, layer, next_node_id)
+            splice_lengths.append((len(old_nodes), len(merged)))
+            return replacement, next_id
+
+        monkeypatch.setattr(router_module, "_merge_run_replacement", recording_replacement)
+
+    postprocess_nodes: list[list] = []
+    real_postprocess = router_module.postprocess_path
+
+    def recording_postprocess(nodes, **kwargs):
+        postprocess_nodes.append(list(nodes))
+        return real_postprocess(nodes, **kwargs)
+
+    monkeypatch.setattr(router_module, "postprocess_path", recording_postprocess)
+
+    result = auto_route_pair(
+        RouteRequest(
+            pcb_path=pcb,
+            ref_a="R1",
+            pad_a="1",
+            ref_b="C1",
+            pad_b="1",
+            net="VCC",
+            width=0.2,
+            via_pairs=(),
+            algorithm="pns",
+            soft_corridor=corridor,
+        )
+    )
+
+    assert splice_lengths, "anchor-split merge splice did not run"
+    assert any(merged_len > old_len + 1 for old_len, merged_len in splice_lengths), (
+        f"fixture no longer produces a longer replacement: {splice_lengths}"
+    )
+    assert postprocess_nodes, "merged node list did not reach postprocess"
+    nodes = postprocess_nodes[0]
+    assert len(nodes) == splice_lengths[0][1]
+    node_ids = [node.node_id for node in nodes]
+    assert len(node_ids) == len(set(node_ids))
+    assert all(node.layer == "F.Cu" for node in nodes)
+    assert (nodes[0].x, nodes[0].y) == pytest.approx((29.5, 29.5))
+    assert (nodes[-1].x, nodes[-1].y) == pytest.approx((42.5, 35.5))
+
+    assert result.layers_used == ["F.Cu"]
+    assert result.vias == []
+    assert tuple(result.start) == pytest.approx((29.5, 29.5))
+    assert tuple(result.end) == pytest.approx((42.5, 35.5))
+
+    anchors = router_module._soft_corridor_waypoints(corridor)
+    assert anchors
+    emitted_pts = _route_polyline_sampled(result)
+    for anchor in anchors:
+        assert _point_polyline_distance(emitted_pts, tuple(anchor["pos"])) <= (
+            anchor["tol_mm"] + 1e-6
+        )
+
+    _check_segments_in_board(result.segments, (10.0, 10.0, 70.0, 60.0))
+    for segment in result.segments:
+        assert segment.layer == "F.Cu"
+        assert segment.width == pytest.approx(0.2)
+        dx = abs(segment.x2 - segment.x1)
+        dy = abs(segment.y2 - segment.y1)
+        assert dx < 1e-9 or dy < 1e-9 or abs(dx - dy) < 1e-9
+        assert math.hypot(dx, dy) >= 0.2 - 1e-9
+    for a, b, c in zip(emitted_pts, emitted_pts[1:], emitted_pts[2:]):
+        assert _turn_degrees(a, b, c) <= 45.0 + 1e-6
+
+
 def test_pad_entry_has_no_extra_corner_when_the_run_lands_on_the_pad_line(
     tmp_path: Path,
 ) -> None:
