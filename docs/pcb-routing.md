@@ -455,7 +455,9 @@ The report is deterministic and read-only:
   `layer_via_restriction`; `waypoint_violation` -> `corridor_exhausted`);
   unknown planning/route failures fall back to `planning_unrouted` /
   `route_failure`.  Operational/non-geometric outcomes (`postcheck_failed`,
-  `write_failed`, `external_conflict`, `invalid_plan_entry`, and
+  `write_failed`, `external_conflict`, `invalid_plan_entry`, the atomic
+  Steiner-group refusals `steiner_branch_partial_selection`,
+  `steiner_branch_mixed_executed` and `steiner_branch_aborted`, and
   cancelled/rolled-back entries reported as `cancelled`) keep
   `failure_group: null` with operational suggested actions instead of
   fabricating a geometry cause.  `invalid_plan_entry` is reported per
@@ -662,6 +664,50 @@ result = await pcb_route_execute(
   Failed subnets write no copper; other selected subnets still run
   (report-and-continue) so the agent decides whether to change the plan,
   adjust overrides, retry, or replan.  No automatic DRC→rework loop exists.
+* **Synthetic Steiner branch groups execute atomically.**  All legs of a
+  connected `#steiner` branch group (the same
+  `_plan_steiner_groups` grouping used by plan/replan) are routed against
+  the same pre-commit board snapshot, staged together (segments, arcs,
+  vias and displaced tracks) and committed in **one**
+  `_commit_board_with_postcheck` call: one save, one pre-write identity
+  check and one branch-level postcheck.  Intermediate
+  `#steiner->#steiner` legs are never written or connectivity-checked
+  alone.  The branch-level postcheck verifies each involved net's copper
+  island partition with `copper_components`/`_connectivity_error` (no
+  split, no island increase, no isolated new island or dangling branch)
+  and that every leg's endpoints plus all branch endpoints/pads are
+  mutually connected; per-leg corridor/layer/via/waypoint checks still run
+  before staging.  A group is all-or-nothing:
+  * a selector that omits group legs returns `route-failure` with
+    `reason_code`/`failure_category: "steiner_branch_partial_selection"`
+    for each selected leg and writes nothing;
+  * `skip: true` on any leg returns `status: "skipped"` with
+    `reason: "skipped_by_override"` for that selected leg and
+    `route-failure` with `reason_code: "steiner_branch_aborted"` for its
+    selected siblings;
+  * a malformed leg carries `invalid_plan_entry`, its siblings carry
+    `steiner_branch_aborted`;
+  * a mixed executed/non-executed group returns `skipped`/
+    `already_executed` for selected executed legs and `route-failure`/
+    `steiner_branch_mixed_executed` for selected non-executed legs (create
+    a fresh plan; no partial branch is staged or written);
+  * withheld/unrouted incomplete groups keep the existing
+    `unrouted`/`steiner_branch_incomplete` results and write nothing;
+  * a routing/corridor/via failure on any leg keeps that leg's real
+    failure status/reason while the other selected legs return
+    `route-failure`/`steiner_branch_aborted`;
+  * a group commit/postcheck failure restores the pre-branch board bytes
+    and reports every selected group leg as `postcheck-failed` (or
+    `write-failed`), never `written`.
+  The `steiner_branch_*` reason codes are operational
+  (`failure_group: null`) with actionable `suggested_action`.  No partial
+  or dangling branch copper remains on failure and no checkpoint is created
+  when failure occurs before a commit; a failed group leaves previously
+  committed non-group entries intact and later selected entries continue
+  (report-and-continue).  A successful group commit records all its legs
+  in `written_ids`/`plan.executed`, shares one `backup_path` and advances
+  the board identity once.  Results are returned in canonical
+  selection/plan order with exactly one record per selected entry.
 * **Lazy automatic checkpoint before the first batch write.**
   `pcb_route_execute` captures `board_sha256_before` from the actual
   pre-call board bytes after validation and the stale-plan check, then
@@ -670,8 +716,9 @@ result = await pcb_route_execute(
   storage outside the project via `KCAA_PCB_CHECKPOINT_DIR`/XDG) under the
   per-board route lock **immediately before the first actual copper
   write**.  Calls that write no copper (all selected subnets skipped,
-  unrouted, malformed, or failing route/corridor/via gates before any
-  commit; empty/no-write batches including a zero-subnet plan) create no
+  unrouted, malformed, partial/skipped/mixed Steiner group refusals, or
+  failing route/corridor/via gates before any commit; empty/no-write
+  batches including a zero-subnet plan) create no
   checkpoint and report
   `checkpoint_id: null` with `restore_guidance` explaining that no
   checkpoint was created because no copper write occurred.  The board
@@ -694,19 +741,21 @@ result = await pcb_route_execute(
   the existing `restore_pcb_checkpoint` tool; nothing restores
   automatically and the existing `.bak`/internal rollback semantics are
   unchanged.
-* Each successful subnet is committed atomically in order: per-board
-  single-writer route lock, pre-write board identity check, `.bak` backup,
-  and post-write copper-island / endpoint connectivity validation (a
-  failure restores the pre-write bytes and `.bak` state through the same
-  `_commit_board_with_postcheck` interface used by the manual routing
-  tools).  Unselected subnets and existing copper (apart from tracks the
-  PNS shove explicitly displaces) stay untouched.  The response carries
-  per-subnet `status` (`written`, `rolled-back`, `skipped`, `unrouted`,
-  `route-failure`, `waypoint-violation`, `corridor-violation`,
-  `via-violation`, `postcheck-failed`, `write-failed`,
-  `external-conflict`, `not-attempted`), written segments/vias and failure
-  evidence.  Responses also include consistent aliases `written_ids`
-  (`= written_subnets`), `failed_ids` (`= failed_subnets`),
+* Each successful non-Steiner subnet is committed atomically in order and
+  each complete Steiner branch group is committed once as a unit (see
+  above): per-board single-writer route lock, pre-write board identity
+  check, `.bak` backup, and post-write copper-island / endpoint
+  connectivity validation (a failure restores the pre-write bytes and
+  `.bak` state through the same `_commit_board_with_postcheck` interface
+  used by the manual routing tools).  Unselected subnets and existing
+  copper (apart from tracks the PNS shove explicitly displaces) stay
+  untouched.  The response carries per-subnet `status` (`written`,
+  `rolled-back`, `skipped`, `unrouted`, `route-failure`,
+  `waypoint-violation`, `corridor-violation`, `via-violation`,
+  `postcheck-failed`, `write-failed`, `external-conflict`,
+  `not-attempted`), written segments/vias and failure evidence.  Responses
+  also include consistent aliases `written_ids` (`= written_subnets`),
+  `failed_ids` (`= failed_subnets`), `skipped_ids` (`= skipped_subnets`),
   `remaining_ids` (`= remaining_subnet_ids`) alongside the existing keys
   on all return paths; failed subnets stay retryable.
 
@@ -716,8 +765,10 @@ Plan lifecycle and re-entrancy:
   modification (or a write outside this plan) makes it stale; execute
   refuses with `reason: "stale_plan"` and writes nothing.
 * After a completed execute, the plan fingerprint advances to the new
-  board identity and written subnets are marked executed.  Remaining
-  subnets can later be executed with the same `plan_id` against the
+  board identity and written subnets are marked executed; a committed
+  Steiner branch group marks all of its legs executed together.  Remaining
+  subnets (including non-group entries after a full group execution) can
+  later be executed or replanned with the same `plan_id` against the
   evolving board as long as no external edit intervenes.  Selecting an
   already-executed subnet returns `status: "skipped"` with
   `reason: "already_executed"` (no duplicate copper); failed subnets stay

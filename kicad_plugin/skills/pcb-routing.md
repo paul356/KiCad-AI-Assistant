@@ -347,6 +347,31 @@ instead of relying on any automatic repair:
    `via_transition_not_allowed`, `failure_group`
    `layer_via_restriction` and `suggested_action`.  Supplying `waypoints`
    replaces the soft corridor with the explicit anchor-chain contract.
+   Synthetic Steiner branch groups execute atomically: all legs of a
+   connected `#steiner` group are routed against the same pre-commit board
+   snapshot, staged together and committed in one save with a branch-level
+   connectivity postcheck (copper island partition plus all leg/branch
+   endpoints and pads connected; no isolated new island/dangling branch);
+   intermediate `#steiner->#steiner` legs are never written alone.  Groups
+   are all-or-nothing: partial selection returns per-selected-leg
+   `route-failure`/`steiner_branch_partial_selection`; a leg `skip: true`
+   returns that leg `skipped`/`skipped_by_override` and siblings
+   `steiner_branch_aborted`; a malformed leg keeps `invalid_plan_entry`
+   with siblings `steiner_branch_aborted`; a mixed executed/non-executed
+   group returns `skipped`/`already_executed` for executed legs and
+   `route-failure`/`steiner_branch_mixed_executed` for the rest (create a
+   fresh plan); withheld incomplete groups keep
+   `unrouted`/`steiner_branch_incomplete`; a leg route/corridor/via failure
+   keeps its real status/reason and marks siblings `steiner_branch_aborted`;
+   group commit/postcheck failure restores pre-branch bytes and reports all
+   selected legs `postcheck-failed` (or `write-failed`), never `written`.
+   These `steiner_branch_*` codes are operational (`failure_group: null`)
+   with actionable `suggested_action`; results are one per selected entry
+   in canonical selection/plan order.  No partial branch remains and no
+   checkpoint is created when failure occurs before a commit; previously
+   committed non-group entries stay written and later entries continue.
+   A successful group commit records all legs in `written_ids` and
+   `plan.executed` with one backup path.
    Execute lazily saves a byte-exact automatic checkpoint immediately
    before the first actual copper write (`checkpoint_id`,
    `checkpoint_sha256`, `board_sha256_before`, `board_sha256_after`,
@@ -374,7 +399,8 @@ instead of relying on any automatic repair:
    read discards any orphan checkpoint and returns `external_conflict`
    with `checkpoint_id: null` and no-checkpoint guidance.  Responses
    include consistent `written_ids`/`written_subnets`,
-   `failed_ids`/`failed_subnets`, `remaining_ids`/`remaining_subnet_ids`.
+   `failed_ids`/`failed_subnets`, `skipped_ids`/`skipped_subnets`,
+   `remaining_ids`/`remaining_subnet_ids`.
    A plan becomes stale as soon as the board file changes externally;
    execute refuses with `reason: "stale_plan"`.  `selector` filters by
    `nets` / `subnet_ids`; overrides are keyed by `subnet_id`.
@@ -399,7 +425,9 @@ instead of relying on any automatic repair:
    `invalid_argument`; Steiner branch groups are all-or-nothing, so an
    explicit selection intersecting a group must include all non-executed
    sibling legs together and an executed/non-executed group mix is refused
-   (create a fresh plan after review).  Partial `options` are merged over
+   (create a fresh plan after review).  After a full group executes
+   atomically, all its legs are recorded as executed, so replanning
+   remaining non-group entries succeeds normally.  Partial `options` are merged over
    `plan.options` and validated, but only Stage-B negotiation knobs may
    change (`max_iterations`, `stagnation_patience`, `pres_fac_init`,
    `pres_fac_mult`, `pres_fac_cap`, `history_growth`, `via_penalty_mm`).

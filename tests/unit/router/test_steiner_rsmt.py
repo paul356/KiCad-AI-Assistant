@@ -190,6 +190,43 @@ def _write_tht_steiner_board(tmp_path: Path) -> Path:
     return path
 
 
+def _write_branch_steiner_board(tmp_path: Path, *, solo_nets: bool = False) -> Path:
+    """Four-pad net ``BR`` with two branch points (#559 atomic group fixture).
+
+    ``Q1``..``Q4`` at ``(48,44), (50,42), (50,48), (52,46)`` decompose into
+    the exact rectilinear Steiner tree with branch points ``S1=(50,44)`` and
+    ``S2=(50,46)``.  Its canonical plan order puts the synthetic
+    ``#steiner->#steiner`` leg first, so a per-leg commit fails the first
+    intermediate leg's island check while the full branch connects all four
+    pads into one copper island.  ``solo_nets`` adds non-Steiner ``AA_SOLO``
+    and ``ZZ_SOLO`` pairs before/after the branch in canonical plan order.
+    """
+    text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    nodes = [
+        _footprint("Q1", [_pad(1, 48, 44, "BR")]),
+        _footprint("Q2", [_pad(1, 50, 42, "BR")]),
+        _footprint("Q3", [_pad(1, 50, 48, "BR")]),
+        _footprint("Q4", [_pad(1, 52, 46, "BR")]),
+    ]
+    if solo_nets:
+        nodes.extend(
+            [
+                _footprint("SA1", [_pad(1, 36, 54, "AA_SOLO")]),
+                _footprint("SA2", [_pad(1, 40, 54, "AA_SOLO")]),
+                _footprint("SZ1", [_pad(1, 58, 54, "ZZ_SOLO")]),
+                _footprint("SZ2", [_pad(1, 62, 54, "ZZ_SOLO")]),
+            ]
+        )
+    name = "branch_steiner_solo.kicad_pcb" if solo_nets else "branch_steiner.kicad_pcb"
+    path = tmp_path / name
+    path.write_text(text[:-1] + "\n" + "".join(nodes) + ")\n", encoding="utf-8")
+    project = _INTEGRATION_FIXTURE.with_suffix(".kicad_pro")
+    if project.exists():
+        shutil.copy(project, path.with_suffix(".kicad_pro"))
+    return path
+
+
 def _assign(path: Path, *, nets: list[str] | None = None, max_iterations: int = 30) -> dict:
     return assign_subnets(
         str(path),
