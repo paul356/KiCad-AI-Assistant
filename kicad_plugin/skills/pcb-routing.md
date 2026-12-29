@@ -249,19 +249,24 @@ instead of relying on any automatic repair:
    Footprints declaring several pads with the same number (mounting-hole
    thermal pads, connector shields, edge-connector fingers) contribute one
    representative whose exact center/layers Stage B and net-aware Stage C
-   lookups share, so Stage B never emits a degenerate self-pair
-   (`net:X.Y->X.Y`) or duplicate `subnet_id`.  A net whose pads collapse to
-   one logical pin is not planned; `summary.assigned`/`unassigned` and
-   per-net `subnets`/`pads` count unique logical subnets/pins.  Same-number
-   pads on different nets within one footprint (KiCad jumper pattern) are
-   rejected with `success: false`,
+   center/size/rotation/net/raw-node and candidate lookups share (net
+   preference precedes layer filtering; malformed pads without a resolvable
+   center are skipped consistently), so Stage B never emits a degenerate
+   self-pair (`net:X.Y->X.Y`) or duplicate `subnet_id`.  A net whose pads
+   collapse to one logical pin is not planned; `summary.assigned`/
+   `unassigned` and per-net `subnets`/`pads` count unique logical
+   subnets/pins.  Same-number pads on different nets within one footprint
+   (KiCad jumper pattern) are rejected with `success: false`,
    `reason: "conflicting_duplicate_pad_numbers"`, `conflicts`
    (`ref`/`pad`/`nets`) and `conflict_count` instead of silently dropping a
-   net or reporting `all_routed: true`.  Missing/empty/duplicate footprint
-   references among net-connected footprints are rejected with
-   `success: false`, `reason: "ambiguous_footprint_reference"`,
-   `footprint_reference_errors` (`missing_reference`/`empty_reference`/
-   `duplicate_reference`) and `footprint_reference_error_count`.  Duplicate
+   net or reporting `all_routed: true`.  Reference tracking covers all
+   footprints with non-empty references, including padless footprints:
+   duplicate references are rejected when any group member has a
+   net-connected pad (all-netless groups remain allowed), and missing/empty
+   references fail for net-connected footprints, with `success: false`,
+   `reason: "ambiguous_footprint_reference"`, `footprint_reference_errors`
+   (`missing_reference`/`empty_reference`/`duplicate_reference`) and
+   `footprint_reference_error_count`.  Duplicate
    `subnet_id` input is a structured validation error (`success: false`,
    `reason: "duplicate_subnet_id"`, `validation_errors`,
    `duplicate_subnet_ids`, `duplicate_subnet_id_counts`,

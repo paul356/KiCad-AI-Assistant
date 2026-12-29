@@ -8007,10 +8007,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         in one footprint are not disambiguated: the call returns
         ``success: false``, ``reason: "conflicting_duplicate_pad_numbers"``,
         ``conflicts`` (``ref``/``pad``/``nets``), ``conflict_count`` and
-        ``validation_errors`` without silently dropping a net.  Missing,
-        empty or duplicate footprint references among net-connected
-        footprints return ``success: false``,
-        ``reason: "ambiguous_footprint_reference"``,
+        ``validation_errors`` without silently dropping a net.  Reference
+        tracking covers all footprints with non-empty references, including
+        padless footprints: duplicate references fail when any group member
+        has a net-connected pad (all-netless groups remain allowed), and
+        missing/empty references fail for net-connected footprints, returning
+        ``success: false``, ``reason: "ambiguous_footprint_reference"``,
         ``footprint_reference_errors`` and
         ``footprint_reference_error_count``.  Duplicate ``subnet_id``
         assignment entries return ``success: false``,

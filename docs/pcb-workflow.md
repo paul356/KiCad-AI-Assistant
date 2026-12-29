@@ -64,12 +64,19 @@ plan executes as a no-op with no checkpoint.
      holes, connector shields, edge fingers) yield one representative whose
      exact center/layers Stage B and Stage C share, with no degenerate
      self-pair (`net:X.Y->X.Y`); a net collapsing to one logical pin is not
-     planned.  `assigned`/`unassigned` and per-net `subnets`/`pads` count
-     those unique logical subnets/pins.  Same-number pads on different nets
-     in one footprint (jumper pattern) are rejected with
-     `reason: "conflicting_duplicate_pad_numbers"`, `conflicts`
-     (`ref`/`pad`/`nets`) and `conflict_count`; missing/empty/duplicate
-     footprint references among net-connected footprints are rejected with
+     planned.  Net-aware Stage C pad-center/size/rotation/net/raw-node and
+     candidate lookups apply net preference across all same-name pads
+     before layer filtering and skip malformed pads without a resolvable
+     center consistently.  `assigned`/`unassigned` and per-net
+     `subnets`/`pads` count those unique logical subnets/pins.  Reference
+     tracking covers all footprints with non-empty references, including
+     padless footprints: duplicate references fail when any group member
+     has a net-connected pad (all-netless groups remain allowed), and
+     missing/empty references fail for net-connected footprints.
+     Same-number pads on different nets in one footprint (jumper pattern)
+     are rejected with `reason: "conflicting_duplicate_pad_numbers"`,
+     `conflicts` (`ref`/`pad`/`nets`) and `conflict_count`; ambiguous
+     footprint references are rejected with
      `reason: "ambiguous_footprint_reference"` and
      `footprint_reference_errors` (`missing_reference`/`empty_reference`/
      `duplicate_reference`) plus

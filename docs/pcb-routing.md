@@ -304,23 +304,28 @@ several pads with the same number (mounting-hole thermal pads, connector
 shield pads, edge-connector fingers) collapse to the first valid same-net
 pad *instance*: a netless or malformed first pad never shadows a later
 connected pad, and the representative's center and layers come from that
-exact instance.  Stage C's pad-center/size/rotation/net lookups accept the
-requested net and prefer net-matching same-name pads, so Stage B and Stage
-C resolve the same physical pad and Stage B never emits a degenerate
-self-pair (`net:X.Y->X.Y`) or duplicate `subnet_id`.  A net whose pads
-collapse to one logical pin (for example a shield net containing only
-repeated pad `6` instances) is not a multi-pad net and is not planned;
-distinct pad numbers and normal nets are unaffected.
-`summary.assigned` / `summary.unassigned` and per-net `subnets` / `pads`
-count these unique logical subnets and pins honestly.
+exact instance.  Stage C's center/size/rotation/net/raw-node and candidate
+lookups accept the requested net and apply net preference across all
+same-name pads *before* layer filtering; malformed pads without a
+resolvable center are skipped consistently, so Stage B and Stage C resolve
+the same physical pad and Stage B never emits a degenerate self-pair
+(`net:X.Y->X.Y`) or duplicate `subnet_id`.  A net whose pads collapse to
+one logical pin (for example a shield net containing only repeated pad `6`
+instances) is not a multi-pad net and is not planned; distinct pad numbers
+and normal nets are unaffected.  `summary.assigned` /
+`summary.unassigned` and per-net `subnets` / `pads` count these unique
+logical subnets and pins honestly.
 
 Same-number pads in one footprint assigned to different nets (KiCad's
 duplicate-pad-number jumper pattern) are not disambiguated end-to-end:
 the present `(ref, pad)` endpoint contract cannot identify two instances,
 so planning fails explicitly instead of silently dropping a net or
-reporting `all_routed: true` with missing pads.  The same applies to
-distinct footprints whose reference designator is missing, empty or
-duplicated among net-connected footprints.  `pcb_route_plan` returns
+reporting `all_routed: true` with missing pads.  Reference tracking covers
+every footprint carrying a non-empty reference, including padless
+footprints: a duplicate reference is rejected when any member of the
+duplicate group has a net-connected pad, while all-netless duplicate groups
+remain allowed.  Missing or empty references are rejected when a footprint
+has net-connected pads.  `pcb_route_plan` returns
 `success: false`, an actionable `error`, structured `validation_errors`,
 and no plan (board untouched):
 

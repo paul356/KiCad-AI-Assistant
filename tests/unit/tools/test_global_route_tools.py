@@ -107,7 +107,7 @@ def _custom_pad(
 
 
 def _custom_footprint(
-    ref: str,
+    ref: str | None,
     x: float,
     y: float,
     pads: list[str],
@@ -115,12 +115,19 @@ def _custom_footprint(
     jumpers: bool = False,
 ) -> str:
     jumper_line = "\t\t(duplicate_pad_numbers_are_jumpers yes)\n" if jumpers else ""
+    reference_line = (
+        ""
+        if ref is None
+        else (
+            f'\t\t(property "Reference" "{ref}" (at 0 0 0) '
+            '(layer "F.SilkS") (effects (font (size 1 1))))\n'
+        )
+    )
     return (
         '\t(footprint "Test:Custom"\n'
         '\t\t(layer "F.Cu")\n'
         f"\t\t(at {x} {y})\n"
-        f'\t\t(property "Reference" "{ref}" (at 0 0 0) '
-        '(layer "F.SilkS") (effects (font (size 1 1))))\n'
+        f"{reference_line}"
         f"{jumper_line}" + "".join(pads) + "\t)\n"
     )
 
@@ -4698,7 +4705,7 @@ def test_plan_rejects_conflicting_same_number_different_net_pads(tmp_path):
         assert not Path(board + ".bak").exists()
 
 
-@pytest.mark.parametrize("variant", ["duplicate", "empty"])
+@pytest.mark.parametrize("variant", ["duplicate", "empty", "missing"])
 def test_plan_rejects_ambiguous_footprint_references(tmp_path, variant):
     if variant == "duplicate":
         extra = (
@@ -4706,9 +4713,13 @@ def test_plan_rejects_ambiguous_footprint_references(tmp_path, variant):
             + _custom_footprint("D1", 24, 18, [_custom_pad("1", 0, 0, "D")])
             + _custom_footprint("R6", 24, 22, [_custom_pad("1", 0, 0, "D")])
         )
-    else:
+    elif variant == "empty":
         extra = _custom_footprint("", 15, 18, [_custom_pad("1", 0, 0, "E")]) + _custom_footprint(
             "R7", 24, 18, [_custom_pad("1", 0, 0, "E")]
+        )
+    else:
+        extra = _custom_footprint(None, 15, 18, [_custom_pad("1", 0, 0, "M")]) + _custom_footprint(
+            "R8", 24, 18, [_custom_pad("1", 0, 0, "M")]
         )
     board = _custom_board(tmp_path, extra)
     before_hash = _sha256(board)
@@ -4726,9 +4737,14 @@ def test_plan_rejects_ambiguous_footprint_references(tmp_path, variant):
         assert reference_error["code"] == "duplicate_reference"
         assert reference_error["reference"] == "D1"
         assert len(reference_error["footprint_indices"]) == 2
-    else:
+    elif variant == "empty":
         assert "empty reference" in result["error"]
         assert reference_error["code"] == "empty_reference"
+        assert reference_error["reference"] == ""
+        assert isinstance(reference_error["footprint_index"], int)
+    else:
+        assert "missing reference" in result["error"]
+        assert reference_error["code"] == "missing_reference"
         assert reference_error["reference"] == ""
         assert isinstance(reference_error["footprint_index"], int)
     assert result["validation_errors"][0]["code"] == "ambiguous_footprint_reference"
@@ -4739,6 +4755,57 @@ def test_plan_rejects_ambiguous_footprint_references(tmp_path, variant):
     assert _mtime_ns(board) == before_mtime
     assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
     assert not Path(board + ".bak").exists()
+
+
+def test_plan_rejects_padless_footprint_sharing_connected_reference(tmp_path):
+    extra = (
+        _custom_footprint("D2", 40, 40, [])
+        + _custom_footprint("D2", 15, 18, [_custom_pad("1", 0, 0, "D")])
+        + _custom_footprint("R9", 24, 18, [_custom_pad("1", 0, 0, "D")])
+    )
+    board = _custom_board(tmp_path, extra)
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+    before_files = sorted(path.name for path in Path(board).parent.iterdir())
+    plans_before = set(routing_tools._ROUTE_PLANS)
+
+    result = _plan(board, nets=["D"], options=_options(max_iterations=1))
+    assert result["success"] is False
+    assert result["reason"] == "ambiguous_footprint_reference"
+    assert "duplicate footprint reference 'D2'" in result["error"]
+    assert result["footprint_reference_error_count"] == 1
+    reference_error = result["footprint_reference_errors"][0]
+    assert reference_error["code"] == "duplicate_reference"
+    assert reference_error["reference"] == "D2"
+    assert len(reference_error["footprint_indices"]) == 2
+    assert result["validation_errors"][0]["code"] == "ambiguous_footprint_reference"
+    assert "plan_id" not in result
+    assert set(routing_tools._ROUTE_PLANS) == plans_before
+    assert _sha256(board) == before_hash
+    assert _mtime_ns(board) == before_mtime
+    assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
+    assert not Path(board + ".bak").exists()
+
+
+def test_plan_allows_all_netless_duplicate_references(tmp_path):
+    extra = (
+        _custom_footprint("NL1", 40, 40, [_custom_pad("1", 0, 0, None)])
+        + _custom_footprint("NL1", 44, 40, [_custom_pad("1", 0, 0, None)])
+        + _custom_footprint("NL2", 44, 44, [])
+        + _custom_footprint("NL2", 48, 44, [])
+        + _custom_footprint("P_ONLY", 40, 44, [])
+    )
+    board = _custom_board(tmp_path, extra)
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+
+    result = _plan(board, nets=["SIG"], options=_options(max_iterations=1))
+    assert result["success"] is True, result
+    assert [entry["subnet_id"] for entry in result["subnets"]] == ["SIG:R1.1->R2.1"]
+    assert result["summary"]["assigned"] == 1
+    assert result["summary"]["all_routed"] is True
+    assert _sha256(board) == before_hash
+    assert _mtime_ns(board) == before_mtime
 
 
 def test_plan_creation_rejects_malformed_assignment_with_structured_error(monkeypatch, tmp_path):
@@ -4978,6 +5045,65 @@ def test_replan_rejects_duplicate_existing_and_rebuilt_ids_without_mutation(
     assert plan_obj.identity == identity_before
     assert Path(board).read_bytes() == before_bytes
     assert _sha256(board) == before_hash
+    assert not Path(board + ".bak").exists()
+    assert not Path(board).with_name("route-checkpoints").exists()
+
+
+def test_replan_maps_pad_resolution_error_to_structured_replan_failed(monkeypatch, tools, tmp_path):
+    from kcaa.router.global_route import PadResolutionError
+
+    board = _self_pair_board(tmp_path)
+    plan = _plan(board, nets=None, options=_options(max_iterations=1))
+    assert plan["success"] is True, plan
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    entries_before = json.dumps(plan_obj.entries, sort_keys=True)
+    options_before = dict(plan_obj.options)
+    executed_before = set(plan_obj.executed)
+    assignment_before = json.dumps(plan_obj.assignment, sort_keys=True)
+    map_payload_before = json.dumps(plan_obj.map_payload, sort_keys=True)
+    created_at_before = plan_obj.created_at
+    identity_before = plan_obj.identity
+    before_bytes = Path(board).read_bytes()
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+
+    def raise_conflict(*args, **kwargs):
+        raise PadResolutionError(
+            "conflicting_duplicate_pad_numbers",
+            "conflicting duplicate pad numbers: footprint JP1 pad 1 has multiple nets (A, B)",
+            {
+                "conflicts": [{"ref": "JP1", "pad": "1", "nets": ["A", "B"]}],
+                "conflict_count": 1,
+            },
+        )
+
+    monkeypatch.setattr(routing_tools, "assign_subnets", raise_conflict)
+    result = _replan(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["reason"] == "replan_failed"
+    assert "conflicting duplicate pad numbers" in result["error"]
+    assert "plan unchanged" in result["error"]
+    assert result["cause_reason"] == "conflicting_duplicate_pad_numbers"
+    assert result["validation_errors"] == [
+        {
+            "code": "conflicting_duplicate_pad_numbers",
+            "message": (
+                "conflicting duplicate pad numbers: footprint JP1 pad 1 has multiple nets (A, B)"
+            ),
+        }
+    ]
+    assert result["conflicts"] == [{"ref": "JP1", "pad": "1", "nets": ["A", "B"]}]
+    assert result["conflict_count"] == 1
+    assert json.dumps(plan_obj.entries, sort_keys=True) == entries_before
+    assert dict(plan_obj.options) == options_before
+    assert set(plan_obj.executed) == executed_before
+    assert json.dumps(plan_obj.assignment, sort_keys=True) == assignment_before
+    assert json.dumps(plan_obj.map_payload, sort_keys=True) == map_payload_before
+    assert plan_obj.created_at == created_at_before
+    assert plan_obj.identity == identity_before
+    assert Path(board).read_bytes() == before_bytes
+    assert _sha256(board) == before_hash
+    assert _mtime_ns(board) == before_mtime
     assert not Path(board + ".bak").exists()
     assert not Path(board).with_name("route-checkpoints").exists()
 

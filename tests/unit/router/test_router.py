@@ -37,14 +37,19 @@ from kcaa.router.router import (
     _default_track_width,
     _find_footprint,
     _find_pad_center,
+    _find_pad_net,
+    _find_pad_node,
     _find_pad_rotation,
     _find_pad_size,
     _get_pad_name,
     _layers_used,
+    _matching_pad_nodes,
+    _pad_layer_choice,
     _pad_layers,
     _pcb_layer_names,
     _project_file_for,
     _replace_pad_path,
+    _resolve_layers,
     _routing_layers,
     _same_net_pad_polygons,
     auto_route_pair,
@@ -2132,6 +2137,220 @@ def test_duplicate_pad_name_resolves_to_layer_matching_pad(tmp_path: Path) -> No
     assert result.end == pytest.approx((64.0, 45.0), abs=0.1)
     assert result.layers_used == ["F.Cu", "B.Cu"]
     assert len(result.segments) > 0
+
+
+def _cross_layer_duplicate_pad_n1() -> str:
+    """N1: netless B.Cu pad declared before the net-'GND' F.Cu pad.
+
+    Both pads share number ``1``.  Net-aware lookups and routing must pick
+    the F.Cu GND pad at world (62, 45), never the netless B.Cu pad at
+    world (60, 45).
+    """
+    return (
+        "\n\t# ---- N1: cross-layer same-number pads; netless B.Cu first ----\n"
+        '\t(footprint "Test:Custom"\n'
+        '\t\t(layer "F.Cu")\n'
+        '\t\t(uuid "88888888-0000-0000-0000-000000000008")\n'
+        "\t\t(at 60.0 45.0 0.0)\n"
+        '\t\t(property "Reference" "N1")\n'
+        '\t\t(property "Value" "N1")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0.0 0.0)\n"
+        "\t\t\t(size 0.8 0.8)\n"
+        '\t\t\t(layers "B.Cu" "B.Mask")\n'
+        "\t\t)\n"
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 2.0 0.0)\n"
+        "\t\t\t(size 1.0 1.0)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "GND")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+
+
+def test_cross_layer_same_number_pad_net_preference_precedes_layer_filter(
+    tmp_path: Path,
+) -> None:
+    dst = _write_pns_board(tmp_path, _cross_layer_duplicate_pad_n1())
+    data = load_pcb(str(dst))
+    fp = _find_footprint(data, "N1")
+    assert fp is not None
+    assert len(_matching_pad_nodes(fp, "1")) == 2
+    assert len(_matching_pad_nodes(fp, "1", layer="F.Cu", net="GND")) == 1
+    assert _matching_pad_nodes(fp, "1", layer="B.Cu", net="GND") == []
+
+    # A net-matching pad on another layer must not fall back to the
+    # netless/foreign pad on the requested layer.
+    assert _find_pad_center(data, "N1", "1", "B.Cu", net="GND") is None
+    assert _find_pad_center(data, "N1", "1", "F.Cu", net="GND") == pytest.approx((62.0, 45.0))
+    assert _find_pad_size(data, "N1", "1", "B.Cu", net="GND") is None
+    assert _find_pad_size(data, "N1", "1", "F.Cu", net="GND") == (1.0, 1.0)
+    assert _find_pad_net(data, "N1", "1", "B.Cu", net="GND") is None
+    assert _find_pad_net(data, "N1", "1", "F.Cu", net="GND") == "GND"
+    assert _find_pad_node(data, "N1", "1", "B.Cu", net="GND") is None
+    node = _find_pad_node(data, "N1", "1", "F.Cu", net="GND")
+    assert node is not None
+    assert _clean_pad_size(node) == (1.0, 1.0)
+
+    # SMD net pad keeps its fixed F.Cu layer regardless of the hint; a
+    # virtual/Steiner endpoint chooses that same pad.
+    assert _pad_layer_choice(data, "N1", "1", "B.Cu", net="GND") == "F.Cu"
+    start_req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="#steiner",
+        pad_a="0",
+        ref_b="N1",
+        pad_b="1",
+        net="GND",
+        start_xy=(56.0, 45.0),
+        start_layer="F.Cu",
+        layer_hint="B.Cu",
+        width=0.25,
+    )
+    assert _resolve_layers(data, start_req) == ("F.Cu", "F.Cu")
+    end_req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="N1",
+        pad_a="1",
+        ref_b="#steiner",
+        pad_b="0",
+        net="GND",
+        end_xy=(56.0, 45.0),
+        end_layer="F.Cu",
+        layer_hint="B.Cu",
+        width=0.25,
+    )
+    assert _resolve_layers(data, end_req) == ("F.Cu", "F.Cu")
+
+    result = auto_route_pair(
+        RouteRequest(
+            pcb_path=str(dst),
+            ref_a="#steiner",
+            pad_a="0",
+            ref_b="N1",
+            pad_b="1",
+            net="GND",
+            start_xy=(56.0, 45.0),
+            start_layer="F.Cu",
+            layer_hint="B.Cu",
+            width=0.25,
+            algorithm="astar",
+        )
+    )
+    assert result.end == pytest.approx((62.0, 45.0), abs=0.1)
+    assert result.layers_used == ["F.Cu"]
+    assert len(result.segments) > 0
+    assert all(segment.layer == "F.Cu" for segment in result.segments)
+
+
+def _clean_pad_size(pad_node: list) -> tuple[float, float] | None:
+    for sub in pad_node:
+        if isinstance(sub, list) and sub and str(sub[0]) == "size" and len(sub) >= 3:
+            return float(sub[1]), float(sub[2])
+    return None
+
+
+def test_pending_layer_check_rejects_foreign_same_number_pad(tmp_path: Path) -> None:
+    dst = _write_pns_board(tmp_path, _cross_layer_duplicate_pad_n1())
+    with pytest.raises(
+        RouteFailure,
+        match=(
+            "anchor chain ends on layer 'B.Cu' but pad N1/1 is on 'F.Cu'; "
+            "add a via anchor that reaches the target layer"
+        ),
+    ):
+        auto_route_pair(
+            RouteRequest(
+                pcb_path=str(dst),
+                ref_a="R1",
+                pad_a="2",
+                ref_b="N1",
+                pad_b="1",
+                net="GND",
+                width=0.25,
+                algorithm="pns",
+                waypoints=[{"kind": "via", "pos": (45.0, 35.0), "to_layer": "B.Cu"}],
+            )
+        )
+
+
+def test_malformed_first_same_net_pad_skipped_by_all_pad_lookups(tmp_path: Path) -> None:
+    extra = (
+        "\n\t# ---- N1: malformed first same-net pad + valid later pad ----\n"
+        '\t(footprint "Test:Custom"\n'
+        '\t\t(layer "F.Cu")\n'
+        '\t\t(uuid "99999999-0000-0000-0000-000000000009")\n'
+        "\t\t(at 10.0 10.0 0.0)\n"
+        '\t\t(property "Reference" "N1")\n'
+        '\t\t(property "Value" "N1")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(size 0.9 0.9)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "GND")\n'
+        "\t\t)\n"
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 2.0 0.0 30.0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "GND")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+    dst = _write_pns_board(tmp_path, extra)
+    data = load_pcb(str(dst))
+
+    assert _find_pad_center(data, "N1", "1", net="GND") == pytest.approx((12.0, 10.0))
+    assert _find_pad_size(data, "N1", "1", "F.Cu", net="GND") == (0.5, 0.5)
+    assert _find_pad_rotation(data, "N1", "1", "F.Cu", net="GND") == pytest.approx(30.0)
+    assert _find_pad_net(data, "N1", "1", "F.Cu", net="GND") == "GND"
+    node = _find_pad_node(data, "N1", "1", "F.Cu", net="GND")
+    assert node is not None
+    assert _clean_pad_size(node) == (0.5, 0.5)
+    assert _find_pad_rotation(data, "N1", "1", "F.Cu", net="GND") == pytest.approx(30.0)
+
+    candidates = _collect_pad_candidates(data, "N1", "1", "F.Cu", net="GND")
+    assert len(candidates) == 1
+    center, size, net, layers, rot = candidates[0]
+    assert center == pytest.approx((12.0, 10.0))
+    assert size == (0.5, 0.5)
+    assert net == "GND"
+    assert "F.Cu" in layers
+    assert rot == pytest.approx(30.0)
+
+
+def test_find_footprint_prefers_padded_footprint_over_padless_duplicate_ref(
+    tmp_path: Path,
+) -> None:
+    extra = (
+        "\n\t# ---- D2: padless footprint sharing a reference with a real part ----\n"
+        '\t(footprint "Test:Empty"\n'
+        '\t\t(layer "F.Cu")\n'
+        '\t\t(uuid "aaaaaaaa-0000-0000-0000-000000000001")\n'
+        "\t\t(at 10.0 10.0 0.0)\n"
+        '\t\t(property "Reference" "D2")\n'
+        '\t\t(property "Value" "D2")\n'
+        "\t)\n"
+        '\t(footprint "Test:Custom"\n'
+        '\t\t(layer "F.Cu")\n'
+        '\t\t(uuid "aaaaaaaa-0000-0000-0000-000000000002")\n'
+        "\t\t(at 60.0 45.0 0.0)\n"
+        '\t\t(property "Reference" "D2")\n'
+        '\t\t(property "Value" "D2")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0.0 0.0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "GND")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+    dst = _write_pns_board(tmp_path, extra)
+    data = load_pcb(str(dst))
+    fp = _find_footprint(data, "D2")
+    assert fp is not None
+    assert any(isinstance(child, list) and child and str(child[0]) == "pad" for child in fp)
+    assert _find_pad_center(data, "D2", "1", "F.Cu", net="GND") == pytest.approx((60.0, 45.0))
 
 
 def test_same_named_multi_pad_retries_blocked_first_candidate(tmp_path: Path) -> None:

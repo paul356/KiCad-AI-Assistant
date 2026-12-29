@@ -462,19 +462,20 @@ def _collect_pads(data: list[Any], layer_index: dict[str, int]) -> list[_Pad]:
     pad *instance*: a netless or malformed first pad never shadows a later
     connected pad, and center/layers come from that exact instance.
 
-    Same-number pads in one footprint assigned to different nets, or
-    missing/empty/duplicate footprint references across distinct
-    footprints, are ambiguous for the ``(ref, pad)`` endpoint contract and
-    raise :class:`PadResolutionError` instead of silently dropping a net or
-    collapsing two pins.
+    Same-number pads in one footprint assigned to different nets are
+    ambiguous for the ``(ref, pad)`` endpoint contract and raise
+    :class:`PadResolutionError` instead of silently dropping a net.
+    Reference tracking includes every footprint carrying a non-empty
+    reference (including padless footprints): a duplicate group is an
+    error when any member has a net-connected pad, while all-netless
+    duplicate groups remain allowed.  Missing/empty references are
+    errors when a footprint has net-connected pads.
     """
     footprints: list[tuple[int, list[Any], str | None, list[Any], bool]] = []
     for board_index, item in enumerate(data):
         if not (isinstance(item, list) and item and sym_str(item[0]) == "footprint"):
             continue
         pad_nodes = [sub for sub in item if isinstance(sub, list) and sub and str(sub[0]) == "pad"]
-        if not pad_nodes:
-            continue
         ref = _footprint_ref(item)
         has_net_pad = any(_get_net(sub) is not None for sub in pad_nodes)
         footprints.append((board_index, item, ref, pad_nodes, has_net_pad))
