@@ -457,20 +457,21 @@ class TestRoutingTool:
         assert len(vias) == 0
 
     def test_batch_via_tool_accepts_drc_compliant(self, pcb_copy):
-        # Far from any obstacle, large enough for min_via_size, with
-        # sufficient spacing from the second via for min_hole_to_hole.
-        # Use VCC with explicit Power-class dimensions to satisfy both
-        # netclass and board DRC.
+        # Far from any obstacle and inset from the board edge (fixture
+        # Edge.Cuts is (20,20)-(70,60); via radius 0.4 mm must stay inside),
+        # large enough for min_via_size, with sufficient spacing from the
+        # second via for min_hole_to_hole.  Use VCC with explicit
+        # Power-class dimensions to satisfy both netclass and board DRC.
         mcp = self._make_mcp()
         result = self._call_tool(
             mcp,
             "pcb_add_vias",
             pcb_path=pcb_copy,
             vias=[
-                {"x": 30.0, "y": 20.0, "net": "VCC", "diameter": 0.8, "drill": 0.4},
+                {"x": 30.0, "y": 25.0, "net": "VCC", "diameter": 0.8, "drill": 0.4},
                 {
                     "x": 32.0,
-                    "y": 20.0,
+                    "y": 25.0,
                     "net": "VCC",  # 2 mm away
                     "diameter": 0.8,
                     "drill": 0.4,
