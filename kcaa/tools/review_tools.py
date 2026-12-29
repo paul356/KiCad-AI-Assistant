@@ -52,6 +52,7 @@ from kcaa.tools.pcb_query_tools import (
     compute_ratsnest,
 )
 from kcaa.tools.render_lock import render_locked
+from kcaa.utils.board_format import format_issue_payload, load_supported_pcb
 from kcaa.utils.pcb_design_rules import get_custom_rules_from_file
 from kcaa.utils.pcb_footprint_utils import get_fp_property
 from kcaa.utils.pcb_sexp_utils import load_pcb
@@ -730,7 +731,8 @@ def _build_connectivity_block(
     public_drc_violations: list[dict[str, Any]],
     selected_nets: set[str] | None,
 ) -> dict[str, Any]:
-    unconnected = ratsnest.get("unconnected") or []
+    unavailable = ratsnest.get("success") is False
+    unconnected = [] if unavailable else (ratsnest.get("unconnected") or [])
     if selected_nets is not None:
         unconnected = [
             record
@@ -780,8 +782,10 @@ def _build_connectivity_block(
             drc_unconnected_by_net[net] = drc_unconnected_by_net.get(net, 0) + 1
 
     return {
-        "fully_routed": len(unconnected) == 0,
-        "unconnected_count": len(unconnected),
+        "available": not unavailable,
+        "error": ratsnest.get("error") if unavailable else None,
+        "fully_routed": None if unavailable else len(unconnected) == 0,
+        "unconnected_count": None if unavailable else len(unconnected),
         "by_net": by_net,
         "drc_unconnected_count": len(unconnected_drc),
         "drc_unconnected_by_net": {
@@ -1195,15 +1199,19 @@ async def _maybe_render(
         return report
 
 
-def _load_board_for_review(pcb_path: str) -> tuple[list[Any] | None, str | None]:
+def _load_board_for_review(
+    pcb_path: str,
+) -> tuple[list[Any] | None, dict[str, Any] | None]:
     if not isinstance(pcb_path, str) or not os.path.isfile(pcb_path):
-        return None, f"PCB not found: {pcb_path}"
+        return None, {"success": False, "error": f"PCB not found: {pcb_path}"}
     try:
-        data = load_pcb(pcb_path)
+        data, issue = load_supported_pcb(pcb_path)
     except (OSError, ValueError) as exc:
-        return None, f"Cannot read PCB: {exc}"
+        return None, {"success": False, "error": f"Cannot read PCB: {exc}"}
+    if issue is not None:
+        return None, format_issue_payload(issue)
     if not isinstance(data, list) or not data:
-        return None, f"Not a KiCad PCB file: {pcb_path}"
+        return None, {"success": False, "error": f"Not a KiCad PCB file: {pcb_path}"}
     return data, None
 
 
@@ -1278,7 +1286,7 @@ def register_review_tools(mcp: FastMCP) -> None:
         del ctx
         data, error = _load_board_for_review(pcb_path)
         if error is not None or data is None:
-            return {"success": False, "error": error or "Cannot read PCB"}
+            return error or {"success": False, "error": "Cannot read PCB"}
         if _sym(data[0]) != "kicad_pcb":
             return {"success": False, "error": f"Not a KiCad PCB file: {pcb_path}"}
 
@@ -1327,6 +1335,11 @@ def register_review_tools(mcp: FastMCP) -> None:
             ratsnest = compute_ratsnest(pcb_path)
         except Exception as exc:  # noqa: BLE001
             return {"success": False, "error": f"Connectivity failed: {exc}"}
+        if ratsnest.get("success") is False:
+            payload = dict(ratsnest)
+            payload.setdefault("success", False)
+            payload.setdefault("error", "Connectivity unavailable")
+            return payload
         connectivity = _build_connectivity_block(ratsnest, public_drc, selected_nets)
 
         length_block, length_by_net = _build_length_block(
@@ -1370,7 +1383,8 @@ def register_review_tools(mcp: FastMCP) -> None:
         )
         unconnected_count = connectivity["unconnected_count"]
         clean = bool(
-            filter_matched
+            connectivity["available"]
+            and filter_matched
             and drc_block["success"]
             and length_block["available"]
             and drc_counts["total"] == 0
@@ -1480,7 +1494,7 @@ def register_review_tools(mcp: FastMCP) -> None:
             raise ValueError(f"top_n must be an integer between 1 and 20, got {top_n!r}")
         data, error = _load_board_for_review(pcb_path)
         if error is not None or data is None:
-            return {"success": False, "error": error or "Cannot read PCB"}
+            return error or {"success": False, "error": "Cannot read PCB"}
         if _sym(data[0]) != "kicad_pcb":
             return {"success": False, "error": f"Not a KiCad PCB file: {pcb_path}"}
 

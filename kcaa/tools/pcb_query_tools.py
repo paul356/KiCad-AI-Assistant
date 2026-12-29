@@ -43,6 +43,7 @@ from kcaa.tools.pcb_placement_helpers import (
 from kcaa.utils.board_format import (
     board_net_coverage,
     format_issue_payload,
+    has_unresolvable_net_refs,
     load_supported_pcb,
     net_coverage_issue,
 )
@@ -267,12 +268,7 @@ def compute_ratsnest(
 
     if not pads_by_net:
         coverage = board_net_coverage(data)
-        if (
-            coverage["pads_with_named_net"] > 0
-            or coverage["malformed_net_refs"] > 0
-            or coverage["numbered_net_refs"] > 0
-            or (coverage["pad_count"] > 0 and coverage["declared_named_nets"])
-        ):
+        if has_unresolvable_net_refs(coverage):
             return _ratsnest_error_payload(
                 net_coverage_issue(data), get_connected_pads=get_connected_pads
             )
@@ -1317,12 +1313,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
 
         if not nets_by_name:
             coverage = board_net_coverage(data)
-            if (
-                coverage["pads_with_named_net"] > 0
-                or coverage["malformed_net_refs"] > 0
-                or coverage["numbered_net_refs"] > 0
-                or coverage["declared_named_nets"]
-            ):
+            if has_unresolvable_net_refs(coverage):
                 return format_issue_payload(net_coverage_issue(data), nets=[], count=0)
 
         # Optional: resolve netclass & type from .kicad_pro

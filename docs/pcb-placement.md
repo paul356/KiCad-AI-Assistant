@@ -32,7 +32,7 @@ never calls `run_placement_gate` — the B3 gate remains an independent tool.
 
 | Parameter | Meaning |
 | --- | --- |
-| `pcb_path` | Path to the `.kicad_pcb` file.  Missing, unreadable or non-PCB input returns `{"success": False, "error": ...}`. |
+| `pcb_path` | Path to the `.kicad_pcb` file.  Missing, unreadable or non-PCB input returns `{"success": False, "error": ...}`.  Pre-KiCad-10 boards are rejected with the structured `unsupported_board_format` error (`board_version`, `format_dialect`). |
 | `top_n` | Number of HPWL contributor hotspots to keep, integer `1..20`.  A bool, non-integer or out-of-range value raises `ValueError`. |
 | `edge_clearance_mm` | Optional tier-1 anchor edge-clearance diagnostic limit, validated exactly as in `score_placement` (invalid values raise `ValueError`). |
 | `weights` / `baseline` | Optional objective weights and baseline, passed unchanged to the shared score calculation; invalid mappings raise `ValueError` as in `score_placement`. |

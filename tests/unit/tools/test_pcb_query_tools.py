@@ -916,10 +916,10 @@ class TestGetRatsnestZoneCoverage:
         assert measured["unrouted"] is True
         assert measured["unrouted_reason"] == "no_copper"
 
-    def test_numbered_zone_net_with_fill_is_attributed(self, tools, router_fixture):
-        """A ``(net 2) (net_name "GND")`` zone resolves to the pads' net name,
+    def test_name_only_zone_net_with_fill_is_attributed(self, tools, router_fixture):
+        """A KiCad 10 ``(net "GND")`` zone resolves to the pads' net name,
         exactly as ``kcaa.router.length`` resolves it."""
-        path = router_fixture("zone_numbered_net.kicad_pcb")
+        path = router_fixture("zone_name_only_net.kicad_pcb")
 
         result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
 
@@ -931,17 +931,17 @@ class TestGetRatsnestZoneCoverage:
         assert result["fully_routed"] is True
         assert measure_net(path, "GND")["unrouted"] is False
 
-    def test_numbered_zone_net_without_fill_stays_unconnected(
+    def test_name_only_zone_net_without_fill_stays_unconnected(
         self, tools, tmp_path, router_fixture
     ):
-        """The same numbered-net zone stripped of its fill geometry: same net
+        """The same name-only-net zone stripped of its fill geometry: same net
         resolution, no copper, so the pads stay unconnected."""
-        source = Path(router_fixture("zone_numbered_net.kicad_pcb"))
+        source = Path(router_fixture("zone_name_only_net.kicad_pcb"))
         text = source.read_text(encoding="utf-8")
         start = text.index("\t\t(filled_polygon")
         end = text.index("\t\t)\n", start) + len("\t\t)\n")
         stripped = text[:start] + text[end:]
-        board = tmp_path / "numbered_zone_unfilled.kicad_pcb"
+        board = tmp_path / "name_only_zone_unfilled.kicad_pcb"
         board.write_text(stripped, encoding="utf-8")
         assert "(filled_polygon" not in stripped
 

@@ -20,7 +20,7 @@ review calls for a change.
 
 | Parameter | Meaning |
 | --- | --- |
-| `pcb_path` | Path to the `.kicad_pcb` file.  Missing, unreadable or non-PCB input returns `{"success": False, "error": ...}`. |
+| `pcb_path` | Path to the `.kicad_pcb` file.  Missing, unreadable or non-PCB input returns `{"success": False, "error": ...}`.  Pre-KiCad-10 boards are rejected with the structured `unsupported_board_format` error (`board_version`, `format_dialect`) and never reported as `clean`. |
 | `nets` | Optional list of net names.  `None` or `[]` reports the whole board.  A non-empty list limits DRC entries/groups, connectivity, length/skew findings, `net_summary` and summary counts to the matched nets; unknown names are listed in `unmatched_nets` and known names still filter normally.  When the list matches no board net, `summary.filter_matched` is `false` and `clean` is `false` (empty sections, never a vacuous pass). |
 | `include_image` | When `True`, a successful render returns `(json_text, Image)` (a PNG overlay).  Default `False` returns the report dict only. |
 | `output_dir` | Only effective with `include_image=True`: also write the PNG as `review_routing_<board_stem>.png` in this directory and report its path in `render.output_path`.  With `include_image=False` no file is created. |
@@ -35,7 +35,10 @@ review calls for a change.
   why, counts/groups are empty, the remaining blocks are still computed and
   `clean` is `false`.
 * **Connectivity** — `compute_ratsnest(pcb_path)` reports unconnected pad
-  pairs.  `connectivity.by_net` groups them per net as
+  pairs.  A connectivity error (for example `unsupported_board_format` from
+  zero net coverage) is returned explicitly and never becomes a vacuous
+  `clean: true` / `fully_routed: true` result; `connectivity.available` is
+  `false` with `fully_routed`/`unconnected_count` `null`.  `connectivity.by_net` groups them per net as
   `{"count": int, "pairs": [{"from": {"ref","pad","x","y"}, "to": ...}]}`.
   DRC items in the `unconnected_items` category are tallied separately in
   `drc_unconnected_count` and `drc_unconnected_by_net` (never merged into the

@@ -21,6 +21,7 @@ import shutil
 import pytest
 import sexpdata
 
+import kcaa.tools.pcb_routing_tools as routing_module
 from kcaa.tools.pcb_zone_tools import _parse_zone
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -29,6 +30,7 @@ UNSUPPORTED_DIR = FIXTURE_DIR / "unsupported_format"
 KICAD7_BOARD = UNSUPPORTED_DIR / "kicad7_numbered_nets.kicad_pcb"
 KICAD8_BOARD = UNSUPPORTED_DIR / "kicad8_numbered_nets.kicad_pcb"
 MASQUERADE_NUMBERED = UNSUPPORTED_DIR / "kicad10_masquerade_numbered_nets.kicad_pcb"
+MASQUERADE_ZONE_NUMBERED = UNSUPPORTED_DIR / "kicad10_masquerade_zone_numbered_net.kicad_pcb"
 MASQUERADE_TSTAMP = UNSUPPORTED_DIR / "kicad10_masquerade_zone_tstamp.kicad_pcb"
 
 UTC = "1e08b401-2611-467f-9f96-aea85e324fd5"
@@ -79,6 +81,15 @@ def zone_tools() -> dict:
 
     mock = _MockMCP()
     register_pcb_zone_tools(mock)
+    return mock.tools
+
+
+@pytest.fixture(scope="module")
+def review_tools() -> dict:
+    from kcaa.tools.review_tools import register_review_tools
+
+    mock = _MockMCP()
+    register_review_tools(mock)
     return mock.tools
 
 
@@ -172,6 +183,14 @@ UNSUPPORTED_CASES = [
             "dialects": {"numbered_net_refs"},
         },
         id="masquerade-numbered-nets",
+    ),
+    pytest.param(
+        MASQUERADE_ZONE_NUMBERED,
+        {
+            "board_version": 20260206,
+            "dialects": {"numbered_net_refs"},
+        },
+        id="masquerade-zone-numbered-net",
     ),
     pytest.param(
         MASQUERADE_TSTAMP,
@@ -276,6 +295,178 @@ def test_routing_tools_reject_unsupported_boards(source, expected, routing_tools
 
     _assert_untouched(board, snapshot)
     assert not list((tmp_path / "route-checkpoints").rglob("*.json"))
+
+
+@pytest.mark.parametrize("source,expected", UNSUPPORTED_CASES)
+@pytest.mark.parametrize("drc_success", [True, False], ids=["drc-success", "drc-failure"])
+def test_review_tools_reject_unsupported_boards(
+    source, expected, drc_success, review_tools, monkeypatch, tmp_path
+):
+    import kcaa.tools.review_tools as review_module
+
+    board = _copy_board(tmp_path, source)
+    snapshot = _snapshot(board)
+    primary_dialect = sorted(expected["dialects"])[0]
+    drc_calls: list[str] = []
+
+    def fake_drc(pcb_path, **kwargs):
+        drc_calls.append(pcb_path)
+        if drc_success:
+            return {
+                "success": True,
+                "violations": [],
+                "violation_count": 0,
+                "error_count": 0,
+                "warning_count": 0,
+                "exclusion_count": 0,
+                "kicad_version": "10.0.8",
+            }
+        return {"success": False, "error": "DRC engine unavailable"}
+
+    monkeypatch.setattr(review_module, "run_drc_headless", fake_drc)
+
+    for tool_name in ("pcb_review_routing", "pcb_review_placement"):
+        result = _run(review_tools[tool_name](pcb_path=str(board)))
+        _assert_unsupported(result, version=expected["board_version"], dialect=primary_dialect)
+        assert result.get("clean") is not True
+        assert result.get("summary", {}).get("clean") is not True
+
+    assert drc_calls == []
+    _assert_untouched(board, snapshot)
+
+
+@pytest.mark.parametrize("drc_success", [True, False], ids=["drc-success", "drc-failure"])
+def test_review_routing_ratsnest_error_never_clean(drc_success, review_tools, monkeypatch):
+    import kcaa.tools.review_tools as review_module
+
+    def fake_drc(pcb_path, **kwargs):
+        if drc_success:
+            return {
+                "success": True,
+                "violations": [],
+                "violation_count": 0,
+                "error_count": 0,
+                "warning_count": 0,
+                "exclusion_count": 0,
+                "kicad_version": "10.0.8",
+            }
+        return {"success": False, "error": "DRC engine unavailable"}
+
+    def fake_ratsnest(pcb_path):
+        return {
+            "success": False,
+            "reason": "unsupported_board_format",
+            "error": "coverage error",
+            "unconnected": [],
+            "unconnected_count": 0,
+            "fully_routed": True,
+        }
+
+    monkeypatch.setattr(review_module, "run_drc_headless", fake_drc)
+    monkeypatch.setattr(review_module, "compute_ratsnest", fake_ratsnest)
+
+    result = _run(review_tools["pcb_review_routing"](pcb_path=str(KICAD10_BOARD)))
+
+    assert result["success"] is False
+    assert result["reason"] == "unsupported_board_format"
+    assert result["error"] == "coverage error"
+    assert result.get("clean") is not True
+    block = review_module._build_connectivity_block(
+        {"success": False, "error": "coverage error", "unconnected": []}, [], None
+    )
+    assert block["available"] is False
+    assert block["fully_routed"] is None
+    assert block["unconnected_count"] is None
+    assert block["error"] == "coverage error"
+
+
+def _coverage_zero_board(tmp_path: Path) -> Path:
+    board = tmp_path / "coverage_zero.kicad_pcb"
+    board.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "pcbnew")\n'
+        '\t(generator_version "10.0")\n'
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(2 "B.Cu" signal)\n'
+        '\t\t(25 "Edge.Cuts" user)\n'
+        "\t)\n"
+        '\t(footprint "Test:R1"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 10 10)\n"
+        '\t\t(property "Reference" "R1" (at 0 0 0) (layer "F.SilkS"))\n'
+        '\t\t(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net))\n'
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return board
+
+
+def test_route_plan_and_batch_guard_coverage_before_assignment(
+    routing_tools, query_tools, tmp_path
+):
+    board = _coverage_zero_board(tmp_path)
+    snapshot = _snapshot(board)
+
+    list_nets = _run(query_tools["list_nets"](pcb_path=str(board), ctx=None))
+    _assert_unsupported(list_nets, dialect="unrecognized_net_references")
+    ratsnest = _run(query_tools["get_ratsnest"](pcb_path=str(board), ctx=None))
+    _assert_unsupported(ratsnest, dialect="unrecognized_net_references")
+
+    for nets in (["GND"], None):
+        planned = _run(routing_tools["pcb_route_plan"](str(board), nets=nets, options=_options()))
+        _assert_unsupported(planned, dialect="unrecognized_net_references")
+        assert planned.get("format_dialect") == "unrecognized_net_references"
+        assert "unknown net" not in str(planned.get("error", ""))
+        assert "plan_id" not in planned
+
+    for dry_run in (True, False):
+        status = _run(
+            routing_module.run_pcb_route_batch(
+                str(board),
+                nets=["GND"],
+                dry_run=dry_run,
+                options=_options(),
+            )
+        )
+        assert status["state"] == "failed", status
+        assert status["reason"] == "unsupported_board_format"
+        assert status["format_dialect"] == "unrecognized_net_references"
+        assert status["error"]
+        assert status["subnets_total"] == 0
+        assert status["per_subnet"] == []
+        assert "result" not in status
+
+    _assert_untouched(board, snapshot)
+    assert not list((tmp_path / "route-checkpoints").rglob("*.json"))
+
+
+def test_route_plan_text_scan_runs_once(routing_tools, monkeypatch):
+    from kcaa.utils import board_format
+
+    calls: list[int] = []
+    real = board_format.detect_board_format_text
+
+    def spy(text):
+        calls.append(len(text))
+        return real(text)
+
+    monkeypatch.setattr(board_format, "detect_board_format_text", spy)
+
+    valid = _run(
+        routing_tools["pcb_route_plan"](str(KICAD10_BOARD), nets=["GND"], options=_options())
+    )
+    assert valid.get("success") is True, valid
+    assert len(calls) == 1
+
+    calls.clear()
+    rejected = _run(
+        routing_tools["pcb_route_plan"](str(KICAD7_BOARD), nets=["GND"], options=_options())
+    )
+    _assert_unsupported(rejected, version=20221018, dialect="pre_kicad10_version")
+    assert len(calls) == 1
 
 
 def test_plan_tools_reject_unsupported_board_after_board_replacement(routing_tools, tmp_path):

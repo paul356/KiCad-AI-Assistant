@@ -62,7 +62,7 @@ import sexpdata
 from shapely.geometry import LineString, Point, box
 from shapely.ops import nearest_points, unary_union
 
-from kcaa.router.congestion import _positive_float, build_congestion_map
+from kcaa.router.congestion import _copper_layers, _positive_float, build_congestion_map
 from kcaa.router.global_route import (
     DEFAULT_MAX_ITERATIONS,
     DEFAULT_STAGNATION_PATIENCE,
@@ -129,6 +129,7 @@ from kcaa.utils.board_format import (
     board_net_coverage,
     detect_board_format,
     format_issue_payload,
+    has_unresolvable_net_refs,
     load_supported_pcb,
     net_coverage_issue,
     read_board_format_issue,
@@ -241,6 +242,8 @@ class _GlobalRouteJob:
     cancel_requested: bool = False
     result: dict[str, Any] | None = None
     error: str | None = None
+    error_reason: str | None = None
+    error_details: dict[str, Any] | None = None
     created_at: float = field(default_factory=time.time)
     final_identity: tuple[int, str] | None = None
 
@@ -316,6 +319,11 @@ def _batch_route_status_payload(job: _GlobalRouteJob) -> dict[str, Any]:
         payload["result"] = job.result
     if job.state == "failed":
         payload["error"] = job.error or "global route job failed"
+        if job.error_reason:
+            payload["reason"] = job.error_reason
+        if job.error_details:
+            for key, value in job.error_details.items():
+                payload.setdefault(key, value)
     return payload
 
 
@@ -942,12 +950,22 @@ def _run_global_route_job(job: _GlobalRouteJob) -> None:
         job.state = "running"
         job.phase = "map"
 
-        tree, pre_job_identity = _load_with_identity_sync(job.pcb_path)
+        try:
+            tree, issue = load_supported_pcb(job.pcb_path)
+        except (OSError, ValueError) as exc:
+            job.state = "failed"
+            job.error = f"Cannot read PCB: {exc}"
+            return
+        if issue is not None:
+            _fail_route_job_for_issue(job, issue)
+            return
+        pre_job_identity = _board_identity(job.pcb_path)
         if pre_job_identity is None:
             raise RuntimeError("could not fingerprint the board at the assignment read")
-        issue = detect_board_format(tree)
-        if issue is not None:
-            raise ValueError(issue["error"])
+        coverage_issue = _route_coverage_issue(tree)
+        if coverage_issue is not None:
+            _fail_route_job_for_issue(job, coverage_issue)
+            return
 
         map_options = {
             key: job.options[key]
@@ -2391,6 +2409,31 @@ def _build_plan_report(
     return summary, net_intents, subnets, unrouted, entries
 
 
+def _route_coverage_issue(tree: list[Any]) -> dict[str, Any] | None:
+    """Return a structured issue when coverage would yield a vacuous plan."""
+    coverage = board_net_coverage(tree)
+    if not has_unresolvable_net_refs(coverage):
+        return None
+    if coverage["malformed_net_refs"] > 0 or coverage["numbered_net_refs"] > 0:
+        return net_coverage_issue(tree)
+    layer_names = _copper_layers(tree)
+    extracted = [
+        pad
+        for pad in _collect_pads(tree, {name: index for index, name in enumerate(layer_names)})
+        if pad.net
+    ]
+    if not extracted:
+        return net_coverage_issue(tree)
+    return None
+
+
+def _fail_route_job_for_issue(job: _GlobalRouteJob, issue: dict[str, Any]) -> None:
+    job.state = "failed"
+    job.error_reason = str(issue.get("reason") or "unsupported_board_format")
+    job.error = str(issue.get("error") or "unsupported board format")
+    job.error_details = dict(issue)
+
+
 def _build_route_plan_sync(
     pcb_path: str,
     nets: list[str] | None,
@@ -2409,6 +2452,9 @@ def _build_route_plan_sync(
     identity = _board_identity(pcb_path)
     if identity is None:
         return {"error": f"could not read board {pcb_path!r}"}
+    coverage_issue = _route_coverage_issue(tree)
+    if coverage_issue is not None:
+        return format_issue_payload(coverage_issue)
     map_options = {
         key: options[key]
         for key in ("pitch_mm", "track_width_mm", "clearance_mm")
@@ -2432,20 +2478,6 @@ def _build_route_plan_sync(
         return {"error": "route planning cancelled", "cancelled": True}
     except ValueError as exc:
         return {"error": str(exc)}
-    coverage = board_net_coverage(tree)
-    if (
-        coverage["pads_with_named_net"] > 0
-        or coverage["malformed_net_refs"] > 0
-        or coverage["numbered_net_refs"] > 0
-    ):
-        layer_names = [str(name) for name in map_payload["layers"]]
-        extracted = [
-            pad
-            for pad in _collect_pads(tree, {name: index for index, name in enumerate(layer_names)})
-            if pad.net
-        ]
-        if not extracted:
-            return format_issue_payload(net_coverage_issue(tree))
     if _board_identity(pcb_path) != identity:
         return {"error": "board changed during route planning; no plan created"}
     summary, net_intents, subnets, unrouted, entries = _build_plan_report(
@@ -7772,10 +7804,6 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             }
         if isinstance(max_hotspots, bool) or not isinstance(max_hotspots, int) or max_hotspots < 1:
             return {"error": "max_hotspots must be an int >= 1"}
-        if isinstance(pcb_path, str):
-            format_issue = await _board_format_issue_async(pcb_path)
-            if format_issue is not None:
-                return format_issue_payload(format_issue)
         try:
             validated = _validate_route_options(options)
         except ValueError as exc:

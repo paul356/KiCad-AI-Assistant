@@ -116,7 +116,9 @@ def _walk_dialects(node: list[Any], in_zone: bool, dialects: list[str]) -> None:
     head = sym_str(node[0])
     if head == "tstamp":
         dialects.append("zone_tstamp_id" if in_zone else "tstamp_id")
-    if head == "net" and not in_zone and len(node) >= 2 and _is_plain_int(node[1]):
+    # Numbered net references are pre-KiCad-10 wherever they appear, including
+    # the legacy ``(zone (net 2) (net_name "GND"))`` zone dialect.
+    if head == "net" and len(node) >= 2 and _is_plain_int(node[1]):
         dialects.append("numbered_net_refs")
     child_in_zone = in_zone or head == "zone"
     for child in node[1:]:
@@ -180,7 +182,7 @@ def detect_board_format_text(text: str) -> dict[str, Any] | None:
                 and _is_int_token(token)
             ):
                 version = int(token)
-            elif frame.head == "net" and not frame.in_zone and _is_int_token(token):
+            elif frame.head == "net" and _is_int_token(token):
                 dialects.append("numbered_net_refs")
         frame.arg_index += 1
         return True
@@ -331,6 +333,20 @@ def board_net_coverage(data: list[Any]) -> dict[str, Any]:
         "numbered_net_refs": numbered_net_refs,
         "malformed_net_refs": malformed_net_refs,
     }
+
+
+def has_unresolvable_net_refs(coverage: dict[str, Any]) -> bool:
+    """True when *coverage* shows pads/nets that must be extractable.
+
+    A board with zero pads and zero declared nets is a legitimate empty board;
+    anything else must yield extracted nets or fail the coverage guard.
+    """
+    return bool(
+        coverage.get("pads_with_named_net", 0) > 0
+        or coverage.get("malformed_net_refs", 0) > 0
+        or coverage.get("numbered_net_refs", 0) > 0
+        or (coverage.get("pad_count", 0) > 0 and coverage.get("declared_named_nets"))
+    )
 
 
 def net_coverage_issue(data: list[Any]) -> dict[str, Any]:

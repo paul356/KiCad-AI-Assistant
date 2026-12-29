@@ -247,7 +247,7 @@ def _blocked_board(
         expected_rule = "outline_violation"
     elif rule == "keepout":
         keepout = (
-            '(zone (net 0 "") (layer "F.Cu") '
+            '(zone (layer "F.Cu") '
             "(keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) "
             "(copperpour not_allowed) (footprints not_allowed)) "
             "(hatch edge 0.5) "
