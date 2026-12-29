@@ -19,17 +19,28 @@ Batch routing is split into agent-guided steps:
   (``plan_id``) and an LLM-readable report with soft corridor intent,
   iteration control/trend, taxonomy-classified unroutable reasons and
   hotspot summaries.  Nothing is written.
-* ``pcb_route_preflight`` is the read-only PNS dry-run for selected plan
-  subnets (feasibility, blocking class, gates and evidence, no writes).
+* ``pcb_route_preflight`` is a read-only **per-entry** PNS dry run for
+  selected plan subnets (feasibility, blocking class, gates and evidence,
+  no writes).  It does not enforce execute-time Steiner branch-group
+  partial-selection/mixed/skip refusals or branch-level atomic
+  commit/postcheck parity; ``pcb_route_execute`` owns those rules.
 * ``pcb_route_replan`` selectively recomputes remaining/failed subnet
   guides on the current board without writing copper or changing plan
   identity.
 * ``pcb_route_execute`` runs Stage C only for a selected subset of a plan:
   each subnet's plan corridor (or a caller-supplied anchor override) is
-  translated into the PNS waypoint chain and routed once.  Successful
-  subnets are written atomically after an automatic pre-execute
-  checkpoint; failures, corridor exits and via violations are returned as
-  structured per-subnet evidence for the agent to review and repair.
+  translated into the PNS waypoint chain and routed once.  Connected
+  synthetic ``#steiner`` Steiner branch groups execute all-or-nothing:
+  all group legs are routed sequentially on one in-memory working snapshot
+  (earlier staged copper and shove displacements are visible to later
+  legs, including via selection/validation), then staged together and
+  committed in one save after a combined clearance/overlap audit and a
+  branch-level postcheck (staged-leg coverage, copper island partition,
+  all resolved plan pad/Steiner endpoints, layer-aware endpoint support,
+  and dangling-endpoint rejection).  Successful subnets are written
+  atomically after an automatic pre-execute checkpoint; failures,
+  corridor exits and via violations are returned as structured per-subnet
+  evidence for the agent to review and repair.
 
 There is no automatic DRC loop or internal re-negotiation/retry: planning,
 preflight, review, execution, selective replan and independent DRC review
@@ -78,6 +89,9 @@ from kcaa.router.length import (
     CopperSegment,
     _build_geometry,
     _pad_copper,
+    _point_arc_distance,
+    _point_segment_distance,
+    _pour_shapes,
     _via_span_layers,
     arc_length_mm,
     board_nets,
@@ -3382,6 +3396,7 @@ def _execution_id_aliases(
         "skipped_subnets": list(skipped_ids),
         "written_ids": list(written_ids),
         "failed_ids": list(failed_ids),
+        "skipped_ids": list(skipped_ids),
         "executed_subnet_ids": list(executed_ids),
         "remaining_subnet_ids": list(remaining_ids),
         "remaining_ids": list(remaining_ids),
@@ -3488,6 +3503,986 @@ def _execute_conflict_payload(
     return payload
 
 
+@dataclass
+class _StagedRouteLeg:
+    """One routed plan leg validated against the pre-commit base board."""
+
+    entry: dict[str, Any]
+    sid: str
+    net: str
+    route_result: Any
+    request: RouteRequest
+    start_xy: tuple[float, float] | None
+    end_xy: tuple[float, float] | None
+    start_layer: str
+    end_layer: str
+    layers_used: list[str]
+
+
+_STEINER_GROUP_RETRY_SUGGESTION = (
+    "no leg of the synthetic Steiner branch was written; resolve the blocked/failed leg "
+    "or override and retry the whole Steiner branch group together (all legs execute "
+    "atomically), or replan with pcb_route_replan"
+)
+
+
+def _steiner_group_failure_result(
+    entry: dict[str, Any],
+    *,
+    status: str,
+    reason: str,
+    reason_code: str,
+    failure_kind: str,
+    suggestion: str,
+) -> dict[str, Any]:
+    """Structured non-written result for a group-level Steiner refusal."""
+    record = _execution_result_stub(
+        entry,
+        status,
+        reason=reason,
+        reason_code=reason_code,
+        failure_kind=failure_kind,
+        failure_category=reason_code,
+    )
+    record.update(
+        _failure_action(
+            status,
+            category=reason_code,
+            suggestion=suggestion,
+            reason=reason,
+            reason_code=reason_code,
+            failure_kind=failure_kind,
+        )
+    )
+    return record
+
+
+def _steiner_group_aborted_result(
+    entry: dict[str, Any],
+    *,
+    failing_sid: str,
+    failing_status: str,
+    failing_reason: str,
+) -> dict[str, Any]:
+    """Non-written sibling result for an aborted atomic Steiner branch."""
+    reason = (
+        "Steiner branch group aborted: no leg of this branch was written because sibling "
+        f"{failing_sid!r} failed ({failing_status}: {failing_reason})"
+    )
+    return _steiner_group_failure_result(
+        entry,
+        status="route-failure",
+        reason=reason,
+        reason_code="steiner_branch_aborted",
+        failure_kind="steiner-branch-aborted",
+        suggestion=_STEINER_GROUP_RETRY_SUGGESTION,
+    )
+
+
+_STEINER_GROUP_OVERLAP_TOL_MM = 1e-3
+_STEINER_GROUP_ENDPOINT_TOL_MM = 0.01
+
+
+def _apply_route_result_to_data(data: list, route_result: Any) -> None:
+    """Append one staged route's copper and shove displacements in place."""
+    for segment in route_result.segments:
+        data.append(_segment_to_sexp(segment))
+    for arc in route_result.arcs:
+        data.append(_arc_to_sexp(arc))
+    for via in route_result.vias:
+        data.append(_via_to_sexp(via))
+    _apply_shoved_tracks(data, route_result.moved_pairs)
+
+
+def _stage_steiner_group_legs(
+    plan: _RoutePlan,
+    group_selected: list[dict[str, Any]],
+    overrides: dict[str, dict[str, Any]],
+    current_data: list,
+    cancel: CancelToken,
+) -> tuple[list[_StagedRouteLeg], list, dict[str, Any] | None, str]:
+    """Route and stage a Steiner group sequentially on a working snapshot.
+
+    Every leg sees the copper and shove displacements staged by the
+    previous legs in the same in-memory board snapshot.  Nothing is saved
+    here; the caller commits the accumulated ``working_data`` once.
+    """
+    working_data = list(current_data)
+    staged_legs: list[_StagedRouteLeg] = []
+    for member in group_selected:
+        member_sid = str(member.get("subnet_id", ""))
+        staged, leg_failure = _route_plan_entry_stage(
+            plan,
+            member,
+            overrides.get(member_sid),
+            working_data,
+            cancel,
+            snapshot_vias=True,
+        )
+        if leg_failure is None and staged is None:
+            leg_failure = _execution_result_stub(
+                member,
+                "route-failure",
+                reason="routing stage returned no staged result for a Steiner branch leg",
+                failure_kind="internal-error",
+            )
+        if leg_failure is not None:
+            return staged_legs, working_data, leg_failure, member_sid
+        if staged is None:  # pragma: no cover - guarded above; explicit for type narrowing
+            return staged_legs, working_data, None, member_sid
+        staged_legs.append(staged)
+        _apply_route_result_to_data(working_data, staged.route_result)
+    return staged_legs, working_data, None, ""
+
+
+def _steiner_group_staged_ids_error(
+    expected_sids: Sequence[str], staged_legs: Sequence[_StagedRouteLeg]
+) -> str | None:
+    """Require the staged legs to match the expected group legs exactly."""
+    expected = [str(sid) for sid in expected_sids]
+    expected_set = set(expected)
+    staged = [str(leg.sid) for leg in staged_legs]
+    counts: dict[str, int] = {}
+    for sid in staged:
+        counts[sid] = counts.get(sid, 0) + 1
+    duplicates = sorted(sid for sid, count in counts.items() if count > 1)
+    missing = [sid for sid in expected if sid not in counts]
+    extra = [sid for sid in staged if sid not in expected_set]
+    if not duplicates and not missing and not extra:
+        return None
+    parts: list[str] = []
+    if missing:
+        parts.append(f"missing staged leg(s): {', '.join(missing)}")
+    if extra:
+        parts.append(f"unexpected staged leg(s): {', '.join(sorted(set(extra)))}")
+    if duplicates:
+        parts.append(f"duplicate staged leg(s): {', '.join(duplicates)}")
+    return (
+        "Steiner branch staging does not cover the complete group: "
+        + "; ".join(parts)
+        + "; no leg of this branch was written"
+    )
+
+
+def _steiner_group_plan_points(
+    pcb_path: str,
+    data: list,
+    entries: Sequence[dict[str, Any]],
+) -> tuple[dict[str, list[tuple[float, float, str, frozenset[str], str]]], str | None]:
+    """Resolve plan group endpoints with their anchor and allowed copper layers.
+
+    Each point is ``(x, y, path_layer, allowed_layers, label)``.  Real pads
+    use every copper layer their resolved pad carries (for example all
+    copper layers of a through-hole pad), while synthetic ``#steiner``
+    points use the path endpoint's layer.  A via at the point can still
+    join another layer through the separate same-net via support check.
+    """
+    points_by_net: dict[str, list[tuple[float, float, str, frozenset[str], str]]] = {}
+    geom: Any = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return {}, "Steiner branch plan entry is not a dict"
+        sid = str(entry.get("subnet_id", ""))
+        net = str(entry.get("net", ""))
+        path = entry.get("path") if isinstance(entry.get("path"), list) else []
+        for key, path_index in (("from", 0), ("to", -1)):
+            endpoint = entry.get(key)
+            if not isinstance(endpoint, dict):
+                return {}, f"Steiner branch plan entry {sid!r} is missing its {key} endpoint"
+            layer: str | None = None
+            node = path[path_index] if path and -len(path) <= path_index < len(path) else None
+            if isinstance(node, dict) and node.get("layer"):
+                layer = str(node["layer"])
+            xy = _virtual_endpoint(endpoint)
+            if xy is None:
+                ref = str(endpoint.get("ref", ""))
+                pad_name = str(endpoint.get("pad", ""))
+                center = _find_pad_center(data, ref, pad_name, layer, net=net)
+                if center is None and layer is not None:
+                    center = _find_pad_center(data, ref, pad_name, net=net)
+                if center is None:
+                    return (
+                        {},
+                        f"Steiner branch plan endpoint {ref}/{pad_name} for {sid!r} "
+                        "cannot be resolved on the final board",
+                    )
+                xy = (float(center[0]), float(center[1]))
+                if geom is None:
+                    geom = _build_geometry(pcb_path, data)
+                pad_layers: set[str] = set()
+                for pad in geom.pads.get(net, ()):
+                    if (
+                        pad.ref == ref
+                        and pad.number == pad_name
+                        and math.hypot(pad.x - xy[0], pad.y - xy[1])
+                        <= _STEINER_GROUP_ENDPOINT_TOL_MM
+                    ):
+                        pad_layers.update(pad.layers)
+                allowed_layers = frozenset(pad_layers) if pad_layers else frozenset({layer})
+            else:
+                allowed_layers = frozenset({layer})
+            if layer is None:
+                return (
+                    {},
+                    f"Steiner branch plan endpoint {key} for {sid!r} has no copper layer",
+                )
+            points_by_net.setdefault(net, []).append(
+                (float(xy[0]), float(xy[1]), layer, allowed_layers, f"{sid}:{key}")
+            )
+    return points_by_net, None
+
+
+def _route_arc_line(
+    start: tuple[float, float], mid: tuple[float, float], end: tuple[float, float]
+) -> Any:
+    try:
+        center = ArcSeg(start=start, mid=mid, end=end, radius=0.0).center()
+        radius = math.hypot(start[0] - center[0], start[1] - center[1])
+        if radius < 1e-9:
+            return None
+        points = ArcSeg(start=start, mid=mid, end=end, radius=radius).as_polyline(n=16)
+    except (ValueError, ZeroDivisionError):
+        return None
+    if len(points) < 2:
+        return None
+    return LineString(points)
+
+
+def _steiner_group_clearance_error(
+    pcb_path: str,
+    staged_legs: Sequence[_StagedRouteLeg],
+    final_data: list,
+    base_data: list | None,
+    clearance_mm: float,
+) -> str | None:
+    """Defense-in-depth combined clearance/overlap audit of group copper."""
+    segments: list[Any] = []
+    arcs: list[Any] = []
+    vias: list[Any] = []
+    for leg in staged_legs:
+        segments.extend(leg.route_result.segments)
+        arcs.extend(leg.route_result.arcs)
+        vias.extend(leg.route_result.vias)
+    if not segments and not arcs and not vias:
+        return None
+
+    geom = _build_geometry(pcb_path, final_data)
+    copper_layers = geom.copper_layers
+    world = build_world_model(pcb_path, data=final_data)
+
+    via_layers_by_key: dict[tuple[str, float, float], frozenset[str]] = {}
+    for net_vias in geom.vias.values():
+        for via in net_vias:
+            via_layers_by_key[(via.net, round(via.x, 6), round(via.y, 6))] = _via_contact_layers(
+                via.layers, copper_layers
+            )
+
+    def _obstacle_layers(obs: Any) -> frozenset[str]:
+        if obs.kind != "via":
+            return obs.layers
+        key = (
+            obs.net or "",
+            round(float(obs.shape.centroid.x), 6),
+            round(float(obs.shape.centroid.y), 6),
+        )
+        found = via_layers_by_key.get(key)
+        if found is not None:
+            return found
+        return _via_contact_layers(tuple(obs.layers), copper_layers)
+
+    obstacles_by_layer: dict[str, list[Any]] = {}
+    for obs in world.obstacles:
+        for layer in _obstacle_layers(obs):
+            obstacles_by_layer.setdefault(layer, []).append(obs)
+
+    new_shapes = _new_copper_shapes(segments, arcs, vias, copper_layers)
+    for net, layer, kind, shape in new_shapes:
+        for obs in obstacles_by_layer.get(layer, ()):
+            if net and obs.net == net:
+                continue
+            distance = float(shape.distance(obs.shape))
+            intersects = bool(shape.intersects(obs.shape))
+            if not intersects and distance >= float(clearance_mm) - 1e-9:
+                continue
+            if intersects and not shape.intersection(obs.shape).is_empty:
+                point = shape.intersection(obs.shape).representative_point()
+                x, y = float(point.x), float(point.y)
+            else:
+                p_new, _ = nearest_points(shape, obs.shape)
+                x, y = float(p_new.x), float(p_new.y)
+            obs_desc = obs.kind if obs.net is None else f"{obs.kind} (net {obs.net})"
+            return (
+                "combined group clearance check failed: "
+                f"net {net!r} new {kind} overlaps or comes within {distance:.4f} mm of "
+                f"foreign {obs_desc} at ({round(x, 4)}, {round(y, 4)}) on {layer} "
+                f"(requires {clearance_mm} mm clearance); no leg of this branch was written"
+            )
+
+    new_lines: list[tuple[str, str, Any]] = []
+    for seg in segments:
+        if seg.width <= 0 or math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) <= 1e-9:
+            continue
+        new_lines.append((seg.net, seg.layer, LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])))
+    for arc in arcs:
+        if arc.width <= 0:
+            continue
+        line = _route_arc_line(arc.start, arc.mid, arc.end)
+        if line is not None:
+            new_lines.append((arc.net, arc.layer, line))
+
+    def _overlap_error(net: str, layer: str, first: Any, second: Any, source: str) -> str | None:
+        if first.is_empty or second.is_empty:
+            return None
+        intersection = first.intersection(second)
+        if intersection.is_empty:
+            return None
+        overlap = float(intersection.length)
+        if overlap <= _STEINER_GROUP_OVERLAP_TOL_MM:
+            return None
+        point = intersection.representative_point()
+        return (
+            "combined group clearance check failed: "
+            f"net {net!r} has duplicate/overlapping same-net track copper on {layer} "
+            f"({source}, overlap {overlap:.4f} mm at "
+            f"({round(float(point.x), 4)}, {round(float(point.y), 4)})); "
+            "no leg of this branch was written"
+        )
+
+    for i, (net_a, layer_a, line_a) in enumerate(new_lines):
+        for j in range(i + 1, len(new_lines)):
+            net_b, layer_b, line_b = new_lines[j]
+            if net_a != net_b or layer_a != layer_b:
+                continue
+            err = _overlap_error(net_a, layer_a, line_a, line_b, "group legs")
+            if err is not None:
+                return err
+
+    if base_data is not None:
+        base_geom = _build_geometry(pcb_path, base_data)
+        base_lines: dict[tuple[str, str], list[Any]] = {}
+        for net, net_segments in base_geom.segments.items():
+            for seg in net_segments:
+                if (
+                    seg.width <= 0
+                    or math.hypot(seg.end[0] - seg.start[0], seg.end[1] - seg.start[1]) <= 1e-9
+                ):
+                    continue
+                base_lines.setdefault((net, seg.layer), []).append(LineString([seg.start, seg.end]))
+        for net, net_arcs in base_geom.arcs.items():
+            for arc in net_arcs:
+                if arc.width <= 0:
+                    continue
+                line = _route_arc_line(arc.start, arc.mid, arc.end)
+                if line is not None:
+                    base_lines.setdefault((net, arc.layer), []).append(line)
+        for net, layer, line in new_lines:
+            for existing in base_lines.get((net, layer), ()):
+                err = _overlap_error(net, layer, line, existing, "group leg vs existing copper")
+                if err is not None:
+                    return err
+
+    return None
+
+
+def _steiner_group_dangling_error(
+    pcb_path: str,
+    staged_legs: Sequence[_StagedRouteLeg],
+    final_data: list,
+    plan_entries: Sequence[dict[str, Any]],
+    *,
+    wrong_layer_only: bool = False,
+) -> str | None:
+    """Reject any free end on newly staged group track/arc copper.
+
+    Expected plan endpoints carry their allowed copper layers.  A generated
+    segment/arc endpoint is only accepted at a planned point when its own
+    layer is allowed there (or it is otherwise supported by same-net copper
+    on that layer, including a via that legitimately joins layers).
+    ``wrong_layer_only`` restricts the scan to endpoints that coincide with
+    a planned point but use a disallowed layer, allowing the group precommit
+    check to reject the wrong-layer anchor before any checkpoint/write while
+    keeping ordinary dangling detection in the branch-level postcheck.
+    """
+    points_by_net, err = _steiner_group_plan_points(pcb_path, final_data, plan_entries)
+    if err is not None:
+        return f"post-write connectivity check failed: {err}"
+    geom = _build_geometry(pcb_path, final_data)
+
+    def _round_xy(xy: tuple[float, float]) -> tuple[float, float]:
+        return (round(float(xy[0]), 6), round(float(xy[1]), 6))
+
+    def _supported(
+        net: str,
+        layer: str,
+        x: float,
+        y: float,
+        expected: Sequence[tuple[float, float, frozenset[str], str]],
+        *,
+        skip_segment: tuple[str, str, tuple[float, float], tuple[float, float], float]
+        | None = None,
+        skip_arc: tuple[
+            str, str, tuple[float, float], tuple[float, float], tuple[float, float], float
+        ]
+        | None = None,
+    ) -> bool:
+        for ex, ey, allowed_layers, _label in expected:
+            if (
+                layer in allowed_layers
+                and math.hypot(x - ex, y - ey) <= _STEINER_GROUP_ENDPOINT_TOL_MM
+            ):
+                return True
+        point = Point(x, y)
+        for pad in geom.pads.get(net, ()):
+            if layer not in pad.layers:
+                continue
+            if pad.contains(x, y):
+                return True
+            copper = _pad_copper(pad)
+            if copper is not None and copper.distance(point) <= _STEINER_GROUP_ENDPOINT_TOL_MM:
+                return True
+        for via in geom.vias.get(net, ()):
+            span = _via_span_layers(via.layers, geom.copper_layers)
+            if layer not in span or via.diameter <= 0:
+                continue
+            if (
+                math.hypot(x - via.x, y - via.y)
+                <= via.diameter / 2.0 + _STEINER_GROUP_ENDPOINT_TOL_MM
+            ):
+                return True
+        for pour_layer, shape in _pour_shapes(geom.pours.get(net, [])):
+            if pour_layer == layer and shape.distance(point) <= _STEINER_GROUP_ENDPOINT_TOL_MM:
+                return True
+        for other in geom.segments.get(net, ()):
+            if other.layer != layer:
+                continue
+            key = (
+                other.net,
+                other.layer,
+                _round_xy(other.start),
+                _round_xy(other.end),
+                round(float(other.width), 6),
+            )
+            if skip_segment is not None and key == skip_segment:
+                continue
+            if (
+                _point_segment_distance(x, y, other.start, other.end)
+                <= other.width / 2.0 + _STEINER_GROUP_ENDPOINT_TOL_MM
+            ):
+                return True
+        for other in geom.arcs.get(net, ()):
+            if other.layer != layer:
+                continue
+            key = (
+                other.net,
+                other.layer,
+                _round_xy(other.start),
+                _round_xy(other.mid),
+                _round_xy(other.end),
+                round(float(other.width), 6),
+            )
+            if skip_arc is not None and key == skip_arc:
+                continue
+            if (
+                _point_arc_distance(other, x, y)
+                <= other.width / 2.0 + _STEINER_GROUP_ENDPOINT_TOL_MM
+            ):
+                return True
+        return False
+
+    def _planned_layers_note(
+        expected: Sequence[tuple[float, float, frozenset[str], str]], x: float, y: float
+    ) -> str:
+        planned = sorted(
+            {
+                allowed
+                for ex, ey, allowed_layers, _label in expected
+                if math.hypot(x - ex, y - ey) <= _STEINER_GROUP_ENDPOINT_TOL_MM
+                for allowed in allowed_layers
+            }
+        )
+        if not planned:
+            return ""
+        return f"; planned endpoint layer(s): {', '.join(planned)}"
+
+    def _wrong_layer_anchor(
+        layer: str,
+        x: float,
+        y: float,
+        expected: Sequence[tuple[float, float, frozenset[str], str]],
+    ) -> bool:
+        near = [
+            allowed_layers
+            for ex, ey, allowed_layers, _label in expected
+            if math.hypot(x - ex, y - ey) <= _STEINER_GROUP_ENDPOINT_TOL_MM
+        ]
+        return bool(near) and not any(layer in allowed for allowed in near)
+
+    for leg in staged_legs:
+        net = leg.net
+        expected = [
+            (x, y, allowed_layers, label)
+            for x, y, _layer, allowed_layers, label in points_by_net.get(net, [])
+        ]
+        for seg in leg.route_result.segments:
+            skip_segment = (
+                seg.net,
+                seg.layer,
+                _round_xy((seg.x1, seg.y1)),
+                _round_xy((seg.x2, seg.y2)),
+                round(float(seg.width), 6),
+            )
+            for x, y in ((seg.x1, seg.y1), (seg.x2, seg.y2)):
+                fx, fy = float(x), float(y)
+                if wrong_layer_only and not _wrong_layer_anchor(seg.layer, fx, fy, expected):
+                    continue
+                if not _supported(net, seg.layer, fx, fy, expected, skip_segment=skip_segment):
+                    return (
+                        "post-write connectivity check failed: "
+                        f"net {net!r} has a dangling group track endpoint at "
+                        f"({round(fx, 4)}, {round(fy, 4)}) on {seg.layer}"
+                        f"{_planned_layers_note(expected, fx, fy)}"
+                    )
+        for arc in leg.route_result.arcs:
+            skip_arc = (
+                arc.net,
+                arc.layer,
+                _round_xy(arc.start),
+                _round_xy(arc.mid),
+                _round_xy(arc.end),
+                round(float(arc.width), 6),
+            )
+            for x, y in (arc.start, arc.end):
+                fx, fy = float(x), float(y)
+                if wrong_layer_only and not _wrong_layer_anchor(arc.layer, fx, fy, expected):
+                    continue
+                if not _supported(net, arc.layer, fx, fy, expected, skip_arc=skip_arc):
+                    return (
+                        "post-write connectivity check failed: "
+                        f"net {net!r} has a dangling group arc endpoint at "
+                        f"({round(fx, 4)}, {round(fy, 4)}) on {arc.layer}"
+                        f"{_planned_layers_note(expected, fx, fy)}"
+                    )
+    return None
+
+
+def _steiner_group_connectivity_error(
+    pcb_path: str,
+    staged_legs: Sequence[_StagedRouteLeg],
+    final_data: list,
+    plan_entries: Sequence[dict[str, Any]],
+    group_nets: Sequence[str],
+    islands_before_by_net: dict[str, list[frozenset[tuple[str, float, float]]]],
+) -> str | None:
+    """Validate island partitions and all real/synthetic plan endpoints."""
+    points_by_net, err = _steiner_group_plan_points(pcb_path, final_data, plan_entries)
+    if err is not None:
+        return f"post-write connectivity check failed: {err}"
+    nets = sorted(set(group_nets) | set(points_by_net))
+    for net in nets:
+        islands_before = islands_before_by_net.get(net, [])
+        islands_after = copper_components(pcb_path, net, data=final_data)
+        if islands_before:
+            split = _connectivity_error(islands_before, islands_after, net)
+            if split is not None:
+                return split
+            before_nodes = {node for island in islands_before for node in island}
+            if any(island.isdisjoint(before_nodes) for island in islands_after):
+                return (
+                    "post-write connectivity check failed: net "
+                    f"{net!r} has an isolated new copper island detached from the "
+                    "Steiner branch"
+                )
+        elif len(islands_after) > 1:
+            return (
+                "post-write connectivity check failed: net "
+                f"{net!r} has {len(islands_after)} copper islands after adding the "
+                "Steiner branch, was 0; the complete branch must form one copper island"
+            )
+
+    for leg in staged_legs:
+        if (
+            leg.start_xy is not None
+            and leg.end_xy is not None
+            and not points_connected(
+                pcb_path,
+                leg.net,
+                leg.start_xy,
+                leg.end_xy,
+                start_layer=leg.start_layer,
+                end_layer=leg.end_layer,
+                data=final_data,
+            )
+        ):
+            return (
+                "post-write connectivity check failed: net "
+                f"{leg.net!r} route endpoints are not connected"
+            )
+        for point, layer in (
+            (leg.start_xy, leg.start_layer),
+            (leg.end_xy, leg.end_layer),
+        ):
+            if point is None:
+                continue
+            if not any(
+                points_connected(
+                    pcb_path,
+                    leg.net,
+                    point,
+                    (px, py),
+                    start_layer=layer,
+                    end_layer=player,
+                    data=final_data,
+                )
+                for px, py, player, _allowed, _label in points_by_net.get(leg.net, [])
+            ):
+                return (
+                    "post-write connectivity check failed: net "
+                    f"{leg.net!r} staged endpoint at "
+                    f"({round(float(point[0]), 4)}, {round(float(point[1]), 4)}) on "
+                    f"{layer} is not connected to any planned branch endpoint"
+                )
+
+    for net, points in points_by_net.items():
+        if len(points) < 2:
+            continue
+        ax, ay, alayer, _aallowed, alabel = points[0]
+        for px, py, player, _pallowed, plabel in points[1:]:
+            if not points_connected(
+                pcb_path,
+                net,
+                (ax, ay),
+                (px, py),
+                start_layer=alayer,
+                end_layer=player,
+                data=final_data,
+                tol=_STEINER_GROUP_ENDPOINT_TOL_MM,
+            ):
+                return (
+                    "post-write connectivity check failed: "
+                    f"net {net!r} branch endpoints {alabel} at "
+                    f"({round(ax, 4)}, {round(ay, 4)}) and {plabel} at "
+                    f"({round(px, 4)}, {round(py, 4)}) are not connected "
+                    "(missing/disconnected Steiner branch)"
+                )
+    return None
+
+
+def _steiner_group_validation_error(
+    pcb_path: str,
+    staged_legs: Sequence[_StagedRouteLeg],
+    final_data: list,
+    base_data: list,
+    plan_entries: Sequence[dict[str, Any]],
+    group_nets: Sequence[str],
+    islands_before_by_net: dict[str, list[frozenset[tuple[str, float, float]]]],
+    clearance_mm: float,
+) -> str | None:
+    """Complete branch validation: staged coverage, connectivity, dangling, clearance."""
+    expected_sids = [str(entry.get("subnet_id", "")) for entry in plan_entries]
+    coverage = _steiner_group_staged_ids_error(expected_sids, staged_legs)
+    if coverage is not None:
+        return coverage
+    connectivity = _steiner_group_connectivity_error(
+        pcb_path,
+        staged_legs,
+        final_data,
+        plan_entries,
+        group_nets,
+        islands_before_by_net,
+    )
+    if connectivity is not None:
+        return connectivity
+    dangling = _steiner_group_dangling_error(pcb_path, staged_legs, final_data, plan_entries)
+    if dangling is not None:
+        return dangling
+    return _steiner_group_clearance_error(
+        pcb_path, staged_legs, final_data, base_data, clearance_mm
+    )
+
+
+def _route_plan_entry_stage(
+    plan: _RoutePlan,
+    entry: dict[str, Any],
+    override: dict[str, Any] | None,
+    current_data: list,
+    cancel: CancelToken,
+    *,
+    snapshot_vias: bool = False,
+) -> tuple[_StagedRouteLeg | None, dict[str, Any] | None]:
+    """Route and pre-validate one plan leg against the base board data.
+
+    Returns ``(staged, None)`` on success, or ``(None, failure_record)``
+    when routing, corridor, waypoint or via gates reject the leg.  The
+    caller commits (or, for a Steiner branch group, stages together) only
+    after every selected leg succeeds.
+
+    ``snapshot_vias`` is set by sequential Steiner branch staging so the
+    post-route proposed-via validation uses the working in-memory snapshot
+    (earlier staged copper/shoves); the non-group/preflight path keeps the
+    historical disk-based via validation.
+    """
+    sid = str(entry.get("subnet_id", ""))
+    soft_corridor: dict[str, Any] | None = None
+    if override is not None and "waypoints" in override:
+        waypoints = [dict(w) for w in override["waypoints"]]
+        use_soft_corridor = False
+    else:
+        waypoints = []
+        soft_corridor = _safe_soft_corridor_payload(entry, plan.map_payload)
+        use_soft_corridor = True
+
+    check_cancel(cancel, "pcb-route-execute")
+    try:
+        request = _execute_route_request(
+            plan,
+            entry,
+            override,
+            waypoints,
+            soft_corridor=soft_corridor,
+        )
+        route_result = auto_route_pair(request, data=current_data, cancel=cancel)
+    except RouteCancelled:
+        raise
+    except RouteFailure as exc:
+        violated, failure_kind = _failure_violation(exc, request, entry, plan.map_payload)
+        record = _execution_result_stub(
+            entry,
+            "route-failure",
+            reason=str(exc),
+            failure_kind=failure_kind,
+            detail=exc.detail,
+        )
+        if record.get("failure_category") == "board_edge":
+            record["constraint"] = "board_edge"
+        if failure_kind == "via-site failure":
+            record.update(
+                _failure_action(
+                    "route-failure",
+                    category="via_site_unavailable",
+                    suggestion=(
+                        "free copper around the corridor's planned layer-change cell or "
+                        "replan; PNS only micro-shifts the via site within the gate tolerance"
+                    ),
+                )
+            )
+        elif failure_kind == "via-transition failure":
+            record.update(
+                _failure_action(
+                    "route-failure",
+                    category="via_transition_not_allowed",
+                    suggestion=(
+                        "allow the corridor's required layer transition in via_pairs, "
+                        "supply explicit waypoints, or replan"
+                    ),
+                )
+            )
+        if violated:
+            record["violated_waypoints"] = [
+                [round(float(x), 6), round(float(y), 6)] for x, y in violated
+            ]
+        route_evidence: dict[str, Any] = {"waypoints": waypoints}
+        if exc.last_path:
+            route_evidence["failed_path"] = [
+                [round(float(x), 6), round(float(y), 6)] for x, y in exc.last_path
+            ]
+        record["route"] = route_evidence
+        return None, record
+    except (FileNotFoundError, ValueError) as exc:
+        return None, _execution_result_stub(
+            entry,
+            "route-failure",
+            reason=f"Routing input error: {exc}",
+            failure_kind="input-error",
+            route={"waypoints": waypoints},
+        )
+    except Exception as exc:
+        return None, _execution_result_stub(
+            entry,
+            "route-failure",
+            reason=f"Unexpected routing failure ({type(exc).__name__}): {exc}",
+            failure_kind="internal-error",
+            route={"waypoints": waypoints},
+        )
+
+    if route_result.waypoint_violated and not use_soft_corridor:
+        return None, _execution_result_stub(
+            entry,
+            "waypoint-violation",
+            reason="route skipped one or more anchor waypoints",
+            violated_waypoints=[
+                [round(float(x), 6), round(float(y), 6)] for x, y in route_result.violated_waypoints
+            ],
+            route=_route_result_evidence(route_result),
+        )
+
+    if use_soft_corridor and soft_corridor is not None:
+        used_layers = {str(layer) for layer in route_result.layers_used}
+        used_layers.update(str(seg.layer) for seg in route_result.segments)
+        used_layers.update(str(arc.layer) for arc in route_result.arcs)
+        allowed_layers = {str(layer) for layer in soft_corridor["allowed_layers"]}
+        disallowed_layers = sorted(used_layers - allowed_layers)
+        if disallowed_layers:
+            record = _execution_result_stub(
+                entry,
+                "corridor-violation",
+                reason="routed copper uses a layer outside the plan allowed layers",
+                disallowed_layers=disallowed_layers,
+                allowed_layers=sorted(allowed_layers),
+                route=_route_result_evidence(route_result),
+            )
+            record.update(
+                _failure_action(
+                    "corridor-violation",
+                    category="layer_not_allowed",
+                    suggestion=(
+                        "use the plan allowed_layers or supply explicit waypoint "
+                        "overrides / replan, then retry"
+                    ),
+                )
+            )
+            return None, record
+        via_budget = int(soft_corridor["via_budget"])
+        if len(route_result.vias) > via_budget:
+            record = _execution_result_stub(
+                entry,
+                "corridor-violation",
+                reason=(
+                    f"route used {len(route_result.vias)} via(s), exceeding the "
+                    f"plan via_budget {via_budget}"
+                ),
+                via_count=len(route_result.vias),
+                via_budget=via_budget,
+                route=_route_result_evidence(route_result),
+            )
+            record.update(
+                _failure_action(
+                    "corridor-violation",
+                    category="via_budget_exceeded",
+                    suggestion=(
+                        "keep the route within the planned corridor layer sequence or "
+                        "supply explicit waypoints / replan"
+                    ),
+                )
+            )
+            return None, record
+        outside = _route_outside_guide(
+            route_result,
+            entry,
+            plan.map_payload,
+            margin_mm=float(soft_corridor["soft_margin_mm"]),
+        )
+        if outside is not None:
+            record = _execution_result_stub(
+                entry,
+                "corridor-violation",
+                reason="routed centreline leaves the soft plan corridor",
+                outside_point=[
+                    round(float(outside[0]), 6),
+                    round(float(outside[1]), 6),
+                ],
+                soft_margin_mm=float(soft_corridor["soft_margin_mm"]),
+                route=_route_result_evidence(route_result),
+            )
+            record.update(
+                _failure_action(
+                    "corridor-violation",
+                    category="outside_corridor",
+                )
+            )
+            return None, record
+
+    proposed = [
+        ProposedVia(
+            x=via.x,
+            y=via.y,
+            diameter=via.diameter,
+            drill=via.drill,
+            layers=(via.layers[0], via.layers[1]),
+            net=via.net,
+        )
+        for via in route_result.vias
+    ]
+    if proposed:
+        try:
+            if snapshot_vias:
+                violations = check_vias(
+                    plan.pcb_path,
+                    proposed,
+                    edge_clearance_mm=plan.edge_clearance_mm,
+                    cancel=cancel,
+                    data=current_data,
+                )
+            else:
+                violations = check_vias(
+                    plan.pcb_path,
+                    proposed,
+                    edge_clearance_mm=plan.edge_clearance_mm,
+                    cancel=cancel,
+                )
+        except RouteCancelled:
+            raise
+        if violations:
+            edge_via = next((v for v in violations if v.kind == "board_edge"), None)
+            if edge_via is not None:
+                return None, _execution_result_stub(
+                    entry,
+                    "via-violation",
+                    reason="via_check rejected the route",
+                    failure_kind="board-edge",
+                    failure_category="board_edge",
+                    constraint="board_edge",
+                    via_violations=[
+                        {
+                            "kind": violation.kind,
+                            "message": violation.message,
+                            "detail": violation.detail,
+                        }
+                        for violation in violations
+                    ],
+                    route=_route_result_evidence(route_result),
+                )
+            return None, _execution_result_stub(
+                entry,
+                "via-violation",
+                reason="via_check rejected the route",
+                via_violations=[
+                    {
+                        "kind": violation.kind,
+                        "message": violation.message,
+                        "detail": violation.detail,
+                    }
+                    for violation in violations
+                ],
+                route=_route_result_evidence(route_result),
+            )
+
+    check_cancel(cancel, "pcb-route-execute")
+    net = str(entry["net"])
+    start_xy = tuple(route_result.start) if route_result.start is not None else None
+    end_xy = tuple(route_result.end) if route_result.end is not None else None
+    layers_used = list(route_result.layers_used) or [request.layer_hint or "F.Cu"]
+    # ``layers_used`` is deduplicated, so a route that returns to its start
+    # layer (e.g. F.Cu -> B.Cu -> F.Cu) cannot use its last entry as the
+    # endpoint layer; resolve the terminal pad layers directly (virtual
+    # endpoints carry their explicit start_layer/end_layer).
+    start_layer, end_layer = _resolve_layers(current_data, request)
+    return (
+        _StagedRouteLeg(
+            entry=entry,
+            sid=sid,
+            net=net,
+            route_result=route_result,
+            request=request,
+            start_xy=start_xy,
+            end_xy=end_xy,
+            start_layer=start_layer,
+            end_layer=end_layer,
+            layers_used=layers_used,
+        ),
+        None,
+    )
+
+
 def _execute_route_plan_sync(
     plan_id: str,
     selected_ids: list[str],
@@ -3578,10 +4573,550 @@ def _execute_route_plan_sync(
         checkpoint_sha256 = str(checkpoint_meta.get("sha256"))
         return checkpoint_meta
 
+    selected_order = {
+        str(entry.get("subnet_id", "")): index for index, entry in enumerate(selected)
+    }
+
+    def canonical_results() -> None:
+        results.sort(
+            key=lambda record: selected_order.get(str(record.get("subnet_id", "")), len(selected))
+        )
+
+    def record_group(
+        group_selected: list[dict[str, Any]],
+        records: dict[str, tuple[dict[str, Any], str]],
+    ) -> None:
+        for member in group_selected:
+            member_sid = str(member.get("subnet_id", ""))
+            record, bucket = records[member_sid]
+            results.append(record)
+            if bucket == "failed":
+                failed_ids.append(member_sid)
+            elif bucket == "skipped":
+                skipped_ids.append(member_sid)
+
+    def conflict_payload(error: str, *, clear_checkpoint: bool = False) -> dict[str, Any]:
+        nonlocal checkpoint_id, checkpoint_sha256
+        if clear_checkpoint:
+            checkpoint_id = None
+            checkpoint_sha256 = None
+        canonical_results()
+        return _execute_conflict_payload(
+            plan_id,
+            pcb_path,
+            results,
+            written_ids,
+            failed_ids,
+            skipped_ids,
+            committed_any,
+            error,
+            plan=plan,
+            checkpoint_id=checkpoint_id,
+            checkpoint_sha256=checkpoint_sha256,
+            board_sha256_before=board_sha256_before,
+        )
+
+    def run_steiner_group(
+        group_ids: list[str],
+        group_selected: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Execute one synthetic Steiner branch group atomically.
+
+        Returns an early-return payload for external conflicts or checkpoint
+        failures; otherwise appends one structured result per selected leg
+        and returns ``None`` so the main loop continues with later entries.
+        """
+        nonlocal expected_identity, committed_any
+        # Existing #545 behavior: withheld/unrouted siblings block the whole
+        # group with the shared `steiner_branch_incomplete` reason.
+        if not _steiner_group_complete(entry_by_id, group_ids):
+            records: dict[str, tuple[dict[str, Any], str]] = {}
+            for member in group_selected:
+                member_sid = str(member.get("subnet_id", ""))
+                member_override = overrides.get(member_sid)
+                if member_override is not None and member_override.get("skip"):
+                    records[member_sid] = (
+                        _execution_result_stub(member, "skipped", reason="skipped_by_override"),
+                        "skipped",
+                    )
+                elif member_sid in plan.executed:
+                    records[member_sid] = (
+                        _execution_result_stub(member, "skipped", reason="already_executed"),
+                        "skipped",
+                    )
+                else:
+                    member_issues = _plan_entry_validation_issues(member)
+                    if member_issues:
+                        records[member_sid] = (
+                            _execution_result_stub(
+                                member,
+                                "route-failure",
+                                reason="malformed plan entry: " + "; ".join(member_issues),
+                                reason_code="invalid_plan_entry",
+                                failure_kind="invalid-plan-entry",
+                                failure_category="invalid_plan_entry",
+                            ),
+                            "failed",
+                        )
+                    else:
+                        reason = _incomplete_steiner_group_reason(
+                            member, entry_by_id, steiner_group_by_id
+                        ) or _steiner_group_incomplete_reason(entry_by_id, group_ids)
+                        records[member_sid] = (
+                            _execution_result_stub(
+                                member,
+                                "unrouted",
+                                reason=reason,
+                                reason_code="steiner_branch_incomplete",
+                            ),
+                            "failed",
+                        )
+            record_group(group_selected, records)
+            return None
+
+        # A skipped leg (selected or an unselected sibling override) must
+        # never leave the rest of the branch partially written.
+        skipped_group_sids = [
+            gid
+            for gid in group_ids
+            if overrides.get(gid) is not None and overrides[gid].get("skip")
+        ]
+        if skipped_group_sids:
+            primary = skipped_group_sids[0]
+            records = {}
+            for member in group_selected:
+                member_sid = str(member.get("subnet_id", ""))
+                if member_sid in skipped_group_sids:
+                    records[member_sid] = (
+                        _execution_result_stub(member, "skipped", reason="skipped_by_override"),
+                        "skipped",
+                    )
+                else:
+                    records[member_sid] = (
+                        _steiner_group_aborted_result(
+                            member,
+                            failing_sid=primary,
+                            failing_status="skipped",
+                            failing_reason="skipped_by_override",
+                        ),
+                        "failed",
+                    )
+            record_group(group_selected, records)
+            return None
+
+        executed_in_group = [gid for gid in group_ids if gid in plan.executed]
+        remaining_in_group = [gid for gid in group_ids if gid not in plan.executed]
+        if executed_in_group and remaining_in_group:
+            mixed_reason = (
+                f"Steiner branch group [{', '.join(group_ids)}] has executed legs mixed "
+                f"with non-executed siblings (executed: {', '.join(executed_in_group)}); "
+                "refusing to execute a partial branch; no leg was written"
+            )
+            records = {}
+            for member in group_selected:
+                member_sid = str(member.get("subnet_id", ""))
+                if member_sid in plan.executed:
+                    records[member_sid] = (
+                        _execution_result_stub(member, "skipped", reason="already_executed"),
+                        "skipped",
+                    )
+                else:
+                    records[member_sid] = (
+                        _steiner_group_failure_result(
+                            member,
+                            status="route-failure",
+                            reason=mixed_reason,
+                            reason_code="steiner_branch_mixed_executed",
+                            failure_kind="steiner-branch-mixed-executed",
+                            suggestion=(
+                                "create a fresh plan with pcb_route_plan after review; a partial "
+                                "Steiner branch group cannot be executed leg-by-leg"
+                            ),
+                        ),
+                        "failed",
+                    )
+            record_group(group_selected, records)
+            return None
+        if not remaining_in_group:
+            records = {}
+            for member in group_selected:
+                member_sid = str(member.get("subnet_id", ""))
+                records[member_sid] = (
+                    _execution_result_stub(member, "skipped", reason="already_executed"),
+                    "skipped",
+                )
+            record_group(group_selected, records)
+            return None
+
+        malformed: list[tuple[dict[str, Any], list[str]]] = []
+        for member in group_selected:
+            member_issues = _plan_entry_validation_issues(member)
+            if member_issues:
+                malformed.append((member, member_issues))
+        if malformed:
+            first_member, first_issues = malformed[0]
+            primary_sid = str(first_member.get("subnet_id", ""))
+            primary_reason = "malformed plan entry: " + "; ".join(first_issues)
+            records = {}
+            for member in group_selected:
+                member_sid = str(member.get("subnet_id", ""))
+                member_issues = _plan_entry_validation_issues(member)
+                if member_issues:
+                    records[member_sid] = (
+                        _execution_result_stub(
+                            member,
+                            "route-failure",
+                            reason="malformed plan entry: " + "; ".join(member_issues),
+                            reason_code="invalid_plan_entry",
+                            failure_kind="invalid-plan-entry",
+                            failure_category="invalid_plan_entry",
+                        ),
+                        "failed",
+                    )
+                else:
+                    records[member_sid] = (
+                        _steiner_group_aborted_result(
+                            member,
+                            failing_sid=primary_sid,
+                            failing_status="route-failure (invalid_plan_entry)",
+                            failing_reason=primary_reason,
+                        ),
+                        "failed",
+                    )
+            record_group(group_selected, records)
+            return None
+
+        selected_group_ids = {str(member.get("subnet_id", "")) for member in group_selected}
+        missing_siblings = [gid for gid in group_ids if gid not in selected_group_ids]
+        if missing_siblings:
+            partial_reason = (
+                "Steiner branch group is all-or-nothing; execution selection includes only "
+                f"{len(selected_group_ids)} of {len(group_ids)} legs (missing siblings: "
+                f"{', '.join(missing_siblings)}); no leg of this branch was written"
+            )
+            records = {}
+            for member in group_selected:
+                member_sid = str(member.get("subnet_id", ""))
+                records[member_sid] = (
+                    _steiner_group_failure_result(
+                        member,
+                        status="route-failure",
+                        reason=partial_reason,
+                        reason_code="steiner_branch_partial_selection",
+                        failure_kind="steiner-branch-partial-selection",
+                        suggestion=(
+                            "select all sibling legs of the Steiner branch group together "
+                            "(avoid partial subnet_ids/nets selectors) and retry, or replan "
+                            "with pcb_route_replan; no partial branch copper was written"
+                        ),
+                    ),
+                    "failed",
+                )
+            record_group(group_selected, records)
+            return None
+
+        current_data, digest = _load_with_identity_sync(pcb_path)
+        if digest != expected_identity:
+            for member in group_selected:
+                results.append(
+                    _execution_result_stub(
+                        member,
+                        "external-conflict",
+                        reason="board changed externally; refusing to write",
+                    )
+                )
+            results.extend(_not_attempted_results(selected, results, "board changed externally"))
+            return conflict_payload(
+                "board changed externally during route execution; refusing to write"
+            )
+        check_cancel(cancel, "pcb-route-execute")
+
+        staged_legs, new_data, failure_record, failing_sid = _stage_steiner_group_legs(
+            plan,
+            group_selected,
+            overrides,
+            current_data,
+            cancel,
+        )
+
+        if failure_record is not None:
+            records = {}
+            for member in group_selected:
+                member_sid = str(member.get("subnet_id", ""))
+                if member_sid == failing_sid:
+                    records[member_sid] = (failure_record, "failed")
+                else:
+                    records[member_sid] = (
+                        _steiner_group_aborted_result(
+                            member,
+                            failing_sid=failing_sid,
+                            failing_status=str(failure_record.get("status", "route-failure")),
+                            failing_reason=str(failure_record.get("reason", "route failed")),
+                        ),
+                        "failed",
+                    )
+            record_group(group_selected, records)
+            return None
+
+        expected_group_entries = [entry_by_id[gid] for gid in group_ids if gid in entry_by_id]
+        group_nets = sorted(
+            {
+                str(entry.get("net", ""))
+                for entry in expected_group_entries
+                if str(entry.get("net", ""))
+            }
+        )
+        islands_before_by_net = {
+            net: copper_components(pcb_path, net, data=current_data) for net in group_nets
+        }
+        clearance_mm = float(plan.options["clearance_mm"])
+
+        def _validate_group() -> tuple[bool, str]:
+            error = _steiner_group_validation_error(
+                pcb_path,
+                staged_legs,
+                new_data,
+                current_data,
+                expected_group_entries,
+                group_nets,
+                islands_before_by_net,
+                clearance_mm,
+            )
+            return (error is None), (error or "")
+
+        if _board_identity(pcb_path) != expected_identity:
+            for member in group_selected:
+                results.append(
+                    _execution_result_stub(
+                        member,
+                        "external-conflict",
+                        reason="board changed externally; refusing to write",
+                    )
+                )
+            results.extend(_not_attempted_results(selected, results, "board changed externally"))
+            return conflict_payload(
+                "board changed externally during route execution; refusing to write"
+            )
+
+        coverage_error = _steiner_group_staged_ids_error(group_ids, staged_legs)
+        clearance_error = (
+            None
+            if coverage_error is not None
+            else _steiner_group_clearance_error(
+                pcb_path,
+                staged_legs,
+                new_data,
+                current_data,
+                clearance_mm,
+            )
+        )
+        wrong_layer_error = (
+            None
+            if coverage_error is not None or clearance_error is not None
+            else _steiner_group_dangling_error(
+                pcb_path,
+                staged_legs,
+                new_data,
+                expected_group_entries,
+                wrong_layer_only=True,
+            )
+        )
+        precommit_error = coverage_error or clearance_error or wrong_layer_error
+        if precommit_error is not None:
+            records = {}
+            for member in group_selected:
+                member_sid = str(member.get("subnet_id", ""))
+                if coverage_error is not None:
+                    record = _steiner_group_failure_result(
+                        member,
+                        status="route-failure",
+                        reason=coverage_error,
+                        reason_code="steiner_branch_aborted",
+                        failure_kind="steiner-branch-staging-incomplete",
+                        suggestion=_STEINER_GROUP_RETRY_SUGGESTION,
+                    )
+                elif clearance_error is not None:
+                    record = _steiner_group_failure_result(
+                        member,
+                        status="route-failure",
+                        reason=clearance_error or "combined group clearance check failed",
+                        reason_code="clearance_violation",
+                        failure_kind="group-clearance-violation",
+                        suggestion=(
+                            "resolve the overlapping/colliding Steiner branch copper "
+                            "(replan or route manually), then retry the complete branch; "
+                            "no leg was written"
+                        ),
+                    )
+                else:
+                    record = _steiner_group_failure_result(
+                        member,
+                        status="route-failure",
+                        reason=wrong_layer_error or "group endpoint has a disallowed layer",
+                        reason_code="steiner_branch_aborted",
+                        failure_kind="steiner-branch-invalid-endpoint-layer",
+                        suggestion=_STEINER_GROUP_RETRY_SUGGESTION,
+                    )
+                records[member_sid] = (record, "failed")
+            record_group(group_selected, records)
+            return None
+
+        try:
+            checkpoint_meta = ensure_checkpoint()
+        except Exception as exc:
+            canonical_results()
+            payload: dict[str, Any] = {
+                "success": False,
+                "error": f"failed to save pre-execute checkpoint: {exc}",
+                "reason": "checkpoint_failed",
+                "plan_id": plan_id,
+                "pcb_path": pcb_path,
+                "written": False,
+                "backup_path": _board_backup_path(pcb_path),
+                "results": list(results),
+            }
+            payload.update(
+                _checkpoint_fields(
+                    checkpoint_id=None,
+                    checkpoint_sha256=None,
+                    board_sha256_before=board_sha256_before,
+                    board_sha256_after=board_sha256_before,
+                    pcb_path=pcb_path,
+                    status="checkpoint_failed",
+                    remaining_ids=remaining_before,
+                )
+            )
+            payload.update(
+                _execution_id_aliases(
+                    written_ids=[],
+                    failed_ids=failed_ids,
+                    skipped_ids=skipped_ids,
+                    executed_ids=executed_ids_before,
+                    remaining_ids=remaining_before,
+                )
+            )
+            return payload
+
+        if checkpoint_meta is not None and checkpoint_sha256 != board_sha256_before:
+            _discard_checkpoint_file(checkpoint_meta)
+            for member in group_selected:
+                results.append(
+                    _execution_result_stub(
+                        member,
+                        "external-conflict",
+                        reason="board changed externally; refusing to write",
+                    )
+                )
+            results.extend(_not_attempted_results(selected, results, "board changed externally"))
+            return conflict_payload(
+                "board changed externally during route execution; refusing to write",
+                clear_checkpoint=True,
+            )
+
+        commit = _commit_board_with_postcheck(
+            pcb_path,
+            new_data,
+            expected_identity,
+            _validate_group,
+            conflict_message=("board changed externally during route execution; refusing to write"),
+        )
+        if commit["written"] and commit["error"] is None:
+            new_identity = _board_identity(pcb_path)
+            if new_identity is None:
+                raise RuntimeError("failed to fingerprint the board after writing")
+            expected_identity = new_identity
+            committed_any = True
+            for leg in staged_legs:
+                written_ids.append(leg.sid)
+                evidence = _route_result_evidence(leg.route_result)
+                results.append(
+                    _execution_result_stub(
+                        leg.entry,
+                        "written",
+                        segments=evidence["segments"],
+                        arcs=evidence["arcs"],
+                        vias=evidence["vias"],
+                        start=[
+                            round(float(leg.route_result.start[0]), 6),
+                            round(float(leg.route_result.start[1]), 6),
+                        ],
+                        end=[
+                            round(float(leg.route_result.end[0]), 6),
+                            round(float(leg.route_result.end[1]), 6),
+                        ],
+                        layers_used=leg.layers_used,
+                        via_sites=leg.route_result.via_sites,
+                        backup_path=commit["backup_path"],
+                    )
+                )
+        elif commit["written"]:
+            # Group validation failed and restoring the pre-call bytes
+            # raised OSError: the whole group's copper remains written.
+            new_identity = _board_identity(pcb_path)
+            if new_identity is not None:
+                expected_identity = new_identity
+            committed_any = True
+            for leg in staged_legs:
+                failed_ids.append(leg.sid)
+                results.append(
+                    _execution_result_stub(
+                        leg.entry,
+                        "postcheck-failed",
+                        reason=commit["error"] or "post-write validation failed",
+                        warning=commit["warning"],
+                        backup_path=commit["backup_path"],
+                        restored=False,
+                        partial_write=True,
+                    )
+                )
+        elif commit["restored"]:
+            for leg in staged_legs:
+                failed_ids.append(leg.sid)
+                results.append(
+                    _execution_result_stub(
+                        leg.entry,
+                        "postcheck-failed",
+                        reason=commit["error"] or "post-write validation failed",
+                        warning=commit["warning"],
+                    )
+                )
+        else:
+            reason = commit["error"] or "write failed"
+            if "board changed" in reason:
+                for member in group_selected:
+                    results.append(
+                        _execution_result_stub(member, "external-conflict", reason=reason)
+                    )
+                results.extend(
+                    _not_attempted_results(selected, results, "aborted after external conflict")
+                )
+                return conflict_payload(reason)
+            for leg in staged_legs:
+                failed_ids.append(leg.sid)
+                results.append(_execution_result_stub(leg.entry, "write-failed", reason=reason))
+        return None
+
+    processed_steiner_groups: set[tuple[str, ...]] = set()
     try:
         for entry in selected:
             check_cancel(cancel, "pcb-route-execute")
             sid = str(entry.get("subnet_id", "")) if isinstance(entry, dict) else ""
+            group_ids = steiner_group_by_id.get(sid)
+            if group_ids:
+                group_key = tuple(group_ids)
+                if group_key in processed_steiner_groups:
+                    continue
+                processed_steiner_groups.add(group_key)
+                group_member_ids = set(group_ids)
+                group_selected = [
+                    member
+                    for member in selected
+                    if str(member.get("subnet_id", "")) in group_member_ids
+                ]
+                early = run_steiner_group(group_ids, group_selected)
+                if early is not None:
+                    return early
+                continue
             override = overrides.get(sid)
             if override is not None and override.get("skip"):
                 results.append(
@@ -3640,15 +5175,6 @@ def _execute_route_plan_sync(
                 )
                 failed_ids.append(sid)
                 continue
-            soft_corridor: dict[str, Any] | None = None
-            if override is not None and "waypoints" in override:
-                waypoints = [dict(w) for w in override["waypoints"]]
-                use_soft_corridor = False
-            else:
-                waypoints = []
-                soft_corridor = _safe_soft_corridor_payload(entry, plan.map_payload)
-                use_soft_corridor = True
-
             current_data, digest = _load_with_identity_sync(pcb_path)
             if digest != expected_identity:
                 results.append(
@@ -3661,272 +5187,42 @@ def _execute_route_plan_sync(
                 results.extend(
                     _not_attempted_results(selected, results, "board changed externally")
                 )
-                return _execute_conflict_payload(
-                    plan_id,
-                    pcb_path,
-                    results,
-                    written_ids,
-                    failed_ids,
-                    skipped_ids,
-                    committed_any,
-                    "board changed externally during route execution; refusing to write",
-                    plan=plan,
-                    checkpoint_id=checkpoint_id,
-                    checkpoint_sha256=checkpoint_sha256,
-                    board_sha256_before=board_sha256_before,
+                return conflict_payload(
+                    "board changed externally during route execution; refusing to write"
                 )
-            check_cancel(cancel, "pcb-route-execute")
-            try:
-                request = _execute_route_request(
-                    plan,
-                    entry,
-                    override,
-                    waypoints,
-                    soft_corridor=soft_corridor,
-                )
-                route_result = auto_route_pair(request, data=current_data, cancel=cancel)
-            except RouteCancelled:
-                raise
-            except RouteFailure as exc:
-                violated, failure_kind = _failure_violation(exc, request, entry, plan.map_payload)
-                record = _execution_result_stub(
+            staged, failure_record = _route_plan_entry_stage(
+                plan, entry, override, current_data, cancel
+            )
+            if failure_record is None and staged is None:
+                failure_record = _execution_result_stub(
                     entry,
                     "route-failure",
-                    reason=str(exc),
-                    failure_kind=failure_kind,
-                    detail=exc.detail,
+                    reason="routing stage returned no staged result",
+                    failure_kind="internal-error",
                 )
-                if record.get("failure_category") == "board_edge":
-                    record["constraint"] = "board_edge"
-                if failure_kind == "via-site failure":
-                    record.update(
-                        _failure_action(
-                            "route-failure",
-                            category="via_site_unavailable",
-                            suggestion=(
-                                "free copper around the corridor's planned layer-change cell or "
-                                "replan; PNS only micro-shifts the via site within the gate tolerance"
-                            ),
-                        )
-                    )
-                elif failure_kind == "via-transition failure":
-                    record.update(
-                        _failure_action(
-                            "route-failure",
-                            category="via_transition_not_allowed",
-                            suggestion=(
-                                "allow the corridor's required layer transition in via_pairs, "
-                                "supply explicit waypoints, or replan"
-                            ),
-                        )
-                    )
-                if violated:
-                    record["violated_waypoints"] = [
-                        [round(float(x), 6), round(float(y), 6)] for x, y in violated
-                    ]
-                route_evidence: dict[str, Any] = {"waypoints": waypoints}
-                if exc.last_path:
-                    route_evidence["failed_path"] = [
-                        [round(float(x), 6), round(float(y), 6)] for x, y in exc.last_path
-                    ]
-                record["route"] = route_evidence
-                results.append(record)
+            if failure_record is not None:
+                results.append(failure_record)
                 failed_ids.append(sid)
                 continue
-            except (FileNotFoundError, ValueError) as exc:
+            if staged is None:  # pragma: no cover - guarded above for type narrowing
                 results.append(
                     _execution_result_stub(
                         entry,
                         "route-failure",
-                        reason=f"Routing input error: {exc}",
-                        failure_kind="input-error",
-                        route={"waypoints": waypoints},
-                    )
-                )
-                failed_ids.append(sid)
-                continue
-            except Exception as exc:
-                results.append(
-                    _execution_result_stub(
-                        entry,
-                        "route-failure",
-                        reason=f"Unexpected routing failure ({type(exc).__name__}): {exc}",
+                        reason="routing stage returned no staged result",
                         failure_kind="internal-error",
-                        route={"waypoints": waypoints},
                     )
                 )
                 failed_ids.append(sid)
                 continue
-
-            if route_result.waypoint_violated and not use_soft_corridor:
-                results.append(
-                    _execution_result_stub(
-                        entry,
-                        "waypoint-violation",
-                        reason="route skipped one or more anchor waypoints",
-                        violated_waypoints=[
-                            [round(float(x), 6), round(float(y), 6)]
-                            for x, y in route_result.violated_waypoints
-                        ],
-                        route=_route_result_evidence(route_result),
-                    )
-                )
-                failed_ids.append(sid)
-                continue
-
-            if use_soft_corridor and soft_corridor is not None:
-                used_layers = {str(layer) for layer in route_result.layers_used}
-                used_layers.update(str(seg.layer) for seg in route_result.segments)
-                used_layers.update(str(arc.layer) for arc in route_result.arcs)
-                allowed_layers = {str(layer) for layer in soft_corridor["allowed_layers"]}
-                disallowed_layers = sorted(used_layers - allowed_layers)
-                if disallowed_layers:
-                    record = _execution_result_stub(
-                        entry,
-                        "corridor-violation",
-                        reason="routed copper uses a layer outside the plan allowed layers",
-                        disallowed_layers=disallowed_layers,
-                        allowed_layers=sorted(allowed_layers),
-                        route=_route_result_evidence(route_result),
-                    )
-                    record.update(
-                        _failure_action(
-                            "corridor-violation",
-                            category="layer_not_allowed",
-                            suggestion=(
-                                "use the plan allowed_layers or supply explicit waypoint "
-                                "overrides / replan, then retry"
-                            ),
-                        )
-                    )
-                    results.append(record)
-                    failed_ids.append(sid)
-                    continue
-                via_budget = int(soft_corridor["via_budget"])
-                if len(route_result.vias) > via_budget:
-                    record = _execution_result_stub(
-                        entry,
-                        "corridor-violation",
-                        reason=(
-                            f"route used {len(route_result.vias)} via(s), exceeding the "
-                            f"plan via_budget {via_budget}"
-                        ),
-                        via_count=len(route_result.vias),
-                        via_budget=via_budget,
-                        route=_route_result_evidence(route_result),
-                    )
-                    record.update(
-                        _failure_action(
-                            "corridor-violation",
-                            category="via_budget_exceeded",
-                            suggestion=(
-                                "keep the route within the planned corridor layer sequence or "
-                                "supply explicit waypoints / replan"
-                            ),
-                        )
-                    )
-                    results.append(record)
-                    failed_ids.append(sid)
-                    continue
-                outside = _route_outside_guide(
-                    route_result,
-                    entry,
-                    plan.map_payload,
-                    margin_mm=float(soft_corridor["soft_margin_mm"]),
-                )
-                if outside is not None:
-                    record = _execution_result_stub(
-                        entry,
-                        "corridor-violation",
-                        reason="routed centreline leaves the soft plan corridor",
-                        outside_point=[
-                            round(float(outside[0]), 6),
-                            round(float(outside[1]), 6),
-                        ],
-                        soft_margin_mm=float(soft_corridor["soft_margin_mm"]),
-                        route=_route_result_evidence(route_result),
-                    )
-                    record.update(
-                        _failure_action(
-                            "corridor-violation",
-                            category="outside_corridor",
-                        )
-                    )
-                    results.append(record)
-                    failed_ids.append(sid)
-                    continue
-
-            proposed = [
-                ProposedVia(
-                    x=via.x,
-                    y=via.y,
-                    diameter=via.diameter,
-                    drill=via.drill,
-                    layers=(via.layers[0], via.layers[1]),
-                    net=via.net,
-                )
-                for via in route_result.vias
-            ]
-            if proposed:
-                try:
-                    violations = check_vias(
-                        pcb_path,
-                        proposed,
-                        edge_clearance_mm=plan.edge_clearance_mm,
-                        cancel=cancel,
-                    )
-                except RouteCancelled:
-                    raise
-                if violations:
-                    edge_via = next((v for v in violations if v.kind == "board_edge"), None)
-                    if edge_via is not None:
-                        record = _execution_result_stub(
-                            entry,
-                            "via-violation",
-                            reason="via_check rejected the route",
-                            failure_kind="board-edge",
-                            failure_category="board_edge",
-                            via_violations=[
-                                {
-                                    "kind": violation.kind,
-                                    "message": violation.message,
-                                    "detail": violation.detail,
-                                }
-                                for violation in violations
-                            ],
-                            route=_route_result_evidence(route_result),
-                        )
-                    else:
-                        record = _execution_result_stub(
-                            entry,
-                            "via-violation",
-                            reason="via_check rejected the route",
-                            via_violations=[
-                                {
-                                    "kind": violation.kind,
-                                    "message": violation.message,
-                                    "detail": violation.detail,
-                                }
-                                for violation in violations
-                            ],
-                            route=_route_result_evidence(route_result),
-                        )
-                    results.append(record)
-                    failed_ids.append(sid)
-                    continue
-
-            check_cancel(cancel, "pcb-route-execute")
-            net = str(entry["net"])
+            route_result = staged.route_result
+            net = staged.net
             islands_before = copper_components(pcb_path, net, data=current_data)
-            start_xy = tuple(route_result.start) if route_result.start is not None else None
-            end_xy = tuple(route_result.end) if route_result.end is not None else None
-            layers_used = list(route_result.layers_used) or [request.layer_hint or "F.Cu"]
-            # ``layers_used`` is deduplicated, so a route that returns to
-            # its start layer (e.g. F.Cu -> B.Cu -> F.Cu) cannot use its
-            # last entry as the endpoint layer; resolve the terminal pad
-            # layers directly (virtual endpoints carry their explicit
-            # start_layer/end_layer).
-            start_layer, end_layer = _resolve_layers(current_data, request)
+            start_xy = staged.start_xy
+            end_xy = staged.end_xy
+            layers_used = staged.layers_used
+            start_layer = staged.start_layer
+            end_layer = staged.end_layer
 
             def _validate(
                 islands_before=islands_before,
@@ -3981,19 +5277,8 @@ def _execute_route_plan_sync(
                 results.extend(
                     _not_attempted_results(selected, results, "board changed externally")
                 )
-                return _execute_conflict_payload(
-                    plan_id,
-                    pcb_path,
-                    results,
-                    written_ids,
-                    failed_ids,
-                    skipped_ids,
-                    committed_any,
-                    "board changed externally during route execution; refusing to write",
-                    plan=plan,
-                    checkpoint_id=checkpoint_id,
-                    checkpoint_sha256=checkpoint_sha256,
-                    board_sha256_before=board_sha256_before,
+                return conflict_payload(
+                    "board changed externally during route execution; refusing to write"
                 )
 
             # Lazy byte-exact checkpoint: created under the route lock right
@@ -4003,6 +5288,7 @@ def _execute_route_plan_sync(
             try:
                 checkpoint_meta = ensure_checkpoint()
             except Exception as exc:
+                canonical_results()
                 payload = {
                     "success": False,
                     "error": f"failed to save pre-execute checkpoint: {exc}",
@@ -4040,8 +5326,6 @@ def _execute_route_plan_sync(
                 # checkpoint read: discard the orphan checkpoint and report
                 # external_conflict with no rollback checkpoint.
                 _discard_checkpoint_file(checkpoint_meta)
-                checkpoint_id = None
-                checkpoint_sha256 = None
                 results.append(
                     _execution_result_stub(
                         entry,
@@ -4052,19 +5336,9 @@ def _execute_route_plan_sync(
                 results.extend(
                     _not_attempted_results(selected, results, "board changed externally")
                 )
-                return _execute_conflict_payload(
-                    plan_id,
-                    pcb_path,
-                    results,
-                    written_ids,
-                    failed_ids,
-                    skipped_ids,
-                    committed_any,
+                return conflict_payload(
                     "board changed externally during route execution; refusing to write",
-                    plan=plan,
-                    checkpoint_id=None,
-                    checkpoint_sha256=None,
-                    board_sha256_before=board_sha256_before,
+                    clear_checkpoint=True,
                 )
 
             commit = _commit_board_with_postcheck(
@@ -4143,20 +5417,7 @@ def _execute_route_plan_sync(
                     results.extend(
                         _not_attempted_results(selected, results, "aborted after external conflict")
                     )
-                    return _execute_conflict_payload(
-                        plan_id,
-                        pcb_path,
-                        results,
-                        written_ids,
-                        failed_ids,
-                        skipped_ids,
-                        committed_any,
-                        reason,
-                        plan=plan,
-                        checkpoint_id=checkpoint_id,
-                        checkpoint_sha256=checkpoint_sha256,
-                        board_sha256_before=board_sha256_before,
-                    )
+                    return conflict_payload(reason)
                 results.append(_execution_result_stub(entry, "write-failed", reason=reason))
                 failed_ids.append(sid)
     except RouteCancelled:
@@ -4165,20 +5426,8 @@ def _execute_route_plan_sync(
         )
         results.extend(_not_attempted_results(selected, results, "cancelled"))
         if rollback_error is not None:
-            return _execute_conflict_payload(
-                plan_id,
-                pcb_path,
-                results,
-                written_ids,
-                failed_ids,
-                skipped_ids,
-                committed_any,
-                rollback_error,
-                plan=plan,
-                checkpoint_id=checkpoint_id,
-                checkpoint_sha256=checkpoint_sha256,
-                board_sha256_before=board_sha256_before,
-            )
+            return conflict_payload(rollback_error)
+        canonical_results()
         for record in results:
             if record.get("status") == "written":
                 record["status"] = "rolled-back"
@@ -4224,6 +5473,7 @@ def _execute_route_plan_sync(
             pcb_path, pre_bytes, pre_bak_bytes, expected_identity, committed_any
         )
         results.extend(_not_attempted_results(selected, results, "aborted after error"))
+        canonical_results()
         executed_ids = sorted(plan.executed)
         remaining_ids = _execution_remaining_ids(plan, executed_ids)
         _enrich_execution_results(plan, results)
@@ -4267,6 +5517,7 @@ def _execute_route_plan_sync(
             current.executed.update(written_ids)
     executed_ids = sorted(set(plan.executed) | set(written_ids))
     remaining_ids = _execution_remaining_ids(plan, executed_ids)
+    canonical_results()
     _enrich_execution_results(plan, results)
     board_sha256_after = _current_board_sha(pcb_path)
     payload = {
@@ -8354,25 +9605,82 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         (``label="pcb_route_execute"``, default storage outside the project)
         immediately before the first actual board write.  Calls that write
         no copper (all selected subnets skipped, unrouted, malformed,
-        pre-write route-failure/corridor-violation or no-write batches)
-        create no checkpoint and report ``checkpoint_id: null`` with
-        no-checkpoint ``restore_guidance``.  The board identity is
-        re-checked immediately before checkpoint creation; a foreign change
-        before/during the checkpoint read discards any just-created
-        checkpoint file and returns ``success: false``,
-        ``reason: "external_conflict"`` with ``checkpoint_id: null`` and
-        no-checkpoint/external-save guidance.  A checkpoint failure aborts
-        the call before the write with ``success: false``,
-        ``reason: "checkpoint_failed"``, no board/``.bak`` change and no
-        checkpoint file.  Each successful subnet is then committed
-        atomically in selection order under the per-board single-writer
-        route lock, with a pre-write identity check, a ``.bak`` backup,
-        post-write copper island/connectivity validation (restored on
-        failure) and the shared ``_commit_board_with_postcheck`` rollback
-        semantics.  Unselected
-        subnets and all existing copper not displaced by the PNS shove stay
-        untouched.  A failed subnet writes no copper and the remaining
-        selected subnets still run (report-and-continue).  Malformed or
+        pre-write route-failure/corridor-violation, partial/skipped/mixed
+        Steiner group refusals or no-write batches) create no checkpoint and
+        report ``checkpoint_id: null`` with no-checkpoint
+        ``restore_guidance``.  The board identity is re-checked immediately
+        before checkpoint creation; a foreign change before/during the
+        checkpoint read discards any just-created checkpoint file and
+        returns ``success: false``, ``reason: "external_conflict"`` with
+        ``checkpoint_id: null`` and no-checkpoint/external-save guidance.
+        A checkpoint failure aborts the call before the write with
+        ``success: false``, ``reason: "checkpoint_failed"``, no board/
+        ``.bak`` change and no checkpoint file.  Each successful non-Steiner
+        subnet is committed atomically in selection order under the
+        per-board single-writer route lock, with a pre-write identity check,
+        a ``.bak`` backup, post-write copper island/connectivity validation
+        (restored on failure) and the shared
+        ``_commit_board_with_postcheck`` rollback semantics.
+
+        Synthetic Steiner branch groups (the same connected ``#steiner``
+        groups used by plan/replan) execute atomically: all selected legs of
+        a group are routed sequentially against one working in-memory board
+        snapshot (base board plus earlier legs' staged copper and shove
+        displacements, visible to later-leg via placement/validation), their
+        new copper (segments/arcs/vias and displaced tracks) is staged
+        together, and the whole branch is committed in
+        **one** ``_commit_board_with_postcheck`` call (one save, one
+        pre-write identity check, one branch-level postcheck).  Intermediate
+        ``#steiner->#steiner`` legs are never written or connectivity-checked
+        alone.  Before commit a combined-board audit checks the final staged
+        copper against final-board foreign-net obstacles using the plan
+        clearance and rejects duplicate/overlapping collinear same-net group
+        copper; clearance failure returns ``route-failure`` with
+        ``reason_code``/``failure_category``/``failure_group``
+        ``"clearance_violation"`` and staged-leg coverage failure returns
+        ``route-failure``/``steiner_branch_aborted``, both writing nothing.
+        The branch-level postcheck verifies staged leg coverage equals the
+        complete group, every involved net keeps its copper-island partition
+        (no split, no increase, no isolated new island; zero-initial-copper
+        nets may form one island), every resolved plan pad centre and
+        synthetic Steiner point connects to one common anchor per net, and
+        no new track/arc endpoint is dangling with allowed-layer-aware plan
+        endpoints (multilayer pads accept their copper layers, a via may
+        join a layer it spans, and a wrong-layer free endpoint at a planned
+        point is rejected precommit); per-leg corridor/layer/via/waypoint
+        checks still run before staging.  A group is all-or-nothing:
+        * a selector omitting some legs returns ``route-failure`` with
+          ``reason_code: "steiner_branch_partial_selection"`` for each
+          selected leg and writes nothing;
+        * ``skip: true`` on any group leg returns ``status: "skipped"``
+          (``reason: "skipped_by_override"``) for that leg and
+          ``route-failure``/``reason_code: "steiner_branch_aborted"`` for
+          its selected siblings;
+        * malformed legs carry ``invalid_plan_entry`` while their siblings
+          carry ``steiner_branch_aborted``;
+        * a mixed executed/non-executed group returns ``skipped``/
+          ``already_executed`` for selected executed legs and
+          ``route-failure``/``steiner_branch_mixed_executed`` for selected
+          non-executed legs (create a fresh plan; no partial branch);
+        * withheld/unrouted incomplete groups keep the existing
+          ``unrouted``/``steiner_branch_incomplete`` results and write
+          nothing;
+        * a routing/corridor/via failure on any leg keeps that leg's real
+          failure status/reason and marks the other selected legs
+          ``route-failure``/``steiner_branch_aborted``; a group commit or
+          postcheck failure restores the pre-branch board state and reports
+          every selected group leg as ``postcheck-failed`` (or
+          ``write-failed``), never ``written``.
+        No leg of a rolled-back/aborted branch remains on disk and no
+        checkpoint is created when failure occurs before a commit.  A
+        failed group does not undo previously committed non-group entries
+        and later selected entries still run (report-and-continue).  A
+        successful group commit records every group leg in ``written_ids``
+        and ``plan.executed`` and advances the board identity once.
+        Unselected subnets and all existing copper not displaced by the
+        PNS shove stay untouched.  A failed subnet writes no copper and the
+        remaining selected subnets still run (report-and-continue).
+        Malformed or
         incomplete plan entries (including non-finite/huge numeric path/via
         cells or endpoints) never raise a raw exception or abort the
         batch: each affected selected subnet returns a structured
@@ -8411,7 +9719,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             "restore_guidance", "written_subnets", "failed_subnets",
             "skipped_subnets", "executed_subnet_ids",
             "remaining_subnet_ids", "written_ids", "failed_ids",
-            "remaining_ids"}`` on a completed call (aliases consistent on
+            "skipped_ids", "remaining_ids"}`` on a completed call (aliases
+            consistent on
             all return paths, including early validation with
             ``checkpoint_id: null`` and no-checkpoint guidance); each result
             has ``subnet_id``, ``net``, ``status`` (``written``,
@@ -8437,7 +9746,14 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             ``failure_group: "clearance_violation"``,
             ``failure_kind: "board-edge"`` and ``constraint: "board_edge"``,
             and the top-level result includes the effective
-            ``edge_clearance_mm``.
+            ``edge_clearance_mm``.  Steiner branch results additionally use
+            ``reason_code``/``failure_category`` values
+            ``steiner_branch_partial_selection``,
+            ``steiner_branch_mixed_executed`` and
+            ``steiner_branch_aborted`` (operational,
+            ``failure_group: null``) with actionable ``suggested_action``;
+            results are returned in canonical selection/plan order with
+            exactly one record per selected entry.
             Argument/plan errors return ``{"success": False, "error",
             "reason", ...}`` without writing or creating a checkpoint.
 
@@ -8573,11 +9889,18 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         """Dry-run selected route plan subnets against the board without writing copper.
 
-        Reads the existing plan from the plan registry and evaluates each
-        selected subnet with the exact same request, soft-corridor and
-        override semantics as ``pcb_route_execute``, including the same
-        waypoint, allowed-layer, via-budget, outside-corridor and via-check
-        gates.  Nothing is written: board bytes/mtime stay unchanged, no
+        Reads the existing plan from the plan registry and performs a
+        **per-entry** dry run: each selected subnet is evaluated with the
+        same request, soft-corridor and override semantics as
+        ``pcb_route_execute``, including the same waypoint, allowed-layer,
+        via-budget, outside-corridor and via-check gates.  It does not
+        enforce execute's Steiner branch-group all-or-nothing rules
+        (partial selection, group-leg ``skip``, mixed executed/non-executed
+        groups) and does not run the branch-level atomic commit/postcheck,
+        so a single leg of a complete branch may preflight ``feasible``
+        while execute refuses that partial selection or stages the whole
+        group atomically; execute enforces those group rules.  Nothing is
+        written: board bytes/mtime stay unchanged, no
         ``.bak`` and no checkpoint are created, and the plan registry is not
         mutated or pruned (identity, options and executed ids are untouched;
         expired plans are reported unavailable without eviction).
@@ -8763,6 +10086,15 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``pcb_route_plan``), and invalid/structural options or
         already-executed ids are rejected with ``invalid_argument`` leaving
         the plan unchanged.
+
+        Steiner branch groups are all-or-nothing for replan as well: an
+        explicit selection intersecting a group must include all
+        non-executed sibling legs together and a group mixing executed and
+        non-executed legs is refused with ``invalid_argument`` (plan and
+        board unchanged; create a fresh plan after review).  After an atomic
+        execute commits a full Steiner branch group, every group leg is
+        recorded as executed, so replanning remaining non-group entries
+        proceeds normally without a false mixed-group refusal.
 
         Returns ``success``, ``plan_id``, ``pcb_path``,
         ``replanned_subnet_ids``, ``superseded_subnet_ids``,

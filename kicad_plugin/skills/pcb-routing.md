@@ -313,11 +313,16 @@ instead of relying on any automatic repair:
    strings like `"yes"`/`"true"`, ints `1`/`0`, floats, `null` and lists
    are rejected at the MCP schema boundary before planning.
 2. **pcb_route_preflight(plan_id, pcb_path, selector=..., overrides=...)**
-   is the read-only dry-run before writing copper.  It uses the exact same
-   selector/override/soft-corridor request semantics and gates as
-   `pcb_route_execute`, holds the per-board route lock and verifies the
-   board hash before/after, but writes nothing (no board bytes/mtime
-   change, no `.bak`, no checkpoint, no plan mutation).  Each result
+   is the read-only per-entry dry-run before writing copper.  It uses the
+   same selector/override schema and per-entry soft-corridor request
+   semantics/gates as `pcb_route_execute`, holds the per-board route lock
+   and verifies the board hash before/after, but writes nothing (no board
+   bytes/mtime change, no `.bak`, no checkpoint, no plan mutation).  It
+   does not enforce execute's Steiner branch-group all-or-nothing rules
+   (partial selection, group-leg `skip`, mixed executed/non-executed
+   groups) or branch-level atomic commit/postcheck, so a partial group leg
+   can preflight `feasible` while execute refuses/stages the whole group;
+   execute enforces those rules.  Each result
    reports `feasible`, `status` (`feasible`/`blocked`/`skipped`),
    `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
    `actionable_constraint` or `None`), `blocking_reason`, `reason_code`
@@ -369,6 +374,40 @@ instead of relying on any automatic repair:
    `failure_group: "clearance_violation"`, `failure_kind: "board-edge"` and
    `constraint: "board_edge"` without writing violating copper.  Supplying `waypoints`
    replaces the soft corridor with the explicit anchor-chain contract.
+   Synthetic Steiner branch groups execute atomically: all legs of a
+   connected `#steiner` group are routed sequentially on one working
+   in-memory board snapshot (including earlier legs' staged copper and
+   shove displacements, visible to later via placement/validation), staged
+   together and committed in one save after a combined foreign-net
+   clearance/same-net-overlap audit and a branch-level postcheck (staged
+   leg coverage, copper island partition, all resolved plan pad/Steiner
+   endpoints connected with layer-aware expected endpoints; no isolated
+   new island/dangling group endpoint; wrong-layer free endpoints rejected
+   precommit); intermediate `#steiner->#steiner` legs are never
+   written alone.  Groups
+   are all-or-nothing: partial selection returns per-selected-leg
+   `route-failure`/`steiner_branch_partial_selection`; a leg `skip: true`
+   returns that leg `skipped`/`skipped_by_override` and siblings
+   `steiner_branch_aborted`; a malformed leg keeps `invalid_plan_entry`
+   with siblings `steiner_branch_aborted`; a mixed executed/non-executed
+   group returns `skipped`/`already_executed` for executed legs and
+   `route-failure`/`steiner_branch_mixed_executed` for the rest (create a
+   fresh plan); withheld incomplete groups keep
+   `unrouted`/`steiner_branch_incomplete`; a leg route/corridor/via failure
+   keeps its real status/reason and marks siblings `steiner_branch_aborted`;
+   group commit/postcheck failure restores pre-branch bytes and reports all
+   selected legs `postcheck-failed` (or `write-failed`), never `written`
+   (restore failure reports `partial_write: true` with backup warning);
+   combined clearance/overlap failure reports `route-failure` with
+   `reason_code`/`failure_category`/`failure_group: "clearance_violation"`
+   before any commit.  These `steiner_branch_*` codes are operational
+   (`failure_group: null`) with actionable `suggested_action`; results are
+   one per selected entry in canonical selection/plan order.  No partial
+   branch remains and no
+   checkpoint is created when failure occurs before a commit; previously
+   committed non-group entries stay written and later entries continue.
+   A successful group commit records all legs in `written_ids` and
+   `plan.executed` with one backup path.
    Execute lazily saves a byte-exact automatic checkpoint immediately
    before the first actual copper write (`checkpoint_id`,
    `checkpoint_sha256`, `board_sha256_before`, `board_sha256_after`,
@@ -396,7 +435,8 @@ instead of relying on any automatic repair:
    read discards any orphan checkpoint and returns `external_conflict`
    with `checkpoint_id: null` and no-checkpoint guidance.  Responses
    include consistent `written_ids`/`written_subnets`,
-   `failed_ids`/`failed_subnets`, `remaining_ids`/`remaining_subnet_ids`.
+   `failed_ids`/`failed_subnets`, `skipped_ids`/`skipped_subnets`,
+   `remaining_ids`/`remaining_subnet_ids`.
    A plan becomes stale as soon as the board file changes externally;
    execute refuses with `reason: "stale_plan"`.  `selector` filters by
    `nets` / `subnet_ids`; overrides are keyed by `subnet_id`.
@@ -421,12 +461,14 @@ instead of relying on any automatic repair:
    `invalid_argument`; Steiner branch groups are all-or-nothing, so an
    explicit selection intersecting a group must include all non-executed
    sibling legs together and an executed/non-executed group mix is refused
-   (create a fresh plan after review).  Partial `options` are merged over
-   `plan.options` and validated, but only Stage-B negotiation knobs and
-   `edge_clearance_mm` may change (`max_iterations`, `stagnation_patience`,
-   `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`, `history_growth`,
-   `via_penalty_mm`, `edge_clearance_mm`); replan reports the effective
-   `edge_clearance_mm`.
+   (create a fresh plan after review).  After a full group executes
+   atomically, all its legs are recorded as executed, so replanning
+   remaining non-group entries succeeds normally.  Partial `options` are
+   merged over `plan.options` and validated, but only Stage-B negotiation
+   knobs and `edge_clearance_mm` may change (`max_iterations`,
+   `stagnation_patience`, `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`,
+   `history_growth`, `via_penalty_mm`, `edge_clearance_mm`); replan reports
+   the effective `edge_clearance_mm`.
    Structural Stage-A options (`pitch_mm`, `track_width_mm`,
    `clearance_mm`, `via_diameter_mm`) require a fresh `pcb_route_plan`
    and are rejected before mutation; the existing Stage-A grid/map stays

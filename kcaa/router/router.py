@@ -2363,6 +2363,7 @@ def auto_route_pair(
                                 tol_mm=float(spec.get("tol_mm", 1.0)),
                                 edge_clearance=edge_clearance,
                                 cancel=cancel,
+                                data=data,
                             )
                         except RouteFailure as exc:
                             # No DRC-clean site: render the blocking copper
@@ -2706,6 +2707,7 @@ def auto_route_pair(
                 edge_clearance=edge_clearance,
                 net=req.net,
                 cancel=cancel,
+                data=data,
             )
             anchors = [pad_a_xy, *via_positions, pad_b_xy]
             via_anchors = set(anchors[1:-1])
@@ -3859,6 +3861,7 @@ def _pick_via_positions(
     *,
     edge_clearance: float = 0.0,
     cancel: CancelToken | None = None,
+    data: list | None = None,
 ) -> list[tuple[float, float]]:
     """Pick one through-via position per layer transition.
 
@@ -3870,7 +3873,8 @@ def _pick_via_positions(
     parallel to the pad span.  Raises :class:`RouteFailure` when no
     DRC-clean spot can be found on the corridor, or when the checks
     cannot run at all (missing/malformed ``.kicad_pro`` — the via DRC
-    never silently degrades).
+    never silently degrades).  ``data`` optionally supplies the in-memory
+    board snapshot used for via obstacle checks instead of reading disk.
     """
     n_trans = len(layer_seq) - 1
     if n_trans < 1:
@@ -3916,6 +3920,7 @@ def _pick_via_positions(
         proposed,
         edge_clearance_mm=edge_clearance,
         cancel=cancel,
+        data=data,
     )
     hard = next((v for v in violations if v.index < 0), None)
     if hard is not None:
@@ -4439,6 +4444,7 @@ def _pick_explicit_via_site(
     tol_mm: float,
     edge_clearance: float = 0.0,
     cancel: CancelToken | None = None,
+    data: list | None = None,
 ) -> tuple[float, float]:
     """DRC-clean an explicit via anchor site.
 
@@ -4447,6 +4453,8 @@ def _pick_explicit_via_site(
     ``_pick_via_positions`` offset order, outward ring by ring, up to
     ``tol_mm``.  Raises :class:`RouteFailure` when no spot inside the
     tolerance is clean -- the caller renders the blocking copper.
+    ``data`` optionally supplies the in-memory board snapshot used for
+    obstacle checks instead of reading disk.
     """
     candidates: list[tuple[float, float]] = [(0.0, 0.0)]
     max_ring = max(1, int(math.ceil(tol_mm / _ANCHOR_SHIFT_STEP_MM)))
@@ -4477,6 +4485,7 @@ def _pick_explicit_via_site(
         batch,
         edge_clearance_mm=edge_clearance,
         cancel=cancel,
+        data=data,
     )
     bad = {v.index for v in violations}
     for idx, (dx, dy) in enumerate(candidates):

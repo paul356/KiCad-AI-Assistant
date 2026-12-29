@@ -94,15 +94,21 @@ yet legally placed.  Continue with the placement/outline steps below.
    reported in plan/preflight/execute reports.  Keep the selected
    `pcb_route_plan` / `pcb_route_preflight` / `pcb_route_execute` evidence
    separate from later repairs; never report a failed execute as a pass.
-2. Call **pcb_route_preflight** (read-only, same selector/overrides as
-   execute) before writing copper: it evaluates each selected subnet
-   through the same PNS dry-run and gates, reports `feasible`,
+2. Call **pcb_route_preflight** (read-only, same selector/overrides
+   schema as execute) before writing copper.  It is a **per-entry dry
+   run**: it evaluates each selected subnet through the same PNS dry-run
+   request and gates and reports `feasible`,
    `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
    `actionable_constraint`), blocking reason, effective
    `edge_clearance_mm`, corridor/layer/via/pad/ref evidence,
    `failure_category`/`failure_group`/`suggested_action` and
    `board_sha256_before`/`after` with no board write, `.bak`, checkpoint,
-   or plan mutation/pruning; cancellation returns structured
+   or plan mutation/pruning.  Preflight does **not** enforce execute's
+   Steiner branch-group all-or-nothing rules (partial selection, group-leg
+   `skip`, mixed executed/non-executed groups) and does not run the
+   branch-level atomic commit/postcheck, so a partial group leg can
+   preflight `feasible` while execute refuses/stages the whole group;
+   execute owns those group rules.  Cancellation returns structured
    `reason: "cancelled"` with unchanged hashes and no writes, and expired
    plans are unavailable without eviction.  Malformed/incomplete plan
    entries return a structured blocked result with `reason_code`/

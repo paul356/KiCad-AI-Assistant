@@ -190,6 +190,93 @@ def _write_tht_steiner_board(tmp_path: Path) -> Path:
     return path
 
 
+def _write_branch_steiner_board(tmp_path: Path, *, solo_nets: bool = False) -> Path:
+    """Four-pad net ``BR`` with two branch points (#559 atomic group fixture).
+
+    ``Q1``..``Q4`` at ``(48,44), (50,42), (50,48), (52,46)`` decompose into
+    the exact rectilinear Steiner tree with branch points ``S1=(50,44)`` and
+    ``S2=(50,46)``.  Its canonical plan order puts the synthetic
+    ``#steiner->#steiner`` leg first, so a per-leg commit fails the first
+    intermediate leg's island check while the full branch connects all four
+    pads into one copper island.  ``solo_nets`` adds non-Steiner ``AA_SOLO``
+    and ``ZZ_SOLO`` pairs before/after the branch in canonical plan order.
+    """
+    text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    nodes = [
+        _footprint("Q1", [_pad(1, 48, 44, "BR")]),
+        _footprint("Q2", [_pad(1, 50, 42, "BR")]),
+        _footprint("Q3", [_pad(1, 50, 48, "BR")]),
+        _footprint("Q4", [_pad(1, 52, 46, "BR")]),
+    ]
+    if solo_nets:
+        nodes.extend(
+            [
+                _footprint("SA1", [_pad(1, 36, 54, "AA_SOLO")]),
+                _footprint("SA2", [_pad(1, 40, 54, "AA_SOLO")]),
+                _footprint("SZ1", [_pad(1, 58, 54, "ZZ_SOLO")]),
+                _footprint("SZ2", [_pad(1, 62, 54, "ZZ_SOLO")]),
+            ]
+        )
+    name = "branch_steiner_solo.kicad_pcb" if solo_nets else "branch_steiner.kicad_pcb"
+    path = tmp_path / name
+    path.write_text(text[:-1] + "\n" + "".join(nodes) + ")\n", encoding="utf-8")
+    project = _INTEGRATION_FIXTURE.with_suffix(".kicad_pro")
+    if project.exists():
+        shutil.copy(project, path.with_suffix(".kicad_pro"))
+    return path
+
+
+def _write_shove_branch_steiner_board(tmp_path: Path) -> Path:
+    """Branch fixture plus a parallel foreign track leg 1 shoves into leg 5.
+
+    The FOREIGN track at x=50.25 (y 44.3..45.7) sits 0.3 mm from the first
+    synthetic->synthetic trunk at x=50.0.  PNS shoves it clear of leg 1
+    toward +x, into the clearance envelope of the later ``S2->Q4`` leg;
+    sequential staging makes that later leg see the displaced copper, while
+    base-snapshot staging leaves a clearance collision in the combined board.
+    """
+    path = _write_branch_steiner_board(tmp_path)
+    text = path.read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    foreign = (
+        "\t(segment (start 50.25 44.3) (end 50.25 45.7) "
+        '(width 0.25) (layer "F.Cu") (net "FOREIGN"))\n'
+    )
+    path.write_text(text[:-1] + foreign + ")\n", encoding="utf-8")
+    return path
+
+
+def _write_multilayer_branch_steiner_board(tmp_path: Path) -> Path:
+    """Branch fixture whose ``Q4.1`` pad is on B.Cu (forces a via on that leg)."""
+    path = _write_branch_steiner_board(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    old = _footprint("Q4", [_pad(1, 52, 46, "BR")])
+    new = _footprint("Q4", [_pad(1, 52, 46, "BR", layer="B.Cu")])
+    assert old in text
+    path.write_text(text.replace(old, new), encoding="utf-8")
+    return path
+
+
+def _write_shove_before_via_branch_steiner_board(tmp_path: Path) -> Path:
+    """Multilayer branch whose trunk shove clears a later leg's via site.
+
+    A B.Cu FOREIGN track at x=49.75 (y 45.4..46.2) initially overlaps the
+    ``S2->Q3`` automatic via site at (50.3, 46.3).  The first group leg
+    ``S1->S2`` on B.Cu shoves that track left to x~49.54, clearing the site
+    once later legs use the same working snapshot for via placement/checks.
+    """
+    path = _write_multilayer_branch_steiner_board(tmp_path)
+    text = path.read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    foreign = (
+        "\t(segment (start 49.75 45.4) (end 49.75 46.2) "
+        '(width 0.25) (layer "B.Cu") (net "FOREIGN"))\n'
+    )
+    path.write_text(text[:-1] + foreign + ")\n", encoding="utf-8")
+    return path
+
+
 def _assign(path: Path, *, nets: list[str] | None = None, max_iterations: int = 30) -> dict:
     return assign_subnets(
         str(path),
