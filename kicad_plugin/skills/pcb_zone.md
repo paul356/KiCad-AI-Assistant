@@ -48,10 +48,12 @@ tools: [list_zones, add_zone, delete_zone, refill_zones]
 
 # Caveats & gotchas
 - KiCad 10 boards only: a pre-KiCad-10 board (old version header, numbered
-  `(net <id> ...)` references, or `(tstamp ...)` zone ids) is rejected by
-  `list_zones`, `add_zone` and `delete_zone` with `success: false`,
+  `(net <id> ...)` references, or board/object-level `(tstamp ...)` ids
+  outside footprints, including zone tstamps) is rejected by `list_zones`,
+  `add_zone` and `delete_zone` with `success: false`,
   `reason: "unsupported_board_format"`, `board_version`/`format_dialect`; it is
-  never converted or partially parsed.
+  never converted or partially parsed.  Legacy footprint-local `(tstamp ...)`
+  tokens from allowed `.kicad_mod` seeds are ignored.
 - All mutation tools create a `.kicad_pcb.bak` backup before writing.
 - `add_zone` validates that the layer exists in the PCB file's layer declarations.
   Pass a layer name from `get_board_info` → `layer_names` or `list_zones` output.

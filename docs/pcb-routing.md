@@ -213,7 +213,10 @@ Dense per-node anchor chains are an explicit debug/opt-in view only.
 `get_ratsnest`, `list_zones`, `add_zone`, `delete_zone`) reject pre-KiCad-10
 boards early.  Detection is read-only and covers a board version below
 `20251028`, numbered net references (`(net <id> ...)` in pads/footprints/nets),
-and `(tstamp ...)` zone ids, even when the version header claims KiCad 10.
+and board/object-level `(tstamp ...)` ids outside footprints (zone tstamps use
+`zone_tstamp_id`), even when the version header claims KiCad 10.  Legacy
+`(tstamp ...)` tokens local to a footprint (for example from an allowed old
+`.kicad_mod` seed) are not board-dialect markers and are ignored.
 Rejected calls return `{"success": false, "reason": "unsupported_board_format",
 "board_version", "format_dialect", "detected_dialects", "error", "suggestion"}`
 and never parse the old dialect into an empty `all_routed`/`fully_routed`
