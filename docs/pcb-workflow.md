@@ -92,9 +92,12 @@ with its own evidence.
      `checkpoint_failed` and writes nothing.  Responses include consistent
      `written_ids`/`failed_ids`/`remaining_ids` aliases.  There is no
      automatic DRC→rework loop and no automatic restore.
-   - `pcb_route_replan` selectively recomputes Stage B for requested
-     remaining/failed subnet ids (or all remaining when `subnet_ids=None`)
-     with optional partial `options` merged over `plan.options`, read-only:
+   - `pcb_route_replan` reuses the existing Stage-A grid/map and selectively
+     recomputes Stage B only for requested remaining/failed subnet ids (or
+     all remaining when `subnet_ids=None`); Steiner branch groups are
+     all-or-nothing so explicit selections must include all non-executed
+     sibling legs and mixed executed/non-executed groups are refused.  It is
+     read-only with optional partial `options` merged over `plan.options`:
      successful copper, `plan_id`, board binding, `created_at` and executed
      ids are preserved; only selected entries are replaced and
      `superseded_entries` shows old/new status/category.  It reports
@@ -291,5 +294,8 @@ No joint placement-routing optimizer, automatic convergence loop,
 automatic DRC→rework/re-negotiation or auto-rollback; no electrical/SI/EMC
 sign-off; no multi-user or remote checkpoint storage.  Manual routing
 primitives (`pcb_route_pad_to_pad`, `pcb_route_points`, multi-layer PNS)
-stay unchanged; P2 placement-routing metrics and #544 THT/Steiner gaps and
-strict MCP bool option validation are out of scope here.
+stay unchanged.  P2 placement-routing feedback/evaluation metrics remain
+out of scope; the merged baseline already includes the THT/Steiner planning
+fixes, strict boolean option validation (`StrictBool`) and version
+`0.2.17`, and there is no automatic DRC→rework loop or one-shot convergence
+requirement.

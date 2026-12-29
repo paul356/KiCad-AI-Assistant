@@ -255,9 +255,13 @@ instead of relying on any automatic repair:
    change, no `.bak`, no checkpoint, no plan mutation).  Each result
    reports `feasible`, `status` (`feasible`/`blocked`/`skipped`),
    `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
-   `actionable_constraint` or `None`), `blocking_reason`,
-   `failure_category`/`failure_group`/`suggested_action`, corridor
-   fields, pads/refs/hotspots and route evidence.  Invalid args, unknown
+   `actionable_constraint` or `None`), `blocking_reason`, `reason_code`
+   (for planning-unrouted entries), `failure_category`/`failure_group`
+   (with #545 `reason_code` priority: `pad_isolated`/`no_region` ->
+   `pad_escape_blocked`; `steiner_branch_incomplete` via branch root
+   cause) and `suggested_action` matching the plan's #545
+   `_unrouted_hint`, corridor fields, pads/refs/hotspots and route
+   evidence.  Invalid args, unknown
    plans, stale plans and cancellation (`reason: "cancelled"`, unchanged
    hashes, empty results, no writes) return `success: false` with a stable
    reason; the plan registry is never mutated or pruned (expired plans
@@ -325,14 +329,21 @@ instead of relying on any automatic repair:
    category), updated `options`/`summary`/`subnets`/`unrouted`,
    `executed_subnet_ids`, `written_ids` (`[]`), `failed_ids`,
    `remaining_ids` and aliases.  Already-executed ids are rejected with
-   `invalid_argument`; partial `options` are merged over `plan.options`
-   and validated, but only Stage-B negotiation knobs may change
-   (`max_iterations`, `stagnation_patience`, `pres_fac_init`,
+   `invalid_argument`; Steiner branch groups are all-or-nothing, so an
+   explicit selection intersecting a group must include all non-executed
+   sibling legs together and an executed/non-executed group mix is refused
+   (create a fresh plan after review).  Partial `options` are merged over
+   `plan.options` and validated, but only Stage-B negotiation knobs may
+   change (`max_iterations`, `stagnation_patience`, `pres_fac_init`,
    `pres_fac_mult`, `pres_fac_cap`, `history_growth`, `via_penalty_mm`).
    Structural Stage-A options (`pitch_mm`, `track_width_mm`,
    `clearance_mm`, `via_diameter_mm`) require a fresh `pcb_route_plan`
-   and are rejected before mutation; the existing map grid stays
-   authoritative so unselected corridors cannot shift.  Replan never
+   and are rejected before mutation; the existing Stage-A grid/map stays
+   authoritative and only Stage B is recomputed for selected remaining
+   entries so unselected corridors cannot shift.  Replan normalizes any
+   mixed Steiner group to all-withheld `steiner_branch_incomplete`; execute
+   and preflight also refuse a planned Steiner leg whose plan-level group
+   is incomplete, even with explicit waypoint overrides.  Replan never
    prunes the plan registry.
 6. **Review independently**: call **run_drc_check** (and `get_ratsnest` /
    `list_tracks`), then decide whether to replan, adjust selected
@@ -341,8 +352,10 @@ instead of relying on any automatic repair:
    `pcb_route_pad_to_pad` / `pcb_route_points`.  DRC review and rework
    decisions belong to the agent's outer loop.  Manual routing primitives
    (`pcb_route_pad_to_pad`, `pcb_route_points`, multi-layer PNS) remain
-   unchanged; P2 placement-routing feedback and #544 THT/Steiner gaps and
-   strict MCP bool option validation are out of scope.
+   unchanged.  P2 placement-routing feedback/evaluation metrics remain out
+   of scope; the merged baseline already includes THT/Steiner planning
+   fixes, strict boolean option validation and version `0.2.17`, with no
+   automatic DRC→rework loop or one-shot convergence requirement.
 
 ## Reference routing loop and failure handling
 

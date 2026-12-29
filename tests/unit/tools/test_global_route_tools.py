@@ -2474,8 +2474,9 @@ def test_preflight_catches_planning_unrouted_and_pns_unrealizable_guides(
     assert sealed_plan["success"] is True
     assert len(sealed_plan["unrouted"]) == 1
     sealed_entry = sealed_plan["unrouted"][0]
-    assert sealed_entry["failure_category"] == "planner_region_graph_gap"
-    assert sealed_entry["failure_group"] == "planner_region_graph_gap"
+    assert sealed_entry["reason_code"] == "pad_isolated"
+    assert sealed_entry["failure_category"] == "pad_escape_blocked"
+    assert sealed_entry["failure_group"] == "pad_escape_blocked"
     assert sealed_entry["suggested_action"]
     assert set(sealed_entry["failure_context"]) == {"nets", "pads", "refs", "hotspots"}
     assert "X7" in sealed_entry["failure_context"]["refs"]
@@ -2494,10 +2495,11 @@ def test_preflight_catches_planning_unrouted_and_pns_unrealizable_guides(
     assert sealed_record["status"] == "blocked"
     assert sealed_record["feasible"] is False
     assert sealed_record["blocking_class"] == "planning_unrouted"
-    assert sealed_record["blocking_reason"]
-    assert sealed_record["failure_category"] == "planner_region_graph_gap"
-    assert sealed_record["failure_group"] == "planner_region_graph_gap"
-    assert sealed_record["suggested_action"]
+    assert sealed_record["blocking_reason"] == sealed_entry["reason"]
+    assert sealed_record["reason_code"] == "pad_isolated"
+    assert sealed_record["failure_category"] == "pad_escape_blocked"
+    assert sealed_record["failure_group"] == "pad_escape_blocked"
+    assert sealed_record["suggested_action"] == sealed_entry["suggested_action"]
     assert Path(sealed_board).read_bytes() == sealed_before
     assert not Path(sealed_board + ".bak").exists()
 
@@ -3289,23 +3291,27 @@ def test_replan_handles_steiner_branch_endpoints(tools, tmp_path):
     board = str(_write_steiner_board(tmp_path))
     plan = _plan(board, nets=["ST"], options=_options(max_iterations=1))
     assert plan["success"] is True
-    steiner_entry = next(entry for entry in plan["subnets"] if entry["steiner_branch"])
-    subnet_id = steiner_entry["subnet_id"]
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    groups = routing_tools._plan_steiner_groups(plan_obj.entries)
+    assert len(groups) == 1
+    subnet_ids = groups[0]
+    assert len(subnet_ids) >= 2
     before_hash = _sha256(board)
     before_mtime = _mtime_ns(board)
     before_files = sorted(path.name for path in Path(board).parent.iterdir())
 
-    result = _replan(tools, plan["plan_id"], board, subnet_ids=[subnet_id])
+    result = _replan(tools, plan["plan_id"], board, subnet_ids=list(subnet_ids))
     assert result["success"] is True, result
-    assert result["replanned_subnet_ids"] == [subnet_id]
-    assert result["superseded_subnet_ids"] == [subnet_id]
+    assert set(result["replanned_subnet_ids"]) == set(subnet_ids)
+    assert set(result["superseded_subnet_ids"]) == set(subnet_ids)
     assert result["failed_ids"] == []
     assert result["written_ids"] == []
     assert set(result["remaining_ids"]) == {entry["subnet_id"] for entry in plan["subnets"]}
-    selected = result["subnets"][0]
-    assert selected["subnet_id"] == subnet_id
-    assert selected["steiner_branch"] is True
-    assert selected["from"].get("ref") == "#steiner" or selected["to"].get("ref") == "#steiner"
+    selected_by_id = {entry["subnet_id"]: entry for entry in result["subnets"]}
+    assert set(selected_by_id) == set(subnet_ids)
+    for selected in selected_by_id.values():
+        assert selected["steiner_branch"] is True
+        assert selected["from"].get("ref") == "#steiner" or selected["to"].get("ref") == "#steiner"
     assert _sha256(board) == before_hash
     assert _mtime_ns(board) == before_mtime
     assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
@@ -3318,6 +3324,343 @@ def test_replan_handles_steiner_branch_endpoints(tools, tmp_path):
     }
     assert _sha256(board) == before_hash
     assert _mtime_ns(board) == before_mtime
+
+
+def test_replan_rejects_partial_steiner_group_and_keeps_plan_and_board_unchanged(tools, tmp_path):
+    board = str(_write_tht_steiner_board(tmp_path))
+    plan = _plan(board, nets=["SEALEDTREE"], options=_options(max_iterations=5))
+    assert plan["success"] is True
+    assert len(plan["unrouted"]) == 3
+    assert {entry["reason_code"] for entry in plan["unrouted"]} == {"steiner_branch_incomplete"}
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    groups = routing_tools._plan_steiner_groups(plan_obj.entries)
+    assert len(groups) == 1
+    group_ids = groups[0]
+    assert len(group_ids) == 3
+
+    before_board = Path(board).read_bytes()
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+    before_files = sorted(path.name for path in Path(board).parent.iterdir())
+    before_entries = json.dumps(plan_obj.entries, sort_keys=True)
+    before_assignment = json.dumps(plan_obj.assignment, sort_keys=True)
+    before_options = json.dumps(plan_obj.options, sort_keys=True)
+    before_identity = plan_obj.identity
+    before_executed = set(plan_obj.executed)
+
+    partial = _replan(tools, plan["plan_id"], board, subnet_ids=[group_ids[0]])
+    assert partial["success"] is False
+    assert partial["reason"] == "invalid_argument"
+    assert all(sid in partial["error"] for sid in group_ids)
+    assert "all sibling legs together" in partial["error"]
+    assert Path(board).read_bytes() == before_board
+    assert _sha256(board) == before_hash
+    assert _mtime_ns(board) == before_mtime
+    assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
+    assert not Path(board + ".bak").exists()
+    assert routing_tools._ROUTE_PLANS[plan["plan_id"]] is plan_obj
+    assert json.dumps(plan_obj.entries, sort_keys=True) == before_entries
+    assert json.dumps(plan_obj.assignment, sort_keys=True) == before_assignment
+    assert json.dumps(plan_obj.options, sort_keys=True) == before_options
+    assert plan_obj.identity == before_identity
+    assert plan_obj.executed == before_executed
+
+    whole = _replan(tools, plan["plan_id"], board, subnet_ids=list(group_ids))
+    assert whole["success"] is True, whole
+    assert set(whole["replanned_subnet_ids"]) == set(group_ids)
+    assert whole["subnets"] == []
+    assert {entry["subnet_id"] for entry in whole["unrouted"]} == set(group_ids)
+    for item in whole["unrouted"]:
+        assert item["status"] == "unrouted"
+        assert item["reason_code"] == "steiner_branch_incomplete"
+        assert "Steiner branch" in item["reason"]
+        assert item["suggested_action"] == routing_tools._unrouted_hint(
+            item["reason"], item["reason_code"]
+        )
+        assert "withheld" in item["suggested_action"]
+    assert set(whole["failed_ids"]) == set(group_ids)
+    assert Path(board).read_bytes() == before_board
+    assert _sha256(board) == before_hash
+    assert _mtime_ns(board) == before_mtime
+    assert not Path(board + ".bak").exists()
+    final_entries = {entry["subnet_id"]: entry for entry in plan_obj.entries}
+    assert set(final_entries) == set(group_ids)
+    for item in final_entries.values():
+        assert item["status"] == "unrouted"
+        assert item["reason_code"] == "steiner_branch_incomplete"
+
+
+def test_replan_refuses_steiner_group_with_executed_and_remaining_mix(tools, tmp_path):
+    board = str(_write_tht_steiner_board(tmp_path))
+    plan = _plan(board, nets=["TREE"], options=_options(max_iterations=5))
+    assert plan["success"] is True
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    groups = routing_tools._plan_steiner_groups(plan_obj.entries)
+    assert len(groups) == 1
+    group_ids = groups[0]
+    assert len(group_ids) == 3
+    before_entries = json.dumps(plan_obj.entries, sort_keys=True)
+    before_board = Path(board).read_bytes()
+    before_hash = _sha256(board)
+    plan_obj.executed.add(group_ids[0])
+    try:
+        for kwargs in (
+            {"subnet_ids": [group_ids[0]]},
+            {"subnet_ids": [group_ids[1]]},
+            {},
+        ):
+            result = _replan(tools, plan["plan_id"], board, **kwargs)
+            assert result["success"] is False
+            assert result["reason"] == "invalid_argument"
+            assert "no partial Steiner group can be replanned" in result["error"]
+            assert "fresh plan" in result["error"].lower()
+            assert json.dumps(plan_obj.entries, sort_keys=True) == before_entries
+            assert Path(board).read_bytes() == before_board
+            assert _sha256(board) == before_hash
+            assert not Path(board + ".bak").exists()
+    finally:
+        plan_obj.executed.discard(group_ids[0])
+
+
+def test_replan_normalizes_mixed_steiner_recomputation_to_all_withheld(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_tht_steiner_board(tmp_path))
+    plan = _plan(board, nets=["TREE"], options=_options(max_iterations=5))
+    assert plan["success"] is True
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    groups = routing_tools._plan_steiner_groups(plan_obj.entries)
+    assert len(groups) == 1
+    group_ids = groups[0]
+    assert len(group_ids) == 3
+    original_assign_subnets = routing_tools.assign_subnets
+
+    def mixed_assign_subnets(*args, **kwargs):
+        result = original_assign_subnets(*args, **kwargs)
+        subnets = list(result.get("subnets") or [])
+        unrouted = list(result.get("unrouted") or [])
+        if len(subnets) >= 2:
+            moved = subnets.pop(0)
+            unrouted.append(
+                {
+                    "net": moved["net"],
+                    "from": moved["from"],
+                    "to": moved["to"],
+                    "reason": "simulated mixed failure",
+                    "reason_code": "no_path",
+                }
+            )
+            result = {
+                **result,
+                "subnets": subnets,
+                "unrouted": unrouted,
+                "all_routed": False,
+            }
+        return result
+
+    monkeypatch.setattr(routing_tools, "assign_subnets", mixed_assign_subnets)
+    before_hash = _sha256(board)
+    result = _replan(tools, plan["plan_id"], board, subnet_ids=list(group_ids))
+    assert result["success"] is True, result
+    assert result["subnets"] == []
+    assert {entry["subnet_id"] for entry in result["unrouted"]} == set(group_ids)
+    for item in result["unrouted"]:
+        assert item["status"] == "unrouted"
+        assert item["reason_code"] == "steiner_branch_incomplete"
+        assert "Steiner branch" in item["reason"]
+    final_entries = {entry["subnet_id"]: entry for entry in plan_obj.entries}
+    assert set(final_entries) == set(group_ids)
+    for item in final_entries.values():
+        assert item["status"] == "unrouted"
+        assert item["reason_code"] == "steiner_branch_incomplete"
+    assert _sha256(board) == before_hash
+    assert not Path(board + ".bak").exists()
+
+
+def test_execute_and_preflight_refuse_planned_steiner_leg_in_mixed_plan(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_tht_steiner_board(tmp_path))
+    plan = _plan(board, nets=["TREE"], options=_options(max_iterations=5))
+    assert plan["success"] is True
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    groups = routing_tools._plan_steiner_groups(plan_obj.entries)
+    assert len(groups) == 1
+    group_ids = groups[0]
+    assert len(group_ids) == 3
+    target_id = group_ids[0]
+    sibling_id = group_ids[1]
+    sibling = dict(next(e for e in plan_obj.entries if e["subnet_id"] == sibling_id))
+    sibling["status"] = "unrouted"
+    sibling["reason_code"] = "steiner_branch_incomplete"
+    sibling["reason"] = (
+        "Steiner branch at simulated point is incomplete "
+        "(1 of 3 legs unrouted; simulated sibling withheld); "
+        "all sibling legs withheld to avoid writing a dangling partial branch"
+    )
+    sibling.pop("path", None)
+    sibling.pop("vias", None)
+    sibling.pop("cost", None)
+    plan_obj.entries = [
+        sibling if entry["subnet_id"] == sibling_id else entry for entry in plan_obj.entries
+    ]
+
+    def fail_if_routed(req, data=None, *, cancel=None):
+        raise AssertionError("incomplete Steiner group must not be routed")
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fail_if_routed)
+    before_bytes = Path(board).read_bytes()
+    before_hash = _sha256(board)
+    override = {target_id: {"waypoints": []}}
+
+    preflight = _preflight(
+        tools,
+        plan["plan_id"],
+        board,
+        selector={"subnet_ids": [target_id]},
+        overrides=override,
+    )
+    assert preflight["success"] is True
+    assert preflight["summary"]["blocked"] == 1
+    assert preflight["summary"]["planning_unrouted"] == 1
+    pre_record = preflight["results"][0]
+    assert pre_record["feasible"] is False
+    assert pre_record["status"] == "blocked"
+    assert pre_record["blocking_class"] == "planning_unrouted"
+    assert pre_record["reason_code"] == "steiner_branch_incomplete"
+    assert pre_record["failure_category"] == "planner_region_graph_gap"
+    assert pre_record["failure_group"] == "planner_region_graph_gap"
+    assert pre_record["suggested_action"] == routing_tools._unrouted_hint(
+        pre_record["blocking_reason"], pre_record["reason_code"]
+    )
+    assert "withheld" in pre_record["suggested_action"]
+    assert Path(board).read_bytes() == before_bytes
+    assert _sha256(board) == before_hash
+    assert not Path(board + ".bak").exists()
+
+    executed = _execute(
+        tools,
+        plan["plan_id"],
+        board,
+        selector={"subnet_ids": [target_id]},
+        overrides=override,
+    )
+    assert executed["success"] is False
+    assert executed["written"] is False
+    assert executed["written_ids"] == []
+    assert executed["failed_ids"] == [target_id]
+    exec_record = executed["results"][0]
+    assert exec_record["status"] == "unrouted"
+    assert exec_record["reason_code"] == "steiner_branch_incomplete"
+    assert exec_record["failure_category"] == "planner_region_graph_gap"
+    assert exec_record["failure_group"] == "planner_region_graph_gap"
+    assert exec_record["suggested_action"] == pre_record["suggested_action"]
+    assert exec_record["suggested_action"] == routing_tools._unrouted_hint(
+        exec_record["reason"], exec_record["reason_code"]
+    )
+    assert Path(board).read_bytes() == before_bytes
+    assert _sha256(board) == before_hash
+    assert not Path(board + ".bak").exists()
+
+
+def test_sealed_steiner_reason_code_and_hint_parity_across_plan_preflight_execute(tools, tmp_path):
+    board = str(_write_tht_steiner_board(tmp_path))
+    plan = _plan(board, nets=["SEALEDTREE"], options=_options(max_iterations=5))
+    assert plan["success"] is True
+    plan_by_id = {entry["subnet_id"]: entry for entry in plan["unrouted"]}
+    assert len(plan_by_id) == 3
+    for plan_entry in plan_by_id.values():
+        assert plan_entry["reason_code"] == "steiner_branch_incomplete"
+        assert plan_entry["failure_category"] == "planner_region_graph_gap"
+        assert plan_entry["failure_group"] == "planner_region_graph_gap"
+        assert plan_entry["suggested_action"] == routing_tools._unrouted_hint(
+            plan_entry["reason"], plan_entry["reason_code"]
+        )
+        assert "withheld" in plan_entry["suggested_action"]
+    target_id = sorted(plan_by_id)[0]
+    before_bytes = Path(board).read_bytes()
+    before_hash = _sha256(board)
+
+    preflight = _preflight(tools, plan["plan_id"], board)
+    assert preflight["success"] is True
+    assert preflight["summary"]["blocked"] == 3
+    assert preflight["summary"]["planning_unrouted"] == 3
+    preflight_by_id = {record["subnet_id"]: record for record in preflight["results"]}
+    for sid, plan_entry in plan_by_id.items():
+        record = preflight_by_id[sid]
+        assert record["status"] == "blocked"
+        assert record["feasible"] is False
+        assert record["blocking_class"] == "planning_unrouted"
+        assert record["blocking_reason"] == plan_entry["reason"]
+        assert record["reason_code"] == plan_entry["reason_code"]
+        assert record["failure_category"] == plan_entry["failure_category"]
+        assert record["failure_group"] == plan_entry["failure_group"]
+        assert record["suggested_action"] == plan_entry["suggested_action"]
+
+    executed = _execute(tools, plan["plan_id"], board, selector={"subnet_ids": [target_id]})
+    assert executed["success"] is False
+    assert executed["written"] is False
+    assert executed["written_ids"] == []
+    assert executed["failed_ids"] == [target_id]
+    exec_record = executed["results"][0]
+    plan_entry = plan_by_id[target_id]
+    assert exec_record["status"] == "unrouted"
+    assert exec_record["reason"] == plan_entry["reason"]
+    assert exec_record["reason_code"] == plan_entry["reason_code"]
+    assert exec_record["failure_category"] == plan_entry["failure_category"]
+    assert exec_record["failure_group"] == plan_entry["failure_group"]
+    assert exec_record["suggested_action"] == plan_entry["suggested_action"]
+    assert Path(board).read_bytes() == before_bytes
+    assert _sha256(board) == before_hash
+    assert not Path(board + ".bak").exists()
+
+
+def test_pad_isolated_reason_code_and_hint_parity_across_plan_preflight_execute(tools, tmp_path):
+    board = str(_write_oversubscribed(tmp_path, wide_gap=True))
+    plan = _plan(board, nets=["SEALED"], options=_options(max_iterations=1))
+    assert plan["success"] is True
+    assert len(plan["unrouted"]) == 1
+    plan_entry = plan["unrouted"][0]
+    assert plan_entry["reason_code"] == "pad_isolated"
+    assert plan_entry["failure_category"] == "pad_escape_blocked"
+    assert plan_entry["failure_group"] == "pad_escape_blocked"
+    assert "isolated pad" in plan_entry["suggested_action"]
+    assert plan_entry["suggested_action"] == routing_tools._unrouted_hint(
+        plan_entry["reason"], plan_entry["reason_code"]
+    )
+    sid = plan_entry["subnet_id"]
+    before_bytes = Path(board).read_bytes()
+    before_hash = _sha256(board)
+
+    preflight = _preflight(tools, plan["plan_id"], board)
+    assert preflight["success"] is True
+    assert preflight["summary"]["blocked"] == 1
+    assert preflight["summary"]["planning_unrouted"] == 1
+    pre_record = preflight["results"][0]
+    assert pre_record["status"] == "blocked"
+    assert pre_record["feasible"] is False
+    assert pre_record["blocking_class"] == "planning_unrouted"
+    assert pre_record["blocking_reason"] == plan_entry["reason"]
+    assert pre_record["reason_code"] == "pad_isolated"
+    assert pre_record["failure_category"] == "pad_escape_blocked"
+    assert pre_record["failure_group"] == "pad_escape_blocked"
+    assert pre_record["suggested_action"] == plan_entry["suggested_action"]
+
+    executed = _execute(tools, plan["plan_id"], board)
+    assert executed["success"] is False
+    assert executed["written"] is False
+    assert executed["written_ids"] == []
+    assert executed["failed_ids"] == [sid]
+    exec_record = executed["results"][0]
+    assert exec_record["status"] == "unrouted"
+    assert exec_record["reason"] == plan_entry["reason"]
+    assert exec_record["reason_code"] == "pad_isolated"
+    assert exec_record["failure_category"] == "pad_escape_blocked"
+    assert exec_record["failure_group"] == "pad_escape_blocked"
+    assert exec_record["suggested_action"] == plan_entry["suggested_action"]
+    assert Path(board).read_bytes() == before_bytes
+    assert _sha256(board) == before_hash
+    assert not Path(board + ".bak").exists()
 
 
 def test_execute_checkpoint_lifecycle_and_restore(monkeypatch, tools, board_copy):

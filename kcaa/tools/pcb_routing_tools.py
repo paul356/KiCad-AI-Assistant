@@ -1147,6 +1147,208 @@ def _plan_entries(assignment: dict[str, Any]) -> list[dict[str, Any]]:
     return entries
 
 
+def _synthetic_endpoint_xy(endpoint: Any) -> tuple[float, float] | None:
+    """Return a synthetic Steiner endpoint coordinate when present."""
+    if not isinstance(endpoint, dict) or str(endpoint.get("ref")) != "#steiner":
+        return None
+    xy = endpoint.get("xy")
+    if not isinstance(xy, (list, tuple)) or len(xy) < 2:
+        return None
+    try:
+        x = float(xy[0])
+        y = float(xy[1])
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x) or not math.isfinite(y):
+        return None
+    return (x, y)
+
+
+def _plan_steiner_groups(entries: list[dict[str, Any]]) -> list[list[str]]:
+    """Group plan subnet ids by connected synthetic Steiner branch points."""
+    parent: dict[tuple[str, float, float], tuple[str, float, float]] = {}
+    incident: dict[tuple[str, float, float], list[str]] = {}
+
+    def find(point: tuple[str, float, float]) -> tuple[str, float, float]:
+        while parent[point] != point:
+            parent[point] = parent[parent[point]]
+            point = parent[point]
+        return point
+
+    def union(left: tuple[str, float, float], right: tuple[str, float, float]) -> None:
+        root_left = find(left)
+        root_right = find(right)
+        if root_left != root_right:
+            parent[root_right] = root_left
+
+    for entry in entries:
+        net = str(entry.get("net", ""))
+        subnet_id = str(entry.get("subnet_id") or _plan_subnet_id(entry))
+        synthetic: list[tuple[str, float, float]] = []
+        for endpoint_key in ("from", "to"):
+            xy = _synthetic_endpoint_xy(entry.get(endpoint_key))
+            if xy is not None:
+                synthetic.append((net, round(xy[0], 6), round(xy[1], 6)))
+        if not synthetic:
+            continue
+        for point in synthetic:
+            parent.setdefault(point, point)
+            incident.setdefault(point, []).append(subnet_id)
+        if len(synthetic) == 2:
+            union(synthetic[0], synthetic[1])
+
+    grouped: dict[tuple[str, float, float], set[str]] = {}
+    for point, subnet_ids in incident.items():
+        grouped.setdefault(find(point), set()).update(subnet_ids)
+    ordered = [sorted(subnet_ids) for subnet_ids in grouped.values()]
+    ordered.sort()
+    return ordered
+
+
+def _entry_steiner_complete(entry: dict[str, Any]) -> bool:
+    return (
+        entry.get("status") == "planned"
+        and bool(entry.get("path"))
+        and not bool(entry.get("withheld"))
+    )
+
+
+def _steiner_group_complete(entries_by_id: dict[str, dict[str, Any]], group_ids: list[str]) -> bool:
+    return all(
+        sid in entries_by_id and _entry_steiner_complete(entries_by_id[sid]) for sid in group_ids
+    )
+
+
+def _steiner_group_incomplete_reason(
+    entries_by_id: dict[str, dict[str, Any]], group_ids: list[str]
+) -> str:
+    """Return the #545 group reason for an incomplete Steiner branch."""
+    for sid in group_ids:
+        entry = entries_by_id.get(sid) or {}
+        if str(entry.get("reason_code", "")) == "steiner_branch_incomplete" and entry.get("reason"):
+            return str(entry["reason"])
+
+    points: set[tuple[float, float]] = set()
+    for sid in group_ids:
+        entry = entries_by_id.get(sid) or {}
+        for endpoint_key in ("from", "to"):
+            xy = _synthetic_endpoint_xy(entry.get(endpoint_key))
+            if xy is not None:
+                points.add((round(xy[0], 6), round(xy[1], 6)))
+    point_list = sorted(points)
+    branch_text = ", ".join(f"({x:g}, {y:g})" for x, y in point_list) if point_list else "unknown"
+    missing = [
+        sid
+        for sid in group_ids
+        if sid not in entries_by_id or not _entry_steiner_complete(entries_by_id[sid])
+    ]
+    details: list[str] = []
+    for sid in missing:
+        entry = entries_by_id.get(sid) or {}
+        from_entry = entry.get("from")
+        to_entry = entry.get("to")
+        from_xy = _synthetic_endpoint_xy(from_entry)
+        to_xy = _synthetic_endpoint_xy(to_entry)
+        if from_xy is not None and to_xy is not None:
+            peer = f"branch ({to_xy[0]:g}, {to_xy[1]:g})"
+        elif from_xy is not None and isinstance(to_entry, dict):
+            peer = f"{to_entry.get('ref')}.{to_entry.get('pad')}"
+        elif isinstance(from_entry, dict):
+            peer = f"{from_entry.get('ref')}.{from_entry.get('pad')}"
+        else:
+            peer = sid
+        details.append(f"{peer}: {entry.get('reason') or 'unrouted'}")
+    detail_text = "; ".join(details) if details else "unrouted"
+    return (
+        f"Steiner branch at {branch_text} is incomplete "
+        f"({len(missing)} of {len(group_ids)} legs unrouted; {detail_text}); "
+        "all sibling legs withheld to avoid writing a dangling partial branch"
+    )
+
+
+def _plan_steiner_group_index(
+    entries: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
+    entries_by_id = {str(entry["subnet_id"]): entry for entry in entries}
+    groups = _plan_steiner_groups(entries)
+    group_by_id = {sid: group for group in groups for sid in group}
+    return entries_by_id, group_by_id
+
+
+def _incomplete_steiner_group_reason(
+    entry: dict[str, Any],
+    entries_by_id: dict[str, dict[str, Any]],
+    group_by_id: dict[str, list[str]],
+) -> str | None:
+    group_ids = group_by_id.get(str(entry.get("subnet_id", "")))
+    if not group_ids:
+        return None
+    if _steiner_group_complete(entries_by_id, group_ids):
+        return None
+    return _steiner_group_incomplete_reason(entries_by_id, group_ids)
+
+
+def _normalize_incomplete_steiner_assignment(
+    subnets: list[dict[str, Any]], unrouted: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Enforce all-or-nothing Steiner groups on a merged raw assignment."""
+    planned_entries = [dict(entry, status="planned") for entry in subnets]
+    unrouted_entries = [dict(entry, status="unrouted") for entry in unrouted]
+    entries_by_id: dict[str, dict[str, Any]] = {}
+    planned_ids: set[str] = set()
+    for entry in planned_entries:
+        sid = _plan_subnet_id(entry)
+        entry["subnet_id"] = sid
+        entries_by_id[sid] = entry
+        planned_ids.add(sid)
+    for entry in unrouted_entries:
+        sid = _plan_subnet_id(entry)
+        entry["subnet_id"] = sid
+        entries_by_id[sid] = entry
+
+    normalized_unrouted = {_plan_subnet_id(entry): dict(entry) for entry in unrouted_entries}
+    converted_ids: set[str] = set()
+    groups = _plan_steiner_groups(planned_entries + unrouted_entries)
+    for group_ids in groups:
+        if _steiner_group_complete(entries_by_id, group_ids):
+            continue
+        reason = _steiner_group_incomplete_reason(entries_by_id, group_ids)
+        for sid in group_ids:
+            if sid in planned_ids:
+                old = entries_by_id[sid]
+                normalized_unrouted[sid] = {
+                    "net": old["net"],
+                    "from": dict(old["from"]),
+                    "to": dict(old["to"]),
+                    "subnet_id": sid,
+                    "status": "unrouted",
+                    "reason": reason,
+                    "reason_code": "steiner_branch_incomplete",
+                }
+                converted_ids.add(sid)
+            else:
+                item = normalized_unrouted.get(sid, dict(entries_by_id[sid]))
+                item["reason"] = reason
+                item["reason_code"] = "steiner_branch_incomplete"
+                normalized_unrouted[sid] = item
+
+    new_subnets = [dict(entry) for entry in subnets if _plan_subnet_id(entry) not in converted_ids]
+    new_unrouted: list[dict[str, Any]] = []
+    emitted: set[str] = set()
+    for entry in unrouted:
+        sid = _plan_subnet_id(entry)
+        new_unrouted.append(normalized_unrouted[sid])
+        emitted.add(sid)
+    extra = [
+        normalized_unrouted[sid]
+        for sid in converted_ids
+        if sid not in emitted and sid in normalized_unrouted
+    ]
+    extra.sort(key=_plan_sort_key)
+    new_unrouted.extend(extra)
+    return new_subnets, new_unrouted
+
+
 def _guide_anchor_report(
     entry: dict[str, Any], map_payload: dict[str, Any]
 ) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
@@ -1623,10 +1825,26 @@ def _failure_evidence_text(reason: str, failure_kind: str | None, detail: Any) -
     return " ".join(parts)
 
 
+_PAD_ACCESS_REASON_CODES = frozenset({"no_region", "pad_isolated"})
+
+
+def _classify_unrouted_category(reason: str, reason_code: str | None = None) -> str:
+    """Classify an unrouted entry, preferring the #545 machine-readable code."""
+    code = str(reason_code or "")
+    if code in _PAD_ACCESS_REASON_CODES:
+        return "pad_escape_blocked"
+    if code == "steiner_branch_incomplete":
+        return _classify_failure_text(reason) or "planner_region_graph_gap"
+    if code == "no_path":
+        return _classify_failure_text(reason) or "planner_region_graph_gap"
+    return _classify_failure_text(reason) or "planning_unrouted"
+
+
 def _classify_failure(
     status: str,
     *,
     reason: str = "",
+    reason_code: str | None = None,
     category: str | None = None,
     failure_kind: str | None = None,
     detail: Any = None,
@@ -1635,10 +1853,11 @@ def _classify_failure(
 
     Clearance and obstacle evidence is checked before layer/via heuristics;
     ``failure_group`` is ``None`` for operational/non-geometric categories.
+    Unrouted entries prioritize the #545 ``reason_code`` over text hints.
     """
     if category is None:
         if status == "unrouted":
-            category = _classify_failure_text(str(reason)) or "planning_unrouted"
+            category = _classify_unrouted_category(str(reason), reason_code)
         elif status == "route-failure":
             kind = str(failure_kind or "").lower()
             if "via-site" in kind or "via_site" in kind:
@@ -1666,9 +1885,12 @@ def _classify_failure(
             category = "cancelled"
         else:
             category = status.replace("-", "_")
-    suggestion = _FAILURE_SUGGESTIONS.get(category) or (
-        "inspect the result evidence before deciding the next action"
-    )
+    if status == "unrouted":
+        suggestion = _unrouted_hint(str(reason), reason_code)
+    else:
+        suggestion = _FAILURE_SUGGESTIONS.get(category) or (
+            "inspect the result evidence before deciding the next action"
+        )
     return category, _failure_group_for(category), suggestion
 
 
@@ -1698,8 +1920,10 @@ def _unrouted_hint(reason: str, reason_code: str | None = None) -> str:
             "reduce congestion, then replan or route manually with "
             "pcb_route_pad_to_pad / pcb_route_points"
         )
-    _, _, suggestion = _classify_failure("unrouted", reason=reason)
-    return suggestion
+    category = _classify_unrouted_category(reason, reason_code)
+    return _FAILURE_SUGGESTIONS.get(category) or (
+        "inspect the result evidence before deciding the next action"
+    )
 
 
 def _build_plan_report(
@@ -1806,7 +2030,9 @@ def _build_plan_report(
                     for ex, ey in endpoint_centers
                 )
             ]
-            failure_category, failure_group, _ = _classify_failure("unrouted", reason=reason)
+            failure_category, failure_group, _ = _classify_failure(
+                "unrouted", reason=reason, reason_code=reason_code
+            )
             failure_pads = list(endpoint_descriptors)
             seen_pad_keys = {(str(item.get("ref")), str(item.get("pad"))) for item in failure_pads}
             for pad in nearby:
@@ -2403,6 +2629,7 @@ def _failure_action(
     category: str | None = None,
     suggestion: str | None = None,
     reason: str = "",
+    reason_code: str | None = None,
     failure_kind: str | None = None,
     detail: Any = None,
 ) -> dict[str, str]:
@@ -2410,6 +2637,7 @@ def _failure_action(
     resolved_category, failure_group, default_suggestion = _classify_failure(
         status,
         reason=reason,
+        reason_code=reason_code,
         category=category,
         failure_kind=failure_kind,
         detail=detail,
@@ -2433,6 +2661,7 @@ def _execution_result_stub(entry: dict[str, Any], status: str, **extra: Any) -> 
             _failure_action(
                 status,
                 reason=str(extra.get("reason", "")),
+                reason_code=extra.get("reason_code"),
                 failure_kind=extra.get("failure_kind"),
                 detail=detail,
             )
@@ -2755,6 +2984,7 @@ def _execute_route_plan_sync(
         return payload
     pcb_path = plan.pcb_path
     entry_by_id = {entry["subnet_id"]: entry for entry in plan.entries}
+    _, steiner_group_by_id = _plan_steiner_group_index(plan.entries)
     selected = [entry_by_id[sid] for sid in selected_ids if sid in entry_by_id]
     if _board_identity(pcb_path) != plan.identity:
         executed_ids = sorted(plan.executed)
@@ -2855,6 +3085,22 @@ def _execute_route_plan_sync(
             # are withheld together to avoid writing a dangling partial
             # branch.  Keep the guard ahead of override handling so the
             # execution contract is the same with and without overrides.
+            # Incomplete Steiner groups also block an individually planned
+            # leg when a sibling is withheld/unrouted.
+            incomplete_reason = _incomplete_steiner_group_reason(
+                entry, entry_by_id, steiner_group_by_id
+            )
+            if incomplete_reason is not None:
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "unrouted",
+                        reason=incomplete_reason,
+                        reason_code="steiner_branch_incomplete",
+                    )
+                )
+                failed_ids.append(sid)
+                continue
             if entry.get("status") == "unrouted" or not entry.get("path"):
                 results.append(
                     _execution_result_stub(
@@ -3498,6 +3744,7 @@ def _preflight_route_plan_evaluate(
         )
     board_sha256_before = digest[1]
     entry_by_id = {entry["subnet_id"]: entry for entry in plan.entries}
+    _, steiner_group_by_id = _plan_steiner_group_index(plan.entries)
     selected = [entry_by_id[sid] for sid in selected_ids if sid in entry_by_id]
     layer_names = [str(name) for name in plan.map_payload["layers"]]
     board_pads = _collect_pads(
@@ -3537,6 +3784,7 @@ def _preflight_route_plan_evaluate(
             "status": "blocked",
             "blocking_class": None,
             "blocking_reason": None,
+            "reason_code": None,
             "failure_category": None,
             "failure_group": None,
             "suggested_action": None,
@@ -3575,25 +3823,50 @@ def _preflight_route_plan_evaluate(
             )
             results.append(record)
             continue
+        incomplete_reason = _incomplete_steiner_group_reason(
+            entry, entry_by_id, steiner_group_by_id
+        )
+        if incomplete_reason is not None:
+            category, group, suggestion = _classify_failure(
+                "unrouted",
+                reason=incomplete_reason,
+                reason_code="steiner_branch_incomplete",
+            )
+            record.update(
+                {
+                    "blocking_class": "planning_unrouted",
+                    "blocking_reason": incomplete_reason,
+                    "reason_code": "steiner_branch_incomplete",
+                    "failure_category": category,
+                    "failure_group": group,
+                    "suggested_action": suggestion,
+                }
+            )
+            results.append(record)
+            continue
+        if entry.get("status") == "unrouted" or not entry.get("path"):
+            reason = str(entry.get("reason", "unrouted"))
+            reason_code = str(entry.get("reason_code", "unrouted"))
+            category, group, suggestion = _classify_failure(
+                "unrouted", reason=reason, reason_code=reason_code
+            )
+            record.update(
+                {
+                    "blocking_class": "planning_unrouted",
+                    "blocking_reason": reason,
+                    "reason_code": reason_code,
+                    "failure_category": category,
+                    "failure_group": group,
+                    "suggested_action": suggestion,
+                }
+            )
+            results.append(record)
+            continue
         soft_corridor: dict[str, Any] | None = None
         if override is not None and "waypoints" in override:
             waypoints = [dict(w) for w in override["waypoints"]]
             use_soft_corridor = False
         else:
-            if entry.get("status") == "unrouted" or not entry.get("path"):
-                reason = str(entry.get("reason", "unrouted"))
-                category, group, suggestion = _classify_failure("unrouted", reason=reason)
-                record.update(
-                    {
-                        "blocking_class": "planning_unrouted",
-                        "blocking_reason": reason,
-                        "failure_category": category,
-                        "failure_group": group,
-                        "suggested_action": suggestion,
-                    }
-                )
-                results.append(record)
-                continue
             waypoints = []
             soft_corridor = _soft_corridor_payload(entry, plan.map_payload)
             use_soft_corridor = True
@@ -3945,6 +4218,22 @@ def _replan_route_plan_sync(
                 "invalid_argument",
                 f"unknown subnet_id(s): {', '.join(unknown)}",
             )
+        requested_set = set(requested_subnet_ids)
+        for group_ids in _plan_steiner_groups(plan.entries):
+            if not requested_set.intersection(group_ids):
+                continue
+            executed_in_group = [sid for sid in group_ids if sid in plan.executed]
+            remaining_in_group = [sid for sid in group_ids if sid not in plan.executed]
+            if executed_in_group and remaining_in_group:
+                return _replan_error_payload(
+                    plan_id,
+                    pcb_path,
+                    "invalid_argument",
+                    "Steiner branch group ["
+                    f"{', '.join(group_ids)}] has executed legs mixed with non-executed "
+                    "siblings; no partial Steiner group can be replanned; create a fresh "
+                    "plan with pcb_route_plan after review",
+                )
         executed_requested = sorted(set(requested_subnet_ids) & plan.executed)
         if executed_requested:
             return _replan_error_payload(
@@ -3955,6 +4244,34 @@ def _replan_route_plan_sync(
             )
         wanted = set(requested_subnet_ids)
         selected_entries = [entry for entry in plan.entries if entry["subnet_id"] in wanted]
+
+    selected_id_set = {entry["subnet_id"] for entry in selected_entries}
+    for group_ids in _plan_steiner_groups(plan.entries):
+        selected_in_group = [sid for sid in group_ids if sid in selected_id_set]
+        if not selected_in_group:
+            continue
+        executed_in_group = [sid for sid in group_ids if sid in plan.executed]
+        remaining_in_group = [sid for sid in group_ids if sid not in plan.executed]
+        group_label = ", ".join(group_ids)
+        if executed_in_group and remaining_in_group:
+            return _replan_error_payload(
+                plan_id,
+                pcb_path,
+                "invalid_argument",
+                "Steiner branch group ["
+                f"{group_label}] has executed legs mixed with non-executed siblings; "
+                "no partial Steiner group can be replanned; create a fresh plan with "
+                "pcb_route_plan after review",
+            )
+        missing_siblings = [sid for sid in remaining_in_group if sid not in selected_id_set]
+        if missing_siblings:
+            return _replan_error_payload(
+                plan_id,
+                pcb_path,
+                "invalid_argument",
+                "Steiner branch group is all-or-nothing; select all sibling legs together: "
+                f"{group_label} (missing siblings: {', '.join(missing_siblings)})",
+            )
 
     if raw_options is not None and not isinstance(raw_options, dict):
         return _replan_error_payload(
@@ -4069,6 +4386,9 @@ def _replan_route_plan_sync(
         for entry in (new_assignment.get("unrouted") or [])
         if _plan_subnet_id(entry) in selected_set
     ]
+    merged_subnets, merged_unrouted = _normalize_incomplete_steiner_assignment(
+        merged_subnets, merged_unrouted
+    )
     merged_assignment = dict(old_assignment)
     merged_assignment["congestion_map"] = new_map
     merged_assignment["subnets"] = merged_subnets
@@ -4099,21 +4419,26 @@ def _replan_route_plan_sync(
     )
     selected_subnet_reports = [item for item in all_subnets if item["subnet_id"] in selected_set]
     selected_unrouted_reports = [item for item in all_unrouted if item["subnet_id"] in selected_set]
+    final_entries_by_id = {entry["subnet_id"]: entry for entry in merged_entries}
     superseded_entries: list[dict[str, Any]] = []
     for old_entry in selected_entries:
         sid = old_entry["subnet_id"]
-        new_entry = new_entries_by_id[sid]
+        new_entry = final_entries_by_id[sid]
         old_status = str(old_entry.get("status", "unrouted"))
         new_status = str(new_entry.get("status", "unrouted"))
         old_category = old_entry.get("failure_category")
         if old_category is None and old_status == "unrouted":
             old_category = _classify_failure(
-                "unrouted", reason=str(old_entry.get("reason", "unrouted"))
+                "unrouted",
+                reason=str(old_entry.get("reason", "unrouted")),
+                reason_code=str(old_entry.get("reason_code", "unrouted")),
             )[0]
         new_category = new_entry.get("failure_category")
         if new_category is None and new_status == "unrouted":
             new_category = _classify_failure(
-                "unrouted", reason=str(new_entry.get("reason", "unrouted"))
+                "unrouted",
+                reason=str(new_entry.get("reason", "unrouted")),
+                reason_code=str(new_entry.get("reason_code", "unrouted")),
             )[0]
         superseded_entries.append(
             {
@@ -4124,7 +4449,9 @@ def _replan_route_plan_sync(
                 "new_failure_category": new_category,
             }
         )
-    failed_ids = [sid for sid in selected_ids if new_entries_by_id[sid].get("status") == "unrouted"]
+    failed_ids = [
+        sid for sid in selected_ids if final_entries_by_id[sid].get("status") == "unrouted"
+    ]
     executed_ids = sorted(plan.executed)
     remaining_ids = [
         entry["subnet_id"] for entry in merged_entries if entry["subnet_id"] not in plan.executed

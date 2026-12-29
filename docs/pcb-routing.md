@@ -410,10 +410,10 @@ reason instead of a generic path failure:
 | `no_path` | Source and target region cells are in separate positive-capacity components (blocked by copper/keepout/board outline); clear/move blocking copper/footprints, adjust the corridor or route manually. |
 | `unrouted` | Fallback for an assignment failure without a more specific classification. |
 
-Deterministic #544 regression fixture (`tht_steiner`, derived from the
-in-repository routing fixture):
+Deterministic THT/Steiner regression fixture (`tht_steiner`, derived from
+the in-repository routing fixture):
 
-| Net (subnets) | Before #544 | After #544 | Notes |
+| Net (subnets) | Before fix | After fix | Notes |
 | --- | --- | --- | --- |
 | `THT_A` (1) | 0/1 planned | 1/1 planned | THT connector pad on a grid-line corner; centre cell was isolated by its own clearance body. |
 | `THT_B` (1) | 0/1 planned | 1/1 planned | Same THT pad-isolation pattern. |
@@ -606,8 +606,12 @@ PNS dry-run request, soft-corridor/override semantics and gates as
 `pcb_route_execute` (waypoint, allowed-layer, via-budget, soft-corridor
 tube and via-check gates), without writing copper.  Per result:
 `subnet_id`, `net`, `feasible`, `status` (`feasible` / `blocked` /
-`skipped`), `blocking_class`, `blocking_reason`, `failure_category`,
-`failure_group`, `suggested_action`, `corridor`, `allowed_layers`,
+`skipped`), `blocking_class`, `blocking_reason`, `reason_code` (for
+planning-unrouted entries), `failure_category`, `failure_group` (with
+`#545` reason-code priority: `pad_isolated`/`no_region` ->
+`pad_escape_blocked`, `steiner_branch_incomplete` via branch root cause),
+`suggested_action` (matching the plan's `_unrouted_hint` for the same
+entry), `corridor`, `allowed_layers`,
 `preferred_layers`, `via_budget`, `pads`, `refs` / `nearby_refs`,
 `hotspots`, `failure_context` and route evidence (`route`,
 `violated_waypoints`, `outside_point`, `disallowed_layers`,
@@ -656,6 +660,11 @@ replanned = await pcb_route_replan(
   previously failed/unrouted ones.  An explicit list must be non-empty,
   contain only strings known to the plan and may not include already
   executed ids (rejected with `invalid_argument` and no mutation).
+  Steiner branch groups are all-or-nothing: an explicit selection that
+  intersects a group must include every non-executed sibling leg together,
+  and a group with executed legs mixed with non-executed siblings is refused
+  with `invalid_argument` (no partial Steiner group can be replanned;
+  create a fresh plan after review), leaving the plan and board unchanged.
 * `options` is an optional partial dict merged over `plan.options` and
   validated before use.  Only Stage-B negotiation knobs may change during
   replan: `max_iterations`, `stagnation_patience`, `pres_fac_init`,
@@ -665,11 +674,17 @@ replanned = await pcb_route_replan(
   `invalid_argument` (actionable message to create a fresh plan with
   `pcb_route_plan`) and leave the plan unchanged.  The existing plan grid
   map is kept authoritative so unselected entries' corridors cannot shift.
-  Stage B is recomputed for the selected entries on the current board
-  using `subnet_filter` (including Steiner endpoints); if the new
-  decomposition no longer matches a selected old subnet the call fails
-  with `reason: "replan_failed"` and leaves the plan unchanged — it never
-  silently drops an entry.
+  Selective replan reuses the existing Stage-A grid/map and recomputes
+  Stage B only for selected remaining entries on the current board using
+  `subnet_filter` (including Steiner endpoints); if the new decomposition
+  no longer matches a selected old subnet the call fails with
+  `reason: "replan_failed"` and leaves the plan unchanged — it never
+  silently drops an entry.  The merged assignment is normalized so every
+  Steiner branch is either completely planned or completely withheld with
+  `reason_code: "steiner_branch_incomplete"`.  Execute and preflight also
+  refuse to route or dry-run a Steiner leg whose plan-level branch group is
+  incomplete (returning `reason_code: "steiner_branch_incomplete"` and the
+  #545 sibling-legs hint), even with explicit waypoint overrides.
 * Response: `success`, `plan_id`, `pcb_path`, `replanned_subnet_ids`,
   `superseded_subnet_ids` (all selected old entries replaced),
   `superseded_entries` (`subnet_id`, `old_status`/`new_status`,
@@ -713,8 +728,11 @@ taxonomy.  Non-goals and remaining follow-ups:
   vias within a larger budget remains out of scope (the soft corridor
   still fixes the planned layer sequence/count).
 * **P2:** placement-routing feedback and routing metrics remain a
-  separate follow-up; #544 THT/Steiner gaps and strict MCP bool option
-  validation are separate follow-ups too.
+  separate follow-up.  The merged baseline already includes the THT/Steiner
+  planning fixes, strict boolean option validation (`StrictBool`) and
+  version `0.2.17`; no automatic DRC→rework loop, unchanged manual routing
+  primitives and no one-shot convergence requirement remain the scope
+  boundaries above.
 
 ## Measuring copper length
 
