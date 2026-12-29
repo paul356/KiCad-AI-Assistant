@@ -97,11 +97,15 @@ plan executes as a no-op with no checkpoint.
      without writing copper, `.bak` or checkpoints and without mutating or
      pruning the plan registry.  It reports per-subnet feasibility and
      `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
-     `actionable_constraint`), blocking reason, corridor/layer/via/pad/ref
-     evidence, `failure_category`/`failure_group`/`suggested_action` and
-     board hashes before/after, catching unrealizable guides before any
-     partial copper write.  Malformed/incomplete plan entries return a
-     structured blocked result with `reason_code`/`failure_category`
+      `actionable_constraint`), blocking reason, effective
+      `edge_clearance_mm`, corridor/layer/via/pad/ref evidence,
+      `failure_category`/`failure_group`/`suggested_action` and board
+      hashes before/after, catching unrealizable guides before any partial
+      copper write.  Board-edge constraints are actionable
+    `board_edge` / `clearance_violation` failures with
+    `constraint: "board_edge"`; preflight writes nothing.
+    Malformed/incomplete plan entries return a structured blocked result
+    with `reason_code`/`failure_category`
      `invalid_plan_entry` and `failure_group: null`; unexpected router
      exceptions become structured blocked results (`failure_kind:
      "internal-error"`) instead of escaping; neither aborts sibling
@@ -143,7 +147,10 @@ plan executes as a no-op with no checkpoint.
      structured `route-failure` with `failure_category:
      "invalid_plan_entry"`, `failure_group: null` and `suggested_action`;
      unexpected router exceptions return `failure_kind: "internal-error"`;
-     neither aborts the selected sibling subnets.  Execute lazily saves a
+     board-edge failures return structured `failure_category: "board_edge"`,
+     `failure_group: "clearance_violation"`, `failure_kind: "board-edge"`,
+     `constraint: "board_edge"` and write no violating copper; neither
+     aborts the selected sibling subnets.  Execute lazily saves a
      byte-exact automatic checkpoint immediately before the first actual
      copper write and returns `checkpoint_id`, checkpoint/board hashes and
      `restore_guidance`; calls that write no copper (including a
@@ -202,6 +209,21 @@ plan executes as a no-op with no checkpoint.
      Manual primitives (`pcb_route_pad_to_pad`, `pcb_route_points`,
      diff-pair) keep `RouteRequest.clearance=None` and their old
      design-rule-only behavior.  Stage A/B coarse planning is unchanged.
+   - Stage-C board-edge clearance (#560): optional plan option
+     `edge_clearance_mm` (finite non-negative non-boolean) resolves against
+     the project `copper_edge_clearance` as `max(project, explicit)` (never
+     weaker); without project rules the explicit value applies, otherwise
+     KiCad's default 0.5 mm; malformed `.kicad_pro` still fails loudly.
+     The effective value is reported in plan/summary, preflight/execute and
+     `RouteResult`.  Stage-C tracks, arcs, waypoint/branch junctions and
+     vias keep their copper edge (`width/2 + edge_clearance` or via radius
+     plus edge clearance) inside the Edge.Cuts outline and away from cutouts,
+     while endpoint pad-zone exemptions for edge-mounted pads are preserved.
+     Preflight/execute classify unavoidable edge constraints as
+     `failure_category: "board_edge"`,
+     `failure_group: "clearance_violation"`, `failure_kind: "board-edge"`,
+     `constraint: "board_edge"` and write no violating copper; there is no
+     automatic retry/rework.
    - P1 (#543) covers preflight/dry-run, selective replan, automatic
      checkpoints/restore guidance, iteration control and the failure
      taxonomy.  P2 placement-routing feedback and extra Stage-C layer/via

@@ -26,8 +26,9 @@ Two layers of rules are enforced:
    * ``min_clearance``           — the via pad ring, buffered by this
                                    distance, must not overlap any
                                    foreign-net track / pad / via
-   * ``copper_edge_clearance``   — via centre must stay this far
-                                   inside the board outline
+   * ``copper_edge_clearance``   — via copper edge (radius included) must
+                                   stay this far inside the board outline
+                                   and away from Edge.Cuts cutouts
 
    Any of those rules failing produces a "drc" violation.
 
@@ -89,9 +90,16 @@ def check_vias(
     pcb_path: str,
     vias: list[ProposedVia],
     *,
+    edge_clearance_mm: float | None = None,
     cancel: CancelToken | None = None,
 ) -> list[Violation]:
     """Run all pre-flight checks.  Returns an empty list when everything's OK.
+
+    ``edge_clearance_mm`` optionally supplies an effective explicit
+    board-edge clearance (for example a Stage-C plan option); the rule used
+    is always ``max(project_copper_edge_clearance, edge_clearance_mm)`` so an
+    explicit value can never weaken the project design rules.  When omitted
+    the project rule alone is used.
 
     Raises nothing on bad data — failures are returned as :class:`Violation`
     records so the caller can format a single error message and reject the
@@ -162,7 +170,17 @@ def check_vias(
     for i, via in enumerate(vias):
         if i % 64 == 0:
             check_cancel(cancel, "via-check")
-        violations.extend(_check_position(i, via, world, board, vias, cancel=cancel))
+        violations.extend(
+            _check_position(
+                i,
+                via,
+                world,
+                board,
+                vias,
+                edge_clearance_mm=edge_clearance_mm,
+                cancel=cancel,
+            )
+        )
 
     return violations
 
@@ -306,6 +324,7 @@ def _check_position(
     board: dict[str, float],
     batch: list[ProposedVia],
     *,
+    edge_clearance_mm: float | None = None,
     cancel: CancelToken | None = None,
 ) -> list[Violation]:
     out: list[Violation] = []
@@ -424,33 +443,58 @@ def _check_position(
                 )
 
     # ------------------------------------------------------------------
-    # 3. Board edge: via center must stay inside the outline with the
-    #    required copper-edge clearance.
+    # 3. Board edge: the via's copper edge (radius + required edge
+    #    clearance) must stay inside the outline and away from cutouts.
+    #    An explicit Stage-C value can only raise the rule (max
+    #    precedence), never weaken project design rules.
     # ------------------------------------------------------------------
-    edge_clear = float(board.get("copper_edge_clearance") or 0.0)
+    project_edge = float(board.get("copper_edge_clearance") or 0.0)
+    if edge_clearance_mm is not None:
+        edge_clear = max(project_edge, float(edge_clearance_mm))
+    else:
+        edge_clear = project_edge
+    via_radius = via.diameter / 2.0
+    edge_inset = edge_clear + via_radius
+    edge_violated = False
     if world.board_bbox is not None:
         minx, miny, maxx, maxy = world.board_bbox
-        if (
-            via.x < minx + edge_clear
-            or via.x > maxx - edge_clear
-            or via.y < miny + edge_clear
-            or via.y > maxy - edge_clear
-        ):
-            out.append(
-                Violation(
-                    index,
-                    "board_edge",
-                    f"via at ({via.x}, {via.y}) is outside the board outline "
-                    f"({minx}, {miny})-({maxx}, {maxy}) "
-                    f"with required edge clearance {edge_clear} mm",
-                    {
-                        "x": via.x,
-                        "y": via.y,
-                        "board_bbox": [minx, miny, maxx, maxy],
-                        "edge_clearance": edge_clear,
-                    },
-                )
+        edge_shape = world.board_shape or world.board_outline
+        if edge_shape is not None and not edge_shape.is_empty:
+            allowed = edge_shape.buffer(-edge_inset)
+            inside = (
+                allowed is not None and not allowed.is_empty and allowed.covers(Point(via.x, via.y))
             )
+        else:
+            inside = (
+                minx + edge_inset <= via.x <= maxx - edge_inset
+                and miny + edge_inset <= via.y <= maxy - edge_inset
+            )
+        if inside:
+            point = Point(via.x, via.y)
+            for obs in world.obstacles:
+                if obs.kind != "opening" or obs.shape.is_empty:
+                    continue
+                if float(obs.shape.distance(point)) < edge_inset - 1e-9:
+                    inside = False
+                    break
+        edge_violated = not inside
+    if edge_violated:
+        out.append(
+            Violation(
+                index,
+                "board_edge",
+                f"via at ({via.x}, {via.y}) is outside the board outline "
+                f"({minx}, {miny})-({maxx}, {maxy}) "
+                f"with required edge clearance {edge_clear} mm",
+                {
+                    "x": via.x,
+                    "y": via.y,
+                    "board_bbox": [minx, miny, maxx, maxy],
+                    "edge_clearance": edge_clear,
+                    "via_radius": via_radius,
+                },
+            )
+        )
 
     # ------------------------------------------------------------------
     # 4. Pad ring collision on each copper layer the via occupies.

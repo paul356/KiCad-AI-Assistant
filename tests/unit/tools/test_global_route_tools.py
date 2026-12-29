@@ -396,7 +396,7 @@ def _fake_route_outside_guide(req, data):
 def _allow_vias(monkeypatch) -> list:
     checked: list = []
 
-    def fake_check(pcb_path, vias, *, cancel=None):
+    def fake_check(pcb_path, vias, *, edge_clearance_mm=None, cancel=None):
         checked.extend(vias)
         return []
 
@@ -1450,7 +1450,7 @@ def test_execute_via_violation_writes_nothing(monkeypatch, tools, board_copy):
         ]
         return _fake_route_follow(req, data, extra_vias=extra)
 
-    def rejecting_check(pcb_path, vias, *, cancel=None):
+    def rejecting_check(pcb_path, vias, *, edge_clearance_mm=None, cancel=None):
         return [Violation(0, "via", "blocked by test", {})]
 
     monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
@@ -2855,7 +2855,7 @@ def test_preflight_route_cancelled_returns_structured_payload(monkeypatch, tools
             ],
         )
 
-    def cancelling_gate(pcb_path, vias, *, cancel=None):
+    def cancelling_gate(pcb_path, vias, *, edge_clearance_mm=None, cancel=None):
         raise RouteCancelled("gate cancelled")
 
     monkeypatch.setattr(routing_tools, "auto_route_pair", via_route)
@@ -5206,3 +5206,239 @@ def test_replan_rejects_existing_malformed_entry_without_mutation(tools, board_c
         assert _sha256(board_copy) == before_hash
     assert not Path(board_copy + ".bak").exists()
     assert not Path(board_copy).with_name("route-checkpoints").exists()
+
+
+def _edge_clearance_board(
+    tmp_path: Path,
+    *,
+    height: float = 20.0,
+    pad_y: float = 2.0,
+    project_edge: float | None = None,
+    name: str = "edge_clearance.kicad_pcb",
+) -> str:
+    pcb = """(kicad_pcb
+\t(version 20260206)
+\t(generator "test")
+\t(layers
+\t\t(0 "F.Cu" signal)
+\t\t(31 "B.Cu" signal)
+\t\t(44 "Edge.Cuts" user)
+\t)
+\t(net "VCC")
+\t(footprint "R"
+\t\t(layer "F.Cu")
+\t\t(at 4.0 %s 0.0)
+\t\t(property "Reference" "R1")
+\t\t(pad "1" smd rect
+\t\t\t(at 0.0 0.0)
+\t\t\t(size 0.5 0.5)
+\t\t\t(layers "F.Cu" "F.Mask")
+\t\t\t(net "VCC")
+\t\t)
+\t)
+\t(footprint "R"
+\t\t(layer "F.Cu")
+\t\t(at 16.0 %s 0.0)
+\t\t(property "Reference" "R2")
+\t\t(pad "1" smd rect
+\t\t\t(at 0.0 0.0)
+\t\t\t(size 0.5 0.5)
+\t\t\t(layers "F.Cu" "F.Mask")
+\t\t\t(net "VCC")
+\t\t)
+\t)
+\t(gr_rect
+\t\t(start 0.0 0.0)
+\t\t(end 20.0 %s)
+\t\t(stroke (width 0.1) (type solid))
+\t\t(fill none)
+\t\t(layer "Edge.Cuts")
+\t)
+)
+"""
+    pcb = pcb.replace("%s", str(pad_y), 2).replace("%s", str(height), 1)
+    path = tmp_path / name
+    path.write_text(pcb, encoding="utf-8")
+    if project_edge is not None:
+        rules = {
+            "min_clearance": 0.2,
+            "min_track_width": 0.25,
+            "min_via_diameter": 0.6,
+            "min_through_hole_diameter": 0.3,
+            "min_copper_edge_clearance": project_edge,
+        }
+        path.with_suffix(".kicad_pro").write_text(
+            json.dumps(
+                {
+                    "board": {"design_settings": {"rules": rules}},
+                    "net_settings": {
+                        "classes": [
+                            {
+                                "name": "Default",
+                                "track_width": 0.25,
+                                "clearance": 0.2,
+                                "via_diameter": 0.6,
+                                "via_drill": 0.3,
+                            }
+                        ],
+                        "netclass_patterns": [],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+    return str(path)
+
+
+def test_plan_edge_clearance_defaults_precedence_and_validation(tmp_path, tools):
+    pcb = _edge_clearance_board(tmp_path, pad_y=2.0, project_edge=None)
+    before_bytes = Path(pcb).read_bytes()
+
+    default_plan = _plan(pcb, options=_options(max_iterations=1))
+    assert default_plan["success"] is True, default_plan
+    assert default_plan["edge_clearance_mm"] == pytest.approx(0.5)
+    assert default_plan["summary"]["edge_clearance_mm"] == pytest.approx(0.5)
+    assert "edge_clearance_mm" not in default_plan["options"]
+
+    explicit_plan = _plan(pcb, options=_options(max_iterations=1, edge_clearance_mm=0.8))
+    assert explicit_plan["success"] is True, explicit_plan
+    assert explicit_plan["edge_clearance_mm"] == pytest.approx(0.8)
+    assert explicit_plan["summary"]["edge_clearance_mm"] == pytest.approx(0.8)
+    assert explicit_plan["options"]["edge_clearance_mm"] == pytest.approx(0.8)
+
+    # Add project rules; explicit can raise but never weaken them.
+    rules = {
+        "min_clearance": 0.2,
+        "min_track_width": 0.25,
+        "min_via_diameter": 0.6,
+        "min_through_hole_diameter": 0.3,
+        "min_copper_edge_clearance": 0.6,
+    }
+    Path(pcb).with_suffix(".kicad_pro").write_text(
+        json.dumps(
+            {
+                "board": {"design_settings": {"rules": rules}},
+                "net_settings": {
+                    "classes": [
+                        {
+                            "name": "Default",
+                            "track_width": 0.25,
+                            "clearance": 0.2,
+                            "via_diameter": 0.6,
+                            "via_drill": 0.3,
+                        }
+                    ],
+                    "netclass_patterns": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    project_only = _plan(pcb, options=_options(max_iterations=1))
+    assert project_only["edge_clearance_mm"] == pytest.approx(0.6)
+    lower = _plan(pcb, options=_options(max_iterations=1, edge_clearance_mm=0.2))
+    assert lower["edge_clearance_mm"] == pytest.approx(0.6)
+    higher = _plan(pcb, options=_options(max_iterations=1, edge_clearance_mm=0.9))
+    assert higher["edge_clearance_mm"] == pytest.approx(0.9)
+
+    for bad in (True, -0.1, math.nan, math.inf, "0.5"):
+        invalid = _plan(pcb, options=_options(edge_clearance_mm=bad))
+        assert "error" in invalid, (bad, invalid)
+        assert "edge_clearance_mm" in invalid["error"]
+    assert Path(pcb).read_bytes() == before_bytes
+    assert not Path(pcb + ".bak").exists()
+
+
+def test_plan_edge_clearance_propagates_to_preflight_and_execute(tmp_path, tools, monkeypatch):
+    pcb = _edge_clearance_board(tmp_path, pad_y=2.0, project_edge=None)
+    plan = _plan(pcb, options=_options(max_iterations=1, edge_clearance_mm=0.8))
+    assert plan["success"] is True, plan
+
+    captured: list[RouteRequest] = []
+
+    def fake_route(req, data=None, *, cancel=None):
+        captured.append(req)
+        return _fake_route_follow(req, data)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+
+    replanned = _replan(
+        tools,
+        plan["plan_id"],
+        pcb,
+        options={"edge_clearance_mm": 0.9},
+    )
+    assert replanned["success"] is True, replanned
+    assert replanned["edge_clearance_mm"] == pytest.approx(0.9)
+    assert replanned["summary"]["edge_clearance_mm"] == pytest.approx(0.9)
+    assert replanned["options"]["edge_clearance_mm"] == pytest.approx(0.9)
+
+    preflight = _preflight(tools, plan["plan_id"], pcb)
+    assert preflight["success"] is True, preflight
+    assert preflight["edge_clearance_mm"] == pytest.approx(0.9)
+    assert preflight["results"][0]["edge_clearance_mm"] == pytest.approx(0.9)
+    assert captured and captured[-1].edge_clearance == pytest.approx(0.9)
+
+    executed = _execute(tools, plan["plan_id"], pcb)
+    assert executed["success"] is True, executed
+    assert executed["written"] is True
+    assert executed["edge_clearance_mm"] == pytest.approx(0.9)
+    assert all(req.edge_clearance == pytest.approx(0.9) for req in captured)
+
+
+def test_board_edge_failure_is_structured_and_writes_no_copper(tmp_path, tools):
+    pcb = _edge_clearance_board(tmp_path, height=1.0, pad_y=0.5, project_edge=None)
+    before_bytes = Path(pcb).read_bytes()
+    before_hash = _sha256(pcb)
+    before_mtime = _mtime_ns(pcb)
+    plan = _plan(pcb, options=_options(max_iterations=1))
+    assert plan["success"] is True, plan
+    assert plan["edge_clearance_mm"] == pytest.approx(0.5)
+    assert len(plan["subnets"]) == 1
+    assert plan["unrouted"] == []
+
+    preflight = _preflight(tools, plan["plan_id"], pcb)
+    assert preflight["success"] is True, preflight
+    assert preflight["edge_clearance_mm"] == pytest.approx(0.5)
+    assert preflight["summary"] == {
+        "total": 1,
+        "feasible": 0,
+        "blocked": 1,
+        "skipped": 0,
+        "planning_unrouted": 0,
+        "not_realizable_by_pns": 0,
+        "actionable_constraint": 1,
+    }
+    pre_record = preflight["results"][0]
+    assert pre_record["status"] == "blocked"
+    assert pre_record["blocking_class"] == "actionable_constraint"
+    assert pre_record["failure_category"] == "board_edge"
+    assert pre_record["failure_group"] == "clearance_violation"
+    assert pre_record["failure_kind"] == "board-edge"
+    assert pre_record["constraint"] == "board_edge"
+    assert pre_record["edge_clearance_mm"] == pytest.approx(0.5)
+    assert "suggested_action" in pre_record and pre_record["suggested_action"]
+    assert Path(pcb).read_bytes() == before_bytes
+    assert _sha256(pcb) == before_hash
+    assert _mtime_ns(pcb) == before_mtime
+    assert not Path(pcb + ".bak").exists()
+
+    executed = _execute(tools, plan["plan_id"], pcb)
+    assert executed["success"] is False
+    assert executed["written"] is False
+    assert executed["written_ids"] == []
+    assert executed["edge_clearance_mm"] == pytest.approx(0.5)
+    assert executed["failed_ids"] == [plan["subnets"][0]["subnet_id"]]
+    record = executed["results"][0]
+    assert record["status"] == "route-failure"
+    assert record["failure_category"] == "board_edge"
+    assert record["failure_group"] == "clearance_violation"
+    assert record["failure_kind"] == "board-edge"
+    assert record["constraint"] == "board_edge"
+    assert "suggested_action" in record and record["suggested_action"]
+    assert executed["checkpoint_id"] is None
+    assert Path(pcb).read_bytes() == before_bytes
+    assert _sha256(pcb) == before_hash
+    assert _mtime_ns(pcb) == before_mtime
+    assert not Path(pcb + ".bak").exists()
+    assert not Path(pcb).with_name("route-checkpoints").exists()

@@ -289,7 +289,23 @@ instead of relying on any automatic repair:
    `RouteRequest.clearance=None`); optional Stage A/B knobs:
    `pitch_mm`, `via_diameter_mm`, `via_penalty_mm`, `history_growth`,
    `max_iterations` (default 10), `stagnation_patience` (default 4),
-   `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`.  Small-budget
+   `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`, and optional Stage-C
+   `edge_clearance_mm` (finite non-negative non-boolean; unknown keys and
+   invalid values return `{"error": ...}`).  Effective board-edge clearance
+   is reported as `edge_clearance_mm` at the plan top level/summary and on
+   preflight/execute results: `max(project_copper_edge_clearance,
+   edge_clearance_mm)` when project rules resolve, project value alone when
+   only rules exist, explicit value when project rules are unavailable,
+   otherwise default **0.5 mm**; malformed `.kicad_pro` still fails loudly.
+   Stage-C tracks, arcs, waypoint/branch junctions and vias keep their
+   copper edge (`width / 2 + edge_clearance`; via radius plus edge
+   clearance) inside the Edge.Cuts outline and away from cutouts, preserving
+   endpoint pad-zone exemptions for edge-mounted pads; `check_vias` uses
+   `max(project_edge, edge_clearance_mm)`.  Unavoidable edge constraints
+   fail with `failure_category: "board_edge"`,
+   `failure_group: "clearance_violation"`, `failure_kind: "board-edge"`,
+   `constraint: "board_edge"` (`blocking_class: "actionable_constraint"` in
+   preflight) and no violating copper; no automatic retry/rework.  Small-budget
    iterative `plan -> review -> adjust -> plan` is deterministic and
    read-only.  Raw `congestion_map` is only included with
    `include_congestion_map=True`.  `include_congestion_map` and
@@ -305,12 +321,15 @@ instead of relying on any automatic repair:
    reports `feasible`, `status` (`feasible`/`blocked`/`skipped`),
    `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
    `actionable_constraint` or `None`), `blocking_reason`, `reason_code`
-   (for planning-unrouted entries), `failure_category`/`failure_group`
+   (for planning-unrouted entries), `edge_clearance_mm`,
+   `failure_category`/`failure_group`
    (with #545 `reason_code` priority: `pad_isolated`/`no_region` ->
    `pad_escape_blocked`; `steiner_branch_incomplete` via branch root
    cause) and `suggested_action` matching the plan's #545
    `_unrouted_hint`, corridor fields, pads/refs/hotspots and route
-   evidence.  Invalid args, unknown
+   evidence.  Board-edge constraints report `failure_category: "board_edge"`,
+   `failure_group: "clearance_violation"`, `failure_kind: "board-edge"` and
+   `constraint: "board_edge"` without writing copper.  Invalid args, unknown
    plans, stale plans and cancellation (`reason: "cancelled"`, unchanged
    hashes, empty results, no writes) return `success: false` with a stable
    reason; the plan registry is never mutated or pruned (expired plans
@@ -343,9 +362,12 @@ instead of relying on any automatic repair:
    only `allowed_layers` (the corridor layer set) and respect `via_budget`.
    Missed waypoint gates are informational, but a via gate with no
    DRC-clean site (or a transition excluded by `via_pairs`) returns
-   `route-failure` with `failure_category` `via_site_unavailable` /
+    `route-failure` with `failure_category` `via_site_unavailable` /
    `via_transition_not_allowed`, `failure_group`
-   `layer_via_restriction` and `suggested_action`.  Supplying `waypoints`
+   `layer_via_restriction` and `suggested_action`.  Board-edge failures
+   return structured `failure_category: "board_edge"`,
+   `failure_group: "clearance_violation"`, `failure_kind: "board-edge"` and
+   `constraint: "board_edge"` without writing violating copper.  Supplying `waypoints`
    replaces the soft corridor with the explicit anchor-chain contract.
    Execute lazily saves a byte-exact automatic checkpoint immediately
    before the first actual copper write (`checkpoint_id`,
@@ -400,9 +422,11 @@ instead of relying on any automatic repair:
    explicit selection intersecting a group must include all non-executed
    sibling legs together and an executed/non-executed group mix is refused
    (create a fresh plan after review).  Partial `options` are merged over
-   `plan.options` and validated, but only Stage-B negotiation knobs may
-   change (`max_iterations`, `stagnation_patience`, `pres_fac_init`,
-   `pres_fac_mult`, `pres_fac_cap`, `history_growth`, `via_penalty_mm`).
+   `plan.options` and validated, but only Stage-B negotiation knobs and
+   `edge_clearance_mm` may change (`max_iterations`, `stagnation_patience`,
+   `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`, `history_growth`,
+   `via_penalty_mm`, `edge_clearance_mm`); replan reports the effective
+   `edge_clearance_mm`.
    Structural Stage-A options (`pitch_mm`, `track_width_mm`,
    `clearance_mm`, `via_diameter_mm`) require a fresh `pcb_route_plan`
    and are rejected before mutation; the existing Stage-A grid/map stays
