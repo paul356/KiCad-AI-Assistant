@@ -33,6 +33,11 @@ from kcaa.utils.cancellation import CancelToken, check_cancel
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from kcaa.utils.sexp_utils import sym_str as _sym
 
+# Polygon resolution for round caps/joins on track copper.  Segment and arc
+# obstacles must use the same resolution so their geometric approximation is
+# uniform (quad_segs=32 gives <= ~0.038 um sagitta at typical track widths).
+TRACK_COPPER_QUAD_SEGS = 32
+
 ObstacleKind = Literal[
     "footprint",
     "pad",
@@ -230,7 +235,9 @@ def pair_corridor_obstacle(
     """
     if not points or len(points) < 2:
         raise ValueError("pair corridor needs at least two centreline points")
-    shape = LineString(list(points)).buffer(width / 2.0, cap_style="round", quad_segs=32)
+    shape = LineString(list(points)).buffer(
+        width / 2.0, cap_style="round", quad_segs=TRACK_COPPER_QUAD_SEGS
+    )
     return Obstacle(
         shape=shape,
         layers=frozenset(layers),
@@ -373,7 +380,9 @@ def _segment_copper_shape(x1: float, y1: float, x2: float, y2: float, width: flo
     diagonal endpoints (the cap reaches farther toward a nearby route),
     which let the PNS audit accept real DRC violations (#568).
     """
-    return LineString([(x1, y1), (x2, y2)]).buffer(width / 2.0, cap_style="round", quad_segs=32)
+    return LineString([(x1, y1), (x2, y2)]).buffer(
+        width / 2.0, cap_style="round", quad_segs=TRACK_COPPER_QUAD_SEGS
+    )
 
 
 def _arc_obstacle(arc_node: list[Any], net_filter: str | None) -> Obstacle | None:
@@ -417,7 +426,9 @@ def _arc_obstacle(arc_node: list[Any], net_filter: str | None) -> Obstacle | Non
         return None
     if len(sample) < 2:
         return None
-    shape = LineString(sample).buffer(width / 2.0, cap_style="round")
+    shape = LineString(sample).buffer(
+        width / 2.0, cap_style="round", quad_segs=TRACK_COPPER_QUAD_SEGS
+    )
     if shape.is_empty:
         return None
     return Obstacle(

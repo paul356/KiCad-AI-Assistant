@@ -135,7 +135,11 @@ from kcaa.router.router import (
     resolve_route_edge_clearance_mm,
 )
 from kcaa.router.via_check import ProposedVia, check_vias
-from kcaa.router.world_model import _segment_copper_shape, build_world_model
+from kcaa.router.world_model import (
+    TRACK_COPPER_QUAD_SEGS,
+    _segment_copper_shape,
+    build_world_model,
+)
 from kcaa.tools.pcb_length_tools import _resolve_pairs
 from kcaa.tools.render_board_tools import _validate_region, estimate_image_token_cost
 from kcaa.tools.render_route_state import render_route_attempt
@@ -12194,7 +12198,16 @@ def _new_copper_shapes(
             continue
         line = LineString(points)
         shapes.append(
-            (arc.net, arc.layer, "track", line.buffer(arc.width / 2.0, cap_style="round"))
+            (
+                arc.net,
+                arc.layer,
+                "track",
+                line.buffer(
+                    arc.width / 2.0,
+                    cap_style="round",
+                    quad_segs=TRACK_COPPER_QUAD_SEGS,
+                ),
+            )
         )
     for via in vias:
         if via.diameter <= 0:

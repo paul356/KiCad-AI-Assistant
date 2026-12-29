@@ -242,6 +242,28 @@ class TestTrackObstacle:
 
 
 class TestArcObstacle:
+    def test_arc_buffer_uses_track_quad_segs(self, tmp_path):
+        from shapely.geometry import LineString
+
+        from kcaa.router.pns.direction45 import ArcSeg
+
+        arc = [
+            _sym("arc"),
+            [_sym("start"), 0.0, 0.0],
+            [_sym("mid"), 1.0, 1.0],
+            [_sym("end"), 2.0, 0.0],
+            [_sym("width"), 0.3],
+            [_sym("layer"), "F.Cu"],
+            [_sym("net"), "VCC"],
+        ]
+        path = _write_pcb(tmp_path, _make_pcb(arcs=[arc]))
+        o = build_world_model(path).obstacles[0]
+        sample = ArcSeg(start=(0.0, 0.0), mid=(1.0, 1.0), end=(2.0, 0.0), radius=1.0).as_polyline(
+            n=16
+        )
+        expected = LineString(sample).buffer(0.15, cap_style="round", quad_segs=32)
+        assert o.shape.equals_exact(expected, 1e-9)
+
     def test_arc_becomes_track_obstacle(self, tmp_path):
         arc = [
             _sym("arc"),

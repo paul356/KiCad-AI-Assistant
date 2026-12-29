@@ -256,6 +256,9 @@ class TestShovePathFixedSolids:
             net="N2",
             kind="track",
         )
+        expected_fixed = LineString([(0.0, 0.5), (1.0, 1.5)]).buffer(
+            0.125, cap_style="round", quad_segs=512
+        )
         clean = _shove_clear_of_fixed(
             [(0.0, -2.0), (0.0, 2.0)],
             [fixed_track],
@@ -269,7 +272,7 @@ class TestShovePathFixedSolids:
         )
         assert clean is not None
         pushed_copper = LineString(clean).buffer(0.125, cap_style="round", quad_segs=512)
-        assert pushed_copper.distance(fixed_track.shape) >= 0.2 - 1e-6
+        assert pushed_copper.distance(expected_fixed) >= 0.2 - 1e-6
 
     def test_pushed_track_avoids_fixed_pad(self):
         """The shove walkaround only looks at other movable tracks: a

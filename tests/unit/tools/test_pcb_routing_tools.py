@@ -2497,6 +2497,33 @@ def _golden_fixture(tmp_path):
     return str(board)
 
 
+class TestArcCopperResolution:
+    def test_new_copper_shapes_arc_uses_track_quad_segs(self):
+        from shapely.geometry import LineString
+
+        from kcaa.router.path_postprocess import OutputArc
+        from kcaa.router.pns.direction45 import ArcSeg
+        from kcaa.tools.pcb_routing_tools import _new_copper_shapes
+
+        arc = OutputArc(
+            start=(0.0, 0.0),
+            mid=(1.0, 1.0),
+            end=(2.0, 0.0),
+            width=0.3,
+            layer="F.Cu",
+            net="VCC",
+        )
+        shapes = _new_copper_shapes([], [arc], [], ["F.Cu"])
+        assert len(shapes) == 1
+        net, layer, kind, shape = shapes[0]
+        assert (net, layer, kind) == ("VCC", "F.Cu", "track")
+        sample = ArcSeg(start=(0.0, 0.0), mid=(1.0, 1.0), end=(2.0, 0.0), radius=1.0).as_polyline(
+            n=16
+        )
+        expected = LineString(sample).buffer(0.15, cap_style="round", quad_segs=32)
+        assert shape.equals_exact(expected, 1e-9)
+
+
 class TestSingleNetGolden:
     """The pair work must not perturb single-net routing output at all.
 
