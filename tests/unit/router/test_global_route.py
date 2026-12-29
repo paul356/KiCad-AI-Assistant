@@ -17,8 +17,10 @@ from kcaa.router.congestion import build_congestion_map
 from kcaa.router.global_route import (
     _collect_pads,
     _find_path,
+    _logical_pads,
     _Pad,
     _SearchGraph,
+    _select_nets,
     assign_subnets,
     build_subnets,
     guide_to_waypoints,
@@ -1088,6 +1090,35 @@ class TestSubnetCount:
         assert routed | unrouted == {"GND", "VCC"}
         assert len(payload["subnets"]) + len(payload["unrouted"]) == 2
         assert payload["net_selection"] == "all_multi_pad_nets"
+
+    def test_netless_npth_pads_are_ignored_by_collection_and_selection(self):
+        fixture = _UNIT_DIR / "tools" / "fixtures" / "global_route_netless_npth.kicad_pcb"
+        data = load_pcb(str(fixture))
+        pads = _collect_pads(data, {"F.Cu": 0, "B.Cu": 1})
+        assert {pad.ref for pad in pads} == {"R1", "R2"}
+        assert all(pad.net.strip() for pad in pads)
+        assert _select_nets(pads, None) == ["GND", "SIG"]
+        with pytest.raises(ValueError, match=r"unknown net ''"):
+            _select_nets(pads, [""])
+
+    def test_blank_net_pads_are_defensively_skipped(self):
+        blank = [
+            _Pad("H1", "", (5.0, 5.0), ("F.Cu",), ""),
+            _Pad("H2", "", (45.0, 5.0), ("F.Cu",), ""),
+            _Pad("H3", "", (5.0, 25.0), ("F.Cu",), "   "),
+            _Pad("H4", "", (45.0, 25.0), ("F.Cu",), "\t"),
+        ]
+        real = [
+            _Pad("R1", "1", (20.0, 10.0), ("F.Cu",), "SIG"),
+            _Pad("R2", "1", (30.0, 10.0), ("F.Cu",), "SIG"),
+        ]
+        assert _select_nets(blank, None) == []
+        assert _logical_pads(blank) == []
+        assert build_subnets(blank, [""]) == []
+        assert build_subnets(blank + real, ["", "SIG"]) == build_subnets(real, ["SIG"])
+        with pytest.raises(ValueError, match=r"unknown net ''"):
+            _select_nets(blank + real, [""])
+        assert _select_nets(blank + real, None) == ["SIG"]
 
     def test_one_pad_net_yields_no_subnet(self):
         payload = _assign(_INTEGRATION_FIXTURE, nets=["NET_A"], max_iterations=1)

@@ -7997,8 +7997,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         Plan subnet IDs are unique (#553): deduplication is scoped per
         footprint, and one logical ``(footprint, pad_number)`` pin collapses
         only to the first valid net-connected center/copper-bearing pad
-        instance.  A netless or malformed first same-number pad never
-        shadows a later connected pad; its exact center/layers are used by
+        instance.  Empty/blank net names (``(net "")``, e.g. netless NPTH
+        mounting-hole pads) are netless and excluded from default plan scope
+        and decomposition; explicit blank/unknown ``nets`` are rejected with
+        the unknown-net error and create no plan.  A netless or malformed
+        first same-number pad never shadows a later connected pad; its exact
+        center/layers are used by
         Stage B and net-aware Stage C lookups, so multi-pad same-number
         footprints never emit self-pair subnets or duplicate IDs, and a net
         collapsing to one logical pin is not planned.  ``assigned``/
@@ -8041,7 +8045,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         Args:
             pcb_path: Absolute path to the ``.kicad_pcb`` file.
             nets: Net names to plan, or ``None`` for every net with at least
-                two pads.
+                two pads.  Empty/blank net names (for example netless NPTH
+                ``(net "")`` pads) are treated as netless and excluded from
+                plan scope and decomposition; an explicit blank or unknown
+                net is rejected with the unknown-net error.
             options: Board-stable plan options (see above).
             include_congestion_map: Strict JSON boolean (``true``/``false``;
                 strings such as ``"yes"``/``"true"`` and numbers such as

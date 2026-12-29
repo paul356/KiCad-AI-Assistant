@@ -37,7 +37,11 @@ plan executes as a no-op with no checkpoint.
      `pcb_apply_placement_plan` (a stale/expired/consumed plan is refused).
 2. **Coarse route plan → feasibility preflight → agent adjustment → detail execute**
    - `pcb_route_plan` is read-only and returns a `plan_id` plus the coarse
-     soft-intent report: congestion summary/hotspots with affected nets,
+     soft-intent report: netless pads (empty/blank net, for example NPTH
+     mounting holes with `(net "")`) are excluded from default plan scope
+     and decomposition, and an explicit `nets` filter must name real
+     non-empty nets (blank/unknown names return the existing unknown-net
+     error and create no plan); congestion summary/hotspots with affected nets,
      pads and nearby footprint refs, per-net/per-subnet corridor regions,
      priority/difficulty/estimated cost, allowed/preferred layers, via
      budget/preference, and actionable unrouted reasons with `reason_code`

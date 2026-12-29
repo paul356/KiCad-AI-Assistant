@@ -38,6 +38,7 @@ _TOOL_FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 _INTEGRATION_FIXTURE = _TESTS_DIR / "integration" / "fixtures" / "test_routing_board.kicad_pcb"
 _ADJACENT_FIXTURE = _TOOL_FIXTURE_DIR / "global_route_adjacent.kicad_pcb"
 _SELF_PAIR_FIXTURE = _TOOL_FIXTURE_DIR / "global_route_self_pair.kicad_pcb"
+_NETLESS_NPTH_FIXTURE = _TOOL_FIXTURE_DIR / "global_route_netless_npth.kicad_pcb"
 
 
 class _MockMCP:
@@ -4787,10 +4788,11 @@ def test_plan_rejects_padless_footprint_sharing_connected_reference(tmp_path):
     assert not Path(board + ".bak").exists()
 
 
-def test_plan_allows_all_netless_duplicate_references(tmp_path):
+@pytest.mark.parametrize("netless", [None, ""])
+def test_plan_allows_all_netless_duplicate_references(tmp_path, netless):
     extra = (
-        _custom_footprint("NL1", 40, 40, [_custom_pad("1", 0, 0, None)])
-        + _custom_footprint("NL1", 44, 40, [_custom_pad("1", 0, 0, None)])
+        _custom_footprint("NL1", 40, 40, [_custom_pad("1", 0, 0, netless)])
+        + _custom_footprint("NL1", 44, 40, [_custom_pad("1", 0, 0, netless)])
         + _custom_footprint("NL2", 44, 44, [])
         + _custom_footprint("NL2", 48, 44, [])
         + _custom_footprint("P_ONLY", 40, 44, [])
@@ -4806,6 +4808,50 @@ def test_plan_allows_all_netless_duplicate_references(tmp_path):
     assert result["summary"]["all_routed"] is True
     assert _sha256(board) == before_hash
     assert _mtime_ns(board) == before_mtime
+
+
+def test_plan_excludes_netless_npth_pads_from_default_and_explicit_scope(tmp_path):
+    board = str(tmp_path / "netless_npth.kicad_pcb")
+    shutil.copy(_NETLESS_NPTH_FIXTURE, board)
+    before_hash = _sha256(board)
+    before_mtime = _mtime_ns(board)
+    before_files = sorted(path.name for path in Path(board).parent.iterdir())
+
+    default = _plan(board, nets=None, options=_options(max_iterations=1))
+    assert default["success"] is True, default
+    assert default["net_selection"] == "all_multi_pad_nets"
+    assert set(default["summary"]["nets"]) == {"GND", "SIG"}
+    entries = [*default["subnets"], *default["unrouted"]]
+    assert entries
+    assert all(entry["net"] and entry["net"].strip() for entry in entries)
+    assert all(not entry["subnet_id"].startswith(":") for entry in entries)
+    assert all(entry["net"] in {"GND", "SIG"} for entry in default["nets"])
+    assert not any(
+        endpoint["ref"].startswith("H")
+        for entry in entries
+        for endpoint in (entry["from"], entry["to"])
+    )
+
+    explicit = _plan(board, nets=["SIG"], options=_options(max_iterations=1))
+    assert explicit["success"] is True, explicit
+    assert explicit["net_selection"] == "explicit"
+    assert explicit["summary"]["nets"] == ["SIG"]
+    explicit_entries = [*explicit["subnets"], *explicit["unrouted"]]
+    assert explicit_entries
+    assert all(entry["net"] == "SIG" for entry in explicit_entries)
+
+    plans_before = set(routing_tools._ROUTE_PLANS)
+    for bad_nets in ([""], ["   "]):
+        bad = _plan(board, nets=bad_nets, options=_options(max_iterations=1))
+        assert bad.get("success") is not True
+        assert "unknown net" in bad["error"]
+        assert repr(bad_nets[0]) in bad["error"]
+        assert set(routing_tools._ROUTE_PLANS) == plans_before
+
+    assert _sha256(board) == before_hash
+    assert _mtime_ns(board) == before_mtime
+    assert sorted(path.name for path in Path(board).parent.iterdir()) == before_files
+    assert not Path(board + ".bak").exists()
 
 
 def test_plan_creation_rejects_malformed_assignment_with_structured_error(monkeypatch, tmp_path):
@@ -4826,6 +4872,18 @@ def test_plan_creation_rejects_malformed_assignment_with_structured_error(monkey
                 "unrouted": [],
             },
             {"missing to endpoint"},
+        ),
+        (
+            {
+                "subnets": [
+                    {
+                        "from": {"ref": "R1", "pad": "1"},
+                        "to": {"ref": "R2", "pad": "1"},
+                    }
+                ],
+                "unrouted": [],
+            },
+            {"missing net"},
         ),
     ]
     for assignment, expected_issues in cases:
@@ -4856,6 +4914,13 @@ def test_plan_creation_rejects_malformed_assignment_with_structured_error(monkey
         routing_tools._plan_entries({"subnets": [{"net": "N"}], "unrouted": []})
     assert excinfo.value.reason == "invalid_plan_entry"
     assert excinfo.value.errors[0]["code"] == "invalid_plan_entry"
+    missing_net_entry = {
+        "subnet_id": "N:R1.1->R2.1",
+        "from": {"ref": "R1", "pad": "1"},
+        "to": {"ref": "R2", "pad": "1"},
+        "status": "unrouted",
+    }
+    assert "missing net" in routing_tools._plan_entry_validation_issues(missing_net_entry)
 
 
 def test_selective_replan_solo_and_steiner_group_preserves_executed_copper(

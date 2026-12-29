@@ -50,7 +50,12 @@ yet legally placed.  Continue with the placement/outline steps below.
 ## 2. Coarse route plan → agent adjustment → detail execute
 
 1. Call **pcb_route_plan** (read-only) with the routing options and inspect
-   the concise soft-intent report: `summary` (`stopped_reason`
+   the concise soft-intent report: netless pads with an empty/blank net
+   (`(net "")`, e.g. NPTH mounting holes) are excluded from default plan
+   scope and decomposition; an explicit `nets` filter must name real
+   non-empty nets (`nets=[""]`/unknown names return the existing
+   unknown-net error and create no plan).  The report includes `summary`
+   (`stopped_reason`
    `converged`/`max_iterations`/`stagnant`, `overflow_trend`,
    `iteration_history`, effective `max_iterations` default 10 and
    `stagnation_patience` default 4, congestion hotspots/overflow + affected
