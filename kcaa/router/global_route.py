@@ -30,8 +30,11 @@ present multiplier, never outside it.
     pres_fac(i) = min(pres_fac_cap, pres_fac_init * pres_fac_mult ** i)
 
 The loop stops when the sum of over-subscription over all capacity edges
-is zero or ``max_iterations`` full iterations have run.  After every full
-iteration (every subnet ripped up and rerouted once), history is updated
+is zero, when ``stagnation_patience`` consecutive iterations fail to
+strictly reduce the total overflow, or when ``max_iterations`` full
+iterations have run; ``stopped_reason`` reports which condition fired.
+After every full iteration (every subnet ripped up and rerouted once),
+history is updated
 for every capacity-bearing edge::
 
     history[e] += history_growth * pitch_mm * max(0.0, usage[e] - capacity[e])
@@ -123,7 +126,8 @@ from kcaa.utils.sexp_utils import sym_str
 DEFAULT_VIA_DIAMETER_MM = 0.6
 DEFAULT_VIA_PENALTY_MM = 2.0
 DEFAULT_HISTORY_GROWTH = 0.5
-DEFAULT_MAX_ITERATIONS = 30
+DEFAULT_MAX_ITERATIONS = 10
+DEFAULT_STAGNATION_PATIENCE = 4
 DEFAULT_PRES_FAC_INIT = 1.0
 DEFAULT_PRES_FAC_MULT = 1.3
 DEFAULT_PRES_FAC_CAP = 100.0
@@ -1640,6 +1644,7 @@ def assign_subnets(
     via_penalty_mm: float = DEFAULT_VIA_PENALTY_MM,
     history_growth: float = DEFAULT_HISTORY_GROWTH,
     max_iterations: int = DEFAULT_MAX_ITERATIONS,
+    stagnation_patience: int = DEFAULT_STAGNATION_PATIENCE,
     pres_fac_init: float = DEFAULT_PRES_FAC_INIT,
     pres_fac_mult: float = DEFAULT_PRES_FAC_MULT,
     pres_fac_cap: float = DEFAULT_PRES_FAC_CAP,
@@ -1657,6 +1662,7 @@ def assign_subnets(
     The result is a plain ``dict`` that ``json.dumps(payload,
     sort_keys=True)`` can encode.  It contains the unchanged Stage-A
     ``congestion_map`` plus ``iterations``, ``converged``,
+    ``stopped_reason``, ``overflow_trend``, ``iteration_history``,
     ``total_overflow``, ``overflow_edges``, ``subnets``, ``unrouted``,
     ``pres_fac_final``, ``net_selection``, ``all_routed`` and ``history``.
 
@@ -1674,6 +1680,9 @@ def assign_subnets(
             present factor at the transition node.
         history_growth: Multiplier on accumulated history per iteration.
         max_iterations: Maximum number of full negotiation iterations.
+        stagnation_patience: Stop early after this many consecutive completed
+            iterations fail to strictly reduce ``total_overflow``.  Must be a
+            positive integer; convergence always takes precedence.
         pres_fac_init: Initial present-sharing factor (iteration 0).
         pres_fac_mult: Per-iteration growth multiplier, ``>= 1.0``.
             Exactly ``1.0`` is a constant schedule.
@@ -1735,6 +1744,7 @@ def assign_subnets(
     via_penalty_mm = _positive_float(via_penalty_mm, "via_penalty_mm")
     history_growth = _non_negative_float(history_growth, "history_growth")
     max_iterations = _positive_int(max_iterations, "max_iterations")
+    stagnation_patience = _positive_int(stagnation_patience, "stagnation_patience")
     pres_fac_init = _non_negative_float(pres_fac_init, "pres_fac_init")
     pres_fac_mult = _non_negative_float(pres_fac_mult, "pres_fac_mult")
     if pres_fac_mult < 1.0:
@@ -1854,6 +1864,11 @@ def assign_subnets(
     iterations = 0
     converged = not subnets
     pres_fac_final = pres_fac_init
+    stopped_reason = "converged" if converged else "max_iterations"
+    overflow_trend: list[float] = []
+    iteration_history: list[dict[str, Any]] = []
+    best_overflow: float | None = None
+    stagnant_iterations = 0
 
     if subnets:
         for iteration in range(max_iterations):
@@ -1914,6 +1929,16 @@ def assign_subnets(
             if avoid_region_conflicts:
                 graph.bump_region_history()
             iteration_overflow = graph.total_overflow()
+            overflow_trend.append(float(iteration_overflow))
+            iteration_history.append(
+                {
+                    "iteration": iteration,
+                    "total_overflow": float(iteration_overflow),
+                    "pres_fac": float(graph.pres_fac),
+                    "subnets_done": len(paths),
+                    "subnets_total": len(subnets),
+                }
+            )
             if progress is not None:
                 progress(
                     {
@@ -1927,6 +1952,15 @@ def assign_subnets(
                 not avoid_region_conflicts or graph.region_conflict_count() == 0
             ):
                 converged = True
+                stopped_reason = "converged"
+                break
+            if best_overflow is None or iteration_overflow < best_overflow:
+                best_overflow = iteration_overflow
+                stagnant_iterations = 0
+            else:
+                stagnant_iterations += 1
+            if stagnant_iterations >= stagnation_patience:
+                stopped_reason = "stagnant"
                 break
 
     total_overflow = graph.total_overflow()
@@ -1996,6 +2030,9 @@ def assign_subnets(
         "congestion_map": congestion_map,
         "iterations": iterations,
         "converged": converged,
+        "stopped_reason": stopped_reason,
+        "overflow_trend": overflow_trend,
+        "iteration_history": iteration_history,
         "total_overflow": total_overflow,
         "overflow_edges": overflow_edges,
         "subnets": routed_subnets,

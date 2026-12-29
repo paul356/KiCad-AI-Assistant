@@ -178,7 +178,7 @@ def residual_board(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="module")
 def residual_assignment(residual_board: Path) -> dict:
-    return _assign(residual_board, nets=_RESIDUAL_NETS, max_iterations=30)
+    return _assign(residual_board, nets=_RESIDUAL_NETS, max_iterations=30, stagnation_patience=30)
 
 
 @pytest.fixture(scope="module")
@@ -316,6 +316,88 @@ class TestResidual:
         assert sum(edge["overflow"] for edge in payload["overflow_edges"]) == pytest.approx(
             payload["total_overflow"], rel=1e-12
         )
+
+
+# ---------------------------------------------------------------------------
+# Iteration control: default budget, stopped_reason, trend, stagnation
+# ---------------------------------------------------------------------------
+
+
+class TestIterationControl:
+    def test_default_budget_and_stagnation_patience(self):
+        assert global_route.DEFAULT_MAX_ITERATIONS == 10
+        assert global_route.DEFAULT_STAGNATION_PATIENCE == 4
+
+    def test_converged_reports_reason_trend_and_history(self, convergence_assignment: dict):
+        payload = convergence_assignment
+        assert payload["converged"] is True
+        assert payload["stopped_reason"] == "converged"
+        assert payload["overflow_trend"][-1] == 0.0
+        assert len(payload["overflow_trend"]) == payload["iterations"]
+        assert len(payload["iteration_history"]) == payload["iterations"]
+        assert payload["iteration_history"][0]["iteration"] == 0
+        assert payload["iteration_history"][0]["pres_fac"] == pytest.approx(1.0)
+        assert payload["iteration_history"][-1]["total_overflow"] == 0.0
+        assert payload["iteration_history"][-1]["subnets_total"] == (
+            len(payload["subnets"]) + len(payload["unrouted"])
+        )
+
+    def test_max_iterations_stop_reason(self, oversubscribed_board: Path):
+        payload = _assign(
+            oversubscribed_board,
+            nets=_CONVERGENCE_NETS,
+            max_iterations=1,
+            history_growth=0.0,
+            pres_fac_init=0.0,
+            pres_fac_mult=1.0,
+        )
+        assert payload["converged"] is False
+        assert payload["iterations"] == 1
+        assert payload["stopped_reason"] == "max_iterations"
+        assert len(payload["overflow_trend"]) == 1
+        assert payload["overflow_trend"][0] == pytest.approx(payload["total_overflow"])
+        assert len(payload["iteration_history"]) == 1
+
+    def test_default_stagnation_stops_before_max_iterations(self, residual_board: Path):
+        payload = _assign(residual_board, nets=_RESIDUAL_NETS, max_iterations=30)
+        assert payload["converged"] is False
+        assert payload["stopped_reason"] == "stagnant"
+        assert payload["iterations"] == 6
+        assert payload["iterations"] < 30
+        assert len(payload["overflow_trend"]) == payload["iterations"]
+        assert len(payload["iteration_history"]) == payload["iterations"]
+        # No strict improvement across the final stagnation_patience iterations.
+        best_before_tail = min(payload["overflow_trend"][:-4])
+        assert all(value >= best_before_tail for value in payload["overflow_trend"][-4:])
+        assert payload["iteration_history"][-1]["iteration"] == payload["iterations"] - 1
+
+    def test_stagnation_patience_is_configurable(self, residual_board: Path):
+        payload = _assign(
+            residual_board,
+            nets=_RESIDUAL_NETS,
+            max_iterations=30,
+            stagnation_patience=2,
+        )
+        assert payload["stopped_reason"] == "stagnant"
+        assert payload["iterations"] == 4
+        assert len(payload["overflow_trend"]) == 4
+
+    def test_no_subnets_is_converged_with_empty_trend(self):
+        payload = _assign(_INTEGRATION_FIXTURE, nets=["NET_A"], max_iterations=1)
+        assert payload["converged"] is True
+        assert payload["stopped_reason"] == "converged"
+        assert payload["overflow_trend"] == []
+        assert payload["iteration_history"] == []
+
+    @pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "3", None])
+    def test_stagnation_patience_rejects_invalid_values(self, value):
+        with pytest.raises(ValueError, match="stagnation_patience"):
+            assign_subnets(
+                str(_INTEGRATION_FIXTURE),
+                track_width_mm=0.25,
+                clearance_mm=0.2,
+                stagnation_patience=value,
+            )
 
 
 # ---------------------------------------------------------------------------

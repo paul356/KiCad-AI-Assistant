@@ -394,8 +394,10 @@ kcaa
 |------|------|
 | `pcb_route_pad_to_pad` | 用带避障的布线器（PNS 推挤或网格 A*）在两个焊盘之间布一条走线，可跨层并通过过孔衔接 |
 | `pcb_route_points` | 在同一网络的既有铜（焊盘、走线/圆弧、过孔）上任意两点间布线以进行局部修补；校验端点、将走线/圆弧内部端点切分为真实顶点，并沿用连通性与同网接触校验 |
-| `pcb_route_plan` | 只读粗布规划（Stage A 拥塞图 + Stage B 子网分解/协商）：返回 `plan_id` 与简洁软意图报告，含网/子网粗粒度区域走廊、走廊层覆盖、优先级/难度/估算代价、过孔预算/偏好、不可布原因与可操作热点；密集锚点/层序列/换层点仅在 `include_detailed_guide=True` 时返回；不写盘 |
-| `pcb_route_execute` | 按计划执行选定子网的 PNS 细化布线（仅 Stage C），默认使用软走廊（走廊固定层序列与过孔预算；PNS 负责局部绕行与过孔位置容差），支持网/子网选择器与逐子网覆盖；失败返回结构化分类与建议动作，不做自动重试/返工，仅原子写入成功子网，拒绝失效计划与外部冲突 |
+| `pcb_route_plan` | 只读粗布规划（Stage A 拥塞图 + Stage B 子网分解/协商）：返回 `plan_id` 与简洁软意图报告，含网/子网粗粒度区域走廊、走廊层覆盖、优先级/难度/估算代价、过孔预算/偏好、迭代 `stopped_reason`/`overflow_trend`（默认 `max_iterations=10`、`stagnation_patience=4`）、不可布原因及失败分类/分组、建议动作与可操作热点；密集锚点/层序列/换层点仅在 `include_detailed_guide=True` 时返回；不写盘 |
+| `pcb_route_preflight` | 对选定计划子网执行只读 PNS 预检/试运行，使用与执行相同的软走廊/覆盖请求与门禁：报告逐子网可行性及 `blocking_class`（`planning_unrouted`/`not_realizable_by_pns`/`actionable_constraint`）、阻塞原因、走廊/层/过孔/焊盘/位号/热点证据、失败分类与建议动作，并返回前后不变的板哈希；取消时返回结构化 `cancelled`，过期计划视为不可用且不驱逐条目；不写板/铜/备份/检查点，也不修改/清理计划注册表 |
+| `pcb_route_replan` | 只读选择性重规划剩余/失败计划子网（`subnet_ids=None` 表示全部未执行项），可选部分 Stage-B 协商 `options`（`max_iterations`、`stagnation_patience`、`pres_fac_init`、`pres_fac_mult`、`pres_fac_cap`、`history_growth`、`via_penalty_mm`）合并校验；结构性 Stage-A 选项（`pitch_mm`、`track_width_mm`、`clearance_mm`、`via_diameter_mm`）需新建计划，变更会在修改前被拒绝；保留计划 id/板绑定/已执行集合/成功铜皮及未选中项/走廊，返回 `replanned_subnet_ids`、`superseded_entries`（新旧状态/分类）、更新后的选项/摘要/选中子网、`written_ids: []`、`failed_ids` 与剩余 id；不写铜、不清理注册表，不自动执行或触发 DRC→返工循环 |
+| `pcb_route_execute` | 按计划执行选定子网的 PNS 细化布线（仅 Stage C），默认使用软走廊（走廊固定层序列与过孔预算；PNS 负责局部绕行与过孔位置容差），支持网/子网选择器与逐子网覆盖；执行前自动保存逐字节检查点并返回 `checkpoint_id`/哈希/`restore_guidance`，失败返回结构化分类/分组/建议动作，提供一致的已写/失败/剩余 id 别名，仅原子写入成功子网，不做自动重试/返工/回滚，拒绝失效计划与外部冲突 |
 | `pcb_review_routing` | 只读布线评审报告：按类型分组的 DRC（含网络/位号归并）、未连接飞线对、长度/skew 规则违例、每网状态和可选叠加图 PNG；不写板、不自动返工 |
 | `pcb_clear_affected_nets` | 报告或清理被移动封装焊盘所属网络的铜箔：默认只读（`dry_run=True`）列出每网走线/圆弧/过孔数量、层、坐标范围与连通性；显式 `dry_run=False` 时仅删除这些网络的 segment/arc/via，其它网络、封装和所有 zone 字节保持不变，沿用板级锁、原子写与 `.bak`，不自动重新规划 |
 | `pcb_add_vias` | 一次写入添加一个或多个通孔过孔，写入前按网络类和间距规则校验 |

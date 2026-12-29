@@ -97,13 +97,17 @@ Empty-only deletion refuses to remove a library that still holds definitions. On
 ### 1.1.1 Agent-guided batch routing surface
 
 The route planning and detail execution tools — `pcb_route_plan` (read-only
-Stage A/B report) and `pcb_route_execute` (Stage C per-subnet execution) —
-are part of the PCB routing surface, not the schematic/symbol inventory
-counted above.  Their contract (plan handle, coarse soft-corridor
-intent report, corridor layer coverage and planned transition/via budget,
-opt-in detailed guide, selector/overrides, corridor/layer/via-budget
-checks, atomic writes, stale-plan refusal and independent DRC review) is
-documented in `README.md` and `docs/pcb-routing.md`.
+Stage A/B report with iteration control/stopped_reason/trend and failure
+taxonomy), `pcb_route_preflight` (read-only PNS dry-run feasibility/gate
+report), `pcb_route_replan` (read-only selective replan of remaining/failed
+subnets) and `pcb_route_execute` (Stage C per-subnet execution with
+automatic pre-execute checkpoint and restore guidance) — are part of the
+PCB routing surface, not the schematic/symbol inventory counted above.
+Their contract (plan handle, coarse soft-corridor intent report, corridor
+layer coverage and planned transition/via budget, opt-in detailed guide,
+selector/overrides, corridor/layer/via-budget checks, atomic writes,
+stale-plan refusal, checkpoint/hash reporting and independent DRC review)
+is documented in `README.md` and `docs/pcb-routing.md`.
 
 ### 1.2 Defer — valid tools outside the plugin profile (1 tool)
 

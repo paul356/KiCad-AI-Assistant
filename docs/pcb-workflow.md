@@ -25,7 +25,7 @@ with its own evidence.
      `run_placement_gate` is the independent B3 review gate.
    - Adjust the proposal with `refs`/`overrides`, then call
      `pcb_apply_placement_plan` (a stale/expired/consumed plan is refused).
-2. **Coarse route plan → agent adjustment → detail execute**
+2. **Coarse route plan → feasibility preflight → agent adjustment → detail execute**
    - `pcb_route_plan` is read-only and returns a `plan_id` plus the coarse
      soft-intent report: congestion summary/hotspots with affected nets,
      pads and nearby footprint refs, per-net/per-subnet corridor regions,
@@ -35,35 +35,87 @@ with its own evidence.
      or `unrouted`).  Synthetic Steiner branch legs are planned
      all-or-nothing: an incomplete branch group reports every sibling leg
      as unrouted with `reason_code="steiner_branch_incomplete"` so
-     execution never writes a dangling partial branch.
-     `include_congestion_map` and `include_detailed_guide` are strict JSON
-     booleans (`true`/`false`); strings such as `"yes"`/`"true"`, numbers
-     such as `1`/`0`, floats, `null` and lists are rejected at the MCP
-     boundary before planning.  Dense per-node anchors/layer sequences/via
-     coordinates are only returned with `include_detailed_guide=True` for
-     debug/backward inspection.
+     execution never writes a dangling partial branch.  The summary also
+     reports `stopped_reason` (`converged` / `max_iterations` / `stagnant`),
+     `overflow_trend`, `iteration_history` and the effective
+     `max_iterations` (default 10) / `stagnation_patience` (default 4), so
+     small-budget deterministic `plan -> review -> adjust -> plan` loops
+     work without one opaque long call.  `include_congestion_map` and
+     `include_detailed_guide` are strict JSON booleans (`true`/`false`);
+     strings such as `"yes"`/`"true"`, numbers such as `1`/`0`, floats,
+     `null` and lists are rejected at the MCP boundary before planning.
+     Dense per-node anchors/layer sequences/via coordinates are only
+     returned with `include_detailed_guide=True` for debug/backward
+     inspection.
+   - `pcb_route_preflight` (read-only, same selector/overrides as execute)
+     evaluates each selected subnet through the same PNS dry-run and gates
+     without writing copper, `.bak` or checkpoints and without mutating or
+     pruning the plan registry.  It reports per-subnet feasibility and
+     `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
+     `actionable_constraint`), blocking reason, corridor/layer/via/pad/ref
+     evidence, `failure_category`/`failure_group`/`suggested_action` and
+     board hashes before/after, catching unrealizable guides before any
+     partial copper write.  Cancellation returns a structured
+     `reason: "cancelled"` payload with unchanged board hashes (never an
+     escaping worker exception); expired plans report `plan_not_found`
+     without evicting registry entries.
    - The agent reads the report, selects a subnet/net subset and supplies
      overrides only where the evidence requires it (explicit `waypoints`,
      `via_pairs`, or `skip`; `layer_hint` is accepted only together with
      explicit `waypoints`).  Corridor `allowed_layers` is the corridor's
      layer set, `preferred_layers` its traversal order, and `via_budget`
-     the planned corridor layer-transition count.
+     the planned corridor layer-transition count.  Unrouted entries and
+     execution failures carry specific `failure_category`, normalized
+     `failure_group` when supported by evidence (`pad_escape_blocked`,
+     `planner_region_graph_gap`, `obstacle_blocked`, `clearance_violation`,
+     `layer_via_restriction`, `corridor_exhausted`) and linked
+     hotspots/pads/refs in `failure_context`.  Operational statuses
+     (`postcheck_failed`, `write_failed`, `external_conflict`,
+     cancelled/rolled-back as `cancelled`) keep `failure_group: null` and
+     operational suggested actions; clearance/obstacle evidence is
+     classified before layer/via heuristics so real PNS failures map
+     correctly.
    - `pcb_route_execute` routes the reviewed selection through Stage C once
      per subnet using the soft corridor by default: PNS owns local path
      geometry, detours, waypoint-gate tolerance and via-site micro-shift,
-     while P0 keeps the corridor layer sequence/via count fixed (extra
-     layer/via freedom is a P1 follow-up).  Route copper must stay in the
-     corridor tube, use only `allowed_layers` and stay within `via_budget`;
-     missed waypoint gates are informational, while failed via gates return
-     `route-failure` with `failure_category` `via_site_unavailable` /
-     `via_transition_not_allowed`.  Failures include `suggested_action` and
-     write no copper; planning-unrouted entries also carry `reason_code`,
-     and withheld incomplete Steiner branches return `status: "unrouted"`
-     and write nothing.  There is no automatic DRC→rework loop.
-   - P0 covers soft-corridor intent and execution; preflight/dry-run,
-     selective replan/checkpoints, iteration budgets/stopped_reason/trend,
-     placement-routing feedback and extra Stage-C layer/via freedom remain
-     P1/P2 follow-ups.
+     while the corridor fixes the layer sequence/via count.  Route copper
+     must stay in the corridor tube, use only `allowed_layers` and stay
+     within `via_budget`; missed waypoint gates are informational, while
+     failed via gates return `route-failure` with `failure_category`
+     `via_site_unavailable` / `via_transition_not_allowed`.  Failures
+     include `failure_group`/`suggested_action`/`failure_context` and write
+     no copper; planning-unrouted entries also carry `reason_code`, and
+     withheld incomplete Steiner branches return `status: "unrouted"` and
+     write nothing.  Before any batch write, execute saves a byte-exact
+     automatic checkpoint and returns `checkpoint_id`, checkpoint/board
+     hashes and `restore_guidance`; checkpoint save failure aborts with
+     `checkpoint_failed` and writes nothing.  Responses include consistent
+     `written_ids`/`failed_ids`/`remaining_ids` aliases.  There is no
+     automatic DRC→rework loop and no automatic restore.
+   - `pcb_route_replan` reuses the existing Stage-A grid/map and selectively
+     recomputes Stage B only for requested remaining/failed subnet ids (or
+     all remaining when `subnet_ids=None`); Steiner branch groups are
+     all-or-nothing so explicit selections must include all non-executed
+     sibling legs and mixed executed/non-executed groups are refused.  It is
+     read-only with optional partial `options` merged over `plan.options`:
+     successful copper, `plan_id`, board binding, `created_at` and executed
+     ids are preserved; only selected entries are replaced and
+     `superseded_entries` shows old/new status/category.  It reports
+     `replanned_subnet_ids`, `superseded_subnet_ids`, updated options/
+     summary/selected subnets, `written_ids: []`, `failed_ids`, remaining
+     ids and aliases; executed ids are rejected with `invalid_argument`.
+     Replan options are limited to Stage-B negotiation knobs
+     (`max_iterations`, `stagnation_patience`, `pres_fac_init`,
+     `pres_fac_mult`, `pres_fac_cap`, `history_growth`, `via_penalty_mm`);
+     structural Stage-A options (`pitch_mm`, `track_width_mm`,
+     `clearance_mm`, `via_diameter_mm`) require a fresh `pcb_route_plan`
+     and are rejected before any mutation.  The plan registry is never
+     pruned by preflight/replan; error paths and expired plans leave every
+     entry unchanged.
+   - P1 (#543) covers preflight/dry-run, selective replan, automatic
+     checkpoints/restore guidance, iteration control and the failure
+     taxonomy.  P2 placement-routing feedback and extra Stage-C layer/via
+     freedom remain separate; manual routing primitives stay unchanged.
 3. **Routing review → explicit decision**
    - `pcb_review_routing` aggregates DRC groups with net/reference
      attribution, ratsnest connectivity, length/skew rule findings and
@@ -79,9 +131,16 @@ with its own evidence.
        `pcb_route_points`.
    - Never skip review/evidence and reroute directly.
 4. **Checkpoint each round**
-   - `save_pcb_checkpoint` stores exact board bytes bound to their SHA-256,
-     with optional `label`, `note` (round plan id, review summary, decision
-     reason) and `iteration`.
+   - `pcb_route_execute` automatically creates a byte-exact pre-execute
+     checkpoint (`label="pcb_route_execute"`) before writing copper and
+     reports `checkpoint_id`, `checkpoint_sha256`,
+     `board_sha256_before`/`board_sha256_after` and `restore_guidance`;
+     partial failures/cancellation/errors keep the checkpoint and remaining
+     state for explicit review/rollback.  External conflicts warn to review
+     the external save first and never auto-restore over it.
+   - `save_pcb_checkpoint` stores additional explicit round checkpoints of
+     exact board bytes bound to their SHA-256, with optional `label`, `note`
+     (round plan id, review summary, decision reason) and `iteration`.
    - `list_pcb_checkpoints` lists time/label/note/iteration/hash/id.
    - `restore_pcb_checkpoint` is always explicit; it validates the id,
      archive and content hash and keeps the pre-restore board in `.bak`.
@@ -222,9 +281,21 @@ nets connected to the listed moved footprints' pads.
   ids, invalid ids, corrupted files and hash mismatches return structured
   errors and write nothing.  Restore is explicit — there is no automatic
   best-round selection or automatic rollback.
+* **Route execution integration:** `pcb_route_execute` calls the same
+  checkpoint manager automatically before any batch write; its response
+  returns `checkpoint_id`, `checkpoint_sha256`, board hashes and
+  `restore_tool`/`restore_guidance` so a partial or failed attempt can be
+  rolled back with `restore_pcb_checkpoint`.  `pcb_route_preflight` and
+  `pcb_route_replan` never create checkpoints or write the board.
 
 ## Non-goals
 
-No joint placement-routing optimizer, automatic convergence loop or
-auto-rework; no electrical/SI/EMC sign-off; no multi-user or remote
-checkpoint storage.
+No joint placement-routing optimizer, automatic convergence loop,
+automatic DRC→rework/re-negotiation or auto-rollback; no electrical/SI/EMC
+sign-off; no multi-user or remote checkpoint storage.  Manual routing
+primitives (`pcb_route_pad_to_pad`, `pcb_route_points`, multi-layer PNS)
+stay unchanged.  P2 placement-routing feedback/evaluation metrics remain
+out of scope; the merged baseline already includes the THT/Steiner planning
+fixes, strict boolean option validation (`StrictBool`) and version
+`0.2.17`, and there is no automatic DRC→rework loop or one-shot convergence
+requirement.

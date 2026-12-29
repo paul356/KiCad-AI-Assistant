@@ -50,49 +50,74 @@ yet legally placed.  Continue with the placement/outline steps below.
 ## 2. Coarse route plan → agent adjustment → detail execute
 
 1. Call **pcb_route_plan** (read-only) with the routing options and inspect
-   the concise soft-intent report: `summary` (congestion hotspots/overflow +
-   affected nets/pads/refs), `nets` and `subnets` (corridor regions,
+   the concise soft-intent report: `summary` (`stopped_reason`
+   `converged`/`max_iterations`/`stagnant`, `overflow_trend`,
+   `iteration_history`, effective `max_iterations` default 10 and
+   `stagnation_patience` default 4, congestion hotspots/overflow + affected
+   nets/pads/refs), `nets` and `subnets` (corridor regions,
    priority/difficulty/estimated cost, allowed/preferred layers, via
    budget/preference, topology) and `unrouted` reasons/actions (`reason_code`
    values `no_region`, `pad_isolated`, `steiner_branch_incomplete`,
-   `no_path`, `unrouted`).  Synthetic Steiner branch groups are all-or-nothing:
-   an incomplete group withholds every sibling leg with
-   `reason_code="steiner_branch_incomplete"` so no dangling partial branch is
-   written.  Dense anchors/layer sequences/via points require
-   `include_detailed_guide=True` (debug/backward view), and both
+   `no_path`, `unrouted`) with
+   `failure_category`/`failure_group`/`failure_context`.  Synthetic Steiner
+   branch groups are all-or-nothing: an incomplete group withholds every
+   sibling leg with `reason_code="steiner_branch_incomplete"` so no dangling
+   partial branch is written.  Dense anchors/layer sequences/via points
+   require `include_detailed_guide=True` (debug/backward view), and both
    `include_detailed_guide` and `include_congestion_map` are strict JSON
    booleans (`true`/`false`; strings/numbers are rejected at the MCP
    boundary).  Required options include `track_width_mm` and
    `clearance_mm` (reference fixture: `0.25` / `0.2`).  Keep the selected
-   `pcb_route_plan` / `pcb_route_execute` evidence separate from later
-   repairs; never report a failed execute as a pass.
-2. The agent reads the report, selects a subnet/net subset/order and adjusts
-   only what the evidence calls for (`via_pairs` to restrict transitions,
-   explicit `waypoints` override, or skipping subnets; `layer_hint` is
-   accepted only with explicit `waypoints`).  Replanning is an explicit
-   agent choice, never a silent retry.
+   `pcb_route_plan` / `pcb_route_preflight` / `pcb_route_execute` evidence
+   separate from later repairs; never report a failed execute as a pass.
+2. Call **pcb_route_preflight** (read-only, same selector/overrides as
+   execute) before writing copper: it evaluates each selected subnet
+   through the same PNS dry-run and gates, reports `feasible`,
+   `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
+   `actionable_constraint`), blocking reason, corridor/layer/via/pad/ref
+   evidence, `failure_category`/`failure_group`/`suggested_action` and
+   `board_sha256_before`/`after` with no board write, `.bak`, checkpoint,
+   or plan mutation/pruning; cancellation returns structured
+   `reason: "cancelled"` with unchanged hashes and no writes, and expired
+   plans are unavailable without eviction.  The agent reads the report,
+   selects a subnet/net
+   subset/order and adjusts only what the evidence calls for (`via_pairs`
+   to restrict transitions, explicit `waypoints` override, or skipping
+   subnets; `layer_hint` is accepted only with explicit `waypoints`).
+   Replanning is an explicit agent choice, never a silent retry.
 3. Execute the reviewed selection with **pcb_route_execute**.  By default
    PNS uses the soft corridor: PNS owns local path geometry, detours,
    waypoint-gate tolerance and via-site micro-shift, while the corridor
-   fixes the layer transition sequence and via budget in P0 (extra
-   layer/via freedom is a P1 follow-up).  Route copper must stay in the
-   corridor tube, use only `allowed_layers` and stay within `via_budget`;
-   missed waypoint gates are informational, but failed via gates return
-   `route-failure` with actionable `failure_category`
+   fixes the layer transition sequence and via budget.  Route copper must
+   stay in the corridor tube, use only `allowed_layers` and stay within
+   `via_budget`; missed waypoint gates are informational, but failed via
+   gates return `route-failure` with actionable `failure_category`
    (`via_site_unavailable` / `via_transition_not_allowed`).  Failed subnets
    return structured evidence (`status`, `failure_category`,
-   `suggested_action`, `reason`, violated waypoints, corridor/layer/via
-   exits, via violations) and write no copper.  Read the evidence before
-   deciding the next call.  The deterministic reference board runs its full
-   multi-net batch cleanly (different nets are negotiated out of shared
-   same-layer region cells, with vias/B.Cu where needed); if a subnet still
-   fails, keep the real result and repair explicit pad pairs with
-   **pcb_route_pad_to_pad** (PNS first, A* fallback when a path fails); pass
-   `allow_same_net_contact=True` only for intentional same-net
+   `failure_group`, `suggested_action`, `failure_context`, `reason`,
+   violated waypoints, corridor/layer/via exits, via violations) and write
+   no copper.  Before any batch write execute saves an automatic
+   pre-execute checkpoint and returns `checkpoint_id`, checkpoint/board
+   hashes and `restore_guidance`; checkpoint failure aborts with
+   `checkpoint_failed` and writes nothing.  Responses include consistent
+   `written_ids`/`failed_ids`/`remaining_ids` aliases.  Clearance/obstacle
+   PNS failures are classified before layer/via heuristics (real
+   `No obstacle-avoiding path ... on layer F.Cu` -> `obstacle_blocked`,
+   final DRC/clearance -> `clearance_violation`); operational
+   `postcheck_failed`/`write_failed`/`external_conflict`/cancelled entries
+   report `failure_group: null` with operational actions.  Read the
+   evidence before deciding the next call.  The deterministic reference
+   board runs its full multi-net batch cleanly (different nets are
+   negotiated out of shared same-layer region cells, with vias/B.Cu where
+   needed); if a subnet still fails, use **pcb_route_replan** to recompute
+   only the remaining/failed ids (read-only, preserves successful copper,
+   unselected corridors and plan id; options limited to Stage-B
+   negotiation knobs, structural Stage-A changes require a fresh plan) or
+   keep the real result and repair explicit pad pairs with
+   **pcb_route_pad_to_pad** (PNS first, A* fallback when a path fails);
+   pass `allow_same_net_contact=True` only for intentional same-net
    branches/merges.  Re-run DRC/review after repairs; do not hide failed
-   subnets.  Preflight/dry-run, selective replan/checkpoints, iteration
-   budget/trend, placement-routing feedback and extra Stage-C layer/via
-   freedom remain P1/P2 follow-ups.
+   subnets.  There is no automatic DRC→rework loop or auto-restore.
 
 ## 3. Routing review and the rollback/repair decision
 
@@ -121,14 +146,20 @@ yet legally placed.  Continue with the placement/outline steps below.
 
 ## 4. Save a round checkpoint
 
-After each reviewed round, record what happened with
-**save_pcb_checkpoint**: pass `label` (for example round or plan id),
-`iteration` and a `note` containing the round's plan id, review summary and
-decision reason.  The returned `checkpoint_id` and `sha256` bind the exact
-board bytes; **list_pcb_checkpoints** shows time, label, note, iteration and
-hash.  Use **restore_pcb_checkpoint** only when the agent explicitly decides
-to roll back; it validates the id/archive/hash and keeps the pre-restore
-board in `.bak`.  There is no automatic best-round selection or auto-restore.
+**pcb_route_execute** automatically creates a byte-exact pre-execute
+checkpoint before writing copper and returns `checkpoint_id`,
+`checkpoint_sha256`, `board_sha256_before`/`after` and `restore_guidance`;
+partial failures/cancellation/errors keep that checkpoint and the remaining
+state for explicit review.  For external conflicts review the external
+save first and never auto-restore over it.  After each reviewed round,
+record additional checkpoints with **save_pcb_checkpoint**: pass `label`
+(for example round or plan id), `iteration` and a `note` containing the
+round's plan id, review summary and decision reason.  The returned
+`checkpoint_id` and `sha256` bind the exact board bytes;
+**list_pcb_checkpoints** shows time, label, note, iteration and hash.  Use
+**restore_pcb_checkpoint** only when the agent explicitly decides to roll
+back; it validates the id/archive/hash and keeps the pre-restore board in
+`.bak`.  There is no automatic best-round selection or auto-restore.
 
 ## 5. Stop criteria and evidence
 

@@ -369,6 +369,12 @@ def test_route_plan_and_execute_have_intended_policies() -> None:
     assert plan.auto_snapshot is False
     assert plan.mark_dirty is False
 
+    for name in ("pcb_route_preflight", "pcb_route_replan"):
+        read_only = TOOL_POLICIES[name]
+        assert read_only.kind == "query"
+        assert read_only.auto_snapshot is False
+        assert read_only.mark_dirty is False
+
     execute = TOOL_POLICIES["pcb_route_execute"]
     assert execute.kind == "file_mutation"
     assert execute.path_arg == "pcb_path"
