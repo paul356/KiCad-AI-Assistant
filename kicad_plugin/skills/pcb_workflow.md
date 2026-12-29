@@ -79,7 +79,12 @@ yet legally placed.  Continue with the placement/outline steps below.
    `board_sha256_before`/`after` with no board write, `.bak`, checkpoint,
    or plan mutation/pruning; cancellation returns structured
    `reason: "cancelled"` with unchanged hashes and no writes, and expired
-   plans are unavailable without eviction.  The agent reads the report,
+   plans are unavailable without eviction.  Malformed/incomplete plan
+   entries return a structured blocked result with `reason_code`/
+   `failure_category: "invalid_plan_entry"` and `failure_group: null`;
+   unexpected router errors become structured blocked results
+   (`failure_kind: "internal-error"`); neither aborts sibling subnets or
+   leaks raw exceptions.  The agent reads the report,
    selects a subnet/net
    subset/order and adjusts only what the evidence calls for (`via_pairs`
    to restrict transitions, explicit `waypoints` override, or skipping
@@ -96,11 +101,17 @@ yet legally placed.  Continue with the placement/outline steps below.
    return structured evidence (`status`, `failure_category`,
    `failure_group`, `suggested_action`, `failure_context`, `reason`,
    violated waypoints, corridor/layer/via exits, via violations) and write
-   no copper.  Before any batch write execute saves an automatic
-   pre-execute checkpoint and returns `checkpoint_id`, checkpoint/board
-   hashes and `restore_guidance`; checkpoint failure aborts with
-   `checkpoint_failed` and writes nothing.  Responses include consistent
-   `written_ids`/`failed_ids`/`remaining_ids` aliases.  Clearance/obstacle
+   no copper.  Malformed/incomplete plan entries return a structured
+   `route-failure` with `failure_category: "invalid_plan_entry"`, and
+   unexpected router errors return `failure_kind: "internal-error"`;
+   neither aborts sibling subnets.  Execute lazily saves an automatic
+   pre-write checkpoint immediately before the first actual copper write
+   and returns `checkpoint_id`, checkpoint/board hashes and
+   `restore_guidance`; calls that write no copper create no checkpoint and
+   report `checkpoint_id: null` with no-checkpoint guidance.  Checkpoint
+   failure aborts before any write with `checkpoint_failed`.  Responses
+   include consistent `written_ids`/`failed_ids`/`remaining_ids` aliases.
+   Clearance/obstacle
    PNS failures are classified before layer/via heuristics (real
    `No obstacle-avoiding path ... on layer F.Cu` -> `obstacle_blocked`,
    final DRC/clearance -> `clearance_violation`); operational
@@ -146,12 +157,15 @@ yet legally placed.  Continue with the placement/outline steps below.
 
 ## 4. Save a round checkpoint
 
-**pcb_route_execute** automatically creates a byte-exact pre-execute
-checkpoint before writing copper and returns `checkpoint_id`,
-`checkpoint_sha256`, `board_sha256_before`/`after` and `restore_guidance`;
-partial failures/cancellation/errors keep that checkpoint and the remaining
-state for explicit review.  For external conflicts review the external
-save first and never auto-restore over it.  After each reviewed round,
+**pcb_route_execute** lazily creates a byte-exact automatic checkpoint
+immediately before the first actual copper write and returns
+`checkpoint_id`, `checkpoint_sha256`, `board_sha256_before`/`after` and
+`restore_guidance`; calls that write no copper create no checkpoint and
+report `checkpoint_id: null` with no-checkpoint guidance, and checkpoint
+save failure aborts before any write.  Partial
+failures/cancellation/errors after a write keep that checkpoint and the
+remaining state for explicit review.  For external conflicts review the
+external save first and never auto-restore over it.  After each reviewed round,
 record additional checkpoints with **save_pcb_checkpoint**: pass `label`
 (for example round or plan id), `iteration` and a `note` containing the
 round's plan id, review summary and decision reason.  The returned

@@ -1470,7 +1470,7 @@ def auto_route_pair(
             applies, so a merge can never trade segments for a DRC
             error.
             """
-            nonlocal all_nodes
+            nonlocal all_nodes, node_id
             if corner_mode not in (CornerMode.MITERED_45, CornerMode.ROUNDED_45):
                 return
             anchors = [
@@ -1555,14 +1555,23 @@ def auto_route_pair(
                     )
                     if merged != pts:
                         changed = True
+                        # ``keep_anchor_vertices`` can split merged segments
+                        # at anchors, so ``merged`` may contain MORE points
+                        # than this layer run: splice the whole replacement
+                        # instead of indexing into the old slice, preserving
+                        # existing node ids and allocating fresh ones for the
+                        # added anchor vertices.
+                        old_ids = [nd.node_id for nd in nodes[start : stop + 1]]
+                        replacement: list[RouteNode] = []
                         for k, (x, y) in enumerate(merged):
-                            nodes[start + k] = RouteNode(
-                                x=x,
-                                y=y,
-                                layer=layer,
-                                node_id=nodes[start + k].node_id,
-                            )
-                        del nodes[start + len(merged) : stop + 1]
+                            if k < len(old_ids):
+                                nid = old_ids[k]
+                            else:
+                                nid = node_id
+                                node_id += 1
+                            replacement.append(RouteNode(x=x, y=y, layer=layer, node_id=nid))
+                        nodes[start : stop + 1] = replacement
+                        stop = start + len(replacement) - 1
                 start = stop + 1
             all_nodes = nodes
             if changed and anchors:

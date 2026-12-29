@@ -101,7 +101,7 @@ Stage A/B report with iteration control/stopped_reason/trend and failure
 taxonomy), `pcb_route_preflight` (read-only PNS dry-run feasibility/gate
 report), `pcb_route_replan` (read-only selective replan of remaining/failed
 subnets) and `pcb_route_execute` (Stage C per-subnet execution with
-automatic pre-execute checkpoint and restore guidance) — are part of the
+lazy pre-write checkpoint and restore guidance) — are part of the
 PCB routing surface, not the schematic/symbol inventory counted above.
 Their contract (plan handle, coarse soft-corridor intent report, corridor
 layer coverage and planned transition/via budget, opt-in detailed guide,
