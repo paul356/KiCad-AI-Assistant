@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
 
 import pytest
 
@@ -210,6 +211,54 @@ def _two_pad_board(tmp_path, *, extra: list[str] = (), name: str = "board") -> s
     )
 
 
+def _no_pro_two_pad_board(tmp_path, *, name: str) -> str:
+    board = _two_pad_board(tmp_path, name=name)
+    Path(board).with_suffix(".kicad_pro").unlink()
+    return board
+
+
+def _set_project_clearance(board: str, clearance: float) -> None:
+    pro = Path(board).with_suffix(".kicad_pro")
+    data = json.loads(pro.read_text(encoding="utf-8"))
+    data["board"]["design_settings"]["rules"]["min_clearance"] = clearance
+    for entry in data["net_settings"]["classes"]:
+        if entry.get("name") == "Default":
+            entry["clearance"] = clearance
+    pro.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _clearance_blocked_points_board(tmp_path, *, name: str, project_clearance: float) -> str:
+    board = _board(
+        tmp_path,
+        nets=["N", "OBS"],
+        body=[
+            _footprint("A", 30.0, 30.0, [_pad("1", 0.0, 0.0, "N")]),
+            _footprint("B", 60.0, 30.0, [_pad("1", 0.0, 0.0, "N")]),
+            _footprint("U", 46.0, 30.0, [_pad("1", 0.0, 0.0, "OBS", size=(4.0, 4.0))]),
+        ],
+        name=name,
+    )
+    _set_project_clearance(board, project_clearance)
+    return board
+
+
+def _min_edge_clearance_to_blocker(result: dict) -> float:
+    from shapely.geometry import LineString, Point, box
+
+    blocker = box(44.0, 28.0, 48.0, 32.0)
+    distances = [
+        LineString([(seg["x1"], seg["y1"]), (seg["x2"], seg["y2"])]).distance(blocker)
+        - seg["width"] / 2.0
+        for seg in result["segments"]
+    ]
+    distances.extend(
+        Point(via["x"], via["y"]).distance(blocker) - via["diameter"] / 2.0
+        for via in result.get("vias", [])
+    )
+    assert distances
+    return min(distances)
+
+
 def _run(raw):
     result = asyncio.run(raw)
     if isinstance(result, tuple):
@@ -401,9 +450,9 @@ class TestPadPointRoute:
         assert result.segments, result
 
 
-def test_route_points_leaves_clearance_unset(tools, tmp_path, monkeypatch):
-    """pcb_route_points is a manual primitive and keeps RouteRequest.clearance
-    None (design-rule clearance lookup, no plan option propagation)."""
+def test_route_points_clearance_default_and_explicit_propagation(tools, tmp_path, monkeypatch):
+    """Manual points default leaves RouteRequest.clearance None (design-rule
+    lookup) and forwards an explicit clearance."""
     board = _two_pad_board(tmp_path, name="manual_clearance")
     calls: list[RouteRequest] = []
     from kcaa.tools import pcb_routing_tools as routing_tools
@@ -415,16 +464,181 @@ def test_route_points_leaves_clearance_unset(tools, tmp_path, monkeypatch):
         return real(req, *args, **kwargs)
 
     monkeypatch.setattr(routing_tools, "auto_route_pair", spy)
-    result = _call_points(
+    default = _call_points(
         tools,
         board,
         _point(30.0, 30.0),
         _point(60.0, 30.0),
         allow_redundant=True,
+        dry_run=True,
     )
-    assert "error" not in result, result
+    assert "error" not in default, default
     assert len(calls) == 1
     assert calls[0].clearance is None
+
+    explicit = _call_points(
+        tools,
+        board,
+        _point(30.0, 30.0),
+        _point(60.0, 30.0),
+        allow_redundant=True,
+        dry_run=True,
+        clearance=0.3,
+    )
+    assert "error" not in explicit, explicit
+    assert len(calls) == 2
+    assert calls[1].clearance == pytest.approx(0.3)
+
+
+class TestManualPointsExplicitClearance:
+    """Issue #561: pcb_route_points explicit clearance floor/fallback."""
+
+    @pytest.mark.parametrize("algorithm", ["pns", "astar"])
+    def test_no_pro_board_routes_with_explicit_clearance(
+        self, tools, tmp_path, isolated_project_search, monkeypatch, algorithm
+    ):
+        from kcaa.tools import pcb_routing_tools as routing_tools
+
+        board = _no_pro_two_pad_board(tmp_path, name=f"points_no_pro_{algorithm}")
+        assert not Path(board).with_suffix(".kicad_pro").exists()
+        before = _bytes(board)
+        calls: list[RouteRequest] = []
+        real = routing_tools.auto_route_pair
+
+        def spy(req, *args, **kwargs):
+            calls.append(req)
+            return real(req, *args, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "auto_route_pair", spy)
+        result = _call_points(
+            tools,
+            board,
+            _point(30.0, 30.0),
+            _point(60.0, 30.0),
+            algorithm=algorithm,
+            clearance=0.2,
+        )
+        assert "error" not in result, result
+        assert result["algorithm"] == algorithm
+        assert result["segment_count"] > 0
+        assert result["backup_path"] is not None
+        assert os.path.exists(result["backup_path"])
+        assert len(calls) == 1
+        assert calls[0].clearance == pytest.approx(0.2)
+        assert _bytes(board) != before
+        assert pads_connected(board, "N", ("A", "1"), ("B", "1")) is True
+
+    def test_no_pro_board_without_clearance_stays_actionable(
+        self, tools, tmp_path, isolated_project_search
+    ):
+        board = _no_pro_two_pad_board(tmp_path, name="points_no_pro_missing")
+        before = _bytes(board)
+        result = _call_points(tools, board, _point(30.0, 30.0), _point(60.0, 30.0))
+        assert "error" in result, result
+        msg = result["error"]
+        assert "Cannot determine clearance" in msg
+        assert "clearance=" in msg
+        assert "pcb_route_points" in msg
+        assert "pcb_route_pad_to_pad" in msg
+        assert "options.clearance_mm" in msg
+        assert "pcb_route_plan" in msg
+        assert "pcb_route_replan" in msg
+        assert _bytes(board) == before
+        assert not os.path.exists(board + ".bak")
+
+    def test_missing_design_rules_section_uses_explicit_clearance(self, tools, tmp_path):
+        board = _two_pad_board(tmp_path, name="points_missing_rules")
+        Path(board).with_suffix(".kicad_pro").write_text(
+            json.dumps({"net_settings": {}}), encoding="utf-8"
+        )
+        before = _bytes(board)
+        result = _call_points(
+            tools,
+            board,
+            _point(30.0, 30.0),
+            _point(60.0, 30.0),
+            clearance=0.2,
+        )
+        assert "error" not in result, result
+        assert result["segment_count"] > 0
+        assert _bytes(board) != before
+        assert pads_connected(board, "N", ("A", "1"), ("B", "1")) is True
+
+    @pytest.mark.parametrize(
+        ("project_clearance", "explicit_clearance"),
+        [(0.2, 0.3), (0.2, 0.1)],
+    )
+    def test_project_rules_and_explicit_clearance_use_max(
+        self, tools, tmp_path, project_clearance, explicit_clearance
+    ):
+        board = _clearance_blocked_points_board(
+            tmp_path,
+            name=f"points_precedence_{explicit_clearance}",
+            project_clearance=project_clearance,
+        )
+        result = _call_points(
+            tools,
+            board,
+            _point(30.0, 30.0),
+            _point(60.0, 30.0),
+            algorithm="astar",
+            clearance=explicit_clearance,
+        )
+        assert "error" not in result, result
+        expected = max(project_clearance, explicit_clearance)
+        # The grid planner keeps at least one 0.1 mm cell beyond the requested
+        # clearance on this fixture; explicit-only (0.1) would land at 0.2.
+        assert _min_edge_clearance_to_blocker(result) >= expected + 0.05
+
+    @pytest.mark.parametrize(
+        "pro_text",
+        [
+            "{not valid json",
+            json.dumps({"board": {"design_settings": {"rules": {"min_clearance": "oops"}}}}),
+        ],
+    )
+    def test_malformed_project_with_explicit_clearance_fails_loudly(
+        self, tools, tmp_path, pro_text
+    ):
+        board = _two_pad_board(tmp_path, name="points_malformed")
+        Path(board).with_suffix(".kicad_pro").write_text(pro_text, encoding="utf-8")
+        before = _bytes(board)
+        result = _call_points(
+            tools,
+            board,
+            _point(30.0, 30.0),
+            _point(60.0, 30.0),
+            clearance=0.2,
+        )
+        assert "error" in result, result
+        assert "project file is malformed" in result["error"]
+        assert _bytes(board) == before
+        assert not os.path.exists(board + ".bak")
+
+    @pytest.mark.parametrize("bad", [0, -0.1, float("nan"), float("inf"), True, False, "0.2"])
+    def test_invalid_clearance_rejected_before_lock_or_write(
+        self, tools, tmp_path, monkeypatch, bad
+    ):
+        from kcaa.tools import pcb_routing_tools as routing_tools
+
+        board = _two_pad_board(tmp_path, name="points_invalid_clearance")
+        before = _bytes(board)
+
+        def _fail_lock(*args, **kwargs):
+            raise AssertionError("invalid clearance must be rejected before board lock")
+
+        monkeypatch.setattr(routing_tools, "route_lock_for", _fail_lock)
+        result = _call_points(
+            tools,
+            board,
+            _point(30.0, 30.0),
+            _point(60.0, 30.0),
+            clearance=bad,
+        )
+        assert "error" in result, result
+        assert "clearance must be a positive finite number" in result["error"]
+        assert _bytes(board) == before
+        assert not os.path.exists(board + ".bak")
 
 
 class TestMidSegmentSplit:

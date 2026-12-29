@@ -194,13 +194,13 @@ detail executor; the agent reviews the coarse route intent, chooses
 nets/order or skips subnets, supplies explicit waypoint overrides where
 needed, executes the selected subset, and reviews DRC separately with
 `run_drc_check`.  Manual single-net primitives (`pcb_route_pad_to_pad`,
-`pcb_route_diff_pair`) and the localized repair primitive
-(`pcb_route_points`) remain available; `pcb_route_pad_to_pad` and
-`pcb_route_points` now resolve and enforce effective board-edge clearance
-(project rule or default 0.5 mm), while `pcb_route_diff_pair` remains
-outside #560's Stage-C edge enforcement (envelope-only corridor and
-project edge clearance on paired vias only; see the manual/diff-pair
-scope note below).
+`pcb_route_points`) remain available: they accept an optional explicit
+`clearance` floor/fallback (default `None` preserves design-rule-only
+behavior; see below) and resolve and enforce effective board-edge clearance
+(project rule or default 0.5 mm).  `pcb_route_diff_pair` keeps its pair-gap
+contract unchanged: it remains outside #560's Stage-C edge enforcement
+(envelope-only corridor and project edge clearance on paired vias only; see
+the manual/diff-pair scope note below).
 
 The default contract is **net/subnet-level soft intent**: the plan reports
 ordered coarse region corridors, the corridor's layer sequence and a via
@@ -274,13 +274,46 @@ selectors and replanned plans.  Effective clearance precedence is strict:
   explicit clearance given: use the explicit clearance directly;
 * explicit clearance absent: preserve the design-rule lookup and fail
   loudly with an actionable error if rules are unavailable (the message
-  names `clearance=` and `options.clearance_mm`);
+  names `clearance=` on the manual tools, `options.clearance_mm` when
+  creating a plan with `pcb_route_plan`, and `RouteRequest.clearance`);
 * malformed/corrupt `.kicad_pro` (unreadable/non-UTF-8, invalid JSON,
   explicit `null` or non-object `board`/`design_settings`/`rules`, or
   non-numeric values for known numeric design rules such as `min_clearance`
   or `min_copper_edge_clearance`): still fail loudly instead of falling
   back.  Sections that are simply absent remain the legitimate
   explicit-clearance fallback.
+
+Manual routing primitives `pcb_route_pad_to_pad` and `pcb_route_points`
+accept an optional top-level `clearance: float | None = None` propagated
+to `RouteRequest.clearance`.  `None` (default) preserves the existing
+design-rule-only lookup and the actionable `Cannot determine clearance`
+error when rules are missing.  Precedence is strict: with resolvable
+project design rules the effective clearance is
+`max(project_clearance, explicit_clearance)` (never smaller than either);
+when project rules are unavailable (no `.kicad_pro` or no design-rules
+section, e.g. a reference board copied without its project) the explicit
+value is used directly; a malformed/corrupt `.kicad_pro` still fails
+loudly (never silently bypassed).  Clearance stays a floor/fallback, not
+an unrestrained knob; via sizing, corner shape and shove behavior are
+unchanged.  MCP schema validation rejects booleans and strings (for
+example `true` or `"0.2"`) before the handler with an MCP validation error
+(`ToolError`), not the structured error payload.  Admitted numeric values
+such as `0` or negative numbers reach the handler and return the
+structured `{"error": "clearance must be a positive finite number, got
+..."}` before any board lock/lookup/write, leaving the board
+byte-identical with no `.bak`/checkpoint.  Direct calls bypass MCP schema
+validation and return that structured error for all invalid values
+(booleans, `<= 0`, NaN/inf, non-number/string); standard JSON cannot
+represent NaN/inf (the FastMCP client sends `null`).  The error message
+names the MCP parameters: `clearance=` on `pcb_route_pad_to_pad`/
+`pcb_route_points`, `options.clearance_mm` when creating a plan with
+`pcb_route_plan` (`pcb_route_preflight`/`pcb_route_execute` use the plan's
+stored options, and `pcb_route_replan` cannot change Stage-A options), and
+`RouteRequest.clearance` for direct router use.  `pcb_route_diff_pair`
+stays unchanged: its `gap`/`via_gap` are coupled pair spacing, not board
+clearance, and board clearance still comes only from project design
+rules, so no-project boards remain unsupported for pair routing (see the
+differential-pair section).
 
 The optional plan option `edge_clearance_mm` (finite non-negative
 non-boolean; default absent) controls board-edge copper clearance.  Its
@@ -313,9 +346,10 @@ Board-edge failures return structured classification
 execute write no violating copper or perform an automatic retry/rework.
 
 Manual primitive scope (`pcb_route_pad_to_pad`, `pcb_route_points`):
-these leave `RouteRequest.clearance=None` (copper clearance stays
-design-rule-only), but they route through `auto_route_pair`, so they
-resolve and enforce effective board-edge copper clearance: project
+these keep `RouteRequest.clearance=None` by default (copper clearance
+stays design-rule-only unless the optional explicit `clearance` above is
+supplied), and they route through `auto_route_pair`, so they resolve and
+enforce effective board-edge copper clearance: project
 `copper_edge_clearance` when rules resolve, otherwise KiCad's default
 0.5 mm, with malformed `.kicad_pro` failing loudly.  `pcb_route_points`
 uses the same rule as `pcb_route_pad_to_pad`.  **Out-of-scope
@@ -326,7 +360,9 @@ and paired-via validation uses project `copper_edge_clearance` only
 (no 0.5 mm fallback or explicit edge rule).  Use
 `pcb_route_pad_to_pad`/`pcb_route_points` or Stage-C plan/execute when
 strict board-edge clearance is required; paired trace/via edge clearance
-is a follow-up.  Optional board-stable Stage A/B
+is a follow-up.
+
+Optional board-stable Stage A/B
 knobs: `pitch_mm`, `via_diameter_mm`,
 `via_penalty_mm`, `history_growth`, `max_iterations`,
 `stagnation_patience`, `pres_fac_init`, `pres_fac_mult` and
@@ -1038,18 +1074,21 @@ taxonomy.  Non-goals and remaining follow-ups:
 * No automatic DRC→rework/re-negotiation loop and no one-shot convergence
   requirement; the agent chooses review/replan/rollback actions.
 * Manual routing primitives (`pcb_route_pad_to_pad`, `pcb_route_points`,
-  multi-layer PNS) remain available; pad-to-pad/points apply the effective
-  board-edge clearance above, while diff-pair edge clearance remains an
-  explicit follow-up limitation.
+  multi-layer PNS) remain available: pad-to-pad/points accept the optional
+  explicit `clearance` floor/fallback (#561; default `None` preserves
+  design-rule-only behavior) and apply the effective board-edge clearance
+  above, while diff-pair edge clearance remains an explicit follow-up
+  limitation.
 * True Stage-C freedom to choose alternative layer transitions or extra
   vias within a larger budget remains out of scope (the soft corridor
   still fixes the planned layer sequence/count).
 * **P2:** placement-routing feedback and routing metrics remain a
   separate follow-up.  The merged baseline already includes the THT/Steiner
   planning fixes, strict boolean option validation (`StrictBool`) and
-  version `0.2.17`; no automatic DRC→rework loop, manual routing primitives
-  with the pad-to-pad/points edge-clearance behavior above, and no one-shot
-  convergence requirement remain the scope boundaries listed here.
+  version `0.2.17`; no automatic DRC→rework loop, manual primitives with the
+  optional explicit-clearance floor/fallback and pad-to-pad/points
+  edge-clearance behavior above, and no one-shot convergence requirement
+  remain the scope boundaries listed here.
 
 ## Measuring copper length
 
@@ -1513,11 +1552,18 @@ included).
 width single-net routing would use; `gap=None` resolves `diff_pair_gap`,
 falling back to the clearance single-net routing would use; `via_gap=None`
 resolves `diff_pair_via_gap`, else the resolved gap.  Explicit values
-always win, and the response reports each source.  `max_uncoupled_mm` is
-an audit limit measured on the worse of the two traces (`uncoupled_side`
-says which): exceeding it fails the call and returns the render — never
-relaxes the geometry.  The board gains the complete pair or stays
-byte-identical (including on cancellation and DRC rejection).
+always win, and the response reports each source.  `pcb_route_diff_pair`
+does not take an explicit clearance: `gap`/`via_gap` are coupled pair
+spacing, not board clearance, and the clearance used for obstacles and
+the final DRC audit still resolves only from project design rules.
+Boards copied without `.kicad_pro` therefore still fail loudly for pair
+routing; `pcb_route_pad_to_pad`/`pcb_route_points` are the manual
+fallback primitives with an explicit clearance (#561).  `max_uncoupled_mm`
+is an audit limit measured on the worse of the two traces
+(`uncoupled_side` says which): exceeding it fails the call and returns
+the render — never relaxes the geometry.  The board gains the complete
+pair or stays byte-identical (including on cancellation and DRC
+rejection).
 
 ### Pair skew tuning
 
@@ -1656,6 +1702,7 @@ await pcb_route_points(
     end={"x": 45.0, "y": 30.0, "layer": "F.Cu"},
     ctx=None,
     width=0.2,            # None -> netclass/DRC track width
+    clearance=0.2,        # optional explicit floor/fallback; None -> design rules
     algorithm="pns",      # None -> vision: pns, text-only: astar
     waypoints=None,       # pns-only anchor chain, same schema as pad-to-pad
     dry_run=False,        # True -> preview route + split, write nothing
@@ -1673,10 +1720,18 @@ Signature and inputs:
 * `net` must exist on the board (declared `(net ...)` table or geometry
   nets).  Each `layer` must be a copper layer the board actually has.
 * `width=None` resolves from the netclass exactly as pad-to-pad
-  routing; an explicit value is passed through.  Clearance and via
-  sizing resolve from the board's design rules (manual primitives leave
-  `RouteRequest.clearance=None`; the explicit `RouteRequest.clearance`
-  field is populated by Stage-C plan requests from `options.clearance_mm`).
+  routing; an explicit value is passed through.  Via sizing resolves
+  from the board's design rules/netclasses.  `clearance` is the same
+  optional explicit minimum/fallback as `pcb_route_pad_to_pad`: default
+  `None` leaves `RouteRequest.clearance=None` and uses design rules only;
+  with resolvable project rules the effective clearance is
+  `max(project_clearance, clearance)`; missing or unavailable rules use the
+  explicit value directly; a malformed or corrupt `.kicad_pro` still fails
+  loudly; invalid values are rejected before any board lock/lookup/write
+  using the same MCP-schema/direct-call validation split as above
+  (booleans/strings fail MCP schema validation before the handler; admitted
+  non-positive numbers return the structured error).  Stage-C plan requests
+  populate `RouteRequest.clearance` from `options.clearance_mm`.
   Board-edge clearance resolves like pad-to-pad: project
   `copper_edge_clearance`, otherwise KiCad default 0.5 mm.
 * `algorithm=None` defaults to `"pns"` for vision-capable models and
@@ -1946,6 +2001,7 @@ await pcb_route_pad_to_pad(
     ref_b="C1", pad_b="2",
     net="VCC",
     width=0.5,                      # optional; uses netclass track width if omitted
+    clearance=0.1,                  # optional floor/fallback; None uses design rules
     options={"layer_hint": "F.Cu"}, # optional; preferred layer for thru-hole pads
 )
 ```
@@ -1955,10 +2011,13 @@ top-level parameters (defaults ``None`` / ``False``); board-stable
 config and rare tweaks (``layer_hint``, ``via_pairs``,
 ``turn_penalty``) bundle into ``options``.  The strategy is fixed:
 ``"shove"`` (the walkaround-only variant and the ``strategy`` /
-``corner_mode`` / ``clearance`` / via-size / ``grid_resolution``
-parameters were removed 2026-10-10 — corner shape is fixed mitered45,
-and clearance/via sizes resolve from the board's design rules and
-netclasses; manual primitives leave `RouteRequest.clearance=None`).
+``corner_mode`` / via-size / ``grid_resolution`` parameters were removed
+2026-10-10 — corner shape is fixed mitered45 and via sizes resolve from
+the board's design rules and netclasses).  `clearance` is an optional
+explicit floor/fallback (default `None` resolves from design rules;
+`max(project_clearance, explicit)` when project rules resolve; explicit
+only when rules are unavailable; malformed `.kicad_pro` still fails
+loudly), not an unrestricted knob; `pcb_route_diff_pair` is unchanged.
 
 The router walks the pad-exit points of `R1.2` and `C1.2` and A*'s a
 visibility graph over the obstacle-free regions.  The track is added

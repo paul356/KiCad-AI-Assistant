@@ -1106,28 +1106,75 @@ plan unchanged (entries, options, executed set, assignment, map payload,
 `created_at`, identity) if existing/selected entries are missing,
 incomplete/malformed, duplicated or inconsistent.
 
-Board-edge clearance (#560): `options.edge_clearance_mm` is an optional
-finite non-negative non-boolean Stage-C plan option (also accepted by
-`pcb_route_replan`; unknown keys/invalid values still return `{"error": ...}`).
-Required options remain only `track_width_mm` and `clearance_mm`.  Effective
-edge clearance is `max(project_copper_edge_clearance, edge_clearance_mm)` when
-project design rules resolve; project rules alone use the project value; when
-project rules are unavailable (no `.kicad_pro` or no rules section) the
-explicit value applies, otherwise KiCad's default 0.5 mm.  Malformed
-`.kicad_pro` fails loudly.  The effective value is reported as
-`edge_clearance_mm` at the plan top level and summary, on every preflight
-result and execute result/top level (and via `RouteResult.edge_clearance`);
-`pcb_route_replan` reports it and allows changing it.  Stage-C tracks, arcs,
-waypoint/branch junctions and vias keep their copper edge
-(`width / 2 + edge_clearance`; via radius plus edge clearance) inside the
-Edge.Cuts outline and away from cutouts, while endpoint pad-zone exemptions
-for edge-mounted pads are preserved; `check_vias` uses
-`max(project_edge, edge_clearance_mm)`.  Unavoidable edge constraints fail
-per subnet with `failure_category: "board_edge"`,
+### 3.9 Manual PCB routing primitives (issue #561)
+
+`pcb_route_pad_to_pad(..., clearance=None)` and
+`pcb_route_points(..., clearance=None)` accept an optional top-level
+`clearance` (`number | null`, default `null`) propagated to
+`RouteRequest.clearance`; the parameter is appended after existing
+parameters so positional/keyword callers stay compatible.  The schema is
+strict: MCP schema validation rejects booleans and strings (for example
+`true` or `"0.2"`) before the handler with an MCP validation error
+(`ToolError`), not the structured error payload.  Admitted numeric values
+such as `0` or negative numbers reach the handler and return the
+structured `{"error": "clearance must be a positive finite number, got
+..."}` before any board lock/lookup/write, leaving the board
+byte-identical (no `.bak`/checkpoint).  Direct calls bypass MCP schema
+coercion and return that same structured error for all invalid values
+(booleans, `<= 0`, NaN/inf, non-numeric/string); standard JSON cannot
+represent NaN/inf, and the FastMCP client sends `null` for them.  `None`/
+omitted (default) is accepted and preserves the existing design-rule-only
+lookup and actionable `Cannot determine clearance` error.  With resolvable
+project design rules the effective clearance is
+`max(project_clearance, explicit_clearance)` (never smaller than either);
+when project rules are unavailable (no `.kicad_pro` or no design-rules
+section) the explicit value is used directly; a malformed/corrupt
+`.kicad_pro` still fails loudly.  The missing-clearance error names
+`clearance=` on both manual tools, `options.clearance_mm` when creating a
+plan with `pcb_route_plan` (`pcb_route_preflight`/`pcb_route_execute` use
+the plan's stored options, and `pcb_route_replan` cannot change Stage-A
+options), and `RouteRequest.clearance` for direct router use.  Both tools
+also resolve and enforce effective board-edge copper clearance (see 3.10).
+The `options` contract (`via_pairs`, `turn_penalty`, `layer_hint`),
+connectivity guards, waypoint/dry-run behavior and write/backup semantics
+are unchanged.  `pcb_route_diff_pair` is unchanged: its `gap`/`via_gap` are
+coupled pair spacing, not board clearance, and its board clearance still
+resolves only from project design rules (no explicit fallback; no-project
+boards remain unsupported for pair routing).
+
+### 3.10 Board-edge copper clearance (issue #560)
+
+`options.edge_clearance_mm` is an optional finite non-negative non-boolean
+Stage-C plan option (also accepted by `pcb_route_replan`; unknown
+keys/invalid values still return `{"error": ...}`).  Required options remain
+only `track_width_mm` and `clearance_mm`.  Effective edge clearance is
+`max(project_copper_edge_clearance, edge_clearance_mm)` when project design
+rules resolve; project rules alone use the project value; when project rules
+are unavailable (no `.kicad_pro` or no rules section) the explicit value
+applies, otherwise KiCad's default 0.5 mm.  Malformed `.kicad_pro` fails
+loudly.  The effective value is reported as `edge_clearance_mm` at the plan
+top level and summary, on every preflight result and execute result/top
+level (and via `RouteResult.edge_clearance`); `pcb_route_replan` reports it
+and allows changing it.  Stage-C tracks, arcs, waypoint/branch junctions and
+vias keep their copper edge (`width / 2 + edge_clearance`; via radius plus
+edge clearance) inside the Edge.Cuts outline and away from cutouts, while
+endpoint pad-zone exemptions for edge-mounted pads are preserved; `check_vias`
+uses `max(project_edge, edge_clearance_mm)`.  Unavoidable edge constraints
+fail per subnet with `failure_category: "board_edge"`,
 `failure_group: "clearance_violation"`, `failure_kind: "board-edge"` and
 `constraint: "board_edge"` (preflight `blocking_class:
 "actionable_constraint"`), write no violating copper, preserve checkpoint and
 rollback semantics, and trigger no automatic retry/rework loop.
+`pcb_route_pad_to_pad` and `pcb_route_points` route through
+`auto_route_pair`, so they resolve and enforce this same effective board-edge
+rule (project `copper_edge_clearance` or default 0.5 mm; malformed
+`.kicad_pro` fails loudly).  **Out-of-scope limitation:**
+`pcb_route_diff_pair` remains outside #560's Stage-C edge enforcement — its
+corridor tracks are confined only by the pair envelope against the board
+outline (no additional project/default edge clearance), and paired-via
+validation uses project `copper_edge_clearance` only (no 0.5 mm fallback or
+explicit edge rule).  Use `pcb_route_pad_to_pad`/`pcb_route_points` or Stage-C
+plan/execute when strict board-edge clearance is required.
 
 ---
 
