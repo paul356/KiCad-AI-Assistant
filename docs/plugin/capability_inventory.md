@@ -98,10 +98,13 @@ Empty-only deletion refuses to remove a library that still holds definitions. On
 
 The route planning and detail execution tools — `pcb_route_plan` (read-only
 Stage A/B report with iteration control/stopped_reason/trend and failure
-taxonomy), `pcb_route_preflight` (read-only PNS dry-run feasibility/gate
-report), `pcb_route_replan` (read-only selective replan of remaining/failed
-subnets) and `pcb_route_execute` (Stage C per-subnet execution with
-lazy pre-write checkpoint and restore guidance) — are part of the
+taxonomy), `pcb_route_preflight` (read-only **per-entry** PNS dry-run
+feasibility/gate report; it does not enforce execute's Steiner branch-group
+selection/atomic-postcheck rules), `pcb_route_replan` (read-only selective
+replan of remaining/failed subnets) and `pcb_route_execute` (Stage C
+per-subnet execution with working-snapshot-staged atomic Steiner branch
+groups, branch-level postcheck and lazy pre-write checkpoint/restore
+guidance) — are part of the
 PCB routing surface, not the schematic/symbol inventory counted above.
 Their contract (plan handle, coarse soft-corridor intent report, corridor
 layer coverage and planned transition/via budget, opt-in detailed guide,

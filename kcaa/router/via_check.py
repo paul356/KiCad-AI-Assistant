@@ -90,12 +90,20 @@ def check_vias(
     vias: list[ProposedVia],
     *,
     cancel: CancelToken | None = None,
+    data: list | None = None,
+    world: WorldModel | None = None,
 ) -> list[Violation]:
     """Run all pre-flight checks.  Returns an empty list when everything's OK.
 
     Raises nothing on bad data — failures are returned as :class:`Violation`
     records so the caller can format a single error message and reject the
     whole batch.
+
+    ``data`` and ``world`` optionally supply a pre-parsed board snapshot or
+    pre-built obstacle world (for example, sequential Steiner group staging
+    that has not been written to disk yet).  When both are omitted, the world
+    model is built from ``pcb_path`` on disk, preserving the historical
+    behaviour.
     """
     violations: list[Violation] = []
 
@@ -151,8 +159,11 @@ def check_vias(
 
     # Position checks: build the world model once (without any of the new vias).
     # build_world_model already treats all existing tracks/vias as obstacles
-    # except those on the via's own net — perfect for our needs.
-    world = build_world_model(pcb_path, cancel=cancel)
+    # except those on the via's own net — perfect for our needs.  A caller
+    # staging against an in-memory snapshot may pass that tree or its world
+    # model so via placement/validation sees earlier staged copper/shoves.
+    if world is None:
+        world = build_world_model(pcb_path, data=data, cancel=cancel)
 
     # Board DRC minimums (via size, drill, annular, clearance, hole-to-hole,
     # copper-edge clearance).  Empty dict if .kicad_pro is missing or the

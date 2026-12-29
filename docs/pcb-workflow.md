@@ -92,10 +92,16 @@ plan executes as a no-op with no checkpoint.
      `reason: "duplicate_subnet_id"` / `"invalid_plan_entry"`,
      `validation_errors`, plus duplicate-id counts/fields) with no plan
      created and the board untouched.
-   - `pcb_route_preflight` (read-only, same selector/overrides as execute)
-     evaluates each selected subnet through the same PNS dry-run and gates
-     without writing copper, `.bak` or checkpoints and without mutating or
-     pruning the plan registry.  It reports per-subnet feasibility and
+   - `pcb_route_preflight` (read-only, same selector/overrides schema as
+     execute) is a per-entry dry run: it evaluates each selected subnet
+     through the same PNS dry-run request and gates without writing copper,
+     `.bak` or checkpoints and without mutating or pruning the plan
+     registry.  It does not enforce execute's Steiner branch-group
+     all-or-nothing selection rules (partial selection, group-leg `skip`,
+     mixed executed/non-executed groups) or branch-level atomic
+     commit/postcheck, so a partial group leg can be `feasible` here while
+     execute refuses/stages the whole group; execute enforces those rules.
+     It reports per-subnet feasibility and
      `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
      `actionable_constraint`), blocking reason, corridor/layer/via/pad/ref
      evidence, `failure_category`/`failure_group`/`suggested_action` and
@@ -129,7 +135,8 @@ plan executes as a no-op with no checkpoint.
      numeric path/via/endpoint values) by both preflight and execute
      without aborting sibling subnets.
    - `pcb_route_execute` routes the reviewed selection through Stage C once
-     per subnet using the soft corridor by default: PNS owns local path
+     per subnet (and once per complete synthetic Steiner branch group) using
+     the soft corridor by default: PNS owns local path
      geometry, detours, waypoint-gate tolerance and via-site micro-shift,
      while the corridor fixes the layer sequence/via count.  Route copper
      must stay in the corridor tube, use only `allowed_layers` and stay
@@ -139,15 +146,35 @@ plan executes as a no-op with no checkpoint.
      include `failure_group`/`suggested_action`/`failure_context` and write
      no copper; planning-unrouted entries also carry `reason_code`, and
      withheld incomplete Steiner branches return `status: "unrouted"` and
-     write nothing.  Malformed/incomplete plan entries return a
+     write nothing.  Synthetic Steiner branch groups execute atomically:
+     all legs are routed sequentially on one working in-memory board
+     snapshot (including earlier legs' staged copper and shove
+     displacements, visible to later via placement/validation), staged
+     together and committed in one save with a
+     combined foreign-net clearance/same-net-overlap audit and a
+     branch-level postcheck (staged leg coverage, copper island partition,
+     all resolved plan pad/Steiner endpoints connected; no isolated new
+     island/dangling group endpoint).  Partial selection,
+     group-leg `skip: true`, malformed legs, mixed executed/non-executed
+     groups, leg route failures and group commit/postcheck failures leave
+     no partial branch copper and return structured per-subnet results
+     (canonical selection order; failing leg keeps its real status/reason,
+     siblings report `steiner_branch_aborted`, group-level refusals use
+     `steiner_branch_partial_selection` / `steiner_branch_mixed_executed` /
+     `steiner_branch_aborted`; all operational with `failure_group: null`
+     and actionable `suggested_action`).  Previously committed non-group
+     entries stay written and later selected entries still run; a full
+     committed group records all its legs in `written_ids`/`plan.executed`.
+     Malformed/incomplete plan entries return a
      structured `route-failure` with `failure_category:
      "invalid_plan_entry"`, `failure_group: null` and `suggested_action`;
      unexpected router exceptions return `failure_kind: "internal-error"`;
      neither aborts the selected sibling subnets.  Execute lazily saves a
      byte-exact automatic checkpoint immediately before the first actual
      copper write and returns `checkpoint_id`, checkpoint/board hashes and
-     `restore_guidance`; calls that write no copper (including a
-     zero-subnet plan) create no checkpoint and report `checkpoint_id:
+     `restore_guidance`; calls that write no copper (including partial/
+     skipped/mixed Steiner-group refusals before a commit and a zero-subnet
+     plan) create no checkpoint and report `checkpoint_id:
      null` with no-checkpoint guidance.  The board identity is re-checked
      immediately before checkpoint creation;
      if a foreign change lands before/during the checkpoint read, any
@@ -155,13 +182,16 @@ plan executes as a no-op with no checkpoint.
      `external_conflict` with `checkpoint_id: null`.  Checkpoint save
      failure aborts before the write with `checkpoint_failed` and writes
      nothing.  Responses include consistent
-     `written_ids`/`failed_ids`/`remaining_ids` aliases.  There is no
-     automatic DRC→rework loop and no automatic restore.
+     `written_ids`/`failed_ids`/`skipped_ids`/`remaining_ids` aliases.
+     There is no automatic DRC→rework loop and no automatic restore.
    - `pcb_route_replan` reuses the existing Stage-A grid/map and selectively
      recomputes Stage B only for requested remaining/failed subnet ids (or
      all remaining when `subnet_ids=None`); Steiner branch groups are
      all-or-nothing so explicit selections must include all non-executed
-     sibling legs and mixed executed/non-executed groups are refused.  It is
+     sibling legs and mixed executed/non-executed groups are refused.  After
+     a full group is executed atomically, all group legs are recorded as
+     executed, so replanning remaining non-group entries succeeds normally.
+     It is
      read-only with optional partial `options` merged over `plan.options`:
      successful copper, `plan_id`, board binding, `created_at` and executed
      ids are preserved; only selected entries are replaced and
@@ -226,7 +256,8 @@ plan executes as a no-op with no checkpoint.
      copper write and reports `checkpoint_id`, `checkpoint_sha256`,
      `board_sha256_before`/`board_sha256_after` and `restore_guidance`;
      calls that write no copper (all selected subnets skipped/unrouted/
-     malformed/failed before a commit) create no checkpoint and report
+     malformed/failed before a commit, including partial/skipped/mixed
+     Steiner group refusals) create no checkpoint and report
      `checkpoint_id: null` with no-checkpoint guidance; a foreign change
      before/during the checkpoint read discards any orphan checkpoint and
      returns `external_conflict` with `checkpoint_id: null`.  Checkpoint
