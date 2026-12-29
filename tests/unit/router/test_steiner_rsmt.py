@@ -22,8 +22,11 @@ from kcaa.router.global_route import (
     _corridor_cost,
     _mst_edges,
     _Pad,
+    _Path,
     _steiner_pad,
     _steiner_subnets,
+    _Subnet,
+    _withhold_incomplete_steiner_groups,
     assign_subnets,
     build_subnets,
 )
@@ -94,6 +97,93 @@ def _write_steiner_board(
         suffix += "_multilayer"
     path = tmp_path / f"steiner{suffix}.kicad_pcb"
     path.write_text(text[:-1] + "\n" + _footprint("XA", pads) + ")\n", encoding="utf-8")
+    project = _INTEGRATION_FIXTURE.with_suffix(".kicad_pro")
+    if project.exists():
+        shutil.copy(project, path.with_suffix(".kicad_pro"))
+    return path
+
+
+def _tht_pad(
+    number: int,
+    x: float,
+    y: float,
+    net: str,
+    *,
+    size: str = "1.74 2.2",
+    drill: str = "1.2",
+) -> str:
+    return (
+        f'\t\t(pad "{number}" thru_hole oval\n'
+        f"\t\t\t(at {x} {y})\n"
+        f"\t\t\t(size {size})\n"
+        f"\t\t\t(drill {drill})\n"
+        '\t\t\t(layers "*.Cu" "*.Mask")\n'
+        f'\t\t\t(net "{net}")\n'
+        "\t\t)\n"
+    )
+
+
+def _sized_pad(number: int, x: float, y: float, net: str, size: float = 0.5) -> str:
+    return (
+        f'\t\t(pad "{number}" smd rect\n'
+        f"\t\t\t(at {x} {y})\n"
+        f"\t\t\t(size {size} {size})\n"
+        '\t\t\t(layers "F.Cu" "F.Mask" "F.Paste")\n'
+        f'\t\t\t(net "{net}")\n'
+        "\t\t)\n"
+    )
+
+
+def _keepout_zone(layer: str, x0: float, y0: float, x1: float, y1: float) -> str:
+    return (
+        "\t(zone\n"
+        f'\t\t(layer "{layer}")\n'
+        "\t\t(keepout\n"
+        "\t\t\t(tracks not_allowed)\n"
+        "\t\t\t(vias not_allowed)\n"
+        "\t\t\t(pads allowed)\n"
+        "\t\t\t(copperpour not_allowed)\n"
+        "\t\t\t(footprints allowed)\n"
+        "\t\t)\n"
+        "\t\t(polygon\n"
+        f"\t\t\t(pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))\n"
+        "\t\t)\n"
+        "\t)\n"
+    )
+
+
+def _write_tht_steiner_board(tmp_path: Path) -> Path:
+    """Deterministic fixture reproducing #544 THT-pad and Steiner gaps.
+
+    * ``THT_A`` / ``THT_B`` pair a large ``1.74 x 2.2`` mm THT connector pad
+      sitting on a 1 mm grid line (two cell boundaries) with a small SMD
+      pad.  The pad's clearance-buffered obstacle covers every boundary of
+      its centre cell, so the old centre-cell-only lookup isolated it.
+    * ``TREE`` is a three-pad T net whose branch point is a Hanan
+      intersection; its THT leg becomes routable after the pad-access fix.
+    * ``SEALEDTREE`` is a three-pad T net with one SMD pad sealed by a
+      four-layer keepout.  Before #544 the other two sibling legs were
+      planned (partial branch); after #544 all three legs are withheld.
+    """
+    text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    groups = [
+        ("JA", [_tht_pad(1, 25, 45, "THT_A")]),
+        ("TA", [_sized_pad(1, 35.5, 45.5, "THT_A")]),
+        ("JB", [_tht_pad(1, 45, 45, "THT_B")]),
+        ("TB", [_sized_pad(1, 54.5, 45.5, "THT_B")]),
+        ("KA", [_tht_pad(1, 25, 50, "TREE")]),
+        ("KB", [_sized_pad(1, 25, 56, "TREE")]),
+        ("KC", [_sized_pad(1, 33, 53, "TREE")]),
+        ("SA", [_sized_pad(1, 55, 55, "SEALEDTREE")]),
+        ("SB", [_sized_pad(1, 55, 57, "SEALEDTREE")]),
+        ("SC", [_sized_pad(1, 63.5, 56, "SEALEDTREE")]),
+    ]
+    nodes = [_footprint(ref, pads) for ref, pads in groups]
+    for layer in ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu"):
+        nodes.append(_keepout_zone(layer, 61, 54, 65, 58))
+    path = tmp_path / "tht_steiner.kicad_pcb"
+    path.write_text(text[:-1] + "\n" + "".join(nodes) + ")\n", encoding="utf-8")
     project = _INTEGRATION_FIXTURE.with_suffix(".kicad_pro")
     if project.exists():
         shutil.copy(project, path.with_suffix(".kicad_pro"))
@@ -283,6 +373,106 @@ class TestSteinerOrderIndependence:
         first = _assign(steiner_board, nets=["ST", "VCC", "GND"])
         second = _assign(steiner_board, nets=["ST", "VCC", "GND"])
         assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+class TestThTAndSteinerBranchWithholding:
+    def test_tht_pads_on_grid_lines_are_planned(self, tmp_path: Path):
+        board = _write_tht_steiner_board(tmp_path)
+        payload = _assign(board, nets=["THT_A", "THT_B"], max_iterations=30)
+        assert payload["unrouted"] == []
+        assert {entry["net"] for entry in payload["subnets"]} == {"THT_A", "THT_B"}
+        assert len(payload["subnets"]) == 2
+
+    def test_fixture_coverage_and_steiner_branch_all_or_nothing(self, tmp_path: Path):
+        board = _write_tht_steiner_board(tmp_path)
+        before = board.read_bytes()
+        payload = _assign(
+            board,
+            nets=["THT_A", "THT_B", "TREE", "SEALEDTREE"],
+            max_iterations=30,
+        )
+        # Before #544 this fixture assigned 4/8 subnets: THT_A 0/1,
+        # THT_B 0/1, TREE 2/3 (partial) and SEALEDTREE 2/3 (partial).
+        # After: 5/8 assigned; all 6 physically routable subnets are
+        # planned (4/6 -> 6/6) and SEALEDTREE is withheld 0/3, never a
+        # partial branch.
+        assert len(payload["subnets"]) == 5
+        assert len(payload["unrouted"]) == 3
+        routed_by_net = {}
+        for entry in payload["subnets"]:
+            routed_by_net.setdefault(entry["net"], []).append(entry)
+        assert set(routed_by_net) == {"THT_A", "THT_B", "TREE"}
+        assert len(routed_by_net["TREE"]) == 3
+        branch_points = {
+            tuple(endpoint["xy"])
+            for entry in routed_by_net["TREE"]
+            for endpoint in (entry["from"], entry["to"])
+            if endpoint.get("ref") == "#steiner"
+        }
+        assert branch_points == {(25.0, 53.0)}
+        assert {entry["net"] for entry in payload["unrouted"]} == {"SEALEDTREE"}
+        reasons = {entry["reason"] for entry in payload["unrouted"]}
+        assert len(reasons) == 1
+        reason = next(iter(reasons))
+        assert "(55, 56)" in reason
+        assert "1 of 3 legs unrouted" in reason
+        assert "withheld" in reason and "dangling" in reason
+        assert all(
+            entry["reason_code"] == "steiner_branch_incomplete" for entry in payload["unrouted"]
+        )
+        assert board.read_bytes() == before
+
+    def test_fixture_assignment_is_deterministic(self, tmp_path: Path):
+        board = _write_tht_steiner_board(tmp_path)
+        nets = ["THT_A", "THT_B", "TREE", "SEALEDTREE"]
+        first = _assign(board, nets=nets, max_iterations=10)
+        second = _assign(board, nets=list(reversed(nets)), max_iterations=10)
+        assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+    def test_withheld_steiner_reason_is_stable_across_iterations(self):
+        branch = _steiner_pad("N", (40.0, 45.0), ("F.Cu",))
+        pads = [
+            _Pad(ref=ref, name="1", center=center, layers=("F.Cu",), net="N")
+            for ref, center in (("A", (30.0, 45.0)), ("B", (50.0, 45.0)), ("C", (40.0, 55.0)))
+        ]
+        subnets = [_Subnet(net="N", a=branch, b=pad) for pad in pads]
+
+        class _Graph:
+            usage: dict = {}
+
+            def remove_region_usage(self, nodes, net):
+                return None
+
+        paths = {
+            0: _Path(nodes=(), edges=(), cost=1.0),
+            1: _Path(nodes=(), edges=(), cost=1.0),
+        }
+        unrouted_reasons = {2: "no path from branch to C.1 through the region graph"}
+        failure_reasons = {2: "no path from branch to C.1 through the region graph"}
+        withheld: dict[int, str] = {}
+        updates = _withhold_incomplete_steiner_groups(
+            subnets,
+            paths,
+            unrouted_reasons,
+            failure_reasons,
+            withheld,
+            _Graph(),
+        )
+        assert set(updates) == {0, 1, 2}
+        first_reason = unrouted_reasons[0]
+        assert first_reason.count("Steiner branch at") == 1
+        assert "1 of 3 legs unrouted" in first_reason
+        withheld.update(updates)
+        second = _withhold_incomplete_steiner_groups(
+            subnets,
+            {},
+            unrouted_reasons,
+            failure_reasons,
+            withheld,
+            _Graph(),
+        )
+        assert second == {}
+        assert unrouted_reasons[0] == first_reason
 
 
 class TestSteinerRegressions:

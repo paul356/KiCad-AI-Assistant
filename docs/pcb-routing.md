@@ -225,9 +225,13 @@ Required `options`: `track_width_mm` and `clearance_mm`.  Optional
 board-stable Stage A/B knobs: `pitch_mm`, `via_diameter_mm`,
 `via_penalty_mm`, `history_growth`, `max_iterations`, `pres_fac_init`,
 `pres_fac_mult` and `pres_fac_cap`.  Unknown keys or invalid values return
-`{"error": ...}`; non-boolean `include_congestion_map` /
-`include_detailed_guide` are rejected.  No new dependencies and no
-`kicad-cli` are required.
+`{"error": ...}`.  `include_congestion_map` and `include_detailed_guide`
+are strict JSON booleans: only `true`/`false` are accepted; strings such
+as `"yes"`/`"true"`/`"false"`/`"1"`, ints `1`/`0`, floats, `null` and
+lists are rejected at the MCP schema boundary before planning (no plan is
+stored and the board is untouched), and direct tool calls return
+`{"error": "include_... must be a JSON boolean (true/false); ..."}`.
+No new dependencies and no `kicad-cli` are required.
 
 The result carries an opaque `plan_id` bound to the board file fingerprint,
 the validated options and the current assignment state, plus a concise
@@ -268,9 +272,11 @@ self-contained LLM-readable report.  Default (`detail: "soft"`):
 * `unrouted`: one entry per unassigned subnet with `subnet_id`, `net`,
   `from` / `to`, the same soft intent fields (empty `corridor` /
   `allowed_layers` / `preferred_layers` and `via_budget: 0`), a structured
-  `reason`, endpoint `pads`, `nearby_pads`, `nearby_refs`, linked
-  `hotspots` (all matching overflow edges) and an actionable
-  `suggested_action`.
+  `reason`, machine-readable `reason_code` (`no_region`, `pad_isolated`,
+  `steiner_branch_incomplete`, `no_path` or `unrouted`), endpoint
+  `pads`, `nearby_pads`, `nearby_refs`, linked `hotspots` (all matching
+  overflow edges) and an actionable `suggested_action` selected from the
+  reason code.
 
 The default report **does not contain** dense per-node anchor chains,
 `layer_sequence`, `via_points` or legacy `cost`.  Pass
@@ -325,6 +331,52 @@ on another layer may still take a via en route).  Stage C feeds the
 coordinate to the PNS router as a virtual endpoint, so each leg starts or
 ends exactly at the branch point and the written copper meets there as a
 real junction; real-pad endpoints keep the normal pad lookup.
+
+Synthetic Steiner legs are planned **all-or-nothing per connected branch
+group**: if any leg incident to a synthetic branch point is unrouted, every
+sibling leg in that connected synthetic group is withheld and reported as
+unrouted with `reason_code="steiner_branch_incomplete"` and a reason naming
+the branch coordinate, the failed leg(s) and the fact that siblings were
+withheld.  The group's negotiated path usage is removed before overflow
+reporting and no partial/dangling branch is writable by
+`pcb_route_execute` (the entries have no guide and execute returns
+`status: "unrouted"` without calling the router).  This matches the
+internal-branch invariant: a synthetic junction is written only with all
+of its legs, never as a dangling stub.
+
+### Region-graph pad access (through-hole and large SMD pads)
+
+Stage B looks up each pad's access nodes from its footprint copper, not
+only from the single region cell containing the pad centre.  A pad whose
+clearance-buffered obstacle covers every boundary of its centre cell
+(common for large SMD pads and THT connector pads sitting on a 1 mm grid
+line) leaves that cell node with zero capacity on every incident edge and
+no legal via site; the pad's own copper still crosses into neighbouring
+cells, so every existing region cell overlapped by the pad copper becomes
+an access node for that pad on its copper layers.  Synthetic Steiner
+points likewise fall back to the closed cell neighbourhood of their
+coordinate when their floor cell is isolated.  A genuinely sealed pad or
+disconnected source/target pair is still reported unrouted with a precise
+reason instead of a generic path failure:
+
+| `reason_code` | Meaning / agent action |
+| --- | --- |
+| `no_region` | Pad centre lies outside every region cell of the board grid; move it onto the board grid or clear the outline/hole around it. |
+| `pad_isolated` | Every region cell touched by the pad is blocked from exiting by copper/keepout and no legal via site remains; clear copper/keepout around that pad or route manually. |
+| `steiner_branch_incomplete` | At least one leg of a synthetic Steiner branch group is unroutable; all sibling legs are withheld to avoid a dangling partial branch. Clear the failed leg's blockage or route those pads manually, then replan. |
+| `no_path` | Source and target region cells are in separate positive-capacity components (blocked by copper/keepout/board outline); clear/move blocking copper/footprints, adjust the corridor or route manually. |
+| `unrouted` | Fallback for an assignment failure without a more specific classification. |
+
+Deterministic #544 regression fixture (`tht_steiner`, derived from the
+in-repository routing fixture):
+
+| Net (subnets) | Before #544 | After #544 | Notes |
+| --- | --- | --- | --- |
+| `THT_A` (1) | 0/1 planned | 1/1 planned | THT connector pad on a grid-line corner; centre cell was isolated by its own clearance body. |
+| `THT_B` (1) | 0/1 planned | 1/1 planned | Same THT pad-isolation pattern. |
+| `TREE` (3) | 2/3 planned (partial Steiner branch) | 3/3 planned | 3-pad T net with a THT leg; all sibling legs now planned together. |
+| `SEALEDTREE` (3) | 2/3 planned (partial Steiner branch) | 0/3 planned, 3/3 `steiner_branch_incomplete` | One pad sealed by a four-layer keepout; group withheld all-or-nothing, zero dangling copper written on execute. |
+| **Total** | **4/8 planned** | **5/8 planned** (all 6 physically routable subnets: 4/6 -> 6/6) | No partial Steiner branch remains; r5-style J2 THT legs / TH1_SENSE Steiner pattern is covered by the same fixture geometry. |
 
 ### Stage C: `pcb_route_execute`
 
@@ -406,6 +458,9 @@ result = await pcb_route_execute(
     `violated_waypoints` / `route` evidence; via-gate failures use
     `failure_category` `via_site_unavailable` or
     `via_transition_not_allowed`;
+  * unrouted plan entries return `status: "unrouted"` with the plan's
+    `reason` and `reason_code` (including `steiner_branch_incomplete` for
+    withheld Steiner siblings) and `failure_category: "planning_unrouted"`;
   * explicit-waypoint overrides keep the historical `waypoint-violation`
     status with `violated_waypoints` and `route` evidence.
   Failed subnets write no copper; other selected subnets still run

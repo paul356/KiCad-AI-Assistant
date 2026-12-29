@@ -29,7 +29,7 @@ from kcaa.utils.board_locks import route_lock_for
 from kcaa.utils.cancellation import RouteCancelled
 from kcaa.utils.pcb_sexp_utils import load_pcb
 from tests.unit.router.test_global_route import _write_oversubscribed
-from tests.unit.router.test_steiner_rsmt import _write_steiner_board
+from tests.unit.router.test_steiner_rsmt import _write_steiner_board, _write_tht_steiner_board
 
 _TESTS_DIR = Path(__file__).resolve().parents[2]
 _TOOL_FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -687,6 +687,8 @@ def test_plan_reports_unrouted_reason_and_steiner_branch_points(tmp_path):
     assert entry["net"] == "SEALED"
     assert entry["status"] == "unrouted"
     assert entry["reason"]
+    assert entry["reason_code"] == "pad_isolated"
+    assert "isolated" in entry["reason"]
     assert "anchors" not in entry
     assert "layer_sequence" not in entry
     assert "via_points" not in entry
@@ -1908,3 +1910,234 @@ def test_internal_batch_route_helper_real_stage_c_writes_copper(tmp_path):
     assert entries and entries[0]["status"] == "refined", entries
     assert _segments_for_net(load_pcb(board), "ADJ")
     assert Path(board + ".bak").exists()
+
+
+def test_plan_tht_steiner_fixture_coverage_and_no_partial_branch(tmp_path):
+    board = str(_write_tht_steiner_board(tmp_path))
+    before = Path(board).read_bytes()
+    plan = _plan(
+        board,
+        nets=["THT_A", "THT_B", "TREE", "SEALEDTREE"],
+        options=_options(max_iterations=30),
+    )
+    assert plan["success"] is True
+    # Before #544: 4/8 assigned (THT_A 0/1, THT_B 0/1, TREE 2/3,
+    # SEALEDTREE 2/3).  After: 5/8 assigned, all 6 routable subnets
+    # planned, and SEALEDTREE withheld all-or-nothing 0/3.
+    assert plan["summary"]["assigned"] == 5
+    assert plan["summary"]["unassigned"] == 3
+    assert plan["summary"]["all_routed"] is False
+    by_net = {entry["net"]: entry for entry in plan["nets"]}
+    assert set(by_net) == {"THT_A", "THT_B", "TREE", "SEALEDTREE"}
+    assert by_net["THT_A"]["status"] == "planned"
+    assert by_net["THT_B"]["status"] == "planned"
+    assert by_net["TREE"]["status"] == "planned"
+    assert by_net["SEALEDTREE"]["status"] == "unrouted"
+    assert by_net["TREE"]["topology"]["steiner_points"] == [[25.0, 53.0]]
+    assert by_net["SEALEDTREE"]["topology"]["steiner_points"] == [[55.0, 56.0]]
+    assert by_net["SEALEDTREE"]["unrouted"]
+    for item in by_net["SEALEDTREE"]["unrouted"]:
+        assert item["reason_code"] == "steiner_branch_incomplete"
+        assert "withheld" in item["reason"]
+        assert "withheld" in item["suggested_action"]
+    assert not any(entry["net"] == "SEALEDTREE" for entry in plan["subnets"])
+    for entry in plan["unrouted"]:
+        assert entry["reason_code"] == "steiner_branch_incomplete"
+        assert entry["corridor"]["regions"] == []
+        assert entry["allowed_layers"] == []
+        assert entry["via_budget"] == 0
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+
+
+def test_execute_withheld_steiner_branch_writes_no_dangling_copper(monkeypatch, tools, tmp_path):
+    board = str(_write_tht_steiner_board(tmp_path))
+    plan = _plan(board, nets=["SEALEDTREE"], options=_options(max_iterations=5))
+    assert plan["subnets"] == []
+    assert len(plan["unrouted"]) == 3
+    assert {entry["reason_code"] for entry in plan["unrouted"]} == {"steiner_branch_incomplete"}
+    before = Path(board).read_bytes()
+
+    def forbidden_route(*args, **kwargs):
+        raise AssertionError("withheld Steiner legs must not be routed")
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", forbidden_route)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_subnets"] == []
+    assert len(result["results"]) == 3
+    for record in result["results"]:
+        assert record["status"] == "unrouted"
+        assert record["reason_code"] == "steiner_branch_incomplete"
+        assert "withheld" in record["reason"]
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+
+
+_NON_BOOL_FLAG_VALUES = ["yes", "true", "false", "1", 1, 0, 1.0, [True], {"x": 1}, None]
+
+
+@pytest.mark.parametrize("flag", ["include_congestion_map", "include_detailed_guide"])
+def test_plan_direct_tool_rejects_non_bool_flags(monkeypatch, tools, board_copy, flag):
+    calls: list = []
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        raise AssertionError("invalid flag reached planning")
+
+    monkeypatch.setattr(routing_tools, "_build_route_plan_sync", spy)
+    before = Path(board_copy).read_bytes()
+    for value in _NON_BOOL_FLAG_VALUES:
+        result = asyncio.run(
+            tools["pcb_route_plan"](
+                board_copy,
+                nets=["VCC"],
+                options=_options(max_iterations=1),
+                **{flag: value},
+            )
+        )
+        assert "error" in result
+        assert flag in result["error"]
+        assert "JSON boolean" in result["error"]
+    assert calls == []
+    assert Path(board_copy).read_bytes() == before
+    assert not Path(board_copy + ".bak").exists()
+
+
+def test_plan_direct_tool_accepts_real_bool_flags(tools, board_copy):
+    both_true = asyncio.run(
+        tools["pcb_route_plan"](
+            board_copy,
+            nets=["VCC"],
+            options=_options(max_iterations=1),
+            include_congestion_map=True,
+            include_detailed_guide=True,
+        )
+    )
+    assert both_true["success"] is True
+    assert both_true["detail"] == "full"
+    assert "congestion_map" in both_true
+    assert both_true["subnets"][0]["anchors"]
+    both_false = asyncio.run(
+        tools["pcb_route_plan"](
+            board_copy,
+            nets=["VCC"],
+            options=_options(max_iterations=1),
+            include_congestion_map=False,
+            include_detailed_guide=False,
+        )
+    )
+    assert both_false["success"] is True
+    assert both_false["detail"] == "soft"
+    assert "congestion_map" not in both_false
+    assert "anchors" not in both_false["subnets"][0]
+
+
+def _mcp_result_payload(result):
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, dict):
+        return structured
+    data = getattr(result, "data", None)
+    if isinstance(data, dict):
+        return data
+    for block in getattr(result, "content", []) or []:
+        text = getattr(block, "text", None)
+        if text:
+            return json.loads(text)
+    raise AssertionError(f"unexpected MCP call result: {result!r}")
+
+
+@pytest.mark.parametrize("flag", ["include_congestion_map", "include_detailed_guide"])
+def test_mcp_transport_rejects_non_bool_flags(monkeypatch, board_copy, flag):
+    from fastmcp import Client, FastMCP
+
+    from kcaa.tools.pcb_routing_tools import register_pcb_routing_tools
+
+    calls: list = []
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        raise AssertionError("invalid flag reached planning")
+
+    monkeypatch.setattr(routing_tools, "_build_route_plan_sync", spy)
+    mcp = FastMCP("bool-validation")
+    register_pcb_routing_tools(mcp)
+    before = Path(board_copy).read_bytes()
+    options = _options(max_iterations=1)
+
+    async def scenario():
+        tool = await mcp.get_tool("pcb_route_plan")
+        assert tool.parameters["properties"][flag]["type"] == "boolean"
+        async with Client(mcp) as client:
+            for value in _NON_BOOL_FLAG_VALUES:
+                args = {
+                    "pcb_path": board_copy,
+                    "nets": ["VCC"],
+                    "options": options,
+                    flag: value,
+                }
+                with pytest.raises(Exception) as excinfo:
+                    await client.call_tool("pcb_route_plan", args)
+                message = str(excinfo.value)
+                assert flag in message
+                assert "valid boolean" in message
+
+    asyncio.run(scenario())
+    assert calls == []
+    assert Path(board_copy).read_bytes() == before
+    assert not Path(board_copy + ".bak").exists()
+
+
+def test_mcp_transport_accepts_real_bool_flags(monkeypatch, board_copy):
+    from fastmcp import Client, FastMCP
+
+    from kcaa.tools.pcb_routing_tools import register_pcb_routing_tools
+
+    calls: list = []
+    original = routing_tools._build_route_plan_sync
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(routing_tools, "_build_route_plan_sync", spy)
+    mcp = FastMCP("bool-validation-ok")
+    register_pcb_routing_tools(mcp)
+    options = _options(max_iterations=1)
+
+    async def scenario():
+        async with Client(mcp) as client:
+            tools_list = await client.list_tools()
+            assert any(tool.name == "pcb_route_plan" for tool in tools_list)
+            all_true = await client.call_tool(
+                "pcb_route_plan",
+                {
+                    "pcb_path": board_copy,
+                    "nets": ["VCC"],
+                    "options": options,
+                    "include_congestion_map": True,
+                    "include_detailed_guide": True,
+                },
+            )
+            payload_true = _mcp_result_payload(all_true)
+            assert payload_true["success"] is True
+            assert payload_true["detail"] == "full"
+            assert "congestion_map" in payload_true
+            all_false = await client.call_tool(
+                "pcb_route_plan",
+                {
+                    "pcb_path": board_copy,
+                    "nets": ["VCC"],
+                    "options": options,
+                    "include_congestion_map": False,
+                    "include_detailed_guide": False,
+                },
+            )
+            payload_false = _mcp_result_payload(all_false)
+            assert payload_false["success"] is True
+            assert payload_false["detail"] == "soft"
+            assert "congestion_map" not in payload_false
+
+    asyncio.run(scenario())
+    assert len(calls) == 2

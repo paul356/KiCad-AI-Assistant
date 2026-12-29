@@ -53,9 +53,16 @@ yet legally placed.  Continue with the placement/outline steps below.
    the concise soft-intent report: `summary` (congestion hotspots/overflow +
    affected nets/pads/refs), `nets` and `subnets` (corridor regions,
    priority/difficulty/estimated cost, allowed/preferred layers, via
-   budget/preference, topology) and `unrouted` reasons/actions.  Dense
-   anchors/layer sequences/via points require `include_detailed_guide=True`
-   (debug/backward view).  Required options include `track_width_mm` and
+   budget/preference, topology) and `unrouted` reasons/actions (`reason_code`
+   values `no_region`, `pad_isolated`, `steiner_branch_incomplete`,
+   `no_path`, `unrouted`).  Synthetic Steiner branch groups are all-or-nothing:
+   an incomplete group withholds every sibling leg with
+   `reason_code="steiner_branch_incomplete"` so no dangling partial branch is
+   written.  Dense anchors/layer sequences/via points require
+   `include_detailed_guide=True` (debug/backward view), and both
+   `include_detailed_guide` and `include_congestion_map` are strict JSON
+   booleans (`true`/`false`; strings/numbers are rejected at the MCP
+   boundary).  Required options include `track_width_mm` and
    `clearance_mm` (reference fixture: `0.25` / `0.2`).  Keep the selected
    `pcb_route_plan` / `pcb_route_execute` evidence separate from later
    repairs; never report a failed execute as a pass.
