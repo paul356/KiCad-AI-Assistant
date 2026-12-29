@@ -401,7 +401,13 @@ instead of relying on any automatic repair:
    endpoints connected with layer-aware expected endpoints; no isolated
    new island/dangling group endpoint; wrong-layer free endpoints rejected
    precommit); intermediate `#steiner->#steiner` legs are never
-   written alone.  Groups
+   written alone.  Complete shared-root Steiner groups are valid branch
+   topology: sibling legs sharing a synthetic root on the same net/layer
+   have shared initial trunk copper (segments, arcs and identical root
+   vias) trimmed/deduplicated from later legs and written once, preserving
+   root-to-pad coverage; residual genuine same-net overlap (self-overlap,
+   overlap after divergence, crossing, duplicate injected copper or base
+   copper) and foreign-net clearance collisions still reject atomically.  Groups
    are all-or-nothing: partial selection returns per-selected-leg
    `route-failure`/`steiner_branch_partial_selection`; a leg `skip: true`
    returns that leg `skipped`/`skipped_by_override` and siblings
@@ -503,8 +509,9 @@ instead of relying on any automatic repair:
    malformed existing entry, incomplete/malformed rebuild or inconsistent
    entry set fails with `reason: "replan_failed"` and leaves the plan
    unchanged (create a fresh plan with `pcb_route_plan`).  Valid unique-ID
-   solo non-Steiner subnets and complete Steiner branch groups replan
-   normally while preserving executed copper and never auto-executing.
+   solo non-Steiner subnets and complete Steiner branch groups (including
+   shared-root trunks) replan normally while preserving executed copper
+   and never auto-executing.
    Replan never prunes the plan registry.
 6. **Review independently**: call **run_drc_check** (and `get_ratsnest` /
    `list_tracks`), then decide whether to replan, adjust selected

@@ -37,7 +37,12 @@ Batch routing is split into agent-guided steps:
   committed in one save after a combined clearance/overlap audit and a
   branch-level postcheck (staged-leg coverage, copper island partition,
   all resolved plan pad/Steiner endpoints, layer-aware endpoint support,
-  and dangling-endpoint rejection).  Successful subnets are written
+  and dangling-endpoint rejection).  Complete shared-root Steiner groups
+  are valid branch topology: sibling legs that share an initial trunk from
+  the same synthetic root have that trunk copper (and identical root vias)
+  trimmed/deduplicated and written once, while genuine same-net overlaps
+  and foreign-net clearance collisions still reject the branch atomically.
+  Successful subnets are written
   atomically after an automatic pre-execute checkpoint; failures,
   corridor exits and via violations are returned as structured per-subnet
   evidence for the agent to review and repair.
@@ -3581,6 +3586,614 @@ def _steiner_group_aborted_result(
 
 _STEINER_GROUP_OVERLAP_TOL_MM = 1e-3
 _STEINER_GROUP_ENDPOINT_TOL_MM = 0.01
+_STEINER_SHARED_TRUNK_TOL_MM = 1e-3
+
+
+@dataclass
+class _SteinerRouteStep:
+    """One oriented copper step along a staged Steiner leg's route."""
+
+    kind: str
+    obj: Any
+    p0: tuple[float, float] | None = None
+    p1: tuple[float, float] | None = None
+    layer: str | None = None
+    to_layer: str | None = None
+    length: float = 0.0
+
+
+def _steiner_endpoint_layer(entry: dict[str, Any], role: str) -> str | None:
+    """Return the planned copper layer of a plan entry endpoint."""
+    path = entry.get("path")
+    if not isinstance(path, list) or not path:
+        return None
+    node = path[0] if role == "from" else path[-1]
+    if not isinstance(node, dict):
+        return None
+    layer = node.get("layer")
+    return str(layer) if layer else None
+
+
+def _steiner_group_shared_roots(
+    entries: Sequence[dict[str, Any]],
+) -> tuple[
+    dict[str, list[tuple[tuple[str, str, float, float], str]]],
+    dict[tuple[str, str, float, float], set[str]],
+]:
+    """Find synthetic ``#steiner`` roots shared by multiple branch legs.
+
+    A shared root is a synthetic endpoint coordinate on the same net and
+    endpoint layer used by at least two legs of the group.  The returned
+    mapping is deliberately topology-derived from plan entries, never from
+    geometry coincidences, so same-net copper that merely crosses or overlaps
+    away from a common root is not exempted from the clearance audit.
+    """
+    root_legs: dict[tuple[str, str, float, float], set[str]] = {}
+    rows: list[tuple[str, tuple[str, str, float, float], str]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        sid = str(entry.get("subnet_id", ""))
+        net = str(entry.get("net", ""))
+        for role in ("from", "to"):
+            xy = _synthetic_endpoint_xy(entry.get(role))
+            if xy is None:
+                continue
+            layer = _steiner_endpoint_layer(entry, role)
+            if layer is None:
+                continue
+            key = (net, layer, round(float(xy[0]), 6), round(float(xy[1]), 6))
+            root_legs.setdefault(key, set()).add(sid)
+            rows.append((sid, key, role))
+    shared_keys = {key for key, sids in root_legs.items() if len(sids) >= 2}
+    by_sid: dict[str, list[tuple[tuple[str, str, float, float], str]]] = {}
+    for sid, key, role in rows:
+        if key in shared_keys:
+            by_sid.setdefault(sid, []).append((key, role))
+    return by_sid, {key: root_legs[key] for key in shared_keys}
+
+
+def _steiner_arc_geometry(
+    start: tuple[float, float],
+    mid: tuple[float, float],
+    end: tuple[float, float],
+) -> tuple[tuple[float, float], float, float, float] | None:
+    """Return ``(center, radius, start_angle, signed_sweep)`` for an arc."""
+    try:
+        center = ArcSeg(start=start, mid=mid, end=end, radius=0.0).center()
+        radius = math.hypot(start[0] - center[0], start[1] - center[1])
+        if radius < 1e-9:
+            return None
+        sweep = ArcSeg(start=start, mid=mid, end=end, radius=radius).total_sweep()
+    except (ValueError, ZeroDivisionError):
+        return None
+    if abs(sweep) <= 1e-12:
+        return None
+    angle = math.atan2(start[1] - center[1], start[0] - center[0])
+    return center, radius, angle, sweep
+
+
+def _steiner_route_path_steps(
+    route_result: Any,
+    start_xy: tuple[float, float] | None,
+    end_xy: tuple[float, float] | None,
+    start_layer: str,
+    end_layer: str,
+) -> list[_SteinerRouteStep] | None:
+    """Linearize one route result from its start endpoint to its end endpoint.
+
+    Returns ``None`` for disconnected, branched, ambiguous or self-overlapping
+    route geometry; those shapes are left untouched so the combined clearance
+    audit can reject them as genuine same-net overlaps.
+    """
+    if start_xy is None or end_xy is None:
+        return None
+    tol = _STEINER_SHARED_TRUNK_TOL_MM
+    nodes: list[tuple[str, float, float]] = []
+    adjacency: list[list[tuple[str, int]]] = []
+
+    def add_node(layer: str, x: float, y: float) -> int:
+        for index, (node_layer, nx, ny) in enumerate(nodes):
+            if node_layer == layer and math.hypot(nx - x, ny - y) <= tol:
+                return index
+        index = len(nodes)
+        nodes.append((layer, float(x), float(y)))
+        adjacency.append([])
+        return index
+
+    track_items: list[tuple[str, Any, int, int, float]] = []
+    via_items: list[tuple[Any, int, int]] = []
+
+    def add_track(
+        kind: str,
+        obj: Any,
+        start: tuple[float, float],
+        end: tuple[float, float],
+        layer: str,
+        length: float,
+    ) -> bool:
+        if length <= tol:
+            return False
+        a = add_node(layer, start[0], start[1])
+        b = add_node(layer, end[0], end[1])
+        if a == b:
+            return False
+        index = len(track_items)
+        track_items.append((kind, obj, a, b, length))
+        adjacency[a].append(("track", index))
+        adjacency[b].append(("track", index))
+        return True
+
+    for segment in route_result.segments:
+        if segment.width <= 0:
+            return None
+        length = math.hypot(segment.x2 - segment.x1, segment.y2 - segment.y1)
+        if not add_track(
+            "segment",
+            segment,
+            (segment.x1, segment.y1),
+            (segment.x2, segment.y2),
+            str(segment.layer),
+            length,
+        ):
+            return None
+    for arc in route_result.arcs:
+        if arc.width <= 0:
+            return None
+        geom = _steiner_arc_geometry(arc.start, arc.mid, arc.end)
+        if geom is None:
+            return None
+        _center, radius, _angle, sweep = geom
+        length = abs(sweep) * radius
+        if not add_track(
+            "arc",
+            arc,
+            (float(arc.start[0]), float(arc.start[1])),
+            (float(arc.end[0]), float(arc.end[1])),
+            str(arc.layer),
+            length,
+        ):
+            return None
+    for via in route_result.vias:
+        layers = [str(layer) for layer in dict.fromkeys(via.layers)]
+        if via.diameter <= 0 or len(layers) < 2:
+            return None
+        a = add_node(layers[0], via.x, via.y)
+        b = add_node(layers[1], via.x, via.y)
+        if a == b:
+            return None
+        index = len(via_items)
+        via_items.append((via, a, b))
+        adjacency[a].append(("via", index))
+        adjacency[b].append(("via", index))
+
+    def node_at(layer: str, xy: tuple[float, float] | None) -> int | None:
+        if xy is None:
+            return None
+        for index, (node_layer, nx, ny) in enumerate(nodes):
+            if node_layer == layer and math.hypot(nx - xy[0], ny - xy[1]) <= tol:
+                return index
+        return None
+
+    start_node = node_at(start_layer, start_xy)
+    end_node = node_at(end_layer, end_xy)
+    if start_node is None or end_node is None or start_node == end_node:
+        return None
+
+    visited_tracks: set[int] = set()
+    visited_vias: set[int] = set()
+    steps: list[_SteinerRouteStep] = []
+    current = start_node
+    while current != end_node:
+        choices = [
+            (kind, index)
+            for kind, index in adjacency[current]
+            if (kind == "track" and index not in visited_tracks)
+            or (kind == "via" and index not in visited_vias)
+        ]
+        if len(choices) != 1:
+            return None
+        kind, index = choices[0]
+        if kind == "track":
+            visited_tracks.add(index)
+            step_kind, obj, a, b, length = track_items[index]
+            other = b if a == current else a
+            p0 = (nodes[current][1], nodes[current][2])
+            p1 = (nodes[other][1], nodes[other][2])
+            steps.append(
+                _SteinerRouteStep(
+                    kind=step_kind,
+                    obj=obj,
+                    p0=p0,
+                    p1=p1,
+                    layer=nodes[current][0],
+                    length=length,
+                )
+            )
+            current = other
+        else:
+            visited_vias.add(index)
+            obj, a, b = via_items[index]
+            other = b if a == current else a
+            steps.append(
+                _SteinerRouteStep(
+                    kind="via",
+                    obj=obj,
+                    layer=nodes[current][0],
+                    to_layer=nodes[other][0],
+                )
+            )
+            current = other
+
+    for kind, index in adjacency[current]:
+        if kind == "track" and index not in visited_tracks:
+            return None
+        if kind == "via" and index not in visited_vias:
+            return None
+    if len(visited_tracks) != len(track_items) or len(visited_vias) != len(via_items):
+        return None
+    return steps
+
+
+def _reverse_steiner_route_steps(
+    steps: Sequence[_SteinerRouteStep],
+) -> list[_SteinerRouteStep]:
+    """Return the same copper steps oriented from the route end to its start."""
+    reversed_steps: list[_SteinerRouteStep] = []
+    for step in reversed(steps):
+        if step.kind == "via":
+            reversed_steps.append(
+                _SteinerRouteStep(
+                    kind="via",
+                    obj=step.obj,
+                    layer=step.to_layer,
+                    to_layer=step.layer,
+                )
+            )
+        else:
+            reversed_steps.append(
+                _SteinerRouteStep(
+                    kind=step.kind,
+                    obj=step.obj,
+                    p0=step.p1,
+                    p1=step.p0,
+                    layer=step.layer,
+                    length=step.length,
+                )
+            )
+    return reversed_steps
+
+
+def _steiner_vias_identical(first: Any, second: Any) -> bool:
+    tol = _STEINER_SHARED_TRUNK_TOL_MM
+    return (
+        first.net == second.net
+        and math.hypot(float(first.x) - float(second.x), float(first.y) - float(second.y)) <= tol
+        and abs(float(first.diameter) - float(second.diameter)) <= tol
+        and abs(float(first.drill) - float(second.drill)) <= tol
+        and set(first.layers) == set(second.layers)
+    )
+
+
+def _covered_straight_step_length(
+    step: _SteinerRouteStep,
+    existing_segments: Sequence[Any],
+) -> float:
+    """Return the prefix length of a straight step covered by existing copper."""
+    tol = _STEINER_SHARED_TRUNK_TOL_MM
+    seg = step.obj
+    if step.p0 is None or step.p1 is None:
+        return 0.0
+    x1, y1 = step.p0
+    x2, y2 = step.p1
+    length = step.length
+    if length <= tol:
+        return 0.0
+    ux = (x2 - x1) / length
+    uy = (y2 - y1) / length
+    intervals: list[tuple[float, float]] = []
+    for existing in existing_segments:
+        if (
+            existing.net != seg.net
+            or existing.layer != seg.layer
+            or abs(float(existing.width) - float(seg.width)) > tol
+        ):
+            continue
+        existing_length = math.hypot(existing.x2 - existing.x1, existing.y2 - existing.y1)
+        if existing_length <= tol:
+            continue
+        perp_a = abs((existing.x1 - x1) * uy - (existing.y1 - y1) * ux)
+        perp_b = abs((existing.x2 - x1) * uy - (existing.y2 - y1) * ux)
+        if max(perp_a, perp_b) > tol:
+            continue
+        t1 = (existing.x1 - x1) * ux + (existing.y1 - y1) * uy
+        t2 = (existing.x2 - x1) * ux + (existing.y2 - y1) * uy
+        lo = max(0.0, min(t1, t2))
+        hi = min(length, max(t1, t2))
+        if hi - lo > 1e-9:
+            intervals.append((lo, hi))
+    if not intervals:
+        return 0.0
+    intervals.sort()
+    covered = 0.0
+    for lo, hi in intervals:
+        if lo > covered + tol:
+            break
+        if hi > covered:
+            covered = hi
+    return min(covered, length)
+
+
+def _covered_arc_step_length(
+    step: _SteinerRouteStep,
+    existing_arcs: Sequence[Any],
+) -> float:
+    """Return the prefix length of an arc step covered by existing copper."""
+    tol = _STEINER_SHARED_TRUNK_TOL_MM
+    arc = step.obj
+    if step.p0 is None or step.p1 is None:
+        return 0.0
+    geom = _steiner_arc_geometry(step.p0, arc.mid, step.p1)
+    if geom is None:
+        return 0.0
+    center, radius, start_angle, sweep = geom
+    sign = 1.0 if sweep >= 0 else -1.0
+    length = step.length
+    circumference = 2.0 * math.pi * radius
+    intervals: list[tuple[float, float]] = []
+    for existing in existing_arcs:
+        if (
+            existing.net != arc.net
+            or existing.layer != arc.layer
+            or abs(float(existing.width) - float(arc.width)) > tol
+        ):
+            continue
+        egeom = _steiner_arc_geometry(existing.start, existing.mid, existing.end)
+        if egeom is None:
+            continue
+        ecenter, eradius, estart, esweep = egeom
+        if math.hypot(ecenter[0] - center[0], ecenter[1] - center[1]) > tol:
+            continue
+        if abs(eradius - radius) > tol:
+            continue
+        esign = 1.0 if esweep >= 0 else -1.0
+        existing_length = abs(esweep) * radius
+        delta = ((estart - start_angle) * sign) % (2.0 * math.pi)
+        t_start = delta / (2.0 * math.pi) * circumference
+        if esign * sign > 0:
+            lo = t_start
+            hi = t_start + existing_length
+        else:
+            lo = t_start - existing_length
+            hi = t_start
+        for shift in (-circumference, 0.0, circumference):
+            ilo = max(0.0, lo + shift)
+            ihi = min(length, hi + shift)
+            if ihi - ilo > 1e-9:
+                intervals.append((ilo, ihi))
+    if not intervals:
+        return 0.0
+    intervals.sort()
+    covered = 0.0
+    for lo, hi in intervals:
+        if lo > covered + tol:
+            break
+        if hi > covered:
+            covered = hi
+    return min(covered, length)
+
+
+def _steiner_shared_trunk_prefix(
+    steps: Sequence[_SteinerRouteStep],
+    existing_segments: Sequence[Any],
+    existing_arcs: Sequence[Any],
+    existing_vias: Sequence[Any],
+) -> tuple[float, set[int]]:
+    """Covered prefix length and duplicate-via identities from one root."""
+    tol = _STEINER_SHARED_TRUNK_TOL_MM
+    covered = 0.0
+    removed_vias: set[int] = set()
+    for step in steps:
+        if step.kind == "via":
+            if any(_steiner_vias_identical(step.obj, other) for other in existing_vias):
+                removed_vias.add(id(step.obj))
+                continue
+            break
+        if step.kind == "segment":
+            step_covered = _covered_straight_step_length(step, existing_segments)
+        else:
+            step_covered = _covered_arc_step_length(step, existing_arcs)
+        if step_covered <= 1e-9:
+            break
+        if step_covered < step.length - tol:
+            covered += step_covered
+            break
+        covered += step.length
+    return covered, removed_vias
+
+
+def _crop_steiner_route_step(
+    step: _SteinerRouteStep,
+    local_start: float,
+    local_end: float,
+) -> Any:
+    """Return a segment/arc cropped to ``[local_start, local_end]`` along it."""
+    tol = _STEINER_SHARED_TRUNK_TOL_MM
+    obj = step.obj
+    length = step.length
+    if step.p0 is None or step.p1 is None:
+        return None
+    if step.kind == "segment":
+        x1, y1 = step.p0
+        x2, y2 = step.p1
+        ux = (x2 - x1) / length
+        uy = (y2 - y1) / length
+        a = max(0.0, min(length, local_start))
+        b = max(0.0, min(length, local_end))
+        sx, sy = (x1, y1) if a <= tol else (x1 + ux * a, y1 + uy * a)
+        ex, ey = (x2, y2) if b >= length - tol else (x1 + ux * b, y1 + uy * b)
+        return OutputSegment(
+            x1=sx,
+            y1=sy,
+            x2=ex,
+            y2=ey,
+            width=obj.width,
+            layer=obj.layer,
+            net=obj.net,
+        )
+    geom = _steiner_arc_geometry(step.p0, obj.mid, step.p1)
+    if geom is None:
+        return None
+    center, radius, start_angle, sweep = geom
+    sign = 1.0 if sweep >= 0 else -1.0
+    a = max(0.0, min(length, local_start))
+    b = max(0.0, min(length, local_end))
+
+    def point_at(distance: float) -> tuple[float, float]:
+        if distance <= tol:
+            return step.p0
+        if distance >= length - tol:
+            return step.p1
+        angle = start_angle + sign * (distance / radius)
+        return (
+            center[0] + radius * math.cos(angle),
+            center[1] + radius * math.sin(angle),
+        )
+
+    return OutputArc(
+        start=point_at(a),
+        mid=point_at((a + b) / 2.0),
+        end=point_at(b),
+        width=obj.width,
+        layer=obj.layer,
+        net=obj.net,
+    )
+
+
+def _trim_steiner_group_shared_root_copper(
+    staged: _StagedRouteLeg,
+    prior_legs: Sequence[_StagedRouteLeg],
+    shared_roots_by_sid: dict[str, list[tuple[tuple[str, str, float, float], str]]],
+    root_legs: dict[tuple[str, str, float, float], set[str]],
+) -> None:
+    """Trim duplicate shared-root trunk copper from one newly staged leg.
+
+    Only a prefix starting at a synthetic ``#steiner`` root shared by
+    distinct group legs (same net and layer) is removed, and only while
+    previously staged sibling copper on the same net/layer/width covers it
+    from that root.  Any overlap beyond the divergence point, within one leg,
+    with base-board copper, or between legs without a shared root stays in
+    place for ``_steiner_group_clearance_error`` to reject.  Identical vias
+    on the shared trunk are dropped from the later leg too.
+    """
+    if not prior_legs:
+        return
+    roots = shared_roots_by_sid.get(staged.sid, [])
+    if not roots:
+        return
+    tol = _STEINER_SHARED_TRUNK_TOL_MM
+    steps = _steiner_route_path_steps(
+        staged.route_result,
+        staged.start_xy,
+        staged.end_xy,
+        staged.start_layer,
+        staged.end_layer,
+    )
+    if steps is None:
+        return
+    total_length = sum(step.length for step in steps if step.kind != "via")
+    if total_length <= tol:
+        return
+
+    cut_start = 0.0
+    cut_end = 0.0
+    removed_vias: set[int] = set()
+    endpoint_tol = _STEINER_GROUP_ENDPOINT_TOL_MM
+    for key, role in roots:
+        prior_sids = root_legs.get(key, set()) - {staged.sid}
+        relevant = [leg for leg in prior_legs if leg.sid in prior_sids]
+        if not relevant:
+            continue
+        if role == "from":
+            if (
+                staged.start_xy is None
+                or math.hypot(
+                    float(staged.start_xy[0]) - float(key[2]),
+                    float(staged.start_xy[1]) - float(key[3]),
+                )
+                > endpoint_tol
+            ):
+                continue
+            oriented = steps
+        else:
+            if (
+                staged.end_xy is None
+                or math.hypot(
+                    float(staged.end_xy[0]) - float(key[2]),
+                    float(staged.end_xy[1]) - float(key[3]),
+                )
+                > endpoint_tol
+            ):
+                continue
+            oriented = _reverse_steiner_route_steps(steps)
+        existing_segments = [segment for leg in relevant for segment in leg.route_result.segments]
+        existing_arcs = [arc for leg in relevant for arc in leg.route_result.arcs]
+        existing_vias = [via for leg in relevant for via in leg.route_result.vias]
+        covered, duplicate_vias = _steiner_shared_trunk_prefix(
+            oriented,
+            existing_segments,
+            existing_arcs,
+            existing_vias,
+        )
+        if role == "from":
+            cut_start = max(cut_start, covered)
+        else:
+            cut_end = max(cut_end, covered)
+        removed_vias.update(duplicate_vias)
+
+    if cut_start <= tol and cut_end <= tol and not removed_vias:
+        return
+    if cut_start + cut_end >= total_length - tol:
+        # The whole new leg duplicates sibling copper; leave it untouched so
+        # the combined clearance audit reports it as a genuine overlap.
+        return
+
+    keep_start = cut_start
+    keep_end = total_length - cut_end
+    new_segments: list[OutputSegment] = []
+    new_arcs: list[OutputArc] = []
+    new_vias: list[OutputVia] = []
+    remaining_track = 0.0
+    cursor = 0.0
+    for step in steps:
+        if step.kind == "via":
+            if id(step.obj) in removed_vias:
+                continue
+            new_vias.append(step.obj)
+            continue
+        length = step.length
+        step_start = cursor
+        cursor += length
+        local_start = max(0.0, keep_start - step_start)
+        local_end = min(length, keep_end - step_start)
+        if local_end - local_start <= tol:
+            continue
+        remaining_track += local_end - local_start
+        if local_start <= tol and local_end >= length - tol:
+            cropped = step.obj
+        else:
+            cropped = _crop_steiner_route_step(step, local_start, local_end)
+            if cropped is None:
+                return
+        if step.kind == "segment":
+            new_segments.append(cropped)
+        else:
+            new_arcs.append(cropped)
+    if remaining_track <= tol:
+        return
+    staged.route_result.segments = new_segments
+    staged.route_result.arcs = new_arcs
+    staged.route_result.vias = new_vias
 
 
 def _apply_route_result_to_data(data: list, route_result: Any) -> None:
@@ -3605,10 +4218,15 @@ def _stage_steiner_group_legs(
 
     Every leg sees the copper and shove displacements staged by the
     previous legs in the same in-memory board snapshot.  Nothing is saved
-    here; the caller commits the accumulated ``working_data`` once.
+    here; the caller commits the accumulated ``working_data`` once.  A leg
+    whose synthetic ``#steiner`` root is shared with sibling legs has its
+    duplicated initial trunk copper trimmed/deduplicated before it is
+    applied, so the shared trunk is written exactly once while genuine
+    same-net overlaps remain for the combined clearance audit.
     """
     working_data = list(current_data)
     staged_legs: list[_StagedRouteLeg] = []
+    shared_roots_by_sid, root_legs = _steiner_group_shared_roots(group_selected)
     for member in group_selected:
         member_sid = str(member.get("subnet_id", ""))
         staged, leg_failure = _route_plan_entry_stage(
@@ -3630,6 +4248,12 @@ def _stage_steiner_group_legs(
             return staged_legs, working_data, leg_failure, member_sid
         if staged is None:  # pragma: no cover - guarded above; explicit for type narrowing
             return staged_legs, working_data, None, member_sid
+        _trim_steiner_group_shared_root_copper(
+            staged,
+            staged_legs,
+            shared_roots_by_sid,
+            root_legs,
+        )
         staged_legs.append(staged)
         _apply_route_result_to_data(working_data, staged.route_result)
     return staged_legs, working_data, None, ""
@@ -3755,7 +4379,14 @@ def _steiner_group_clearance_error(
     base_data: list | None,
     clearance_mm: float,
 ) -> str | None:
-    """Defense-in-depth combined clearance/overlap audit of group copper."""
+    """Defense-in-depth combined clearance/overlap audit of group copper.
+
+    Shared-root trunk copper was already trimmed/deduplicated from later
+    sibling legs during staging, so any residual same-net overlap here is a
+    genuine defect (self-overlap, divergence crossing, duplicate injected
+    copper, or overlap with base-board copper) and is rejected atomically.
+    Foreign-net clearance obstacles are audited unchanged.
+    """
     segments: list[Any] = []
     arcs: list[Any] = []
     vias: list[Any] = []
@@ -3856,6 +4487,20 @@ def _steiner_group_clearance_error(
             err = _overlap_error(net_a, layer_a, line_a, line_b, "group legs")
             if err is not None:
                 return err
+
+    for i, via in enumerate(vias):
+        if via.diameter <= 0:
+            continue
+        for other in vias[i + 1 :]:
+            if not _steiner_vias_identical(via, other):
+                continue
+            layers_text = "/".join(str(layer) for layer in via.layers)
+            return (
+                "combined group clearance check failed: "
+                f"net {via.net!r} has duplicate same-net via copper at "
+                f"({round(float(via.x), 4)}, {round(float(via.y), 4)}) "
+                f"on {layers_text}; no leg of this branch was written"
+            )
 
     if base_data is not None:
         base_geom = _build_geometry(pcb_path, base_data)
@@ -4177,7 +4822,12 @@ def _steiner_group_validation_error(
     islands_before_by_net: dict[str, list[frozenset[tuple[str, float, float]]]],
     clearance_mm: float,
 ) -> str | None:
-    """Complete branch validation: staged coverage, connectivity, dangling, clearance."""
+    """Complete branch validation: staged coverage, connectivity, dangling, clearance.
+
+    Shared-root branch topology is valid: the shared trunk appears once in
+    the staged geometry (trimmed before commit), while genuine same-net
+    overlaps and foreign-net clearance failures still reject the branch.
+    """
     expected_sids = [str(entry.get("subnet_id", "")) for entry in plan_entries]
     coverage = _steiner_group_staged_ids_error(expected_sids, staged_legs)
     if coverage is not None:

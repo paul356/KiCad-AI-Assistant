@@ -134,10 +134,14 @@ def _sized_pad(number: int, x: float, y: float, net: str, size: float = 0.5) -> 
     )
 
 
-def _keepout_zone(layer: str, x0: float, y0: float, x1: float, y1: float) -> str:
+def _keepout_zone(
+    layer: str, x0: float, y0: float, x1: float, y1: float, *, uuid: str | None = None
+) -> str:
+    uuid_line = f'\t\t(uuid "{uuid}")\n' if uuid else ""
     return (
         "\t(zone\n"
         f'\t\t(layer "{layer}")\n'
+        f"{uuid_line}"
         "\t\t(keepout\n"
         "\t\t\t(tracks not_allowed)\n"
         "\t\t\t(vias not_allowed)\n"
@@ -219,6 +223,53 @@ def _write_branch_steiner_board(tmp_path: Path, *, solo_nets: bool = False) -> P
             ]
         )
     name = "branch_steiner_solo.kicad_pcb" if solo_nets else "branch_steiner.kicad_pcb"
+    path = tmp_path / name
+    path.write_text(text[:-1] + "\n" + "".join(nodes) + ")\n", encoding="utf-8")
+    project = _INTEGRATION_FIXTURE.with_suffix(".kicad_pro")
+    if project.exists():
+        shutil.copy(project, path.with_suffix(".kicad_pro"))
+    return path
+
+
+def _write_shared_root_steiner_board(tmp_path: Path, *, solo_nets: bool = False) -> Path:
+    """Three-pad net ``TH1_SENSE`` with one shared Steiner root trunk (#567).
+
+    ``J1.2`` at ``(62.7, 30)``, ``J2.6`` at ``(60, 25)`` and ``TH1.2`` at
+    ``(68.7, 22)`` decompose to the exact Steiner root
+    ``#steiner.68.7,25.0``.  The F.Cu keepout over ``(60, 26)-(63, 29)``
+    keeps the J1 leg's corridor westbound from the root, so PNS routes both
+    the J1 and J2 legs along the same 2.7 mm root trunk
+    ``(68.7, 25.0) -> (66.0, 25.0)`` before diverging; the third leg runs
+    straight south to TH1.2.  Before #567 the combined same-net overlap
+    audit rejected the complete branch with ``group-clearance-violation``.
+    ``solo_nets`` adds non-Steiner ``AA_SOLO`` and ``ZZ_SOLO`` pairs before
+    and after the branch in canonical plan order.
+    """
+    text = _INTEGRATION_FIXTURE.read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    nodes = [
+        _footprint("J1", [_pad(2, 62.7, 30, "TH1_SENSE")]),
+        _footprint("J2", [_pad(6, 60, 25, "TH1_SENSE")]),
+        _footprint("TH1", [_pad(2, 68.7, 22, "TH1_SENSE")]),
+        _keepout_zone(
+            "F.Cu",
+            60,
+            26,
+            63,
+            29,
+            uuid="00000000-0000-0000-0000-000000000567",
+        ),
+    ]
+    if solo_nets:
+        nodes.extend(
+            [
+                _footprint("SA1", [_pad(1, 36, 54, "AA_SOLO")]),
+                _footprint("SA2", [_pad(1, 40, 54, "AA_SOLO")]),
+                _footprint("SZ1", [_pad(1, 58, 54, "ZZ_SOLO")]),
+                _footprint("SZ2", [_pad(1, 62, 54, "ZZ_SOLO")]),
+            ]
+        )
+    name = "shared_root_solo.kicad_pcb" if solo_nets else "shared_root.kicad_pcb"
     path = tmp_path / name
     path.write_text(text[:-1] + "\n" + "".join(nodes) + ")\n", encoding="utf-8")
     project = _INTEGRATION_FIXTURE.with_suffix(".kicad_pro")
@@ -515,6 +566,24 @@ class TestThTAndSteinerBranchWithholding:
         first = _assign(board, nets=nets, max_iterations=10)
         second = _assign(board, nets=list(reversed(nets)), max_iterations=10)
         assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+    def test_shared_root_steiner_fixture_is_kicad10_and_one_three_leg_group(self, tmp_path: Path):
+        board = _write_shared_root_steiner_board(tmp_path)
+        text = board.read_text(encoding="utf-8")
+        assert "(version 20260206)" in text
+        assert '(net "TH1_SENSE")' in text
+        payload = _assign(board, nets=["TH1_SENSE"], max_iterations=5)
+        assert payload["unrouted"] == []
+        entries = payload["subnets"]
+        assert len(entries) == 3
+        roots = {
+            tuple(endpoint["xy"])
+            for entry in entries
+            for endpoint in (entry["from"], entry["to"])
+            if endpoint.get("ref") == "#steiner"
+        }
+        assert roots == {(68.7, 25.0)}
+        assert all(entry["from"]["ref"] == "#steiner" for entry in entries)
 
     def test_withheld_steiner_reason_is_stable_across_iterations(self):
         branch = _steiner_pad("N", (40.0, 45.0), ("F.Cu",))

@@ -158,7 +158,14 @@ plan executes as a no-op with no checkpoint.
      combined foreign-net clearance/same-net-overlap audit and a
      branch-level postcheck (staged leg coverage, copper island partition,
      all resolved plan pad/Steiner endpoints connected; no isolated new
-     island/dangling group endpoint).  Partial selection,
+     island/dangling group endpoint).  Complete shared-root Steiner groups
+     are valid branch topology: sibling legs launching from the same
+     synthetic root on the same net/layer have their shared initial trunk
+     copper (and identical root vias) trimmed/deduplicated from later legs
+     and written once, preserving root-to-pad coverage; genuine same-net
+     overlap (self-overlap, overlap after divergence, crossing, duplicate
+     injected copper or base-copper overlap) and foreign-net clearance
+     collisions still reject the branch atomically.  Partial selection,
      group-leg `skip: true`, malformed legs, mixed executed/non-executed
      groups, leg route failures and group commit/postcheck failures leave
      no partial branch copper and return structured per-subnet results
