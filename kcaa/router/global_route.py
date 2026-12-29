@@ -106,7 +106,7 @@ import heapq
 import math
 from typing import Any
 
-from shapely.geometry import Point
+from shapely.geometry import Point, box
 
 from kcaa.router.congestion import (
     DEFAULT_PITCH_MM,
@@ -189,6 +189,21 @@ class _SearchGraph:
         self.layer_names: tuple[str, ...] = tuple(map_payload["layers"])
         self.layer_index = {name: index for index, name in enumerate(self.layer_names)}
         self.pitch_mm = pitch_mm
+        # Pad-copper shapes indexed by ``(ref, name)`` so Stage B can give a
+        # pad access to every region cell its own copper overlaps when the
+        # centre cell is isolated by the pad's own clearance-buffered body.
+        self.pad_shapes: dict[tuple[str, str], list[tuple[frozenset[str], Any]]] = {}
+        for obstacle in getattr(model, "obstacles", ()):
+            if getattr(obstacle, "kind", None) != "pad":
+                continue
+            ref = getattr(obstacle, "ref", None)
+            name = getattr(obstacle, "name", None)
+            if ref is None or name is None:
+                continue
+            self.pad_shapes.setdefault((str(ref), str(name)), []).append(
+                (frozenset(obstacle.layers), obstacle.shape)
+            )
+        self._pad_node_cache: dict[tuple[Any, ...], tuple[tuple[int, int, int], ...]] = {}
         self.history_growth = history_growth
         self.pres_fac = 1.0
         self.region_penalty: dict[tuple[int, int, int], float] = {}
@@ -1144,6 +1159,64 @@ def build_subnets(
     return subnets
 
 
+def _node_has_exit(graph: _SearchGraph, node: tuple[int, int, int]) -> bool:
+    """Whether a region node can leave through a capacity edge or legal via."""
+    if graph.node_edges.get(node):
+        # ``node_edges`` only stores edges with capacity > 0.
+        return True
+    layer_index, col, row = node
+    for target_layer in graph.via_targets.get((col, row), {}).get(layer_index, ()):
+        if (target_layer, col, row) in graph.nodes:
+            return True
+    return False
+
+
+def _pad_overlap_nodes(
+    pad: _Pad,
+    layer: str,
+    graph: _SearchGraph,
+    origin_x: float,
+    origin_y: float,
+    pitch_mm: float,
+) -> set[tuple[int, int, int]]:
+    """Region nodes on ``layer`` whose cell overlaps the pad's own copper."""
+    layer_index = graph.layer_index.get(layer)
+    if layer_index is None:
+        return set()
+    shapes = [
+        shape
+        for layers, shape in graph.pad_shapes.get((pad.ref, pad.name), ())
+        if layer in layers and shape is not None
+    ]
+    if not shapes:
+        return set()
+    center_point = Point(pad.center)
+    own = [shape for shape in shapes if shape.distance(center_point) <= 1e-6]
+    if not own:
+        own = [min(shapes, key=lambda shape: shape.distance(center_point))]
+    nodes: set[tuple[int, int, int]] = set()
+    for shape in own:
+        minx, miny, maxx, maxy = shape.bounds
+        col_start = math.floor((minx - origin_x) / pitch_mm)
+        col_end = math.floor((maxx - origin_x) / pitch_mm)
+        row_start = math.floor((miny - origin_y) / pitch_mm)
+        row_end = math.floor((maxy - origin_y) / pitch_mm)
+        for col in range(col_start, col_end + 1):
+            for row in range(row_start, row_end + 1):
+                node = (layer_index, col, row)
+                if node not in graph.nodes:
+                    continue
+                cell = box(
+                    origin_x + col * pitch_mm,
+                    origin_y + row * pitch_mm,
+                    origin_x + (col + 1) * pitch_mm,
+                    origin_y + (row + 1) * pitch_mm,
+                )
+                if shape.intersects(cell) and shape.intersection(cell).area > 1e-12:
+                    nodes.add(node)
+    return nodes
+
+
 def _pad_nodes(
     pad: _Pad,
     graph: _SearchGraph,
@@ -1151,7 +1224,21 @@ def _pad_nodes(
     origin_y: float,
     pitch_mm: float,
 ) -> tuple[tuple[int, int, int], ...]:
-    """Region nodes on the pad's layers that contain the pad centre."""
+    """Region nodes on the pad's layers that can access the pad.
+
+    Normally this is the one region cell containing the pad centre.  A
+    clearance-buffered pad obstacle can cover every boundary of that cell
+    (common for larger SMD pads and THT connector pads sitting on a grid
+    line), leaving the cell node with no positive-capacity edge and no
+    legal via site.  In that case the pad copper itself crosses into
+    neighbouring cells, so every region cell overlapped by the pad's own
+    copper becomes a valid access node.  Synthetic Steiner points fall back
+    to the closed cell neighbourhood of their coordinate when their floor
+    cell is isolated.
+    """
+    cached = graph._pad_node_cache.get(pad.order_key)
+    if cached is not None:
+        return cached
     col = math.floor((pad.center[0] - origin_x) / pitch_mm)
     row = math.floor((pad.center[1] - origin_y) / pitch_mm)
     nodes: list[tuple[int, int, int]] = []
@@ -1160,10 +1247,173 @@ def _pad_nodes(
         if layer_index is None:
             continue
         node = (layer_index, col, row)
-        if node in graph.nodes:
+        if node not in graph.nodes:
+            continue
+        if _node_has_exit(graph, node):
             nodes.append(node)
-    nodes.sort()
-    return tuple(nodes)
+            continue
+        if pad.synthetic:
+            fx = (pad.center[0] - origin_x) / pitch_mm
+            fy = (pad.center[1] - origin_y) / pitch_mm
+            cols = {math.floor(fx)}
+            rows = {math.floor(fy)}
+            if abs(fx - round(fx)) <= 1e-9:
+                cols.add(int(round(fx)) - 1)
+            if abs(fy - round(fy)) <= 1e-9:
+                rows.add(int(round(fy)) - 1)
+            candidates = {
+                (layer_index, cell_col, cell_row)
+                for cell_col in cols
+                for cell_row in rows
+                if (layer_index, cell_col, cell_row) in graph.nodes
+            }
+        else:
+            candidates = _pad_overlap_nodes(pad, layer, graph, origin_x, origin_y, pitch_mm)
+        if not candidates:
+            nodes.append(node)
+            continue
+        accessible = {candidate for candidate in candidates if _node_has_exit(graph, candidate)}
+        if accessible:
+            nodes.extend(sorted(accessible))
+        else:
+            nodes.extend(sorted(candidates))
+    result = tuple(sorted(set(nodes)))
+    graph._pad_node_cache[pad.order_key] = result
+    return result
+
+
+def _pad_is_isolated(graph: _SearchGraph, nodes: tuple[tuple[int, int, int], ...]) -> bool:
+    """Whether every candidate region node for a pad is graph-isolated."""
+    return bool(nodes) and not any(_node_has_exit(graph, node) for node in nodes)
+
+
+def _no_path_reason(
+    subnet: _Subnet,
+    starts: tuple[tuple[int, int, int], ...],
+    targets: frozenset[tuple[int, int, int]],
+    graph: _SearchGraph,
+) -> tuple[str, str]:
+    """Precise Stage-B failure reason and machine-readable code."""
+    if _pad_is_isolated(graph, starts):
+        return (
+            f"no path from {subnet.a.ref}.{subnet.a.name} to {subnet.b.ref}.{subnet.b.name}: "
+            f"source pad {subnet.a.ref}.{subnet.a.name} is isolated in the region graph "
+            "because surrounding copper/keepout blocks every touched region boundary and "
+            "via site; clear obstacles around the pad or route manually",
+            "pad_isolated",
+        )
+    if _pad_is_isolated(graph, targets):
+        return (
+            f"no path from {subnet.a.ref}.{subnet.a.name} to {subnet.b.ref}.{subnet.b.name}: "
+            f"target pad {subnet.b.ref}.{subnet.b.name} is isolated in the region graph "
+            "because surrounding copper/keepout blocks every touched region boundary and "
+            "via site; clear obstacles around the pad or route manually",
+            "pad_isolated",
+        )
+    return (
+        f"no path from {subnet.a.ref}.{subnet.a.name} to {subnet.b.ref}.{subnet.b.name} "
+        "through the region graph: positive-capacity region edges do not connect the "
+        "source and target cells (blocked by copper/keepout or board outline); clear or "
+        "move blocking copper/footprints or route manually",
+        "no_path",
+    )
+
+
+def _steiner_groups(subnets: list[_Subnet]) -> list[list[int]]:
+    """Group subnet indices by connected synthetic Steiner branch points."""
+    parent: dict[_Pad, _Pad] = {}
+    incident: dict[_Pad, list[int]] = {}
+
+    def find(pad: _Pad) -> _Pad:
+        while parent[pad] != pad:
+            parent[pad] = parent[parent[pad]]
+            pad = parent[pad]
+        return pad
+
+    def union(left: _Pad, right: _Pad) -> None:
+        root_left = find(left)
+        root_right = find(right)
+        if root_left != root_right:
+            parent[root_right] = root_left
+
+    for index, subnet in enumerate(subnets):
+        synthetic = [pad for pad in (subnet.a, subnet.b) if pad.synthetic]
+        if not synthetic:
+            continue
+        for pad in synthetic:
+            parent.setdefault(pad, pad)
+            incident.setdefault(pad, []).append(index)
+        if len(synthetic) == 2:
+            union(synthetic[0], synthetic[1])
+
+    groups: dict[_Pad, set[int]] = {}
+    for pad, indices in incident.items():
+        groups.setdefault(find(pad), set()).update(indices)
+    ordered = [sorted(indices) for indices in groups.values()]
+    ordered.sort()
+    return ordered
+
+
+def _withhold_incomplete_steiner_groups(
+    subnets: list[_Subnet],
+    paths: dict[int, _Path],
+    unrouted_reasons: dict[int, str],
+    failure_reasons: dict[int, str],
+    withheld_reasons: dict[int, str],
+    graph: _SearchGraph,
+) -> dict[int, str]:
+    """Withhold all legs of any synthetic Steiner branch with an unrouted leg.
+
+    A synthetic branch point is internal copper: writing only some of its
+    incident legs leaves a dangling stub at the branch coordinate.  Every
+    connected synthetic branch group is therefore all-or-nothing: if any
+    leg is unrouted, all sibling legs are removed from ``paths`` (and their
+    usage accounting) and marked unrouted with one explicit group reason.
+    """
+    updates: dict[int, str] = {}
+    for group in _steiner_groups(subnets):
+        if any(index in withheld_reasons for index in group):
+            continue
+        missing = [index for index in group if index not in paths]
+        if not missing:
+            continue
+        points = sorted(
+            {
+                pad.center
+                for index in group
+                for pad in (subnets[index].a, subnets[index].b)
+                if pad.synthetic
+            }
+        )
+        branch_text = ", ".join(f"({x:g}, {y:g})" for x, y in points)
+        details: list[str] = []
+        for index in missing:
+            subnet = subnets[index]
+            if subnet.a.synthetic and subnet.b.synthetic:
+                peer = f"branch ({subnet.b.center[0]:g}, {subnet.b.center[1]:g})"
+            elif subnet.a.synthetic:
+                peer = f"{subnet.b.ref}.{subnet.b.name}"
+            else:
+                peer = f"{subnet.a.ref}.{subnet.a.name}"
+            details.append(
+                f"{peer}: {failure_reasons.get(index) or unrouted_reasons.get(index, 'unrouted')}"
+            )
+        group_reason = (
+            f"Steiner branch at {branch_text} is incomplete "
+            f"({len(missing)} of {len(group)} legs unrouted; "
+            + "; ".join(details)
+            + "); all sibling legs withheld to avoid writing a dangling partial branch"
+        )
+        for index in group:
+            path = paths.pop(index, None)
+            if path is not None:
+                subnet = subnets[index]
+                for edge_id in path.edges:
+                    graph.usage[edge_id] -= 1
+                graph.remove_region_usage(path.nodes, subnet.net)
+            unrouted_reasons[index] = group_reason
+            updates[index] = group_reason
+    return updates
 
 
 def _find_path(
@@ -1576,21 +1826,31 @@ def assign_subnets(
 
     start_targets: list[
         tuple[
-            _Subnet, tuple[tuple[int, int, int], ...], frozenset[tuple[int, int, int]], str | None
+            _Subnet,
+            tuple[tuple[int, int, int], ...],
+            frozenset[tuple[int, int, int]],
+            str | None,
+            str | None,
         ]
     ] = []
     for subnet in subnets:
         starts = _pad_nodes(subnet.a, graph, origin_x, origin_y, pitch_mm)
         targets = frozenset(_pad_nodes(subnet.b, graph, origin_x, origin_y, pitch_mm))
         reason: str | None = None
+        code: str | None = None
         if not starts:
             reason = f"no region contains source pad {subnet.a.ref}.{subnet.a.name} centre"
+            code = "no_region"
         elif not targets:
             reason = f"no region contains target pad {subnet.b.ref}.{subnet.b.name} centre"
-        start_targets.append((subnet, starts, targets, reason))
+            code = "no_region"
+        start_targets.append((subnet, starts, targets, reason, code))
 
     paths: dict[int, _Path] = {}
     unrouted_reasons: dict[int, str] = {}
+    unrouted_codes: dict[int, str] = {}
+    failure_reasons: dict[int, str] = {}
+    withheld_reasons: dict[int, str] = {}
     iterations = 0
     converged = not subnets
     pres_fac_final = pres_fac_init
@@ -1600,14 +1860,22 @@ def assign_subnets(
             graph.pres_fac = min(pres_fac_cap, pres_fac_init * (pres_fac_mult**iteration))
             pres_fac_final = graph.pres_fac
             check_cancel(cancel, "global-route")
-            for index, (subnet, starts, targets, static_reason) in enumerate(start_targets):
+            for index, (subnet, starts, targets, static_reason, static_code) in enumerate(
+                start_targets
+            ):
                 previous_path = paths.pop(index, None)
                 if previous_path is not None:
                     for edge_id in previous_path.edges:
                         graph.usage[edge_id] -= 1
                     graph.remove_region_usage(previous_path.nodes, subnet.net)
+                if index in withheld_reasons:
+                    unrouted_reasons[index] = withheld_reasons[index]
+                    unrouted_codes[index] = "steiner_branch_incomplete"
+                    continue
                 if static_reason is not None:
                     unrouted_reasons[index] = static_reason
+                    failure_reasons[index] = static_reason
+                    unrouted_codes[index] = static_code or "unrouted"
                     continue
                 path = _find_path(
                     graph,
@@ -1618,16 +1886,29 @@ def assign_subnets(
                     net=subnet.net if avoid_region_conflicts else None,
                 )
                 if path is None:
-                    unrouted_reasons[index] = (
-                        f"no path from {subnet.a.ref}.{subnet.a.name} to "
-                        f"{subnet.b.ref}.{subnet.b.name} through the region graph"
-                    )
+                    reason, code = _no_path_reason(subnet, starts, targets, graph)
+                    unrouted_reasons[index] = reason
+                    failure_reasons[index] = reason
+                    unrouted_codes[index] = code
                     continue
                 unrouted_reasons.pop(index, None)
+                unrouted_codes.pop(index, None)
+                failure_reasons.pop(index, None)
                 paths[index] = path
                 for edge_id in path.edges:
                     graph.usage[edge_id] += 1
                 graph.add_region_usage(path.nodes, subnet.net)
+            updates = _withhold_incomplete_steiner_groups(
+                subnets,
+                paths,
+                unrouted_reasons,
+                failure_reasons,
+                withheld_reasons,
+                graph,
+            )
+            for index, reason in updates.items():
+                withheld_reasons[index] = reason
+                unrouted_codes[index] = "steiner_branch_incomplete"
             iterations += 1
             graph.bump_history()
             if avoid_region_conflicts:
@@ -1670,7 +1951,9 @@ def assign_subnets(
 
     routed_subnets: list[dict[str, Any]] = []
     unrouted: list[dict[str, Any]] = []
-    for index, (subnet, _starts, _targets, _static_reason) in enumerate(start_targets):
+    for index, (subnet, _starts, _targets, _static_reason, _static_code) in enumerate(
+        start_targets
+    ):
         path = paths.get(index)
         if path is None:
             unrouted.append(
@@ -1679,6 +1962,7 @@ def assign_subnets(
                     "from": _endpoint_payload(subnet.a),
                     "to": _endpoint_payload(subnet.b),
                     "reason": unrouted_reasons.get(index, "unrouted"),
+                    "reason_code": unrouted_codes.get(index, "unrouted"),
                 }
             )
             continue

@@ -30,9 +30,18 @@ with its own evidence.
      soft-intent report: congestion summary/hotspots with affected nets,
      pads and nearby footprint refs, per-net/per-subnet corridor regions,
      priority/difficulty/estimated cost, allowed/preferred layers, via
-     budget/preference, and actionable unrouted reasons.  Dense per-node
-     anchors/layer sequences/via coordinates are only returned with
-     `include_detailed_guide=True` for debug/backward inspection.
+     budget/preference, and actionable unrouted reasons with `reason_code`
+     (`no_region`, `pad_isolated`, `steiner_branch_incomplete`, `no_path`
+     or `unrouted`).  Synthetic Steiner branch legs are planned
+     all-or-nothing: an incomplete branch group reports every sibling leg
+     as unrouted with `reason_code="steiner_branch_incomplete"` so
+     execution never writes a dangling partial branch.
+     `include_congestion_map` and `include_detailed_guide` are strict JSON
+     booleans (`true`/`false`); strings such as `"yes"`/`"true"`, numbers
+     such as `1`/`0`, floats, `null` and lists are rejected at the MCP
+     boundary before planning.  Dense per-node anchors/layer sequences/via
+     coordinates are only returned with `include_detailed_guide=True` for
+     debug/backward inspection.
    - The agent reads the report, selects a subnet/net subset and supplies
      overrides only where the evidence requires it (explicit `waypoints`,
      `via_pairs`, or `skip`; `layer_hint` is accepted only together with
@@ -48,7 +57,9 @@ with its own evidence.
      missed waypoint gates are informational, while failed via gates return
      `route-failure` with `failure_category` `via_site_unavailable` /
      `via_transition_not_allowed`.  Failures include `suggested_action` and
-     write no copper.  There is no automatic DRC→rework loop.
+     write no copper; planning-unrouted entries also carry `reason_code`,
+     and withheld incomplete Steiner branches return `status: "unrouted"`
+     and write nothing.  There is no automatic DRC→rework loop.
    - P0 covers soft-corridor intent and execution; preflight/dry-run,
      selective replan/checkpoints, iteration budgets/stopped_reason/trend,
      placement-routing feedback and extra Stage-C layer/via freedom remain

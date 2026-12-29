@@ -51,6 +51,7 @@ import uuid
 
 from fastmcp import Context, FastMCP
 from fastmcp.utilities.types import Image
+from pydantic import StrictBool
 import sexpdata
 from shapely.geometry import LineString, Point, box
 from shapely.ops import nearest_points, unary_union
@@ -1335,13 +1336,27 @@ def _entry_difficulty(entry: dict[str, Any]) -> float:
     return round(float(entry.get("cost", 0.0)) / float(steps), 6)
 
 
-def _unrouted_hint(reason: str) -> str:
-    if "no region contains" in reason:
+def _unrouted_hint(reason: str, reason_code: str | None = None) -> str:
+    code = reason_code or ""
+    if code == "no_region" or "no region contains" in reason:
         return (
             "move the affected pad onto the board region grid or clear the blocking "
             "copper around it, then create a new plan"
         )
-    if "no path" in reason:
+    if code == "steiner_branch_incomplete" or "Steiner branch at" in reason:
+        return (
+            "one or more sibling legs of this synthetic Steiner branch are unroutable; "
+            "clear the blocking copper/keepout around the failed leg or route that pad "
+            "pair manually with pcb_route_pad_to_pad / pcb_route_points, then replan — "
+            "all sibling legs were withheld to avoid a dangling partial branch"
+        )
+    if code == "pad_isolated" or "is isolated in the region graph" in reason:
+        return (
+            "clear copper/keepout around the isolated pad so its region cell regains "
+            "a usable edge or legal via site, then replan or route it manually with "
+            "pcb_route_pad_to_pad / pcb_route_points"
+        )
+    if code == "no_path" or "no path" in reason:
         return (
             "clear or move blocking copper/footprints near the listed hotspots or "
             "reduce congestion, then replan or route manually with "
@@ -1420,6 +1435,7 @@ def _build_plan_report(
         }
         if entry["status"] == "unrouted":
             reason = str(entry.get("reason", "unrouted"))
+            reason_code = str(entry.get("reason_code", "unrouted"))
             endpoint_descriptors: list[dict[str, Any]] = []
             endpoint_centers: list[tuple[float, float]] = []
             for endpoint in (from_payload, to_payload):
@@ -1459,11 +1475,12 @@ def _build_plan_report(
                 **base,
                 "status": "unrouted",
                 "reason": reason,
+                "reason_code": reason_code,
                 "pads": endpoint_descriptors,
                 "nearby_pads": [_pad_descriptor(pad) for pad in nearby],
                 "nearby_refs": nearby_refs,
                 "hotspots": relevant_hotspots,
-                "suggested_action": _unrouted_hint(reason),
+                "suggested_action": _unrouted_hint(reason, reason_code),
             }
             if include_detailed_guide:
                 anchors, layer_sequence, via_points = _guide_anchor_report(entry, map_payload)
@@ -1571,6 +1588,7 @@ def _build_plan_report(
                     {
                         "subnet_id": item["subnet_id"],
                         "reason": item["reason"],
+                        "reason_code": item["reason_code"],
                         "pads": item["pads"],
                         "nearby_pads": item["nearby_pads"],
                         "nearby_refs": item["nearby_refs"],
@@ -2149,19 +2167,28 @@ def _execute_route_plan_sync(
                 results.append(_execution_result_stub(entry, "skipped", reason="already_executed"))
                 skipped_ids.append(sid)
                 continue
+            # Withheld/unrouted entries have no route guide and must never
+            # be routed, including through an explicit waypoint override:
+            # e.g. the sibling legs of a `steiner_branch_incomplete` group
+            # are withheld together to avoid writing a dangling partial
+            # branch.  Keep the guard ahead of override handling so the
+            # execution contract is the same with and without overrides.
+            if entry.get("status") == "unrouted" or not entry.get("path"):
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "unrouted",
+                        reason=str(entry.get("reason", "unrouted")),
+                        reason_code=str(entry.get("reason_code", "unrouted")),
+                    )
+                )
+                failed_ids.append(sid)
+                continue
             soft_corridor: dict[str, Any] | None = None
             if override is not None and "waypoints" in override:
                 waypoints = [dict(w) for w in override["waypoints"]]
                 use_soft_corridor = False
             else:
-                if entry.get("status") == "unrouted" or not entry.get("path"):
-                    results.append(
-                        _execution_result_stub(
-                            entry, "unrouted", reason=str(entry.get("reason", "unrouted"))
-                        )
-                    )
-                    failed_ids.append(sid)
-                    continue
                 waypoints = []
                 soft_corridor = _soft_corridor_payload(entry, plan.map_payload)
                 use_soft_corridor = True
@@ -5219,8 +5246,8 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         pcb_path: str,
         nets: list[str] | None = None,
         options: dict | None = None,
-        include_congestion_map: bool = False,
-        include_detailed_guide: bool = False,
+        include_congestion_map: StrictBool = False,
+        include_detailed_guide: StrictBool = False,
         max_hotspots: int = 5,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
@@ -5268,9 +5295,19 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         * ``unrouted``: one entry per unassigned subnet with ``subnet_id``,
           ``net``, ``from`` / ``to``, the same soft intent fields (empty
           corridor/allowed/preferred layers and zero via budget), a
-          structured ``reason``, ``pads``, ``nearby_pads``,
+          structured ``reason`` plus machine-readable ``reason_code``
+          (``no_region``, ``pad_isolated``, ``steiner_branch_incomplete``,
+          ``no_path`` or ``unrouted``), ``pads``, ``nearby_pads``,
           ``nearby_refs``, linked ``hotspots`` (all matching overflow edges)
           and a ``suggested_action``.
+
+        Synthetic Steiner branch legs are planned all-or-nothing per connected
+        branch point: if any leg is unrouted, every sibling leg is reported as
+        unrouted with ``reason_code="steiner_branch_incomplete"`` and no
+        partial dangling branch is writable.  Pad-region access uses every
+        region cell overlapped by a pad's own copper when the pad-centre cell
+        is isolated by the pad's clearance-buffered obstacle (common for large
+        SMD and THT connector pads on a grid line).
 
         Dense legacy detail is opt-in with ``include_detailed_guide=True``
         (``detail: "full"``): it adds millimetre ``anchors`` (guide anchor
@@ -5291,13 +5328,17 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             nets: Net names to plan, or ``None`` for every net with at least
                 two pads.
             options: Board-stable plan options (see above).
-            include_congestion_map: Include the raw Stage-A map under
+            include_congestion_map: Strict JSON boolean (``true``/``false``;
+                strings such as ``"yes"``/``"true"`` and numbers such as
+                ``1``/``0`` are rejected at the MCP schema boundary and by
+                the direct guard).  Include the raw Stage-A map under
                 ``congestion_map`` (default ``False``; the report normally
                 omits this large payload).
-            include_detailed_guide: Include the legacy dense anchor/layer/via
-                guide fields under ``anchors``, ``layer_sequence``,
-                ``via_points`` and ``cost`` and set ``detail="full"``
-                (default ``False``; soft intent only).
+            include_detailed_guide: Strict JSON boolean (``true``/``false``;
+                non-booleans are rejected).  Include the legacy dense
+                anchor/layer/via guide fields under ``anchors``,
+                ``layer_sequence``, ``via_points`` and ``cost`` and set
+                ``detail="full"`` (default ``False``; soft intent only).
             max_hotspots: Maximum number of top congestion hotspots to
                 include in ``summary.hotspots`` (int >= 1, default 5).
             ctx: MCP context (unused).
@@ -5315,9 +5356,19 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ):
             return {"error": "nets must be a list of net names"}
         if not isinstance(include_congestion_map, bool):
-            return {"error": "include_congestion_map must be a bool"}
+            return {
+                "error": (
+                    "include_congestion_map must be a JSON boolean (true/false); "
+                    "strings and numbers are not accepted"
+                )
+            }
         if not isinstance(include_detailed_guide, bool):
-            return {"error": "include_detailed_guide must be a bool"}
+            return {
+                "error": (
+                    "include_detailed_guide must be a JSON boolean (true/false); "
+                    "strings and numbers are not accepted"
+                )
+            }
         if isinstance(max_hotspots, bool) or not isinstance(max_hotspots, int) or max_hotspots < 1:
             return {"error": "max_hotspots must be an int >= 1"}
         try:
@@ -5443,7 +5494,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             results carry ``segments``, ``arcs``, ``vias``, ``start``,
             ``end``, ``layers_used``, ``via_sites`` and ``backup_path``;
             actionable failures carry ``failure_category`` and
-            ``suggested_action``; corridor/layer/via-budget failures carry
+            ``suggested_action``; ``unrouted`` results carry the plan's
+            ``reason`` and ``reason_code`` (including
+            ``steiner_branch_incomplete`` for withheld Steiner siblings);
+            corridor/layer/via-budget failures carry
             ``outside_point`` or ``disallowed_layers`` / ``via_count`` /
             ``via_budget`` plus ``route``; via failures carry
             ``via_violations`` plus ``route``; route failures carry

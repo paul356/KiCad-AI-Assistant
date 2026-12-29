@@ -3616,7 +3616,10 @@ def _soft_corridor_waypoints(corridor: dict[str, Any]) -> list[dict[str, Any]]:
     required via gate with a wider site tolerance so PNS can micro-shift the
     via site within tolerance.  A missed waypoint gate is informational in
     soft mode; via gates are mandatory layer transitions and can fail the
-    route when no DRC-clean site exists.
+    route when no DRC-clean site exists.  The terminal same-layer cell is
+    not emitted as a periodic gate: the target pad already owns the
+    closing leg, and a gate at its cell centre would duplicate the pad
+    endpoint and can create a zero-length final leg.
     """
     path = corridor.get("regions") or []
     if len(path) < 2:
@@ -3654,6 +3657,14 @@ def _soft_corridor_waypoints(corridor: dict[str, Any]) -> list[dict[str, Any]]:
             last_gate = index
             continue
         next_node = path[index + 1] if index + 1 < len(path) else None
+        if next_node is None and layer == str(previous["layer"]):
+            # The terminal cell contains the target pad, and the router's
+            # closing leg already ends exactly on pad_b_xy.  A periodic gate
+            # at that cell centre duplicates the endpoint and, when the pad
+            # sits on the cell centre (the THT/SMD fixture case), produces a
+            # zero-length final leg.  Keep a terminal layer-change via gate
+            # below/above: that transition is still required.
+            continue
         if next_node is not None:
             next_layer = str(next_node["layer"])
             next_col = int(next_node["col"])

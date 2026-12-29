@@ -208,10 +208,19 @@ instead of relying on any automatic repair:
      `soft_margin_mm`, `allowed_layers` ordered board-stack corridor layer
      subset, `preferred_layers`, `via_budget` planned corridor transitions,
      `via_preference`);
-   - `unrouted`: unrouted subnets with structured `reason`, endpoint
-     `pads`, `nearby_pads`, `nearby_refs`, linked `hotspots` (all matching
-     overflow edges), `suggested_action`; unrouted corridor/allowed/
-     preferred layers are empty and via budget is 0.
+   - `unrouted`: unrouted subnets with structured `reason`,
+     machine-readable `reason_code` (`no_region`, `pad_isolated`,
+     `steiner_branch_incomplete`, `no_path`, `unrouted`), endpoint `pads`,
+     `nearby_pads`, `nearby_refs`, linked `hotspots` (all matching overflow
+     edges), `suggested_action`; unrouted corridor/allowed/preferred layers
+     are empty and via budget is 0.  Synthetic Steiner branch legs are
+     planned all-or-nothing per connected branch group: if any sibling leg
+     is unroutable, all legs are reported `unrouted` with
+     `reason_code="steiner_branch_incomplete"` and withheld so execution
+     never writes a dangling partial branch.  Large SMD and THT connector
+     pads on grid lines gain access through every region cell their own
+     copper overlaps when the centre cell is isolated by its clearance
+     buffer; a genuinely sealed pad reports `pad_isolated`.
    Dense `anchors` / `layer_sequence` / `via_points` / legacy `cost` are
    NOT in the default report; pass `include_detailed_guide=True`
    (`detail: "full"`) to opt into that legacy/debug view.  Required
@@ -219,6 +228,10 @@ instead of relying on any automatic repair:
    `pitch_mm`, `via_diameter_mm`, `via_penalty_mm`, `history_growth`,
    `max_iterations`, `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`.
    Raw `congestion_map` is only included with `include_congestion_map=True`.
+   `include_congestion_map` and `include_detailed_guide` must be strict JSON
+   booleans (`true`/`false`); strings like `"yes"`/`"true"`, ints `1`/`0`,
+   floats, `null` and lists are rejected at the MCP schema boundary before
+   planning.
 2. **LLM review / adjustment**: inspect the report (and `export_pcb_layer_image`
    when vision is available), choose a net/subnet subset/order, and
    prepare overrides only where the evidence requires them (`waypoints`
