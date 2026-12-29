@@ -63,6 +63,7 @@ from typing import Any
 
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry import box as _shapely_box
+from shapely.ops import unary_union
 
 from kcaa.router.grid_a_star import (
     GRID_RESOLUTION,
@@ -96,6 +97,7 @@ from kcaa.router.visibility_graph import RouteNode
 from kcaa.router.world_model import (
     Obstacle,
     WorldModel,
+    _arc_to_line,
     _footprint_ref,
     _get_net,
     build_world_model,
@@ -162,6 +164,78 @@ class DesignRulesUnavailable(RuntimeError):
     """
 
 
+#: KiCad's default ``min_copper_edge_clearance`` in mm.  Used only when
+#: neither the project design rules nor an explicit request value is
+#: available (for example a reference board copied without its
+#: ``.kicad_pro``).
+DEFAULT_EDGE_CLEARANCE_MM = 0.5
+
+
+def resolve_route_edge_clearance_mm(
+    pcb_path: str,
+    explicit: float | None = None,
+) -> float:
+    """Resolve the effective board-edge copper clearance for one route.
+
+    Precedence is deliberately monotonic (never weaker than either source):
+
+    * project design rules available and explicit value given ->
+      ``max(project_copper_edge_clearance, explicit)``;
+    * project design rules available and no explicit value -> project value;
+    * project design rules unavailable (no ``.kicad_pro``, no design-rules
+      section, or no edge-clearance key) and explicit value given ->
+      explicit value;
+    * both unavailable -> :data:`DEFAULT_EDGE_CLEARANCE_MM` (0.5 mm).
+
+    A malformed/corrupt ``.kicad_pro`` is never silently bypassed: it raises
+    :class:`RouteFailure` exactly like the clearance lookup (#552).  The
+    explicit value must be a non-negative finite non-boolean number.
+    """
+    value: float | None = None
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int | float):
+            raise RouteFailure(
+                f"edge_clearance must be a non-negative finite number, got {explicit!r}"
+            )
+        value = float(explicit)
+        if not math.isfinite(value) or value < 0.0:
+            raise RouteFailure(
+                f"edge_clearance must be a non-negative finite number, got {explicit!r}"
+            )
+    malformed = _project_file_parse_error(pcb_path)
+    if malformed is not None:
+        raise RouteFailure(
+            "Cannot determine edge clearance: the project file is malformed "
+            f"({malformed}); fix or remove the .kicad_pro instead of "
+            "bypassing its design rules."
+        )
+    project_edge: float | None = None
+    try:
+        from kcaa.utils.pcb_design_rules import get_effective_design_rules_from_file
+
+        result = get_effective_design_rules_from_file(pcb_path)
+    except Exception:  # noqa: BLE001 - unavailable rules fall back below
+        result = {"success": False}
+    if isinstance(result, dict) and result.get("success"):
+        rules = result.get("design_rules")
+        if isinstance(rules, dict):
+            raw = rules.get("copper_edge_clearance")
+            if raw is None:
+                raw = rules.get("min_copper_edge_clearance")
+            if (
+                isinstance(raw, int | float)
+                and not isinstance(raw, bool)
+                and math.isfinite(float(raw))
+                and float(raw) >= 0.0
+            ):
+                project_edge = float(raw)
+    if project_edge is None:
+        return value if value is not None else DEFAULT_EDGE_CLEARANCE_MM
+    if value is None:
+        return project_edge
+    return max(project_edge, value)
+
+
 @dataclass
 class RouteRequest:
     """A request to connect two pads with a track.
@@ -198,6 +272,17 @@ class RouteRequest:
             section), the explicit value is used directly.  A malformed or
             corrupt ``.kicad_pro`` still fails loudly rather than falling
             back.  Must be a positive finite non-boolean number.
+        edge_clearance: Optional explicit minimum board-edge copper
+            clearance (mm).  When ``None`` (default) the effective value
+            resolves from the project's ``copper_edge_clearance``
+            (``min_copper_edge_clearance`` in ``.kicad_pro``) or falls back
+            to KiCad's default ``0.5`` mm when that rule is unavailable.
+            When both project rules and this explicit value exist, the
+            effective value is ``max(project_edge, edge_clearance)`` --
+            never weaker than either source; when project rules are
+            unavailable the explicit value is used directly.  A malformed
+            ``.kicad_pro`` still fails loudly.  Must be a non-negative
+            finite non-boolean number (0 is legal).
         via_cost: Distance-equivalent penalty for taking a via edge in
             multi-layer A*.  Higher values discourage unnecessary stack
             vias.  Default 2.0 mm.
@@ -260,6 +345,9 @@ class RouteRequest:
     via_pairs: tuple[tuple[str, str], ...] = (("F.Cu", "B.Cu"),)
     width: float | None = None  # if None, use DRC default for the net
     clearance: float | None = None  # explicit min clearance (mm); None = DRC only
+    edge_clearance: float | None = (
+        None  # explicit min board-edge clearance (mm); None = DRC/default
+    )
     via_cost: float = 2.0  # mm penalty per via edge
     turn_penalty: float = 0.3  # mm penalty per direction change; 0 disables
     algorithm: str = "astar"  # astar (grid A*) | pns (walkaround + shove); tool layer picks pns for vision models
@@ -319,6 +407,11 @@ class RouteResult:
             vision models opt in with ``KICAD_MCP_RENDER_ROUTE_PNG=1``,
             default off).  In memory only — the tool layer attaches it
             as an image content block; no temp file is written.
+        edge_clearance: Effective board-edge copper clearance (mm) enforced
+            for this route, after ``max(project, explicit)`` / fallback
+            resolution.  Track/arc copper edges stay at least this far
+            from Edge.Cuts (plus half the track width), and vias keep their
+            copper edge at least this far inside.
     """
 
     segments: list[OutputSegment] = field(default_factory=list)
@@ -339,6 +432,7 @@ class RouteResult:
     # in the PCB file and the pushed replacement.  The tool layer deletes
     # the original file segment(s) and writes the displaced polyline.
     moved_pairs: list[tuple[TrackObstacle, TrackObstacle]] = field(default_factory=list)
+    edge_clearance: float = DEFAULT_EDGE_CLEARANCE_MM
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +521,7 @@ def auto_route_pair(
     """
     # Validate the explicit clearance before any board/project lookup.
     _validate_request_clearance(req)
+    _validate_request_edge_clearance(req)
     # A virtual endpoint is a coordinate, not a pad: it carries no
     # ``ref``/``pad`` lookup and must name its layer explicitly.
     _validate_virtual_endpoints(req)
@@ -569,6 +664,7 @@ def auto_route_pair(
             if explicit_clearance is None
             else max(project_clearance, explicit_clearance)
         )
+    edge_clearance = resolve_route_edge_clearance_mm(req.pcb_path, req.edge_clearance)
     via_diameter = _resolve_via_diameter(req.pcb_path, net=req.net)
     via_drill = _resolve_via_drill(req.pcb_path, net=req.net)
 
@@ -719,11 +815,40 @@ def auto_route_pair(
             obstacles=[o for o in model_all.obstacles if req.net is None or o.net != req.net],
             board_bbox=model_all.board_bbox,
             board_outline=model_all.board_outline,
+            board_shape=model_all.board_shape,
         )
     else:
         model = build_world_model(req.pcb_path, net_filter=req.net, data=data, cancel=cancel)
         same_net_fixed = []
     check_cancel(cancel, "world-model")
+
+    # Edge.Cuts cutouts are physical board edges too: a track's copper edge
+    # must keep the same effective edge clearance from an opening as from the
+    # outer outline (net clearance may be smaller than the edge rule).  The
+    # raw opening polygons are kept for the final board-edge audit; routing
+    # obstacles are pre-grown by the extra edge margin so every PNS/A* pass
+    # enforces it along with the normal copper clearance.
+    opening_clearance = max(0.0, edge_clearance - clearance)
+    openings_raw: list[Polygon] = [
+        o.shape for o in model.obstacles if o.kind == "opening" and not o.shape.is_empty
+    ]
+    if opening_clearance > 0.0 and openings_raw:
+        grown_obstacles: list[Obstacle] = []
+        for obs in model.obstacles:
+            if obs.kind == "opening":
+                grown = obs.shape.buffer(opening_clearance)
+                if grown.is_empty:
+                    continue
+                obs = Obstacle(
+                    shape=grown,
+                    layers=obs.layers,
+                    net=obs.net,
+                    kind=obs.kind,
+                    ref=obs.ref,
+                    name=obs.name,
+                )
+            grown_obstacles.append(obs)
+        model.obstacles = grown_obstacles
 
     # Shrink obstacles by half the trace width (so the track is centered on
     # the line) and inflate by clearance. Remaining: forbidden region.
@@ -854,6 +979,53 @@ def auto_route_pair(
                 )
             )
 
+    # Board-edge clearance rule: track/arc copper edges must stay at least
+    # ``edge_clearance`` from Edge.Cuts, so centerlines are confined to the
+    # board outline (or bbox when the outline is open/absent) shrunk by
+    # ``width / 2 + edge_clearance``.  Endpoint pads that legitimately
+    # straddle the edge (edge connectors) get their pad rectangle expanded by
+    # the edge clearance as a legal exemption zone -- the same exemption the
+    # final postcheck applies.  Cutout openings are handled as obstacles
+    # pre-grown above.
+    pad_zones: list[tuple[float, float, float, float]] = []
+    pad_zone_polys: list[Polygon] = []
+    for pxy, psize in ((pad_a_xy, pad_a_world_size), (pad_b_xy, pad_b_world_size)):
+        if psize is None:
+            continue
+        hw = psize[0] / 2.0
+        hh = psize[1] / 2.0
+        pad_zones.append((pxy[0], pxy[1], hw, hh))
+        ehw = hw + edge_clearance
+        ehh = hh + edge_clearance
+        pad_zone_polys.append(_shapely_box(pxy[0] - ehw, pxy[1] - ehh, pxy[0] + ehw, pxy[1] + ehh))
+    if model.board_shape is not None and not model.board_shape.is_empty:
+        board_shape: Polygon | None = model.board_shape
+    elif model.board_outline is not None and not model.board_outline.is_empty:
+        board_shape = model.board_outline
+    elif model.board_bbox is not None:
+        board_shape = _shapely_box(*model.board_bbox)
+    else:
+        board_shape = None
+    board_fence: Polygon | None = None
+    if board_shape is not None:
+        base_limit = board_shape.buffer(-(width / 2.0 + edge_clearance))
+        if base_limit.is_empty:
+            raise RouteFailure(
+                f"Track width {width} mm plus edge clearance {edge_clearance} mm "
+                "does not fit inside the Edge.Cuts board outline.",
+                detail={
+                    "failure_kind": "board-edge",
+                    "constraint": "board_edge",
+                    "stage": "board-edge-limit",
+                    "edge_clearance": edge_clearance,
+                    "track_width": width,
+                },
+            )
+        board_fence = base_limit
+        if pad_zone_polys:
+            board_fence = board_fence.union(unary_union(pad_zone_polys))
+    engine_board_outline = board_shape
+
     # Route bounding box must cover the endpoint pads and every same-net
     # pad obstacle: a detour around a wide pad cluster can extend past
     # the +/-5 mm endpoint margin.
@@ -981,6 +1153,7 @@ def auto_route_pair(
                 via_forbidden_zones=via_forbidden or None,
                 turn_penalty=req.turn_penalty,
                 fence_bbox=model.board_bbox,
+                fence_polygon=board_fence,
                 cancel=cancel,
             )
             if ml_result.path is None:
@@ -1040,17 +1213,38 @@ def auto_route_pair(
 
                 # Simplify -> shortcut -> snap45.
                 pts = _postprocess_layer_segment(
-                    pts, obs, route_bbox, grid_res, prefix, _pad_viz, cancel=cancel
+                    pts,
+                    obs,
+                    route_bbox,
+                    grid_res,
+                    prefix,
+                    _pad_viz,
+                    fence_polygon=board_fence,
+                    cancel=cancel,
                 )
 
                 # Align endpoint to pad centre (start/end segments only).
                 if is_first and pad_a_size is not None:
                     pts = _align_single_endpoint(
-                        pts, pad_a_xy, obs, route_bbox, grid_res, pad_a_size, from_center=True
+                        pts,
+                        pad_a_xy,
+                        obs,
+                        route_bbox,
+                        grid_res,
+                        pad_a_size,
+                        from_center=True,
+                        fence_polygon=board_fence,
                     )
                 elif is_last and pad_b_size is not None:
                     pts = _align_single_endpoint(
-                        pts, pad_b_xy, obs, route_bbox, grid_res, pad_b_size, from_center=False
+                        pts,
+                        pad_b_xy,
+                        obs,
+                        route_bbox,
+                        grid_res,
+                        pad_b_size,
+                        from_center=False,
+                        fence_polygon=board_fence,
                     )
                 _dump_viz(f"{prefix}-6-align", pts, _pad_viz, obs, route_bbox)
 
@@ -1122,6 +1316,7 @@ def auto_route_pair(
                 route_bbox=route_bbox,
                 turn_penalty=req.turn_penalty,
                 fence_bbox=model.board_bbox,
+                fence_polygon=board_fence,
                 cancel=cancel,
             )
             if result.path is None:
@@ -1160,7 +1355,14 @@ def auto_route_pair(
 
             # ---- Post-process: simplify -> shortcut -> snap45 ----
             best_path_pts = _postprocess_layer_segment(
-                best_path_pts, buffered, route_bbox, grid_res, "", _pad_viz, cancel=cancel
+                best_path_pts,
+                buffered,
+                route_bbox,
+                grid_res,
+                "",
+                _pad_viz,
+                fence_polygon=board_fence,
+                cancel=cancel,
             )
 
             # ---- Align path endpoints with exact pad centres ----
@@ -1173,6 +1375,7 @@ def auto_route_pair(
                 grid_res,
                 pad_a_size=pad_a_size,
                 pad_b_size=pad_b_size,
+                fence_polygon=board_fence,
             )
             _log_path("align-endpoints", best_path_pts)
             _dump_viz("6-align-endpoints", best_path_pts, _pad_viz, buffered, route_bbox)
@@ -1364,7 +1567,9 @@ def auto_route_pair(
                     max_shove_depth=shove_depth,
                     extra_fixed=extra_fixed,
                     net=req.net,
-                    board_outline=model.board_outline,
+                    board_outline=engine_board_outline,
+                    edge_clearance=edge_clearance,
+                    edge_pad_zones=pad_zone_polys,
                     cancel=cancel,
                 )
             except PnsFailure as exc:
@@ -1386,7 +1591,11 @@ def auto_route_pair(
                     f"{req.ref_b}/{req.pad_b} at {width}mm track width on layer "
                     f"{layer} (leg {li + 1}/{n_legs}): {exc}"
                 )
-                raise RouteFailure(msg, last_path=exc.last_path) from exc
+                raise RouteFailure(
+                    msg,
+                    last_path=exc.last_path,
+                    detail=_pns_failure_detail(exc),
+                ) from exc
             print(
                 f"  [route] PNS leg {li + 1}/{n_legs} on {layer}: "
                 f"{len(eng.path)} pts  shoved={len(eng.shoved_tracks)}"
@@ -1546,11 +1755,7 @@ def auto_route_pair(
                 if spec.get("kind") == "waypoint"
                 and _anchor_pos(spec, "waypoint") not in violated_waypoints
             ]
-            board_limit = None
-            if model.board_outline is not None and not model.board_outline.is_empty:
-                board_limit = model.board_outline.buffer(-(width / 2.0))
-                if board_limit.is_empty:
-                    board_limit = None
+            board_limit = board_fence
             nodes = list(all_nodes)
             changed = False
             start = 0
@@ -1747,6 +1952,8 @@ def auto_route_pair(
                     pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
                 pts.append(t2)
                 arc_line = LineString(pts)
+                if board_fence is not None and not board_fence.covers(arc_line):
+                    return False
                 margin = clearance + width / 2.0
                 return all(
                     float(o.shape.distance(arc_line)) >= margin - 1e-4
@@ -1999,7 +2206,9 @@ def auto_route_pair(
                     include_same_net_pads=False,
                 )
                 margin = clearance + width / 2.0
-                if all(float(o.shape.distance(arc_line)) >= margin - 1e-4 for o in arc_obstacles):
+                if (board_fence is None or board_fence.covers(arc_line)) and all(
+                    float(o.shape.distance(arc_line)) >= margin - 1e-4 for o in arc_obstacles
+                ):
                     # Chain sweep is clear: emit the lead-out segments
                     # (only where the pad anchor floats off the circle)
                     # plus the single covering arc.
@@ -2107,7 +2316,7 @@ def auto_route_pair(
                                 need_drift = not all(
                                     float(o.shape.distance(wpt_pt)) >= margin - 1e-9
                                     for o in wpt_obstacles
-                                )
+                                ) or (board_fence is not None and not board_fence.covers(wpt_pt))
                             if need_drift:
                                 soft = _waypoint_soft_end(
                                     wpt,
@@ -2115,6 +2324,7 @@ def auto_route_pair(
                                     obstacles=wpt_obstacles,
                                     track_width=width,
                                     clearance=clearance,
+                                    board_limit=board_fence,
                                 )
                                 if soft is not None:
                                     end_pt = soft
@@ -2152,6 +2362,7 @@ def auto_route_pair(
                                 net=req.net,
                                 via_forbidden=via_forbidden,
                                 tol_mm=float(spec.get("tol_mm", 1.0)),
+                                edge_clearance=edge_clearance,
                                 cancel=cancel,
                                 data=data,
                             )
@@ -2159,7 +2370,11 @@ def auto_route_pair(
                             # No DRC-clean site: render the blocking copper
                             # around the request into the failure message.
                             msg = str(exc)
-                            raise RouteFailure(msg) from exc
+                            raise RouteFailure(
+                                msg,
+                                last_path=exc.last_path,
+                                detail=exc.detail,
+                            ) from exc
                         via_anchors.add(site)
                         # A via junction stays a straight-through connection
                         # (KiCad behavior): never rounded by the chain
@@ -2264,7 +2479,9 @@ def auto_route_pair(
                     max_shove_depth=shove_depth,
                     extra_fixed=same_net_layer_fixed,
                     net=req.net,
-                    board_outline=model.board_outline,
+                    board_outline=engine_board_outline,
+                    edge_clearance=edge_clearance,
+                    edge_pad_zones=pad_zone_polys,
                     cancel=cancel,
                 )
             except PnsFailure as exc:
@@ -2314,6 +2531,7 @@ def auto_route_pair(
                     f"{req.ref_b}/{req.pad_b} at {width}mm track width on layer "
                     f"{start_layer}: {exc}",
                     last_path=exc.last_path,
+                    detail=_pns_failure_detail(exc),
                 ) from exc
             print(
                 f"  [route] PNS: {len(eng.path)} pts"
@@ -2367,6 +2585,7 @@ def auto_route_pair(
                 grid_res,
                 pad_a_size=pad_a_size,
                 pad_b_size=pad_b_size,
+                fence_polygon=board_fence,
             )
             _log_path("align-endpoints", best_path_pts)
             _dump_viz("6-align-endpoints", best_path_pts, _pad_viz, buffered, route_bbox)
@@ -2490,6 +2709,7 @@ def auto_route_pair(
                 via_diameter=via_diameter,
                 via_drill=via_drill,
                 clearance=clearance,
+                edge_clearance=edge_clearance,
                 net=req.net,
                 cancel=cancel,
                 data=data,
@@ -2515,16 +2735,23 @@ def auto_route_pair(
             req.pcb_path,
         )
     else:
-        # Endpoint pads may straddle the board edge (edge connectors);
-        # their copper is a legal terminus, so exempt those rectangles
-        # from the board fence.
-        pad_zones: list[tuple[float, float, float, float]] = []
-        for pxy, psize in ((pad_a_xy, pad_a_world_size), (pad_b_xy, pad_b_world_size)):
-            if psize is not None:
-                pad_zones.append((pxy[0], pxy[1], psize[0] / 2.0, psize[1] / 2.0))
-        _check_segments_in_board(segs, model.board_bbox, pad_zones=pad_zones or None)
+        _check_segments_in_board(
+            segs,
+            model.board_bbox,
+            pad_zones=pad_zones or None,
+            edge_clearance=edge_clearance,
+            board_outline=model.board_shape or model.board_outline,
+            openings=openings_raw or None,
+            arcs=arcs_out or None,
+        )
         if vias:
-            _check_vias_in_board(vias, model.board_bbox)
+            _check_vias_in_board(
+                vias,
+                model.board_bbox,
+                edge_clearance=edge_clearance,
+                board_outline=model.board_shape or model.board_outline,
+                openings=openings_raw or None,
+            )
 
     # Best-effort single-route render (VLM feedback): recompose the
     # final polyline from the emitted geometry and render it on the
@@ -2557,6 +2784,7 @@ def auto_route_pair(
         strategy="shove",
         route_png=route_png,
         moved_pairs=moved_pairs,
+        edge_clearance=edge_clearance,
     )
 
 
@@ -2951,6 +3179,8 @@ def _postprocess_layer_segment(
     grid_res: float,
     stage_prefix: str,
     pad_viz: list[tuple[str, tuple[float, float, float, float]]],
+    *,
+    fence_polygon: Polygon | None = None,
     cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Run simplify -> shortcut -> snap45 on a single layer's path.
@@ -2965,10 +3195,24 @@ def _postprocess_layer_segment(
     _log_path(f"{stage_prefix}simplify", pts)
     _dump_viz(f"{stage_prefix}2-simplify", pts, pad_viz, obstacles, route_bbox)
 
-    pts = shortcut_path(pts, obstacles, route_bbox, resolution=grid_res, cancel=cancel)
+    pts = shortcut_path(
+        pts,
+        obstacles,
+        route_bbox,
+        resolution=grid_res,
+        fence_polygon=fence_polygon,
+        cancel=cancel,
+    )
     _log_path(f"{stage_prefix}shortcut", pts)
     _dump_viz(f"{stage_prefix}3-shortcut", pts, pad_viz, obstacles, route_bbox)
-    pts = snap_to_45_path_safe(pts, obstacles, route_bbox, resolution=grid_res, cancel=cancel)
+    pts = snap_to_45_path_safe(
+        pts,
+        obstacles,
+        route_bbox,
+        resolution=grid_res,
+        fence_polygon=fence_polygon,
+        cancel=cancel,
+    )
     _log_path(f"{stage_prefix}snap45", pts)
     _dump_viz(f"{stage_prefix}4-snap45", pts, pad_viz, obstacles, route_bbox)
 
@@ -2988,6 +3232,8 @@ def _align_single_endpoint(
     resolution: float,
     pad_size: tuple[float, float],
     from_center: bool,
+    *,
+    fence_polygon: Polygon | None = None,
 ) -> list[tuple[float, float]]:
     """Align one endpoint to a pad centre via X->Y iterative translation.
 
@@ -2997,6 +3243,12 @@ def _align_single_endpoint(
     if len(path) < 2:
         return path
 
+    def _fits(candidate: list[tuple[float, float]]) -> bool:
+        if fence_polygon is None or fence_polygon.is_empty or len(candidate) < 2:
+            return True
+        return fence_polygon.covers(LineString(candidate))
+
+    original = list(path)
     pcx, pcy = pad_center
     if from_center:
         # -- Start pad -----------------------------------------------
@@ -3053,6 +3305,16 @@ def _align_single_endpoint(
                 path[k] = (path[k][0], path[k][1] + dy)
                 k -= 1
 
+    if not _fits(path):
+        # Alignment can translate the first corner toward a near-edge pad
+        # and drop the route outside the fence.  Prefer pinning only the
+        # endpoint (the grid cell centre stays put) and fall back to the
+        # pre-alignment path when even that leaves the fence.
+        if from_center:
+            pinned = [(pcx, pcy), *original[1:]]
+        else:
+            pinned = [*original[:-1], (pcx, pcy)]
+        return pinned if _fits(pinned) else original
     return path
 
 
@@ -3065,6 +3327,8 @@ def _align_path_endpoints(
     resolution: float,
     pad_a_size: tuple[float, float] | None = None,
     pad_b_size: tuple[float, float] | None = None,
+    *,
+    fence_polygon: Polygon | None = None,
 ) -> list[tuple[float, float]]:
     """Align both endpoints to pad centres via X->Y translation.
 
@@ -3080,6 +3344,7 @@ def _align_path_endpoints(
         resolution,
         pad_a_size or (1.0, 1.0),
         from_center=True,
+        fence_polygon=fence_polygon,
     )
     path = _align_single_endpoint(
         path,
@@ -3089,6 +3354,7 @@ def _align_path_endpoints(
         resolution,
         pad_b_size or (1.0, 1.0),
         from_center=False,
+        fence_polygon=fence_polygon,
     )
     return path
 
@@ -3308,33 +3574,41 @@ def _check_segments_in_board(
     segs: list[OutputSegment],
     board_bbox: tuple[float, float, float, float],
     pad_zones: list[tuple[float, float, float, float]] | None = None,
+    *,
+    edge_clearance: float = 0.0,
+    board_outline: Polygon | None = None,
+    openings: Sequence[Polygon] | None = None,
+    arcs: Sequence[OutputArc] | None = None,
 ) -> None:
-    """Raise :class:`RouteFailure` if any segment leaves the Edge.Cuts AABB.
+    """Raise :class:`RouteFailure` if track copper leaves the Edge.Cuts board.
 
-    The check is conservative: we test the segment endpoints plus a few
-    interior points against the board polygon *shrunk* by the segment's
-    own ``width / 2``, so the track's copper edge is what we verify.
-    A track whose centerline is exactly on the boundary is allowed (its
-    copper would still touch but not cross the edge); a track whose
-    centerline is on the wrong side of the shrunk boundary fails.
+    Every emitted segment/arc centerline must stay inside the board shape
+    (the true Edge.Cuts outline polygon when available, otherwise the
+    Edge.Cuts AABB) *shrunk* by ``width / 2 + edge_clearance``, so the
+    track's copper edge keeps the full board-edge clearance.  Outline
+    cutouts are subtracted with the same inset.  A boundary-contact
+    centerline is allowed; a centerline on the wrong side fails.
 
     ``pad_zones`` relaxes the fence around the route's endpoint pads:
     footprints mounted on the board edge (edge connectors) legitimately
     straddle the outline, so copper running onto those pads must not be
-    rejected. Each zone is ``(cx, cy, half_w, half_h)`` in world coords
-    and is unioned into the region a segment's copper may occupy.
+    rejected.  Each zone is ``(cx, cy, half_w, half_h)`` in world coords
+    and is expanded by ``edge_clearance`` and unioned into the allowed
+    region (the same exemption routing gates use).
 
     Args:
         segs: The segments produced by :func:`postprocess`.
         board_bbox: ``(minx, miny, maxx, maxy)`` from
             :func:`kcaa.router.world_model._board_bbox`.
         pad_zones: Optional endpoint-pad rectangles to exempt.
+        edge_clearance: Effective board-edge clearance (mm).
+        board_outline: Optional Edge.Cuts outer polygon.
+        openings: Optional Edge.Cuts cutout polygons.
+        arcs: Optional output arcs audited with the same rule.
 
     Raises:
-        RouteFailure: The first segment that would leave the board.
+        RouteFailure: The first segment/arc that would leave the board.
     """
-    from shapely.geometry import LineString, Polygon
-
     minx, miny, maxx, maxy = board_bbox
     if minx >= maxx or miny >= maxy:
         raise RouteFailure(
@@ -3342,76 +3616,159 @@ def _check_segments_in_board(
             f"segments stay within the board."
         )
 
-    for i, seg in enumerate(segs):
-        # Shrink the board by half the track width so the segment's center
-        # is checked against a region the copper itself must stay inside.
-        shrink = seg.width / 2.0
-        shrunk_bbox = (minx + shrink, miny + shrink, maxx - shrink, maxy - shrink)
-        if shrunk_bbox[0] >= shrunk_bbox[2] or shrunk_bbox[1] >= shrunk_bbox[3]:
-            raise RouteFailure(
-                f"Track width {seg.width} mm is wider than the board "
-                f"(shrunk bbox {shrunk_bbox} is degenerate)."
-            )
-        allowed = Polygon(
-            [
-                (shrunk_bbox[0], shrunk_bbox[1]),
-                (shrunk_bbox[2], shrunk_bbox[1]),
-                (shrunk_bbox[2], shrunk_bbox[3]),
-                (shrunk_bbox[0], shrunk_bbox[3]),
-            ]
-        )
+    def _edge_failure_detail() -> dict:
+        return {
+            "failure_kind": "board-edge",
+            "constraint": "board_edge",
+            "stage": "board-edge-check",
+            "edge_clearance": edge_clearance,
+            "board_bbox": list(board_bbox),
+        }
+
+    def _allowed(width: float) -> Polygon | None:
+        inset = width / 2.0 + edge_clearance
+        if board_outline is not None and not board_outline.is_empty:
+            allowed = board_outline.buffer(-inset)
+            if allowed is None or allowed.is_empty:
+                return None
+        else:
+            shrunk_bbox = (minx + inset, miny + inset, maxx - inset, maxy - inset)
+            if shrunk_bbox[0] >= shrunk_bbox[2] or shrunk_bbox[1] >= shrunk_bbox[3]:
+                raise RouteFailure(
+                    f"Track width {width} mm is wider than the board "
+                    f"(shrunk bbox {shrunk_bbox} is degenerate)."
+                )
+            allowed = _shapely_box(*shrunk_bbox)
+        if openings:
+            cuts = [op.buffer(inset) for op in openings if op is not None and not op.is_empty]
+            if cuts:
+                allowed = allowed.difference(unary_union(cuts))
         if pad_zones:
             for cx, cy, hw, hh in pad_zones:
                 allowed = allowed.union(
-                    Polygon(
-                        [
-                            (cx - hw, cy - hh),
-                            (cx + hw, cy - hh),
-                            (cx + hw, cy + hh),
-                            (cx - hw, cy + hh),
-                        ]
+                    _shapely_box(
+                        cx - hw - edge_clearance,
+                        cy - hh - edge_clearance,
+                        cx + hw + edge_clearance,
+                        cy + hh + edge_clearance,
                     )
                 )
+        return allowed
+
+    for i, seg in enumerate(segs):
+        allowed = _allowed(seg.width)
+        if allowed is None:
+            raise RouteFailure(
+                f"Track width {seg.width} mm with edge clearance "
+                f"{edge_clearance} mm is wider than the board (shrunk "
+                "outline is empty).",
+                last_path=[(seg.x1, seg.y1), (seg.x2, seg.y2)],
+                detail=_edge_failure_detail(),
+            )
         line = LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])
         if not allowed.covers(line):
             raise RouteFailure(
                 f"Segment {i} from ({seg.x1:.3f},{seg.y1:.3f}) to "
                 f"({seg.x2:.3f},{seg.y2:.3f}) would extend outside the "
                 f"Edge.Cuts boundary (board {board_bbox}, track width "
-                f"{seg.width} mm)."
+                f"{seg.width} mm, edge clearance {edge_clearance} mm).",
+                last_path=[(seg.x1, seg.y1), (seg.x2, seg.y2)],
+                detail=_edge_failure_detail(),
             )
+
+    if arcs:
+        for i, arc in enumerate(arcs):
+            allowed = _allowed(arc.width)
+            if allowed is None:
+                raise RouteFailure(
+                    f"Arc width {arc.width} mm with edge clearance "
+                    f"{edge_clearance} mm is wider than the board (shrunk "
+                    "outline is empty).",
+                    last_path=[arc.start, arc.mid, arc.end],
+                    detail=_edge_failure_detail(),
+                )
+            line = _arc_to_line(
+                arc.start,
+                arc.mid,
+                arc.end,
+                max_sagitta=1e-4,
+            )
+            if not allowed.covers(line):
+                raise RouteFailure(
+                    f"Arc {i} from ({arc.start[0]:.3f},{arc.start[1]:.3f}) to "
+                    f"({arc.end[0]:.3f},{arc.end[1]:.3f}) would extend outside the "
+                    f"Edge.Cuts boundary (board {board_bbox}, track width "
+                    f"{arc.width} mm, edge clearance {edge_clearance} mm).",
+                    last_path=[arc.start, arc.mid, arc.end],
+                    detail=_edge_failure_detail(),
+                )
 
 
 def _check_vias_in_board(
     vias: list[OutputVia],
     board_bbox: tuple[float, float, float, float],
+    *,
+    edge_clearance: float = 0.0,
+    board_outline: Polygon | None = None,
+    openings: Sequence[Polygon] | None = None,
 ) -> None:
-    """Raise :class:`RouteFailure` if any via would land outside the board.
+    """Raise :class:`RouteFailure` if any via copper leaves the board edge.
 
-    The via pad is a circle of radius ``diameter / 2``. To keep the entire
-    circle inside the board, we check its center against the AABB shrunk
-    by ``diameter / 2``.
+    The via pad is a circle of radius ``diameter / 2``; its copper edge
+    must keep ``edge_clearance`` from the Edge.Cuts outline (or AABB when
+    no outline polygon exists) and from any outline cutout.  Equal-distance
+    contact is allowed.
     """
     minx, miny, maxx, maxy = board_bbox
     if minx >= maxx or miny >= maxy:
         raise RouteFailure(
             f"Board bbox is degenerate ({board_bbox}); cannot verify vias stay within the board."
         )
+    detail = {
+        "failure_kind": "board-edge",
+        "constraint": "board_edge",
+        "stage": "board-edge-check",
+        "edge_clearance": edge_clearance,
+        "board_bbox": list(board_bbox),
+    }
     for i, via in enumerate(vias):
         radius = via.diameter / 2.0
-        shrunk_bbox = (minx + radius, miny + radius, maxx - radius, maxy - radius)
-        if shrunk_bbox[0] >= shrunk_bbox[2] or shrunk_bbox[1] >= shrunk_bbox[3]:
-            raise RouteFailure(
-                f"Via diameter {via.diameter} mm is wider than the board "
-                f"(shrunk bbox {shrunk_bbox} is degenerate)."
+        inset = radius + edge_clearance
+        if board_outline is not None and not board_outline.is_empty:
+            allowed = board_outline.buffer(-inset)
+            if allowed is not None and not allowed.is_empty and openings:
+                cuts = [op.buffer(inset) for op in openings if op is not None and not op.is_empty]
+                if cuts:
+                    allowed = allowed.difference(unary_union(cuts))
+            inside = (
+                allowed is not None and not allowed.is_empty and allowed.covers(Point(via.x, via.y))
             )
-        if not (shrunk_bbox[0] <= via.x <= shrunk_bbox[2]) or not (
-            shrunk_bbox[1] <= via.y <= shrunk_bbox[3]
-        ):
+        else:
+            shrunk_bbox = (minx + inset, miny + inset, maxx - inset, maxy - inset)
+            if shrunk_bbox[0] >= shrunk_bbox[2] or shrunk_bbox[1] >= shrunk_bbox[3]:
+                raise RouteFailure(
+                    f"Via diameter {via.diameter} mm with edge clearance "
+                    f"{edge_clearance} mm is wider than the board "
+                    f"(shrunk bbox {shrunk_bbox} is degenerate)."
+                )
+            if openings:
+                cut = unary_union([op.buffer(inset) for op in openings if not op.is_empty])
+                inside = (
+                    shrunk_bbox[0] <= via.x <= shrunk_bbox[2]
+                    and shrunk_bbox[1] <= via.y <= shrunk_bbox[3]
+                    and not cut.covers(Point(via.x, via.y))
+                )
+            else:
+                inside = shrunk_bbox[0] <= via.x <= shrunk_bbox[2] and (
+                    shrunk_bbox[1] <= via.y <= shrunk_bbox[3]
+                )
+        if not inside:
             raise RouteFailure(
                 f"Via {i} at ({via.x:.3f},{via.y:.3f}) with diameter "
                 f"{via.diameter} mm would extend outside the Edge.Cuts "
-                f"boundary (board {board_bbox})."
+                f"boundary (board {board_bbox}, edge clearance "
+                f"{edge_clearance} mm).",
+                detail=detail,
             )
 
 
@@ -3501,6 +3858,30 @@ def _resolve_layer_sequence(
     return seq
 
 
+def _via_board_edge_detail(
+    violation: Any,
+    *,
+    stage: str,
+    edge_clearance: float,
+    via_diameter: float,
+) -> dict[str, Any]:
+    """Build structured RouteFailure detail for a board-edge via rejection."""
+    raw = violation.detail if isinstance(violation.detail, dict) else {}
+    return {
+        "failure_kind": "board-edge",
+        "constraint": "board_edge",
+        "stage": stage,
+        "edge_clearance": raw.get("edge_clearance", edge_clearance),
+        "via_radius": raw.get("via_radius", via_diameter / 2.0),
+        "board_bbox": raw.get("board_bbox"),
+        "x": raw.get("x"),
+        "y": raw.get("y"),
+        "violation_kind": violation.kind,
+        "violation_message": violation.message,
+        "violation_detail": dict(raw),
+    }
+
+
 def _pick_via_positions(
     pcb_path: str,
     layer_seq: list[str],
@@ -3512,6 +3893,7 @@ def _pick_via_positions(
     clearance: float,
     net: str,
     *,
+    edge_clearance: float = 0.0,
     cancel: CancelToken | None = None,
     data: list | None = None,
 ) -> list[tuple[float, float]]:
@@ -3567,7 +3949,13 @@ def _pick_via_positions(
         for t in range(n_trans)
         for o in offsets
     ]
-    violations = check_vias(pcb_path, proposed, cancel=cancel, data=data)
+    violations = check_vias(
+        pcb_path,
+        proposed,
+        edge_clearance_mm=edge_clearance,
+        cancel=cancel,
+        data=data,
+    )
     hard = next((v for v in violations if v.index < 0), None)
     if hard is not None:
         # Project-level failure (missing/malformed .kicad_pro): check_vias
@@ -3583,21 +3971,38 @@ def _pick_via_positions(
             if any(poly.contains(pt) or poly.touches(pt) for poly in via_forbidden):
                 bad.add(i)
     out: list[tuple[float, float]] = []
+    edge_bad = {v.index for v in violations if v.kind == "board_edge"}
     for t in range(n_trans):
+        base = t * n_offsets
         chosen = next(
             (
-                (proposed[t * n_offsets + k].x, proposed[t * n_offsets + k].y)
+                (proposed[base + k].x, proposed[base + k].y)
                 for k in range(n_offsets)
-                if t * n_offsets + k not in bad
+                if base + k not in bad
             ),
             None,
         )
         if chosen is None:
-            raise RouteFailure(
+            msg = (
                 f"no DRC-clean via spot on the direct pad-to-pad corridor for "
                 f"transition {layer_seq[t]} -> {layer_seq[t + 1]} on net "
                 f"{net!r}; move a track or split the route with waypoints."
             )
+            if all(base + k in edge_bad for k in range(n_offsets)):
+                edge_violation = next(
+                    v for v in violations if v.kind == "board_edge" and v.index == base
+                )
+                msg += f" Board-edge clearance failed: {edge_violation.message}."
+                raise RouteFailure(
+                    msg,
+                    detail=_via_board_edge_detail(
+                        edge_violation,
+                        stage="via-site",
+                        edge_clearance=edge_clearance,
+                        via_diameter=via_diameter,
+                    ),
+                )
+            raise RouteFailure(msg)
         out.append(chosen)
     return out
 
@@ -3786,6 +4191,8 @@ def _waypoint_soft_end(
     obstacles: list[Obstacle],
     track_width: float,
     clearance: float,
+    *,
+    board_limit: Polygon | None = None,
 ) -> tuple[float, float] | None:
     """Pick a DRC-clean floating endpoint for a soft waypoint anchor.
 
@@ -3816,6 +4223,8 @@ def _waypoint_soft_end(
                 continue  # keep every endpoint strictly inside the circle
             cand = (wpt[0] + dx, wpt[1] + dy)
             pt = Point(cand)
+            if board_limit is not None and not board_limit.covers(pt):
+                continue
             if all(float(o.shape.distance(pt)) >= margin for o in obstacles):
                 return cand
     return None
@@ -4084,6 +4493,7 @@ def _pick_explicit_via_site(
     net: str,
     via_forbidden: list,
     tol_mm: float,
+    edge_clearance: float = 0.0,
     cancel: CancelToken | None = None,
     data: list | None = None,
 ) -> tuple[float, float]:
@@ -4121,8 +4531,15 @@ def _pick_explicit_via_site(
         )
         for dx, dy in candidates
     ]
-    violations = check_vias(pcb_path, batch, cancel=cancel, data=data)
+    violations = check_vias(
+        pcb_path,
+        batch,
+        edge_clearance_mm=edge_clearance,
+        cancel=cancel,
+        data=data,
+    )
     bad = {v.index for v in violations}
+    edge_bad = {v.index for v in violations if v.kind == "board_edge"}
     for idx, (dx, dy) in enumerate(candidates):
         if idx in bad:
             continue
@@ -4130,11 +4547,24 @@ def _pick_explicit_via_site(
         if any(poly.contains(pt) or poly.touches(pt) for poly in via_forbidden):
             continue
         return (float(pt.x), float(pt.y))
-    raise RouteFailure(
+    msg = (
         f"no DRC-clean via spot near requested ({requested[0]:.3f}, "
         f"{requested[1]:.3f}) within tolerance {tol_mm}mm on {from_layer} -> "
         f"{to_layer}; move the via anchor or raise its tol_mm"
     )
+    if all(idx in edge_bad for idx in range(len(candidates))):
+        edge_violation = next(v for v in violations if v.kind == "board_edge")
+        msg += f" Board-edge clearance failed: {edge_violation.message}."
+        raise RouteFailure(
+            msg,
+            detail=_via_board_edge_detail(
+                edge_violation,
+                stage="explicit-via-site",
+                edge_clearance=edge_clearance,
+                via_diameter=via_diameter,
+            ),
+        )
+    raise RouteFailure(msg)
 
 
 def _route_polyline(
@@ -4565,6 +4995,29 @@ def _validate_request_clearance(req: RouteRequest) -> None:
         raise RouteFailure(f"clearance must be a positive finite number, got {value!r}")
     if not math.isfinite(value) or value <= 0.0:
         raise RouteFailure(f"clearance must be a positive finite number, got {value!r}")
+
+
+def _validate_request_edge_clearance(req: RouteRequest) -> None:
+    """Validate an optional explicit board-edge clearance (0 is legal)."""
+    value = req.edge_clearance
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RouteFailure(f"edge_clearance must be a non-negative finite number, got {value!r}")
+    if not math.isfinite(value) or value < 0.0:
+        raise RouteFailure(f"edge_clearance must be a non-negative finite number, got {value!r}")
+
+
+def _pns_failure_detail(exc: PnsFailure) -> dict | None:
+    """Structured detail for a PNS failure; marks board-edge exits."""
+    text = str(exc).lower()
+    if "edge.cuts" in text or "board outline" in text or "board shrunk" in text:
+        return {
+            "failure_kind": "board-edge",
+            "constraint": "board_edge",
+            "stage": "pns-board-edge",
+        }
+    return None
 
 
 def _validate_virtual_endpoints(req: RouteRequest) -> None:

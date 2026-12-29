@@ -81,7 +81,17 @@ yet legally placed.  Continue with the placement/outline steps below.
    `.kicad_pro` (unreadable/non-UTF-8, invalid JSON, explicit `null`/non-object
    nested sections, non-numeric known design-rule values) and a missing-both
    case still fail loudly (the error names `clearance=`
-   and `options.clearance_mm`).  Keep the selected
+   and `options.clearance_mm`).  Optional `edge_clearance_mm` sets the
+   Stage-C board-edge copper clearance: effective value is
+   `max(project_copper_edge_clearance, explicit)` when project rules resolve,
+   the project value alone when only rules exist, explicit-only when project
+   rules are unavailable, otherwise KiCad's default 0.5 mm; malformed
+   `.kicad_pro` fails loudly.  Stage-C tracks/arcs/junctions/vias keep their
+   copper edge (`width / 2 + edge_clearance`; via radius plus edge clearance)
+   inside the Edge.Cuts outline and away from cutouts, preserving endpoint
+   pad-zone exemptions for edge-mounted pads; `check_vias` uses
+   `max(project_edge, edge_clearance_mm)`.  Effective `edge_clearance_mm` is
+   reported in plan/preflight/execute reports.  Keep the selected
    `pcb_route_plan` / `pcb_route_preflight` / `pcb_route_execute` evidence
    separate from later repairs; never report a failed execute as a pass.
 2. Call **pcb_route_preflight** (read-only, same selector/overrides
@@ -89,8 +99,9 @@ yet legally placed.  Continue with the placement/outline steps below.
    run**: it evaluates each selected subnet through the same PNS dry-run
    request and gates and reports `feasible`,
    `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
-   `actionable_constraint`), blocking reason, corridor/layer/via/pad/ref
-   evidence, `failure_category`/`failure_group`/`suggested_action` and
+   `actionable_constraint`), blocking reason, effective
+   `edge_clearance_mm`, corridor/layer/via/pad/ref evidence,
+   `failure_category`/`failure_group`/`suggested_action` and
    `board_sha256_before`/`after` with no board write, `.bak`, checkpoint,
    or plan mutation/pruning.  Preflight does **not** enforce execute's
    Steiner branch-group all-or-nothing rules (partial selection, group-leg
@@ -117,9 +128,13 @@ yet legally placed.  Continue with the placement/outline steps below.
    stay in the corridor tube, use only `allowed_layers` and stay within
    `via_budget`; missed waypoint gates are informational, but failed via
    gates return `route-failure` with actionable `failure_category`
-   (`via_site_unavailable` / `via_transition_not_allowed`).  Failed subnets
+   (`via_site_unavailable` / `via_transition_not_allowed`).  Board-edge
+   constraints return structured `failure_category: "board_edge"`,
+   `failure_group: "clearance_violation"`, `failure_kind: "board-edge"` and
+   `constraint: "board_edge"` with no violating copper written; there is no
+   automatic retry/rework.  Failed subnets
    return structured evidence (`status`, `failure_category`,
-   `failure_group`, `suggested_action`, `failure_context`, `reason`,
+    `failure_group`, `suggested_action`, `failure_context`, `reason`,
    violated waypoints, corridor/layer/via exits, via violations) and write
    no copper.  Malformed/incomplete plan entries return a structured
    `route-failure` with `failure_category: "invalid_plan_entry"`, and

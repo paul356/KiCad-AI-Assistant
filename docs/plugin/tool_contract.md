@@ -1106,6 +1106,29 @@ plan unchanged (entries, options, executed set, assignment, map payload,
 `created_at`, identity) if existing/selected entries are missing,
 incomplete/malformed, duplicated or inconsistent.
 
+Board-edge clearance (#560): `options.edge_clearance_mm` is an optional
+finite non-negative non-boolean Stage-C plan option (also accepted by
+`pcb_route_replan`; unknown keys/invalid values still return `{"error": ...}`).
+Required options remain only `track_width_mm` and `clearance_mm`.  Effective
+edge clearance is `max(project_copper_edge_clearance, edge_clearance_mm)` when
+project design rules resolve; project rules alone use the project value; when
+project rules are unavailable (no `.kicad_pro` or no rules section) the
+explicit value applies, otherwise KiCad's default 0.5 mm.  Malformed
+`.kicad_pro` fails loudly.  The effective value is reported as
+`edge_clearance_mm` at the plan top level and summary, on every preflight
+result and execute result/top level (and via `RouteResult.edge_clearance`);
+`pcb_route_replan` reports it and allows changing it.  Stage-C tracks, arcs,
+waypoint/branch junctions and vias keep their copper edge
+(`width / 2 + edge_clearance`; via radius plus edge clearance) inside the
+Edge.Cuts outline and away from cutouts, while endpoint pad-zone exemptions
+for edge-mounted pads are preserved; `check_vias` uses
+`max(project_edge, edge_clearance_mm)`.  Unavoidable edge constraints fail
+per subnet with `failure_category: "board_edge"`,
+`failure_group: "clearance_violation"`, `failure_kind: "board-edge"` and
+`constraint: "board_edge"` (preflight `blocking_class:
+"actionable_constraint"`), write no violating copper, preserve checkpoint and
+rollback semantics, and trigger no automatic retry/rework loop.
+
 ---
 
 ## 4. Deferred Capabilities
