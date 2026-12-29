@@ -115,7 +115,11 @@
 		(hatch edge 0.5)
 		(connect_pads yes (clearance 0.2))
 		(min_thickness 0.25)
-		(fill no)
+		(fill
+			(thermal_gap 0.5)
+			(thermal_bridge_width 0.5)
+			(island_removal_mode 0)
+		)
 		(polygon
 			(pts (xy 5 5) (xy 35 5) (xy 35 15) (xy 5 15))
 		)
