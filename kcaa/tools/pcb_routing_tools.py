@@ -132,6 +132,7 @@ from kcaa.router.router import (
     _resolve_layers,
     auto_route_pair,
     connect_with_via,
+    resolve_route_edge_clearance_mm,
 )
 from kcaa.router.via_check import ProposedVia, check_vias
 from kcaa.router.world_model import _oriented_rect, build_world_model
@@ -224,9 +225,16 @@ _REPLAN_OPTION_KEYS = frozenset(
         "pres_fac_init",
         "pres_fac_mult",
         "pres_fac_cap",
+        "edge_clearance_mm",
     }
 )
 _ROUTE_OPTION_KEYS = _STAGE_A_OPTION_KEYS | _REPLAN_OPTION_KEYS
+
+
+def _stage_b_options(options: dict[str, Any]) -> dict[str, Any]:
+    """Stage-A/B knobs only; Stage-C-only keys are stripped before assignment."""
+    return {key: value for key, value in options.items() if key != "edge_clearance_mm"}
+
 
 # The internal batch helper keeps the historical bounded Stage-C corridor
 # re-assignment; the public pcb_route_execute tool never retries.
@@ -311,6 +319,10 @@ def _validate_route_options(options: dict | None) -> dict[str, Any]:
         validated["pres_fac_mult"] = value
     if "pres_fac_cap" in options:
         validated["pres_fac_cap"] = _non_negative_float(options["pres_fac_cap"], "pres_fac_cap")
+    if "edge_clearance_mm" in options:
+        validated["edge_clearance_mm"] = _non_negative_float(
+            options["edge_clearance_mm"], "edge_clearance_mm"
+        )
     return validated
 
 
@@ -460,6 +472,9 @@ def _stage_c_route_request(
         via_pairs=_stage_c_via_pairs(map_payload),
         width=float(job.options["track_width_mm"]),
         clearance=float(job.options["clearance_mm"]),
+        edge_clearance=(
+            float(job.options["edge_clearance_mm"]) if "edge_clearance_mm" in job.options else None
+        ),
         algorithm="pns",
         waypoints=guide_to_waypoints(subnet, map_payload),
         dry_run=True,
@@ -522,6 +537,9 @@ def _failure_violation(
     preserved in the reason.
     """
     message = str(exc)
+    detail = exc.detail if isinstance(exc.detail, dict) else None
+    if detail is not None and detail.get("failure_kind"):
+        return [], str(detail["failure_kind"])
     via_transition = re.search(r"via anchor at\s*\(([-0-9.]+)\s*,\s*([-0-9.]+)\)", message)
     if via_transition is not None and "not in via_pairs" in message:
         return [
@@ -611,7 +629,7 @@ def _reassign_for_corridor(
             }
         ],
         progress=None,
-        **assign_options,
+        **_stage_b_options(assign_options),
     )
     new_history = list(reassigned.get("history", history))
     new_guide = next(
@@ -856,7 +874,19 @@ def _refine_global_route(
                     )
                     for via in route_result.vias
                 ]
-                violations = check_vias(pcb_path, proposed, cancel=cancel) if proposed else []
+                effective_edge = resolve_route_edge_clearance_mm(
+                    pcb_path, job.options.get("edge_clearance_mm")
+                )
+                violations = (
+                    check_vias(
+                        pcb_path,
+                        proposed,
+                        edge_clearance_mm=effective_edge,
+                        cancel=cancel,
+                    )
+                    if proposed
+                    else []
+                )
                 if violations:
                     failure = {
                         "status": "via-violation",
@@ -1009,7 +1039,7 @@ def _run_global_route_job(job: _GlobalRouteJob) -> None:
             congestion_map=map_payload,
             progress=_progress,
             avoid_region_conflicts=True,
-            **job.options,
+            **_stage_b_options(job.options),
         )
 
         if job.dry_run:
@@ -1144,6 +1174,7 @@ class _RoutePlan:
     assignment: dict[str, Any]
     map_payload: dict[str, Any]
     entries: list[dict[str, Any]]
+    edge_clearance_mm: float = 0.5
     created_at: float = field(default_factory=time.time)
     executed: set[str] = field(default_factory=set)
 
@@ -1954,6 +1985,7 @@ _FAILURE_GROUP_BY_CATEGORY: dict[str, str | None] = {
     "planner_region_graph_gap": "planner_region_graph_gap",
     "obstacle_blocked": "obstacle_blocked",
     "clearance_violation": "clearance_violation",
+    "board_edge": "clearance_violation",
     "layer_via_restriction": "layer_via_restriction",
     "corridor_exhausted": "corridor_exhausted",
     "planning_unrouted": "planning_unrouted",
@@ -1991,6 +2023,11 @@ _FAILURE_SUGGESTIONS = {
     "clearance_violation": (
         "increase clearance room or adjust placement/track width/clearance options, then "
         "replan with pcb_route_replan or retry; repair locally with pcb_route_pad_to_pad"
+    ),
+    "board_edge": (
+        "move the affected route/pads inward from the board edge or reduce the track "
+        "width, then replan; board-edge clearance cannot be weakened below the project "
+        "design rules (options.edge_clearance_mm can only increase it)"
     ),
     "layer_via_restriction": (
         "adjust the layer/via policy (layer_hint, via_pairs or options) or free the "
@@ -2089,6 +2126,15 @@ def _classify_failure_text(text: str) -> str | None:
         )
     ):
         return "planner_region_graph_gap"
+    if any(
+        token in lowered
+        for token in (
+            "edge.cuts",
+            "edge clearance",
+            "outside the board outline",
+        )
+    ):
+        return "board_edge"
     if any(
         token in lowered
         for token in (
@@ -2221,7 +2267,16 @@ def _classify_failure(
             category = _classify_unrouted_category(str(reason), reason_code)
         elif status == "route-failure":
             kind = str(failure_kind or "").lower()
-            if "via-site" in kind or "via_site" in kind:
+            detail_kind = ""
+            if isinstance(detail, dict):
+                detail_kind = str(detail.get("failure_kind") or "").lower()
+            if (
+                "board-edge" in kind
+                or "board_edge" in kind
+                or detail_kind in ("board-edge", "board_edge")
+            ):
+                category = "board_edge"
+            elif "via-site" in kind or "via_site" in kind:
                 category = "via_site_unavailable"
             elif "via-transition" in kind or "via_transition" in kind:
                 category = "via_transition_not_allowed"
@@ -2295,6 +2350,7 @@ def _build_plan_report(
     tree: list[Any] | None = None,
     include_detailed_guide: bool = False,
     options: dict[str, Any] | None = None,
+    edge_clearance_mm: float | None = None,
 ) -> tuple[
     dict[str, Any],
     list[dict[str, Any]],
@@ -2578,6 +2634,8 @@ def _build_plan_report(
         "hotspots": hotspots,
         "routing_order": priority_order,
     }
+    if edge_clearance_mm is not None:
+        summary["edge_clearance_mm"] = float(edge_clearance_mm)
     return summary, net_intents, subnets, unrouted, entries
 
 
@@ -2630,6 +2688,12 @@ def _build_route_plan_sync(
     coverage_issue = _route_coverage_issue(tree)
     if coverage_issue is not None:
         return format_issue_payload(coverage_issue)
+    try:
+        effective_edge_clearance = resolve_route_edge_clearance_mm(
+            pcb_path, options.get("edge_clearance_mm")
+        )
+    except RouteFailure as exc:
+        return {"error": str(exc)}
     map_options = {
         key: options[key]
         for key in ("pitch_mm", "track_width_mm", "clearance_mm")
@@ -2646,14 +2710,14 @@ def _build_route_plan_sync(
             congestion_map=map_payload,
             progress=None,
             avoid_region_conflicts=True,
-            **options,
+            **_stage_b_options(options),
         )
         check_cancel(cancel, "route-plan")
     except RouteCancelled:
         return {"error": "route planning cancelled", "cancelled": True}
     except PadResolutionError as exc:
         return _pad_resolution_error_payload(exc, context="no plan was created")
-    except ValueError as exc:
+    except (ValueError, RouteFailure) as exc:
         return {"error": str(exc)}
     if _board_identity(pcb_path) != identity:
         return {"error": "board changed during route planning; no plan created"}
@@ -2665,6 +2729,7 @@ def _build_route_plan_sync(
             tree=tree,
             include_detailed_guide=include_detailed_guide,
             options=options,
+            edge_clearance_mm=effective_edge_clearance,
         )
     except PadResolutionError as exc:
         return _pad_resolution_error_payload(exc, context="no plan was created")
@@ -2701,6 +2766,7 @@ def _build_route_plan_sync(
         assignment=assignment,
         map_payload=map_payload,
         entries=entries,
+        edge_clearance_mm=effective_edge_clearance,
     )
     _prune_route_plans()
     with _ROUTE_PLANS_LOCK:
@@ -2711,6 +2777,7 @@ def _build_route_plan_sync(
         "pcb_path": pcb_path,
         "net_selection": plan.net_selection,
         "options": dict(options),
+        "edge_clearance_mm": effective_edge_clearance,
         "detail": "full" if include_detailed_guide else "soft",
         "summary": summary,
         "nets": net_intents,
@@ -2946,6 +3013,11 @@ def _execute_route_request(
         via_pairs=via_pairs,
         width=float(plan.options["track_width_mm"]),
         clearance=float(plan.options["clearance_mm"]),
+        edge_clearance=(
+            float(plan.options["edge_clearance_mm"])
+            if "edge_clearance_mm" in plan.options
+            else None
+        ),
         algorithm="pns",
         waypoints=[dict(item) for item in waypoints],
         dry_run=True,
@@ -3295,6 +3367,8 @@ def _execute_early_payload(
         payload["plan_id"] = plan_id
     if pcb_path is not None:
         payload["pcb_path"] = pcb_path
+    if plan is not None:
+        payload["edge_clearance_mm"] = float(plan.edge_clearance_mm)
     payload.update(_no_checkpoint_fields(pcb_path, status=reason))
     payload.update(
         _execution_id_aliases(
@@ -3404,6 +3478,8 @@ def _execute_conflict_payload(
         "error": error,
         "results": results,
     }
+    if plan is not None:
+        payload["edge_clearance_mm"] = float(plan.edge_clearance_mm)
     payload.update(
         _checkpoint_fields(
             checkpoint_id=checkpoint_id,
@@ -4176,6 +4252,8 @@ def _route_plan_entry_stage(
             failure_kind=failure_kind,
             detail=exc.detail,
         )
+        if record.get("failure_category") == "board_edge":
+            record["constraint"] = "board_edge"
         if failure_kind == "via-site failure":
             record.update(
                 _failure_action(
@@ -4327,12 +4405,42 @@ def _route_plan_entry_stage(
     if proposed:
         try:
             if snapshot_vias:
-                violations = check_vias(plan.pcb_path, proposed, cancel=cancel, data=current_data)
+                violations = check_vias(
+                    plan.pcb_path,
+                    proposed,
+                    edge_clearance_mm=plan.edge_clearance_mm,
+                    cancel=cancel,
+                    data=current_data,
+                )
             else:
-                violations = check_vias(plan.pcb_path, proposed, cancel=cancel)
+                violations = check_vias(
+                    plan.pcb_path,
+                    proposed,
+                    edge_clearance_mm=plan.edge_clearance_mm,
+                    cancel=cancel,
+                )
         except RouteCancelled:
             raise
         if violations:
+            edge_via = next((v for v in violations if v.kind == "board_edge"), None)
+            if edge_via is not None:
+                return None, _execution_result_stub(
+                    entry,
+                    "via-violation",
+                    reason="via_check rejected the route",
+                    failure_kind="board-edge",
+                    failure_category="board_edge",
+                    constraint="board_edge",
+                    via_violations=[
+                        {
+                            "kind": violation.kind,
+                            "message": violation.message,
+                            "detail": violation.detail,
+                        }
+                        for violation in violations
+                    ],
+                    route=_route_result_evidence(route_result),
+                )
             return None, _execution_result_stub(
                 entry,
                 "via-violation",
@@ -5418,6 +5526,7 @@ def _execute_route_plan_sync(
         "pcb_path": pcb_path,
         "written": committed_any,
         "backup_path": _board_backup_path(pcb_path) if committed_any else None,
+        "edge_clearance_mm": float(plan.edge_clearance_mm),
         "results": results,
     }
     payload.update(
@@ -5599,6 +5708,7 @@ def _preflight_route_plan_evaluate(
         return {
             "subnet_id": str(entry.get("subnet_id", "")),
             "net": str(entry.get("net", "")),
+            "edge_clearance_mm": float(plan.edge_clearance_mm),
             "feasible": False,
             "status": "blocked",
             "blocking_class": None,
@@ -5741,7 +5851,11 @@ def _preflight_route_plan_evaluate(
                 ]
             record.update(
                 {
-                    "blocking_class": "not_realizable_by_pns",
+                    "blocking_class": (
+                        "actionable_constraint"
+                        if category == "board_edge"
+                        else "not_realizable_by_pns"
+                    ),
                     "blocking_reason": str(exc),
                     "failure_category": category,
                     "failure_group": group,
@@ -5750,6 +5864,8 @@ def _preflight_route_plan_evaluate(
                     "route": route_evidence,
                 }
             )
+            if category == "board_edge":
+                record["constraint"] = "board_edge"
             if violated:
                 record["violated_waypoints"] = [
                     [round(float(x), 6), round(float(y), 6)] for x, y in violated
@@ -5901,29 +6017,60 @@ def _preflight_route_plan_evaluate(
         ]
         if proposed:
             try:
-                violations = check_vias(pcb_path, proposed, cancel=cancel)
+                violations = check_vias(
+                    pcb_path,
+                    proposed,
+                    edge_clearance_mm=plan.edge_clearance_mm,
+                    cancel=cancel,
+                )
             except RouteCancelled:
                 raise
             if violations:
-                category, group, suggestion = _classify_failure("via-violation")
-                record.update(
-                    {
-                        "blocking_class": "actionable_constraint",
-                        "blocking_reason": "via_check rejected the route",
-                        "failure_category": category,
-                        "failure_group": group,
-                        "suggested_action": suggestion,
-                        "via_violations": [
-                            {
-                                "kind": violation.kind,
-                                "message": violation.message,
-                                "detail": violation.detail,
-                            }
-                            for violation in violations
-                        ],
-                        "route": _route_result_evidence(route_result),
-                    }
-                )
+                edge_via = next((v for v in violations if v.kind == "board_edge"), None)
+                if edge_via is not None:
+                    category, group, suggestion = _classify_failure(
+                        "via-violation", category="board_edge"
+                    )
+                    record.update(
+                        {
+                            "blocking_class": "actionable_constraint",
+                            "blocking_reason": "via_check rejected the route",
+                            "failure_category": category,
+                            "failure_group": group,
+                            "suggested_action": suggestion,
+                            "failure_kind": "board-edge",
+                            "constraint": "board_edge",
+                            "via_violations": [
+                                {
+                                    "kind": violation.kind,
+                                    "message": violation.message,
+                                    "detail": violation.detail,
+                                }
+                                for violation in violations
+                            ],
+                            "route": _route_result_evidence(route_result),
+                        }
+                    )
+                else:
+                    category, group, suggestion = _classify_failure("via-violation")
+                    record.update(
+                        {
+                            "blocking_class": "actionable_constraint",
+                            "blocking_reason": "via_check rejected the route",
+                            "failure_category": category,
+                            "failure_group": group,
+                            "suggested_action": suggestion,
+                            "via_violations": [
+                                {
+                                    "kind": violation.kind,
+                                    "message": violation.message,
+                                    "detail": violation.detail,
+                                }
+                                for violation in violations
+                            ],
+                            "route": _route_result_evidence(route_result),
+                        }
+                    )
                 results.append(record)
                 continue
 
@@ -5974,6 +6121,7 @@ def _preflight_route_plan_evaluate(
         "pcb_path": pcb_path,
         "dry_run": True,
         "written": False,
+        "edge_clearance_mm": float(plan.edge_clearance_mm),
         "board_sha256_before": board_sha256_before,
         "board_sha256_after": after_sha,
         "board_unchanged": True,
@@ -6226,6 +6374,17 @@ def _replan_route_plan_sync(
         for entry in selected_entries
     ]
     try:
+        effective_edge = resolve_route_edge_clearance_mm(
+            pcb_path, validated_options.get("edge_clearance_mm")
+        )
+    except RouteFailure as exc:
+        return _replan_error_payload(
+            plan_id,
+            pcb_path,
+            "replan_failed",
+            f"{exc}; plan unchanged (create a new plan with pcb_route_plan)",
+        )
+    try:
         # Structural Stage A options cannot change during replan, so the
         # existing map grid stays authoritative for unselected entries.
         new_map = plan.map_payload
@@ -6239,7 +6398,7 @@ def _replan_route_plan_sync(
             progress=None,
             avoid_region_conflicts=True,
             subnet_filter=subnet_filter,
-            **validated_options,
+            **_stage_b_options(validated_options),
         )
         check_cancel(cancel, "pcb-route-replan")
     except RouteCancelled:
@@ -6375,6 +6534,7 @@ def _replan_route_plan_sync(
             tree=tree,
             include_detailed_guide=False,
             options=validated_options,
+            edge_clearance_mm=effective_edge,
         )
     except PadResolutionError as exc:
         payload = _replan_error_payload(
@@ -6514,6 +6674,7 @@ def _replan_route_plan_sync(
         plan.assignment = merged_assignment
         plan.map_payload = new_map
         plan.entries = merged_entries
+        plan.edge_clearance_mm = effective_edge
 
     return {
         "success": True,
@@ -6523,6 +6684,7 @@ def _replan_route_plan_sync(
         "superseded_subnet_ids": selected_ids,
         "superseded_entries": superseded_entries,
         "options": dict(validated_options),
+        "edge_clearance_mm": effective_edge,
         "summary": summary,
         "nets": net_intents,
         "subnets": selected_subnet_reports,
@@ -6682,7 +6844,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         design-rules section) the explicit value is used directly; a
         malformed/corrupt ``.kicad_pro`` still fails loudly.  ``None``
         (default) preserves the design-rule-only behavior and the existing
-        actionable error when rules are missing.
+        actionable error when rules are missing.  Board-edge copper
+        clearance is resolved through the same router rule as Stage-C
+        (project ``copper_edge_clearance`` when present, otherwise KiCad's
+        default 0.5 mm) and enforced for tracks/arcs/vias; malformed project
+        files fail loudly as well.
 
         Layer selection is automatic: SMD pads use their fixed layer;
         thru-hole pads pick a shared copper layer, preferring the
@@ -7252,9 +7418,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``pcb_route_pad_to_pad``: design rules by default, optional explicit
         top-level floor/fallback (``max(project, explicit)`` with rules,
         explicit directly when rules are unavailable, malformed project still
-        loud).  ``dry_run=True`` computes the same route and split preview in
-        memory (including the guards) but never writes the board and never
-        creates a ``.bak``.
+        loud).  Board-edge clearance resolves and enforces the same effective
+        rule as ``pcb_route_pad_to_pad`` (project rule or default 0.5 mm).
+        ``dry_run=True`` computes the same route and split preview in memory
+        (including the guards) but never writes the board and never creates a
+        ``.bak``.
 
         Args:
             pcb_path: Absolute path to the ``.kicad_pcb`` file.
@@ -7686,6 +7854,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         clearance still resolves from the project design rules only (no
         explicit clearance override), so a board without project design
         rules still fails loudly for pair routing.
+
+        Edge-clearance scope (#560): ``pcb_route_diff_pair`` is currently
+        out of Stage-C board-edge clearance scope.  The corridor is
+        confined only by the pair envelope against the board outline (no
+        extra project/default edge clearance), and paired-via validation
+        applies the project ``copper_edge_clearance`` only (no explicit
+        option or 0.5 mm fallback).  Use ``pcb_route_pad_to_pad`` /
+        ``pcb_route_points`` or Stage-C ``pcb_route_plan``/``execute`` when
+        strict board-edge clearance is required; paired via/trace edge
+        clearance is a tracked follow-up.
 
         ``options``:
 
@@ -9270,7 +9448,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
           ``hotspots`` (top overflow edges limited by ``max_hotspots``:
           layer, region ``a``/``b`` grid coordinates, millimetre midpoint
           ``mm``, ``overflow``, ``usage``, ``capacity``, ``affected_nets``,
-          ``pads`` and ``nearby_refs``).
+          ``pads`` and ``nearby_refs``) and ``edge_clearance_mm`` (the
+          effective board-edge copper clearance).  The top-level report
+          also carries ``edge_clearance_mm``.
         * ``nets``: one coarse intent per selected net with ``status``,
           ``priority`` / ``difficulty`` / ``estimated_cost``,
           ``allowed_layers`` (ordered board-stack union of planned corridor
@@ -9351,8 +9531,15 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         and ``clearance_mm`` are required; optional keys are ``pitch_mm``,
         ``via_diameter_mm``, ``via_penalty_mm``, ``history_growth``,
         ``max_iterations`` (default 10), ``stagnation_patience`` (default
-        4), ``pres_fac_init``, ``pres_fac_mult`` and ``pres_fac_cap``.
-        Unknown keys or invalid values return ``{"error": ...}``.  The
+        4), ``pres_fac_init``, ``pres_fac_mult``, ``pres_fac_cap`` and
+        ``edge_clearance_mm`` (finite non-negative non-boolean).  Effective
+        board-edge clearance resolves from the project
+        ``copper_edge_clearance`` plus ``edge_clearance_mm`` as
+        ``max(project, explicit)``; when project rules are unavailable the
+        explicit value is used, otherwise KiCad's default 0.5 mm applies.
+        Malformed project files fail loudly and explicit can never weaken
+        project rules.  Unknown keys or invalid values return
+        ``{"error": ...}``.  The
         result is deterministic: the input order of
         ``nets`` does not affect the report.  No ``kicad-cli`` is needed and
         no router or PNS geometry is changed here.
@@ -9382,8 +9569,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
         Returns:
             On success: ``{"success": True, "plan_id", "pcb_path",
-            "net_selection", "options", "detail", "summary", "nets",
-            "subnets", "unrouted"}`` plus optional ``"congestion_map"``.
+            "net_selection", "options", "edge_clearance_mm", "detail",
+            "summary", "nets", "subnets", "unrouted"}`` plus optional
+            ``"congestion_map"``.
             Invalid arguments return ``{"error": ...}``.  If the board
             changes during planning no plan is stored and an error is
             returned.
@@ -9455,7 +9643,15 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         via-budget exits, via-check rejections and router failures are
         returned as structured per-subnet evidence (reason, category,
         suggested action, violated or out-of-bounds positions, routed
-        segments/vias) for the agent to review and repair.
+        segments/vias) for the agent to review and repair.  Board-edge
+        failures enforce the plan's effective ``edge_clearance_mm``
+        (project ``copper_edge_clearance`` combined as ``max`` with the
+        optional plan option; 0.5 mm default when no project rules) and
+        return structured ``failure_category: "board_edge"`` /
+        ``failure_group: "clearance_violation"`` /
+        ``failure_kind: "board-edge"`` / ``constraint: "board_edge"``
+        with no violating copper written; the top-level result carries the
+        effective ``edge_clearance_mm``.
 
         Selection and overrides:
 
@@ -9632,8 +9828,12 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             ``route``; route failures carry
             ``failure_kind``/``violated_waypoints``/``route`` evidence and
             via-gate failures use ``failure_category`` values
-            ``via_site_unavailable`` or ``via_transition_not_allowed``.
-            Steiner branch results additionally use
+            ``via_site_unavailable`` or ``via_transition_not_allowed``;
+            board-edge failures use ``failure_category: "board_edge"``,
+            ``failure_group: "clearance_violation"``,
+            ``failure_kind: "board-edge"`` and ``constraint: "board_edge"``,
+            and the top-level result includes the effective
+            ``edge_clearance_mm``.  Steiner branch results additionally use
             ``reason_code``/``failure_category`` values
             ``steiner_branch_partial_selection``,
             ``steiner_branch_mixed_executed`` and
@@ -9802,8 +10002,13 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         (``planning_unrouted`` / ``not_realizable_by_pns`` /
         ``actionable_constraint`` or ``None``), ``blocking_reason``,
         ``failure_category`` / ``failure_group`` / ``suggested_action``,
+        ``edge_clearance_mm`` (the effective board-edge clearance),
         corridor fields, pads/refs/hotspots and route evidence when
-        available.  Malformed/incomplete plan entries (including
+        available.  Board-edge failures are ``actionable_constraint`` with
+        ``failure_category: "board_edge"``,
+        ``failure_group: "clearance_violation"``,
+        ``failure_kind: "board-edge"`` and ``constraint: "board_edge"``.
+        Malformed/incomplete plan entries (including
         non-finite/huge numeric path/via cells or endpoints) return a
         structured ``blocked`` record with
         ``blocking_class: "planning_unrouted"``,
@@ -9815,7 +10020,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         counts total/feasible/blocked/
         skipped/planning_unrouted/not_realizable_by_pns/
         actionable_constraint; top-level ``board_sha256_before`` /
-        ``board_sha256_after`` prove the dry-run did not mutate the board.
+        ``board_sha256_after`` prove the dry-run did not mutate the board,
+        and top-level ``edge_clearance_mm`` reports the effective board-edge
+        clearance.
 
         Args:
             plan_id: Opaque id returned by ``pcb_route_plan``.
@@ -9959,10 +10166,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         assignment, map payload, ``created_at`` and identity; create a fresh
         plan with ``pcb_route_plan``).  Optional
         partial ``options`` are merged
-        over ``plan.options`` and validated; only Stage-B negotiation keys
-        may change (structural Stage-A keys such as ``pitch_mm``,
-        ``track_width_mm``, ``clearance_mm`` or ``via_diameter_mm`` require
-        a fresh ``pcb_route_plan``), and invalid/structural options or
+        over ``plan.options`` and validated; Stage-B negotiation keys and
+        the Stage-C ``edge_clearance_mm`` option may change (structural
+        Stage-A keys such as ``pitch_mm``, ``track_width_mm``,
+        ``clearance_mm`` or ``via_diameter_mm`` require a fresh
+        ``pcb_route_plan``), and invalid/structural options or
         already-executed ids are rejected with ``invalid_argument`` leaving
         the plan unchanged.
 
@@ -9977,8 +10185,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
 
         Returns ``success``, ``plan_id``, ``pcb_path``,
         ``replanned_subnet_ids``, ``superseded_subnet_ids``,
-        ``superseded_entries``, updated ``options`` / ``summary`` / ``nets``
-        and the selected ``subnets`` / ``unrouted`` reports, plus
+        ``superseded_entries``, updated ``options`` / ``edge_clearance_mm``
+        / ``summary`` / ``nets`` and the selected ``subnets`` /
+        ``unrouted`` reports, plus
         ``executed_subnet_ids``, ``written_ids`` (always ``[]``),
         ``failed_ids``, ``remaining_ids`` and the matching
         ``written_subnets`` / ``failed_subnets`` /

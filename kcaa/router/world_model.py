@@ -84,6 +84,10 @@ class WorldModel:
     obstacles: list[Obstacle] = field(default_factory=list)
     board_bbox: tuple[float, float, float, float] | None = None  # (minx, miny, maxx, maxy)
     board_outline: Polygon | None = None  # Edge.Cuts outer outline (world coords)
+    # Connected union of Edge.Cuts faces attached to ``board_outline``
+    # (bays/protrusions drawn as extra footprint faces are part of the
+    # physical board even though the max-area face excludes them).
+    board_shape: Polygon | None = None
 
     def on_layer(self, layer: str) -> list[Obstacle]:
         """Return obstacles present on ``layer``."""
@@ -131,6 +135,7 @@ def build_world_model(
     model = WorldModel()
     model.board_bbox = _board_bbox(data)
     model.board_outline = _board_outline(data)
+    model.board_shape = _board_shape(data)
     items = 0
 
     for item in data:
@@ -894,6 +899,42 @@ def _board_outline(data: list[Any]) -> Polygon | None:
     return outer
 
 
+def _board_shape(data: list[Any]) -> Polygon | None:
+    """Return the physical board region for edge fencing.
+
+    ``_board_outline`` is the maximum-area face, which keeps panel
+    semantics for placement and congestion.  Footprint-drawn bays and
+    protrusions are separate polygonised faces sharing an Edge.Cuts
+    segment with that face; merge those connected faces so routing can
+    enter the bay and edge clearance follows its walls.  Disjoint panel
+    boards are not merged.
+    """
+    faces = _edge_cuts_faces(data)
+    if not faces:
+        return None
+    outer = max(faces, key=lambda f: f.area)
+    if not outer.is_valid or outer.is_empty:
+        return None
+    shape: Polygon = outer
+    remaining = [face for face in faces if face is not outer]
+    while remaining:
+        merged = False
+        next_remaining: list[Polygon] = []
+        for face in remaining:
+            if not face.is_valid or face.is_empty:
+                continue
+            shared = shape.intersection(face)
+            if not shared.is_empty and shared.length > 1e-9:
+                shape = unary_union([shape, face])
+                merged = True
+            else:
+                next_remaining.append(face)
+        if not merged:
+            break
+        remaining = next_remaining
+    return shape if shape.is_valid and not shape.is_empty else None
+
+
 def _edge_cuts_openings(data: list[Any]) -> list[Polygon]:
     """Closed Edge.Cuts loops strictly inside the board outline.
 
@@ -1009,6 +1050,9 @@ def _arc_to_line(
     p_mid: tuple[float, float],
     p_end: tuple[float, float],
     n: int = 16,
+    *,
+    max_sagitta: float | None = None,
+    max_segments: int = 4096,
 ) -> LineString:
     """Sample a 3-point arc (start, mid, end) into a polyline.
 
@@ -1048,6 +1092,19 @@ def _arc_to_line(
         sweep = ccw
     if abs(sweep) < 1e-12:
         return LineString([p_start, p_end])
+    if max_sagitta is not None and max_sagitta > 0.0:
+        # Bound the maximum chord-to-arc sagitta so sampled polylines can
+        # support geometric checks: sagitta = r * (1 - cos(step/2)).
+        if r <= max_sagitta:
+            needed = 32
+        else:
+            cos_half = min(1.0, max(-1.0, 1.0 - max_sagitta / r))
+            max_half_step = math.acos(cos_half)
+            needed = (
+                1 if max_half_step <= 1e-12 else int(math.ceil(abs(sweep) / (2.0 * max_half_step)))
+            )
+        n = max(n, needed)
+        n = min(n, max(1, int(max_segments)))
     pts = [
         (ux + r * math.cos(a1 + sweep * i / n), uy + r * math.sin(a1 + sweep * i / n))
         for i in range(n + 1)
