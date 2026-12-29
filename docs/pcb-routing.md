@@ -178,7 +178,7 @@ evidence table, negative control and gap links.
 
 Batch routing follows an explicit agent-owned loop:
 
-> **coarse intent plan → LLM adjustment → detail execute → independent DRC review**
+> **coarse intent plan → feasibility preflight → LLM adjustment → detail execute → selective replan/rollback → independent DRC review**
 
 The engine stays deterministic.  There is no automatic DRC→rework loop and
 no internal automatic re-negotiation, corridor retry or rework in the
@@ -194,8 +194,9 @@ ordered coarse region corridors, the corridor's layer sequence and a via
 budget (one planned transition per corridor layer change).  Stage C lets
 PNS own the actual path geometry, local detours around obstacles, tolerance
 of waypoint gates and micro-shift of the via site within its tolerance.
-P0 keeps the corridor's layer transitions fixed; PNS choosing additional
-layer transitions or extra vias within a spare via budget is a P1 follow-up.
+The soft corridor keeps the planned layer transitions fixed; PNS choosing
+additional layer transitions or extra vias beyond the planned budget remains
+out of scope.
 Dense per-node anchor chains are an explicit debug/opt-in view only.
 
 ### Stage A/B: `pcb_route_plan`
@@ -213,7 +214,8 @@ plan = await pcb_route_plan(
         "track_width_mm": 0.25,   # required
         "clearance_mm": 0.2,      # required
         "pitch_mm": 1.0,
-        "max_iterations": 30,
+        "max_iterations": 10,        # default 10 (was 30 in P0)
+        "stagnation_patience": 4,    # stop after 4 non-improving iterations
     },
     include_congestion_map=False,   # opt-in raw Stage-A payload
     include_detailed_guide=False,   # opt-in dense legacy anchors/vias
@@ -223,8 +225,16 @@ plan = await pcb_route_plan(
 
 Required `options`: `track_width_mm` and `clearance_mm`.  Optional
 board-stable Stage A/B knobs: `pitch_mm`, `via_diameter_mm`,
-`via_penalty_mm`, `history_growth`, `max_iterations`, `pres_fac_init`,
-`pres_fac_mult` and `pres_fac_cap`.  Unknown keys or invalid values return
+`via_penalty_mm`, `history_growth`, `max_iterations`,
+`stagnation_patience`, `pres_fac_init`, `pres_fac_mult` and
+`pres_fac_cap`.  `max_iterations` defaults to **10** and
+`stagnation_patience` to **4** (positive integers; bools/<=0 are
+rejected).  The negotiation loop stops on convergence (overflow 0 and,
+when region-conflict negotiation is active, zero region conflicts), on
+`max_iterations`, or early after `stagnation_patience` consecutive
+completed iterations with no strict decrease in `total_overflow` after
+the first iteration; convergence takes precedence and the loop never
+stops before the first iteration.  Unknown keys or invalid values return
 `{"error": ...}`.  `include_congestion_map` and `include_detailed_guide`
 are strict JSON booleans: only `true`/`false` are accepted; strings such
 as `"yes"`/`"true"`/`"false"`/`"1"`, ints `1`/`0`, floats, `null` and
@@ -240,7 +250,12 @@ self-contained LLM-readable report.  Default (`detail: "soft"`):
 * Top level: `success`, `plan_id`, `pcb_path`, `net_selection`, `options`,
   `detail`, `summary`, `nets`, `subnets`, `unrouted`.  The raw Stage-A
   `congestion_map` is omitted unless `include_congestion_map=True`.
-* `summary`: `iterations`, `converged`, `total_overflow`, `assigned` /
+* `summary`: `iterations`, `converged`, `stopped_reason` (`converged` /
+  `max_iterations` / `stagnant`), `overflow_trend` (one total overflow
+  per completed iteration; empty when there are no subnets),
+  `iteration_history` (`iteration`, `total_overflow`, `pres_fac`,
+  `subnets_done`, `subnets_total`), `max_iterations`,
+  `stagnation_patience`, effective `options`, `total_overflow`, `assigned` /
   `unassigned` counts, `all_routed`, selected `nets`, grid `pitch_mm` /
   `origin_mm` / `layers`, `routing_order` (subnet ids ordered by routing
   priority) and `hotspots`.  `summary.hotspots` is capped at
@@ -267,16 +282,17 @@ self-contained LLM-readable report.  Default (`detail: "soft"`):
   `soft_margin_mm`), `allowed_layers` (ordered board-stack subset covered
   by the corridor; Stage C rejects routes using any other layer),
   `preferred_layers` (corridor traversal order), `via_budget` (number of
-  planned corridor layer transitions; P0 fixes the transition sequence)
+  planned corridor layer transitions; the soft corridor fixes the sequence)
   and `via_preference`.
 * `unrouted`: one entry per unassigned subnet with `subnet_id`, `net`,
   `from` / `to`, the same soft intent fields (empty `corridor` /
   `allowed_layers` / `preferred_layers` and `via_budget: 0`), a structured
   `reason`, machine-readable `reason_code` (`no_region`, `pad_isolated`,
-  `steiner_branch_incomplete`, `no_path` or `unrouted`), endpoint
-  `pads`, `nearby_pads`, `nearby_refs`, linked `hotspots` (all matching
-  overflow edges) and an actionable `suggested_action` selected from the
-  reason code.
+  `steiner_branch_incomplete`, `no_path` or `unrouted`), endpoint `pads`,
+  `nearby_pads`, `nearby_refs`, linked `hotspots` (all matching overflow
+  edges), a specific `failure_category`, normalized `failure_group`,
+  `suggested_action` and `failure_context` (`nets`, `pads`, `refs`,
+  `hotspots`).
 
 The default report **does not contain** dense per-node anchor chains,
 `layer_sequence`, `via_points` or legacy `cost`.  Pass
@@ -299,6 +315,24 @@ The report is deterministic and read-only:
 * Ordering of `nets`, `subnets`, `unrouted`, hotspots, pads and refs is
   stable and derived from sorted keys; the input order of `nets` does not
   affect the report.  No timestamps or random values appear in the report.
+* Iteration control is deterministic and read-only: small-budget
+  `plan -> review -> adjust -> plan` loops work by calling `pcb_route_plan`
+  again with adjusted `max_iterations` / `stagnation_patience` (or other
+  options), and `pcb_route_replan` can adjust options for remaining
+  subnets without writing the board.
+* Failure taxonomy: planning `unrouted` entries and execution/preflight
+  failures carry both a specific `failure_category` and a normalized
+  `failure_group` in one of six classes: `pad_escape_blocked`,
+  `planner_region_graph_gap`, `obstacle_blocked`, `clearance_violation`,
+  `layer_via_restriction`, `corridor_exhausted`.  Existing specific
+  execution categories are preserved (`outside_corridor` ->
+  `corridor_exhausted`; `layer_not_allowed`, `via_budget_exceeded`,
+  `via_site_unavailable`, `via_transition_not_allowed`, `via_violation` ->
+  `layer_via_restriction`; `waypoint_violation` -> `corridor_exhausted`);
+  unknown planning/route failures fall back to `planning_unrouted` /
+  `route_failure`.  Every actionable record links `hotspots` plus
+  `failure_context` with affected `nets`/`pads`/`refs` and carries an
+  actionable `suggested_action`.
 
 Stage B also negotiates **region occupancy**: different nets are pushed out of
 shared interior region cells on the same layer while same-net subnets may
@@ -311,7 +345,9 @@ corridors of different nets separated when Stage C commits subnets one at a
 time without an internal renegotiation loop.  `summary.converged` is true
 when the last iteration had `total_overflow == 0` and, when region-conflict
 negotiation is enabled, no different-net shared cell has an interior
-traversal (endpoint-only coexistence is allowed).  The edge-overflow report
+traversal (endpoint-only coexistence is allowed); `summary.stopped_reason`
+is `converged` only in that case, otherwise `max_iterations` or `stagnant`
+as reported by `assign_subnets`.  The edge-overflow report
 fields are unchanged; the plan can still use vias/B.Cu when avoiding a
 region conflict is cheaper.  The internal `run_pcb_route_batch` helper used
 by evaluation glue enables the same region-conflict negotiation as
@@ -414,9 +450,9 @@ result = await pcb_route_execute(
   required via gate per corridor layer change.  PNS owns the actual path
   geometry, local detours around obstacles, waypoint-gate tolerance and
   micro-shift of the via site within the gate tolerance (default
-  `max(1.5 * pitch, 0.75)` mm).  P0 fixes the corridor layer sequence and
-  via count (`via_budget` = planned transitions); PNS choosing alternative
-  layer transitions or extra vias within a spare budget is a P1 follow-up.
+  `max(1.5 * pitch, 0.75)` mm).  The corridor fixes the layer sequence and
+  via count (`via_budget` = planned transitions); alternative layer
+  transitions / extra vias beyond the corridor plan remain out of scope.
   Missed waypoint gates are informational and skipped, but via gates are
   mandatory layer transitions: if no DRC-clean site exists within tolerance
   (or `via_pairs` excludes a required transition), the subnet returns
@@ -448,25 +484,58 @@ result = await pcb_route_execute(
   `{"error", "reason": "invalid_argument", ...}` without writing.
 * Under the soft corridor contract, route failures are reported per subnet
   with structured evidence and actionable direction (`failure_category`,
-  `suggested_action`) alongside the existing `status` / `reason`:
+  `failure_group`, `suggested_action`, `failure_context` with linked
+  `nets`/`pads`/`refs`/`hotspots`) alongside the existing `status` /
+  `reason`:
   * `corridor-violation` with `outside_point` (centreline left the
-    corridor tube), `disallowed_layers` (used a layer outside the
-    corridor's `allowed_layers`), or `via_count` / `via_budget` (exceeded
-    the planned via budget), plus the `route` geometry;
+    corridor tube; category `outside_corridor`, group
+    `corridor_exhausted`), `disallowed_layers` (used a layer outside the
+    corridor's `allowed_layers`; category `layer_not_allowed`, group
+    `layer_via_restriction`), or `via_count` / `via_budget` (exceeded
+    the planned via budget; category `via_budget_exceeded`, group
+    `layer_via_restriction`), plus the `route` geometry;
   * every emitted via is checked with `kcaa/router/via_check.py` before it
-    is written (`via-violation` with `via_violations`);
+    is written (`via-violation` with `via_violations`; category
+    `via_violation`, group `layer_via_restriction`);
   * router `RouteFailure`s return `route-failure` with `failure_kind`,
     `violated_waypoints` / `route` evidence; via-gate failures use
     `failure_category` `via_site_unavailable` or
-    `via_transition_not_allowed`;
+    `via_transition_not_allowed` (both group `layer_via_restriction`);
+    other route failures are classified from their `reason`/`detail`
+    evidence into `pad_escape_blocked`, `planner_region_graph_gap`,
+    `obstacle_blocked`, `clearance_violation`, `layer_via_restriction` or
+    `corridor_exhausted`, falling back to `route_failure`;
   * unrouted plan entries return `status: "unrouted"` with the plan's
     `reason` and `reason_code` (including `steiner_branch_incomplete` for
-    withheld Steiner siblings) and `failure_category: "planning_unrouted"`;
+    withheld Steiner siblings) plus taxonomy `failure_category` /
+    `failure_group` / `suggested_action` (falling back to
+    `planning_unrouted` only without a classification signal);
   * explicit-waypoint overrides keep the historical `waypoint-violation`
-    status with `violated_waypoints` and `route` evidence.
+    status (category `waypoint_violation`, group `corridor_exhausted`)
+    with `violated_waypoints` and `route` evidence.
   Failed subnets write no copper; other selected subnets still run
   (report-and-continue) so the agent decides whether to change the plan,
   adjust overrides, retry, or replan.  No automatic DRC→rework loop exists.
+* **Automatic checkpoint before batch writes.**  After validation and the
+  stale-plan check, under the per-board route lock and before any copper
+  write, `pcb_route_execute` captures `board_sha256_before` from the actual
+  board bytes and calls the checkpoint manager's `save_checkpoint`
+  (`label: "pcb_route_execute"`, note naming the plan id, default storage
+  outside the project via `KCAA_PCB_CHECKPOINT_DIR`/XDG).  If that save
+  fails the call aborts with `success: false`,
+  `reason: "checkpoint_failed"`, empty results and no board/`.bak` change.
+  Every completed/partial/cancelled/error/external-conflict response
+  carries `checkpoint_id`, `checkpoint_sha256`,
+  `board_sha256_before`/`board_sha256_after` (and `board_hash_*` aliases),
+  `restore_tool: "restore_pcb_checkpoint"` and actionable
+  `restore_guidance` naming the checkpoint id and tool.  Early
+  validation/stale failures report `checkpoint_id: null` and guidance
+  explaining that no checkpoint was created.  For external conflicts the
+  guidance says to review the external save first and never auto-restore
+  over it; cancellation/error/partial failures include rollback/remaining
+  guidance.  Rollback is always explicit via the existing
+  `restore_pcb_checkpoint` tool; nothing restores automatically and the
+  existing `.bak`/internal rollback semantics are unchanged.
 * Each successful subnet is committed atomically in order: per-board
   single-writer route lock, pre-write board identity check, `.bak` backup,
   and post-write copper-island / endpoint connectivity validation (a
@@ -478,7 +547,10 @@ result = await pcb_route_execute(
   `route-failure`, `waypoint-violation`, `corridor-violation`,
   `via-violation`, `postcheck-failed`, `write-failed`,
   `external-conflict`, `not-attempted`), written segments/vias and failure
-  evidence.
+  evidence.  Responses also include consistent aliases `written_ids`
+  (`= written_subnets`), `failed_ids` (`= failed_subnets`),
+  `remaining_ids` (`= remaining_subnet_ids`) alongside the existing keys
+  on all return paths; failed subnets stay retryable.
 
 Plan lifecycle and re-entrancy:
 
@@ -499,30 +571,124 @@ Plan lifecycle and re-entrancy:
   stops with `reason: "external_conflict"` and reports the per-subnet
   results obtained so far.
 
+### Feasibility preflight (dry-run): `pcb_route_preflight`
+
+`pcb_route_preflight(plan_id, pcb_path, selector=None, overrides=None)` is
+the read-only dry-run added in P1.  It accepts the same plan/board binding,
+selector and override schema as `pcb_route_execute`, holds the per-board
+route lock and verifies the board fingerprint before and after.  It writes
+nothing: no board bytes/mtime change, no `.bak`, no checkpoint and no plan
+registry mutation (identity, options and executed ids are untouched).
+
+```python
+preflight = await pcb_route_preflight(
+    plan_id=plan["plan_id"],
+    pcb_path="/path/to/board.kicad_pcb",
+    selector={"nets": ["VCC"]},
+    overrides={},          # same schema as pcb_route_execute
+)
+```
+
+For each selected subnet it evaluates the plan entry with the exact same
+PNS dry-run request, soft-corridor/override semantics and gates as
+`pcb_route_execute` (waypoint, allowed-layer, via-budget, soft-corridor
+tube and via-check gates), without writing copper.  Per result:
+`subnet_id`, `net`, `feasible`, `status` (`feasible` / `blocked` /
+`skipped`), `blocking_class`, `blocking_reason`, `failure_category`,
+`failure_group`, `suggested_action`, `corridor`, `allowed_layers`,
+`preferred_layers`, `via_budget`, `pads`, `refs` / `nearby_refs`,
+`hotspots`, `failure_context` and route evidence (`route`,
+`violated_waypoints`, `outside_point`, `disallowed_layers`,
+`via_violations`, etc.) where available.  `blocking_class` is exactly one
+of `planning_unrouted` (the plan could not assign the subnet),
+`not_realizable_by_pns` (the PNS dry-run cannot route it) or
+`actionable_constraint` (a route was produced but fails a corridor/layer/
+via/waypoint/via-check constraint), and `null` when feasible.  Top-level:
+`success: true`, `plan_id`, `pcb_path`, `dry_run: true`, `written: false`,
+`board_sha256_before`, `board_sha256_after`, `board_unchanged: true`,
+`summary` counts (`total`, `feasible`, `blocked`, `skipped`,
+`planning_unrouted`, `not_realizable_by_pns`, `actionable_constraint`) and
+`results`.  Invalid arguments/unknown plan/selector/stale plan return
+`success: false` with a stable reason (`invalid_argument`,
+`plan_not_found`, `stale_plan`, `board_changed`) and write nothing.
+Preflight catches known unrealizable guides (planning-unrouted or PNS
+failures) before any execute call writes partial copper.
+
+### Selective replan: `pcb_route_replan`
+
+`pcb_route_replan(plan_id, pcb_path, subnet_ids=None, options=None)` is a
+read-only Stage A/B selective replan for remaining/failed entries:
+
+```python
+replanned = await pcb_route_replan(
+    plan_id=plan["plan_id"],
+    pcb_path="/path/to/board.kicad_pcb",
+    subnet_ids=None,                      # None = all non-executed entries
+    options={"max_iterations": 10, "stagnation_patience": 4},
+)
+```
+
+* Same plan/board binding and stale-plan checks as execute.  The board is
+  read-only: no copper writes, no `.bak` and no checkpoint; existing
+  successful copper and the plan identity (`plan_id`, board binding,
+  `created_at`, `executed` set, unselected/executed entries) are
+  preserved.  Only the selected entries are replaced; duplicate ids are
+  deduped in plan order.
+* `subnet_ids=None` selects all remaining (non-executed) entries including
+  previously failed/unrouted ones.  An explicit list must be non-empty,
+  contain only strings known to the plan and may not include already
+  executed ids (rejected with `invalid_argument` and no mutation).
+* `options` is an optional partial dict merged over `plan.options` and
+  validated before use (for example tuning `max_iterations`,
+  `stagnation_patience`, pitch/clearance or other board-stable knobs);
+  unknown/invalid values return `invalid_argument` with the plan
+  unchanged.  Stage A/B is recomputed for the selected entries on the
+  current board using `subnet_filter` (including Steiner endpoints); if
+  the new decomposition no longer matches a selected old subnet the call
+  fails with `reason: "replan_failed"` and leaves the plan unchanged — it
+  never silently drops an entry.
+* Response: `success`, `plan_id`, `pcb_path`, `replanned_subnet_ids`,
+  `superseded_subnet_ids` (all selected old entries replaced),
+  `superseded_entries` (`subnet_id`, `old_status`/`new_status`,
+  `old_failure_category`/`new_failure_category`), updated `options`,
+  `summary`, `nets` and selected `subnets` / `unrouted` reports,
+  `executed_subnet_ids`, `written_ids` (`[]`, no copper written),
+  `failed_ids` (selected entries still unrouted/failed after replan),
+  `remaining_ids` and matching aliases `written_subnets` /
+  `failed_subnets` / `remaining_subnet_ids`.  There is no automatic
+  execute and no automatic DRC→rework/re-negotiation loop; the agent
+  chooses whether/when to replan or execute.
+
 ### Independent review
 
 After execution, review independently with `run_drc_check` (plus
 `get_ratsnest` / `list_tracks` / `pcb_get_length_report` as needed).  DRC
 classification and any rework decisions belong to the agent's outer loop:
-replan with `pcb_route_plan`, adjust the selected nets/order or supply
-explicit `pcb_route_execute` `waypoints` overrides, or delete/repair copper
-with `pcb_delete_tracks`, `pcb_delete_vias`, `pcb_route_pad_to_pad` or
+preflight or replan with `pcb_route_preflight` / `pcb_route_replan`,
+adjust the selected nets/order or supply explicit `pcb_route_execute`
+`waypoints` overrides, restore the automatic/explicit checkpoint
+explicitly with `restore_pcb_checkpoint`, or delete/repair copper with
+`pcb_delete_tracks`, `pcb_delete_vias`, `pcb_route_pad_to_pad` or
 `pcb_route_points`.
 
-### P1/P2 follow-ups (out of P0 scope)
+### Scope notes (P1/P2)
 
-P0 delivers the soft-corridor default contract, deterministic report,
-soft-corridor Stage C execution and regression coverage.  Remaining
-follow-ups are tracked separately:
+P1 (#543) delivers preflight/dry-run, selective replan, automatic
+pre-execute checkpoints with restore guidance, iteration
+budget/`stopped_reason`/trend control (default 10 iterations, stagnation
+patience 4), small-budget deterministic planning and the refined failure
+taxonomy.  Non-goals and remaining follow-ups:
 
-* **P1:** preflight/dry-run execution mode; selective replan / checkpoint
-  flow for partially executed plans; iteration budget, `stopped_reason`
-  and trend reporting; fuller structured failure classification taxonomy;
-  true Stage-C freedom to choose alternative layer transitions or extra
-  vias within a larger budget (P0 fixes the corridor layer sequence/count).
-* **P2:** placement-routing feedback and routing metrics; any further
-  negotiation automation.  Manual routing primitives stay unchanged and no
-  automatic DRC→rework loop is introduced.
+* No automatic DRC→rework/re-negotiation loop and no one-shot convergence
+  requirement; the agent chooses review/replan/rollback actions.
+* Manual routing primitives (`pcb_route_pad_to_pad`, `pcb_route_points`,
+  multi-layer PNS) stay unchanged.
+* True Stage-C freedom to choose alternative layer transitions or extra
+  vias within a larger budget remains out of scope (the soft corridor
+  still fixes the planned layer sequence/count).
+* **P2:** placement-routing feedback and routing metrics remain a
+  separate follow-up; #544 THT/Steiner gaps and strict MCP bool option
+  validation are separate follow-ups too.
 
 ## Measuring copper length
 

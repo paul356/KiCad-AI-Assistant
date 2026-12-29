@@ -473,10 +473,13 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         auto_snapshot=True,
         mark_dirty=True,
     ),
-    # Coarse route planning is read-only (Stage A/B report only, no write);
-    # detail execution writes selected subnets atomically under the route
-    # lock, so the plugin snapshots the board before and marks it dirty.
+    # Coarse route planning, feasibility preflight and selective replanning
+    # are read-only (no board writes/checkpoint/plan copper); detail execution
+    # writes selected subnets atomically under the route lock, so the plugin
+    # snapshots the board before and marks it dirty.
     "pcb_route_plan": ToolPolicy(kind="query"),
+    "pcb_route_preflight": ToolPolicy(kind="query"),
+    "pcb_route_replan": ToolPolicy(kind="query"),
     "pcb_route_execute": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",

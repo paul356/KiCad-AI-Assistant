@@ -2,7 +2,7 @@
 name: pcb-routing
 priority: 95
 description: "PCB routing: plan/execute, pad-to-pad, points, diff-pair, ratsnest, layer image, length/skew tuning, impedance"
-tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_points, pcb_route_plan, pcb_route_execute, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_review_routing, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
+tools: [get_ratsnest, export_pcb_layer_image, pcb_route_pad_to_pad, pcb_route_points, pcb_route_plan, pcb_route_preflight, pcb_route_replan, pcb_route_execute, pcb_add_vias, pcb_delete_vias, list_tracks, pcb_delete_tracks, pcb_get_length_report, pcb_review_routing, pcb_route_diff_pair, pcb_tune_length, pcb_tune_diff_pair_skew, pcb_get_impedance, pcb_solve_impedance, set_stackup_layer, set_board_layer_count]
 ---
 # PCB routing workflow
 Connect pads belonging to the same net with DRC-clean tracks.
@@ -181,7 +181,7 @@ same-net copper points:
 6. Optionally validate with **run_drc_check** and iterate on any
    copper-class findings.
 
-## Agent-guided batch routing: plan → adjust → execute → review
+## Agent-guided batch routing: plan → preflight → adjust → execute → replan/review
 
 For a whole batch rather than one pad pair, drive the loop explicitly
 instead of relying on any automatic repair:
@@ -191,10 +191,14 @@ instead of relying on any automatic repair:
    assignment) read-only.  It writes nothing and returns a `plan_id` bound
    to the board fingerprint, options and current state, plus a concise
    soft-intent report (`detail: "soft"`):
-   - `summary`: `iterations`, `converged`, `total_overflow`, assigned /
-     unassigned counts, `routing_order`, and top congestion `hotspots`
-     (capped at `max_hotspots`) with layer/region/mm/overflow/usage/capacity
-     plus `affected_nets`, `pads` and `nearby_refs`;
+   - `summary`: `iterations`, `converged`, `stopped_reason`
+     (`converged` / `max_iterations` / `stagnant`), `overflow_trend`
+     (one total overflow per completed iteration), `iteration_history`,
+     `max_iterations` / `stagnation_patience` plus effective `options`,
+     `total_overflow`, assigned / unassigned counts, `routing_order`, and
+     top congestion `hotspots` (capped at `max_hotspots`) with
+     layer/region/mm/overflow/usage/capacity plus `affected_nets`, `pads`
+     and `nearby_refs`;
    - `nets`: per-net coarse intent (`status`, `priority`, `difficulty`,
      `estimated_cost`, `allowed_layers` ordered board-stack union of
      planned corridor layers, `preferred_layers` corridor traversal order,
@@ -212,10 +216,12 @@ instead of relying on any automatic repair:
      machine-readable `reason_code` (`no_region`, `pad_isolated`,
      `steiner_branch_incomplete`, `no_path`, `unrouted`), endpoint `pads`,
      `nearby_pads`, `nearby_refs`, linked `hotspots` (all matching overflow
-     edges), `suggested_action`; unrouted corridor/allowed/preferred layers
-     are empty and via budget is 0.  Synthetic Steiner branch legs are
-     planned all-or-nothing per connected branch group: if any sibling leg
-     is unroutable, all legs are reported `unrouted` with
+     edges), `failure_category`, normalized `failure_group`,
+     `suggested_action` and `failure_context`
+     (`nets`/`pads`/`refs`/`hotspots`); unrouted corridor/allowed/preferred
+     layers are empty and via budget is 0.  Synthetic Steiner branch legs
+     are planned all-or-nothing per connected branch group: if any sibling
+     leg is unroutable, all legs are reported `unrouted` with
      `reason_code="steiner_branch_incomplete"` and withheld so execution
      never writes a dangling partial branch.  Large SMD and THT connector
      pads on grid lines gain access through every region cell their own
@@ -226,57 +232,99 @@ instead of relying on any automatic repair:
    (`detail: "full"`) to opt into that legacy/debug view.  Required
    `options`: `track_width_mm`, `clearance_mm`; optional Stage A/B knobs:
    `pitch_mm`, `via_diameter_mm`, `via_penalty_mm`, `history_growth`,
-   `max_iterations`, `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`.
-   Raw `congestion_map` is only included with `include_congestion_map=True`.
-   `include_congestion_map` and `include_detailed_guide` must be strict JSON
-   booleans (`true`/`false`); strings like `"yes"`/`"true"`, ints `1`/`0`,
-   floats, `null` and lists are rejected at the MCP schema boundary before
-   planning.
-2. **LLM review / adjustment**: inspect the report (and `export_pcb_layer_image`
-   when vision is available), choose a net/subnet subset/order, and
-   prepare overrides only where the evidence requires them (`waypoints`
-   with `pcb_route_pad_to_pad` syntax to replace the soft corridor,
-   `via_pairs` to restrict transitions, or `skip`; `layer_hint` is accepted
-   only together with explicit `waypoints` -- without them it returns
-   `invalid_argument` because the soft corridor fixes layer sequence).
-   Do not re-plan blindly; use the corridor/hotspot/ref evidence to
-   decide.
-3. **pcb_route_execute(plan_id, pcb_path, selector=..., overrides=...)**
+   `max_iterations` (default 10), `stagnation_patience` (default 4),
+   `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`.  Small-budget
+   iterative `plan -> review -> adjust -> plan` is deterministic and
+   read-only.  Raw `congestion_map` is only included with
+   `include_congestion_map=True`.  `include_congestion_map` and
+   `include_detailed_guide` must be strict JSON booleans (`true`/`false`);
+   strings like `"yes"`/`"true"`, ints `1`/`0`, floats, `null` and lists
+   are rejected at the MCP schema boundary before planning.
+2. **pcb_route_preflight(plan_id, pcb_path, selector=..., overrides=...)**
+   is the read-only dry-run before writing copper.  It uses the exact same
+   selector/override/soft-corridor request semantics and gates as
+   `pcb_route_execute`, holds the per-board route lock and verifies the
+   board hash before/after, but writes nothing (no board bytes/mtime
+   change, no `.bak`, no checkpoint, no plan mutation).  Each result
+   reports `feasible`, `status` (`feasible`/`blocked`/`skipped`),
+   `blocking_class` (`planning_unrouted` / `not_realizable_by_pns` /
+   `actionable_constraint` or `None`), `blocking_reason`,
+   `failure_category`/`failure_group`/`suggested_action`, corridor
+   fields, pads/refs/hotspots and route evidence.  Invalid args, unknown
+   plans and stale plans return `success: false` with a stable reason and
+   write nothing.
+3. **LLM review / adjustment**: inspect the plan/preflight report (and
+   `export_pcb_layer_image` when vision is available), choose a
+   net/subnet subset/order, and prepare overrides only where the evidence
+   requires them (`waypoints` with `pcb_route_pad_to_pad` syntax to
+   replace the soft corridor, `via_pairs` to restrict transitions, or
+   `skip`; `layer_hint` is accepted only together with explicit
+   `waypoints` -- without them it returns `invalid_argument` because the
+   soft corridor fixes layer sequence).  Do not re-plan blindly; use the
+   corridor/hotspot/ref evidence and the specific `failure_group`
+   (`pad_escape_blocked`, `planner_region_graph_gap`, `obstacle_blocked`,
+   `clearance_violation`, `layer_via_restriction`, `corridor_exhausted`)
+   to decide.
+4. **pcb_route_execute(plan_id, pcb_path, selector=..., overrides=...)**
    executes Stage C only for the selected subnets: by default the plan's
    soft region corridor is handed to PNS as sparse waypoint gates (tolerant)
    plus one required via gate per corridor layer change.  PNS owns local
    path geometry, detours, waypoint-gate tolerance and via-site micro-shift
-   within tolerance; P0 keeps the corridor layer sequence and via count
-   fixed (extra layer/via freedom is a P1 follow-up).  Route copper must
-   stay inside the corridor tube (`soft_margin_mm`), use only
-   `allowed_layers` (the corridor layer set) and respect `via_budget`.
+   within tolerance; the corridor fixes the layer sequence and via budget.
+   Route copper must stay inside the corridor tube (`soft_margin_mm`), use
+   only `allowed_layers` (the corridor layer set) and respect `via_budget`.
    Missed waypoint gates are informational, but a via gate with no
    DRC-clean site (or a transition excluded by `via_pairs`) returns
    `route-failure` with `failure_category` `via_site_unavailable` /
-   `via_transition_not_allowed` and `suggested_action`.  Supplying
-   `waypoints` replaces the soft corridor with the explicit anchor-chain
-   contract.  There is no automatic re-negotiation, corridor retry or
-   rework.  Successful subnets are written atomically with a `.bak` backup,
-   single-writer lock and post-write connectivity validation; failed
-   subnets return structured evidence (`status`, `failure_category`,
-   `suggested_action`, `reason`, `violated_waypoints`, `outside_point`,
-   `disallowed_layers`, `via_count`/`via_budget`, `via_violations`,
-   `route`) and write no copper.  A plan becomes stale as soon as the
-   board file changes externally; execute refuses with
-   `reason: "stale_plan"`.  `selector` filters by `nets` / `subnet_ids`;
-   overrides are keyed by `subnet_id`.  Already-executed subnets are
-   skipped (`reason: "already_executed"`), and remaining subnets can be
-   executed later with the same `plan_id` until an external edit
-   intervenes.
-4. **Review independently**: call **run_drc_check** (and `get_ratsnest` /
+   `via_transition_not_allowed`, `failure_group`
+   `layer_via_restriction` and `suggested_action`.  Supplying `waypoints`
+   replaces the soft corridor with the explicit anchor-chain contract.
+   Before any batch write, execute saves a byte-exact automatic checkpoint
+   (`checkpoint_id`, `checkpoint_sha256`, `board_sha256_before`,
+   `board_sha256_after`, `restore_tool: "restore_pcb_checkpoint"` and
+   `restore_guidance`); on checkpoint failure it aborts with
+   `reason: "checkpoint_failed"` and writes nothing.  There is no
+   automatic re-negotiation, corridor retry, DRC→rework loop or automatic
+   restore.  Successful subnets are written atomically with a `.bak`
+   backup, single-writer lock and post-write connectivity validation;
+   failed subnets return structured evidence (`status`, `failure_category`,
+   `failure_group`, `suggested_action`, `failure_context`, `reason`,
+   `violated_waypoints`, `outside_point`, `disallowed_layers`,
+   `via_count`/`via_budget`, `via_violations`, `route`) and write no
+   copper.  Responses include consistent `written_ids`/`written_subnets`,
+   `failed_ids`/`failed_subnets`, `remaining_ids`/`remaining_subnet_ids`.
+   A plan becomes stale as soon as the board file changes externally;
+   execute refuses with `reason: "stale_plan"`.  `selector` filters by
+   `nets` / `subnet_ids`; overrides are keyed by `subnet_id`.
+   Already-executed subnets are skipped (`reason: "already_executed"`),
+   and remaining subnets can be executed later with the same `plan_id`
+   until an external edit intervenes.  On partial failure or
+   cancellation/error, use the returned checkpoint with
+   `restore_pcb_checkpoint` only when you decide to roll back; for an
+   external conflict review the external save first and never auto-restore
+   over it.
+5. **pcb_route_replan(plan_id, pcb_path, subnet_ids=..., options=...)**
+   selectively replans only the requested non-executed subnet ids (`None`
+   means all remaining/failed entries) on the current board, read-only:
+   no copper, `.bak` or checkpoint writes and no plan mutation on invalid
+   input.  Existing successful copper, `plan_id`, board binding,
+   `created_at` and `executed` set are preserved; only selected entries
+   are replaced.  The result reports `replanned_subnet_ids`,
+   `superseded_subnet_ids`, `superseded_entries` (old/new status and
+   category), updated `options`/`summary`/`subnets`/`unrouted`,
+   `executed_subnet_ids`, `written_ids` (`[]`), `failed_ids`,
+   `remaining_ids` and aliases.  Already-executed ids are rejected with
+   `invalid_argument`; partial `options` are merged over `plan.options`
+   and validated (e.g. tune `max_iterations`/`stagnation_patience`).
+6. **Review independently**: call **run_drc_check** (and `get_ratsnest` /
    `list_tracks`), then decide whether to replan, adjust selected
    nets/order or explicit overrides, delete bad copper with
    `pcb_delete_tracks` / `pcb_delete_vias`, or repair locally with
    `pcb_route_pad_to_pad` / `pcb_route_points`.  DRC review and rework
-   decisions belong to the agent's outer loop; P1/P2 follow-ups
-   (preflight/dry-run, selective replan/checkpoints, iteration
-   budget/stopped_reason/trend, placement-routing feedback and extra
-   Stage-C layer/via freedom) are not part of P0.
+   decisions belong to the agent's outer loop.  Manual routing primitives
+   (`pcb_route_pad_to_pad`, `pcb_route_points`, multi-layer PNS) remain
+   unchanged; P2 placement-routing feedback and #544 THT/Steiner gaps and
+   strict MCP bool option validation are out of scope.
 
 ## Reference routing loop and failure handling
 
@@ -299,11 +347,13 @@ zero unconnected pads.
   branch/merge (as needed when connecting a pin to existing same-net copper);
   never bypass DRC thresholds or route topology rules.
 - The agent owns link/net choices and repair decisions; routing tools never
-  change the netlist automatically.  Save a checkpoint with
-  `save_pcb_checkpoint` after each reviewed routing round (list with
-  `list_pcb_checkpoints`, restore explicitly with `restore_pcb_checkpoint`);
-  stop only on clean DRC and clean routing review, with the real evidence
-  recorded without local absolute paths.
+  change the netlist automatically.  `pcb_route_execute` already creates an
+  automatic pre-execute checkpoint (`checkpoint_id`, hashes and
+  `restore_guidance` in its result); save additional round checkpoints with
+  `save_pcb_checkpoint`, list with `list_pcb_checkpoints`, and restore
+  explicitly with `restore_pcb_checkpoint` (never automatically).  Stop only
+  on clean DRC and clean routing review, with the real evidence recorded
+  without local absolute paths.
 
 ## Differential pairs and length tuning
 
