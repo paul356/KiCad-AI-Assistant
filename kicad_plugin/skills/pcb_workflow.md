@@ -67,7 +67,14 @@ yet legally placed.  Continue with the placement/outline steps below.
    `include_detailed_guide` and `include_congestion_map` are strict JSON
    booleans (`true`/`false`; strings/numbers are rejected at the MCP
    boundary).  Required options include `track_width_mm` and
-   `clearance_mm` (reference fixture: `0.25` / `0.2`).  Keep the selected
+   `clearance_mm` (reference fixture: `0.25` / `0.2`); both also propagate
+   into Stage-C `RouteRequest.width`/`clearance` for preflight/execute,
+   overrides, selectors and replans.  Effective clearance is
+   `max(project, explicit)` when project design rules resolve; a board with
+   no `.kicad_pro`/design-rules section (reference `.kicad_pcb`-only copy)
+   uses the explicit plan clearance directly, while a malformed `.kicad_pro`
+   and a missing-both case still fail loudly (the error names `clearance=`
+   and `options.clearance_mm`).  Keep the selected
    `pcb_route_plan` / `pcb_route_preflight` / `pcb_route_execute` evidence
    separate from later repairs; never report a failed execute as a pass.
 2. Call **pcb_route_preflight** (read-only, same selector/overrides as

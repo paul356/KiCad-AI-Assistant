@@ -401,6 +401,32 @@ class TestPadPointRoute:
         assert result.segments, result
 
 
+def test_route_points_leaves_clearance_unset(tools, tmp_path, monkeypatch):
+    """pcb_route_points is a manual primitive and keeps RouteRequest.clearance
+    None (design-rule clearance lookup, no plan option propagation)."""
+    board = _two_pad_board(tmp_path, name="manual_clearance")
+    calls: list[RouteRequest] = []
+    from kcaa.tools import pcb_routing_tools as routing_tools
+
+    real = routing_tools.auto_route_pair
+
+    def spy(req, *args, **kwargs):
+        calls.append(req)
+        return real(req, *args, **kwargs)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", spy)
+    result = _call_points(
+        tools,
+        board,
+        _point(30.0, 30.0),
+        _point(60.0, 30.0),
+        allow_redundant=True,
+    )
+    assert "error" not in result, result
+    assert len(calls) == 1
+    assert calls[0].clearance is None
+
+
 class TestMidSegmentSplit:
     def test_same_interior_endpoint_is_already_connected(self, tools, tmp_path):
         board = _board(
