@@ -142,6 +142,24 @@ plan executes as a no-op with no checkpoint.
      and are rejected before any mutation.  The plan registry is never
      pruned by preflight/replan; error paths and expired plans leave every
      entry unchanged.
+   - Stage-C clearance propagation (#552): `pcb_route_preflight` and
+     `pcb_route_execute` build every `RouteRequest` with the plan's
+     `width=track_width_mm` and `clearance=clearance_mm`, including
+     soft-corridor execution, explicit-waypoint overrides, selectors and
+     replanned plans.  Effective clearance is
+     `max(project_clearance, explicit_clearance)` when project design rules
+     resolve; when the board has no `.kicad_pro` or no design-rules section
+     (for example a reference `.kicad_pcb` copied alone), the explicit plan
+     clearance is used directly and the request no longer fails with
+     `Cannot determine clearance` or a missing-design-rules
+     `clearance_violation`.  A malformed `.kicad_pro` (unreadable/non-UTF-8,
+     invalid JSON, explicit `null`/non-object nested sections, or non-numeric
+     known design-rule values) still fails loudly;
+     if neither project rules nor explicit clearance is available, the
+     structured error names `clearance=` and `options.clearance_mm`.
+     Manual primitives (`pcb_route_pad_to_pad`, `pcb_route_points`,
+     diff-pair) keep `RouteRequest.clearance=None` and their old
+     design-rule-only behavior.  Stage A/B coarse planning is unchanged.
    - P1 (#543) covers preflight/dry-run, selective replan, automatic
      checkpoints/restore guidance, iteration control and the failure
      taxonomy.  P2 placement-routing feedback and extra Stage-C layer/via

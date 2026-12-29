@@ -633,6 +633,26 @@ class TestPcbRouteOptions:
             )
         )
 
+    def test_manual_pad_to_pad_leaves_clearance_unset(self, tools, routable_board, monkeypatch):
+        """Manual primitives keep the historical DRC-only clearance contract
+        (RouteRequest.clearance stays None); only plan Stage C requests pass
+        options.clearance_mm explicitly."""
+        from kcaa.router.router import RouteRequest
+        from kcaa.tools import pcb_routing_tools as routing_tools
+
+        calls: list[RouteRequest] = []
+        real = routing_tools.auto_route_pair
+
+        def spy(req, *args, **kwargs):
+            calls.append(req)
+            return real(req, *args, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "auto_route_pair", spy)
+        result = self._route(tools, routable_board)
+        assert "error" not in result, result
+        assert len(calls) == 1
+        assert calls[0].clearance is None
+
     def test_options_none_defaults_to_mitered45(self, tools, routable_board):
         """Omitting ``options`` routes with the fixed mitered45 corner
         shape: the unobstructed single-layer PNS skeleton emits plain

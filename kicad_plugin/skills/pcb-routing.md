@@ -245,7 +245,15 @@ instead of relying on any automatic repair:
    Dense `anchors` / `layer_sequence` / `via_points` / legacy `cost` are
    NOT in the default report; pass `include_detailed_guide=True`
    (`detail: "full"`) to opt into that legacy/debug view.  Required
-   `options`: `track_width_mm`, `clearance_mm`; optional Stage A/B knobs:
+   `options`: `track_width_mm`, `clearance_mm` (also propagated to Stage-C
+   `RouteRequest.width`/`clearance` for preflight/execute, overrides,
+   selectors and replans: `max(project, explicit)` when project design
+   rules resolve, explicit-only fallback when the board has no `.kicad_pro`
+   or design-rules section, malformed/corrupt project (unreadable/non-UTF-8,
+   invalid JSON, explicit `null`/non-object nested sections, non-numeric
+   known design-rule values) still loud, and an actionable
+   error when neither source exists; manual primitives keep
+   `RouteRequest.clearance=None`); optional Stage A/B knobs:
    `pitch_mm`, `via_diameter_mm`, `via_penalty_mm`, `history_growth`,
    `max_iterations` (default 10), `stagnation_patience` (default 4),
    `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`.  Small-budget

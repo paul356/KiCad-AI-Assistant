@@ -250,8 +250,33 @@ plan = await pcb_route_plan(
 )
 ```
 
-Required `options`: `track_width_mm` and `clearance_mm`.  Optional
-board-stable Stage A/B knobs: `pitch_mm`, `via_diameter_mm`,
+Required `options`: `track_width_mm` and `clearance_mm`.  Both are also
+propagated into every Stage-C `RouteRequest` built by
+`pcb_route_preflight` and `pcb_route_execute`
+(`width=options["track_width_mm"]`, `clearance=options["clearance_mm"]`),
+including default soft-corridor execution, explicit-waypoint overrides,
+selectors and replanned plans.  Effective clearance precedence is strict:
+
+* project design rules resolvable and explicit clearance given:
+  `max(project_clearance, explicit_clearance)` — never smaller than either
+  source;
+* project design rules unavailable (no `.kicad_pro` or no design-rules
+  section, e.g. a reference `.kicad_pcb` copied without its project) and
+  explicit clearance given: use the explicit clearance directly;
+* explicit clearance absent: preserve the design-rule lookup and fail
+  loudly with an actionable error if rules are unavailable (the message
+  names `clearance=` and `options.clearance_mm`);
+* malformed/corrupt `.kicad_pro` (unreadable/non-UTF-8, invalid JSON,
+  explicit `null` or non-object `board`/`design_settings`/`rules`, or
+  non-numeric values for known numeric design rules such as `min_clearance`
+  or `min_copper_edge_clearance`): still fail loudly instead of falling
+  back.  Sections that are simply absent remain the legitimate
+  explicit-clearance fallback.
+
+Manual routing primitives (`pcb_route_pad_to_pad`, `pcb_route_points`,
+diff-pair routing) leave `RouteRequest.clearance=None` and keep their
+existing design-rule-only behavior.  Optional board-stable Stage A/B
+knobs: `pitch_mm`, `via_diameter_mm`,
 `via_penalty_mm`, `history_growth`, `max_iterations`,
 `stagnation_patience`, `pres_fac_init`, `pres_fac_mult` and
 `pres_fac_cap`.  `max_iterations` defaults to **10** and
@@ -1417,7 +1442,9 @@ Signature and inputs:
   nets).  Each `layer` must be a copper layer the board actually has.
 * `width=None` resolves from the netclass exactly as pad-to-pad
   routing; an explicit value is passed through.  Clearance and via
-  sizing always come from the board's design rules.
+  sizing resolve from the board's design rules (manual primitives leave
+  `RouteRequest.clearance=None`; the explicit `RouteRequest.clearance`
+  field is populated by Stage-C plan requests from `options.clearance_mm`).
 * `algorithm=None` defaults to `"pns"` for vision-capable models and
   `"astar"` for text-only models.  `waypoints` uses the same schema and
   rules as `pcb_route_pad_to_pad` (soft `waypoint` and `via` anchors);
@@ -1697,7 +1724,7 @@ config and rare tweaks (``layer_hint``, ``via_pairs``,
 ``corner_mode`` / ``clearance`` / via-size / ``grid_resolution``
 parameters were removed 2026-10-10 — corner shape is fixed mitered45,
 and clearance/via sizes resolve from the board's design rules and
-netclasses).
+netclasses; manual primitives leave `RouteRequest.clearance=None`).
 
 The router walks the pad-exit points of `R1.2` and `C1.2` and A*'s a
 visibility graph over the obstacle-free regions.  The track is added

@@ -2463,6 +2463,129 @@ def test_preflight_reports_feasibility_without_writes(monkeypatch, tools, board_
     assert _sha256(board_copy) == before_hash
 
 
+def test_no_pro_board_preflight_and_execute_use_plan_clearance(
+    tools, tmp_path, isolated_project_search
+):
+    """A reference board copied without its .kicad_pro must plan, preflight
+    and route through Stage C using options.clearance_mm/track_width_mm
+    instead of failing with a missing-design-rules clearance error."""
+    board = tmp_path / "reference_copy.kicad_pcb"
+    shutil.copy(_INTEGRATION_FIXTURE, board)
+    assert not board.with_suffix(".kicad_pro").exists()
+    board_path = str(board)
+
+    plan = _plan(board_path, nets=["VCC"], options=_options(max_iterations=1))
+    assert plan["success"] is True
+    assert len(plan["subnets"]) == 1
+    subnet_id = plan["subnets"][0]["subnet_id"]
+
+    preflight = _preflight(tools, plan["plan_id"], board_path)
+    assert preflight["success"] is True, preflight
+    preflight_record = preflight["results"][0]
+    assert preflight_record["status"] == "feasible"
+    assert preflight_record["feasible"] is True
+    assert preflight_record["blocking_class"] is None
+    assert "design_rules" not in json.dumps(preflight)
+
+    executed = _execute(tools, plan["plan_id"], board_path)
+    assert executed["success"] is True, executed
+    assert executed["written_ids"] == [subnet_id]
+    record = executed["results"][0]
+    assert record["status"] == "written"
+    assert record["segments"]
+    assert "design_rules" not in json.dumps(executed)
+
+
+def test_plan_clearance_propagates_to_preflight_execute_overrides_and_replan(
+    monkeypatch, tools, board_copy
+):
+    plan = _plan(
+        board_copy,
+        nets=["GND", "VCC"],
+        options=_options(clearance_mm=0.27, track_width_mm=0.3, max_iterations=1),
+        include_detailed_guide=True,
+    )
+    assert plan["success"] is True
+    entries = {entry["net"]: entry for entry in plan["subnets"]}
+    vcc_id = entries["VCC"]["subnet_id"]
+    gnd_id = entries["GND"]["subnet_id"]
+    vcc_override = [
+        {"kind": "waypoint", "pos": [50.0, 29.5], "tol_mm": 0.25},
+        {"kind": "via", "pos": [48.0, 29.5], "to_layer": "B.Cu", "tol_mm": 0.25},
+        {"kind": "waypoint", "pos": [40.0, 29.5], "tol_mm": 0.25},
+        {"kind": "via", "pos": [38.0, 29.5], "to_layer": "F.Cu", "tol_mm": 0.25},
+    ]
+    requests: list[RouteRequest] = []
+
+    def fake_route(req, data=None, *, cancel=None):
+        requests.append(req)
+        return _fake_route_follow(req, data)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", fake_route)
+    _allow_vias(monkeypatch)
+
+    preflight = _preflight(tools, plan["plan_id"], board_copy, selector={"subnet_ids": [vcc_id]})
+    assert preflight["success"] is True, preflight
+    assert requests[-1].clearance == pytest.approx(0.27)
+    assert requests[-1].width == pytest.approx(0.3)
+    assert requests[-1].soft_corridor is not None
+
+    override_preflight = _preflight(
+        tools,
+        plan["plan_id"],
+        board_copy,
+        selector={"subnet_ids": [vcc_id]},
+        overrides={vcc_id: {"waypoints": vcc_override}},
+    )
+    assert override_preflight["success"] is True, override_preflight
+    assert requests[-1].clearance == pytest.approx(0.27)
+    assert requests[-1].soft_corridor is None
+    assert requests[-1].waypoints
+
+    gnd_override = entries["GND"]["anchors"]
+    override_execute = _execute(
+        tools,
+        plan["plan_id"],
+        board_copy,
+        selector={"subnet_ids": [gnd_id]},
+        overrides={gnd_id: {"waypoints": gnd_override}},
+    )
+    assert override_execute["success"] is True, override_execute
+    assert override_execute["written_ids"] == [gnd_id]
+    assert requests[-1].clearance == pytest.approx(0.27)
+    assert requests[-1].width == pytest.approx(0.3)
+    assert requests[-1].soft_corridor is None
+
+    replanned = _replan(
+        tools,
+        plan["plan_id"],
+        board_copy,
+        subnet_ids=[vcc_id],
+        options={"max_iterations": 2},
+    )
+    assert replanned["success"] is True, replanned
+    assert replanned["options"]["clearance_mm"] == pytest.approx(0.27)
+    assert replanned["options"]["track_width_mm"] == pytest.approx(0.3)
+    plan_obj = routing_tools._ROUTE_PLANS[plan["plan_id"]]
+    assert plan_obj.options["clearance_mm"] == pytest.approx(0.27)
+    assert plan_obj.options["track_width_mm"] == pytest.approx(0.3)
+
+    post_replan_preflight = _preflight(
+        tools, plan["plan_id"], board_copy, selector={"subnet_ids": [vcc_id]}
+    )
+    assert post_replan_preflight["success"] is True, post_replan_preflight
+    assert requests[-1].clearance == pytest.approx(0.27)
+    assert requests[-1].width == pytest.approx(0.3)
+    assert requests[-1].soft_corridor is not None
+
+    executed = _execute(tools, plan["plan_id"], board_copy, selector={"subnet_ids": [vcc_id]})
+    assert executed["success"] is True, executed
+    assert executed["written_ids"] == [vcc_id]
+    assert requests[-1].clearance == pytest.approx(0.27)
+    assert requests[-1].width == pytest.approx(0.3)
+    assert requests[-1].soft_corridor is not None
+
+
 def test_preflight_catches_planning_unrouted_and_pns_unrealizable_guides(
     monkeypatch, tools, board_copy, tmp_path
 ):

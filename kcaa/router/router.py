@@ -135,7 +135,7 @@ class ProFileMissing(RuntimeError):
 
     The router needs the project file to look up netclass settings for
     width/clearance. Either create the project file in KiCad, or pass
-    ``width=`` explicitly in :class:`RouteRequest`.
+    ``width=`` and ``clearance=`` explicitly in :class:`RouteRequest`.
     """
 
 
@@ -187,6 +187,17 @@ class RouteRequest:
             explicit tuple to restrict transitions (e.g. to forbid inner-
             layer vias on a 4-layer board).
         width: Track width; ``None`` -> resolve from netclass.
+        clearance: Optional explicit minimum clearance (mm).  When
+            ``None`` (default) clearance resolves only from the board's
+            effective design rules, preserving the historical fail-loud
+            behavior.  When provided and project rules resolve, the
+            effective clearance is ``max(project_clearance, clearance)``
+            (never smaller than either source).  When project rules are
+            missing/unavailable (for example a reference board copied
+            without its ``.kicad_pro``, or a project with no design-rules
+            section), the explicit value is used directly.  A malformed or
+            corrupt ``.kicad_pro`` still fails loudly rather than falling
+            back.  Must be a positive finite non-boolean number.
         via_cost: Distance-equivalent penalty for taking a via edge in
             multi-layer A*.  Higher values discourage unnecessary stack
             vias.  Default 2.0 mm.
@@ -230,10 +241,13 @@ class RouteRequest:
             (required with the matching ``*_xy``; invalid without it).
             The route's ``via_pairs`` still govern layer transitions.
 
-        Clearing / via sizing / corner shape are NOT request knobs: they
-        are always resolved from the board's design rules and netclasses
-        (``clearance``, ``via_diameter``/``via_drill``) or fixed engine
-        defaults (mitered45 corners, default grid, shove enabled).
+        Via sizing and corner shape are not request knobs: they resolve
+        from the board's design rules and netclasses
+        (``via_diameter``/``via_drill``) or fixed engine defaults
+        (mitered45 corners, default grid, shove enabled).  Track width
+        resolves from the netclass when ``width`` is ``None``; clearance
+        resolves from the design rules or the explicit ``clearance``
+        field with ``max(project, explicit)`` precedence.
     """
 
     pcb_path: str
@@ -245,6 +259,7 @@ class RouteRequest:
     layer_hint: str | None = None
     via_pairs: tuple[tuple[str, str], ...] = (("F.Cu", "B.Cu"),)
     width: float | None = None  # if None, use DRC default for the net
+    clearance: float | None = None  # explicit min clearance (mm); None = DRC only
     via_cost: float = 2.0  # mm penalty per via edge
     turn_penalty: float = 0.3  # mm penalty per direction change; 0 disables
     algorithm: str = "astar"  # astar (grid A*) | pns (walkaround + shove); tool layer picks pns for vision models
@@ -410,6 +425,8 @@ def auto_route_pair(
             each candidate's own failure.
         RouteCancelled: If *cancel* was set at a checkpoint.
     """
+    # Validate the explicit clearance before any board/project lookup.
+    _validate_request_clearance(req)
     # A virtual endpoint is a coordinate, not a pad: it carries no
     # ``ref``/``pad`` lookup and must name its layer explicitly.
     _validate_virtual_endpoints(req)
@@ -528,10 +545,30 @@ def auto_route_pair(
                 f"Cannot determine track width for net {req.net!r}: {exc}. "
                 f"Pass width= explicitly in RouteRequest to skip DRC lookup."
             ) from exc
+    explicit_clearance = float(req.clearance) if req.clearance is not None else None
+    malformed = _project_file_parse_error(req.pcb_path)
+    if malformed is not None:
+        raise RouteFailure(
+            "Cannot determine clearance: the project file is malformed "
+            f"({malformed}); fix or remove the .kicad_pro instead of "
+            "bypassing its design rules."
+        )
     try:
-        clearance = _default_clearance(req.pcb_path, net=req.net)
+        project_clearance = _default_clearance(req.pcb_path, net=req.net)
     except (ProFileMissing, ProFileMalformed, DesignRulesUnavailable) as exc:
-        raise RouteFailure(f"Cannot determine clearance: {exc}.") from exc
+        if explicit_clearance is None:
+            raise RouteFailure(
+                f"Cannot determine clearance: {exc}. "
+                "Pass clearance= explicitly in RouteRequest (or options.clearance_mm "
+                "in a route plan) to route without project design rules."
+            ) from exc
+        clearance = explicit_clearance
+    else:
+        clearance = (
+            project_clearance
+            if explicit_clearance is None
+            else max(project_clearance, explicit_clearance)
+        )
     via_diameter = _resolve_via_diameter(req.pcb_path, net=req.net)
     via_drill = _resolve_via_drill(req.pcb_path, net=req.net)
 
@@ -4482,6 +4519,17 @@ def _endpoint_union_bbox(
     )
 
 
+def _validate_request_clearance(req: RouteRequest) -> None:
+    """Validate an optional explicit clearance before any DRC lookup."""
+    value = req.clearance
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RouteFailure(f"clearance must be a positive finite number, got {value!r}")
+    if not math.isfinite(value) or value <= 0.0:
+        raise RouteFailure(f"clearance must be a positive finite number, got {value!r}")
+
+
 def _validate_virtual_endpoints(req: RouteRequest) -> None:
     """Validate the coordinate/layer pairing of virtual endpoints."""
     for label, xy, layer in (
@@ -4898,6 +4946,67 @@ def _default_track_width(pcb_path: str, net: str) -> float:
     if "Default" in nc_widths:
         return nc_widths["Default"]
     raise NetClassUnresolved(net, pro_path)
+
+
+def _invalid_design_rule_value(rules: dict, pro_path: str) -> str | None:
+    """Return a malformed-project description for an invalid numeric rule."""
+    from kcaa.utils.pcb_design_rules import _DESIGN_RULE_FIELD_MAP
+
+    for key in _DESIGN_RULE_FIELD_MAP.values():
+        if key not in rules:
+            continue
+        value = rules[key]
+        valid = not isinstance(value, bool) and (
+            (isinstance(value, int) and value >= 0)
+            or (isinstance(value, float) and math.isfinite(value) and value >= 0)
+        )
+        if not valid:
+            return (
+                f"{pro_path}: board.design_settings.rules.{key} "
+                f"is not a non-negative finite number: {value!r}"
+            )
+    return None
+
+
+def _project_file_parse_error(pcb_path: str) -> str | None:
+    """Describe an unreadable/malformed existing ``.kicad_pro``.
+
+    Returns ``None`` only when no project file exists, or when the project
+    parses as a JSON object with absent or well-formed nested board sections.
+    Explicitly ``null``/non-object nested sections and non-numeric known
+    design-rule values are malformed and must fail loudly instead of falling
+    back to explicit clearance.
+    """
+    pro_path = _project_file_for(pcb_path)
+    if pro_path is None or not os.path.exists(pro_path):
+        return None
+    try:
+        with open(pro_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except UnicodeDecodeError as exc:
+        return f"{pro_path}: invalid UTF-8: {exc}"
+    except json.JSONDecodeError as exc:
+        return f"{pro_path}: invalid JSON: {exc}"
+    except OSError as exc:
+        return f"{pro_path}: cannot read: {exc}"
+    if not isinstance(data, dict):
+        return f"{pro_path}: top-level JSON is not an object"
+    if "board" not in data:
+        return None
+    board = data["board"]
+    if not isinstance(board, dict):
+        return f"{pro_path}: board is not an object"
+    if "design_settings" not in board:
+        return None
+    design_settings = board["design_settings"]
+    if not isinstance(design_settings, dict):
+        return f"{pro_path}: board.design_settings is not an object"
+    if "rules" not in design_settings:
+        return None
+    rules = design_settings["rules"]
+    if not isinstance(rules, dict):
+        return f"{pro_path}: board.design_settings.rules is not an object"
+    return _invalid_design_rule_value(rules, pro_path)
 
 
 def _default_clearance(pcb_path: str, net: str | None = None) -> float:

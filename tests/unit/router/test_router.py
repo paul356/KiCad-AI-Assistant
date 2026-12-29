@@ -436,12 +436,12 @@ def test_auto_route_pair_translates_pro_missing_into_route_failure(
     assert "width=" in msg  # the hint to pass width= explicitly
 
 
-def test_auto_route_pair_explicit_width_still_needs_pro_for_clearance(
+def test_auto_route_pair_explicit_width_still_needs_clearance_source(
     tmp_path: Path, isolated_project_search
 ) -> None:
-    """Clearance is no longer a request knob: even with width= passed
-    explicitly, a missing .kicad_pro blocks routing because clearance
-    always comes from the design rules."""
+    """Passing width= explicitly still needs a clearance source: with no
+    .kicad_pro and no explicit clearance, routing fails with an actionable
+    error that names both the request field and the plan option."""
     src = _fixture_pcb()
     dst = tmp_path / "board.kicad_pcb"
     dst.write_text(Path(src).read_text())
@@ -458,7 +458,193 @@ def test_auto_route_pair_explicit_width_still_needs_pro_for_clearance(
     )
     with pytest.raises(RouteFailure) as excinfo:
         auto_route_pair(req)
-    assert "clearance" in str(excinfo.value).lower()
+    msg = str(excinfo.value)
+    assert "clearance" in msg.lower()
+    assert "clearance=" in msg
+    assert "options.clearance_mm" in msg
+
+
+def test_auto_route_pair_routes_without_pro_using_explicit_clearance(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    """A board copied without its .kicad_pro routes when width and clearance
+    are explicit; the missing project no longer blocks Stage C."""
+    src = _fixture_pcb()
+    dst = tmp_path / "board.kicad_pcb"
+    dst.write_text(Path(src).read_text())
+    # Deliberately no .kicad_pro next to the board.
+
+    req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        clearance=0.2,
+    )
+    result = auto_route_pair(req)
+    assert result.segments
+
+
+def test_auto_route_pair_uses_explicit_clearance_when_design_rules_section_missing(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    """A valid project with no design_rules section is the same explicit
+    fallback case as a missing project."""
+    src = _fixture_pcb()
+    dst = tmp_path / "board.kicad_pcb"
+    dst.write_text(Path(src).read_text())
+    (tmp_path / "board.kicad_pro").write_text(json.dumps({"net_settings": {}}))
+
+    req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        clearance=0.2,
+    )
+    result = auto_route_pair(req)
+    assert result.segments
+
+
+@pytest.mark.parametrize(
+    "pro_text",
+    [
+        "{not valid json",
+        "[1, 2, 3]",
+        '{"board": "corrupt"}',
+        '{"board": null}',
+        '{"board": {"design_settings": null}}',
+        '{"board": {"design_settings": {"rules": null}}}',
+        '{"board": {"design_settings": {"rules": {"min_clearance": "oops"}}}}',
+        '{"board": {"design_settings": {"rules": {"min_clearance": null}}}}',
+        '{"board": {"design_settings": {"rules": {"min_clearance": 0.2, '
+        '"min_copper_edge_clearance": "oops"}}}}',
+    ],
+)
+@pytest.mark.parametrize("explicit_clearance", [None, 0.2])
+def test_auto_route_pair_rejects_malformed_project(
+    tmp_path: Path,
+    isolated_project_search,
+    pro_text: str,
+    explicit_clearance: float | None,
+) -> None:
+    """A corrupt .kicad_pro is never silently bypassed by explicit clearance."""
+    src = _fixture_pcb()
+    dst = tmp_path / "board.kicad_pcb"
+    dst.write_text(Path(src).read_text())
+    (tmp_path / "board.kicad_pro").write_text(pro_text)
+
+    req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        clearance=explicit_clearance,
+    )
+    with pytest.raises(RouteFailure, match="project file is malformed"):
+        auto_route_pair(req)
+
+
+def test_auto_route_pair_rejects_invalid_utf8_project(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    """An unreadable non-UTF-8 .kicad_pro fails as malformed, not a raw decode error."""
+    src = _fixture_pcb()
+    dst = tmp_path / "board.kicad_pcb"
+    dst.write_text(Path(src).read_text())
+    (tmp_path / "board.kicad_pro").write_bytes(b"\xff\xfe\x00\x00")
+
+    req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        clearance=0.2,
+    )
+    with pytest.raises(RouteFailure, match="project file is malformed"):
+        auto_route_pair(req)
+
+
+@pytest.mark.parametrize("bad", [0, -0.1, float("nan"), float("inf"), True, "0.2"])
+def test_auto_route_pair_rejects_invalid_explicit_clearance(bad) -> None:
+    req = RouteRequest(
+        pcb_path="unused",
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        clearance=bad,
+    )
+    with pytest.raises(RouteFailure, match="clearance must be a positive finite number"):
+        auto_route_pair(req)
+
+
+def _make_clearance_blocked_board(tmp_path: Path, project_clearance: float) -> str:
+    pcb_path = Path(_make_clear_board(tmp_path))
+    _write_min_pro(pcb_path, clearance=project_clearance)
+    block = """\t(footprint "BLOCK"
+\t\t(layer "F.Cu")
+\t\t(at 46.0 32.0 0.0)
+\t\t(property "Reference" "U1")
+\t\t(pad "1" smd rect
+\t\t\t(at 0.0 0.0)
+\t\t\t(size 4.0 4.0)
+\t\t\t(layers "F.Cu" "F.Mask")
+\t\t\t(net "OTHER")
+\t\t)
+\t)
+"""
+    text = pcb_path.read_text()
+    pcb_path.write_text(text.replace("\t(gr_rect", block + "\t(gr_rect"))
+    return str(pcb_path)
+
+
+@pytest.mark.parametrize(
+    ("project_clearance", "explicit_clearance"),
+    [(0.1, 0.35), (0.35, 0.1)],
+)
+def test_explicit_clearance_precedence_uses_max(
+    tmp_path: Path, project_clearance: float, explicit_clearance: float
+) -> None:
+    """Project and explicit clearance combine as max(), never min().
+
+    The PNS walkaround must keep the larger value from the obstacle pad.
+    """
+    from shapely.geometry import LineString
+
+    pcb = _make_clearance_blocked_board(tmp_path, project_clearance)
+    result = auto_route_pair(
+        RouteRequest(
+            pcb_path=pcb,
+            ref_a="R1",
+            pad_a="1",
+            ref_b="C1",
+            pad_b="1",
+            net="VCC",
+            width=0.2,
+            clearance=explicit_clearance,
+            via_pairs=(),
+            algorithm="pns",
+        )
+    )
+    expected = max(project_clearance, explicit_clearance)
+    blocker = _rounded_square((46.0, 32.0), 4.0)
+    for seg in result.segments:
+        line = LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])
+        assert line.distance(blocker) >= expected - 0.01
 
 
 def test_final_path_drc_rejects_adjusted_geometry_violation() -> None:
@@ -5196,7 +5382,9 @@ def test_public_router_signatures_unchanged() -> None:
     virtual endpoints (``start_xy``/``end_xy`` and their layers), which is
     the authorized Stage-C extension; every real-pad request leaves them
     unset and takes the historical path.  #540 adds the optional
-    ``soft_corridor`` request field for coarse Stage-C guidance."""
+    ``soft_corridor`` request field for coarse Stage-C guidance.  #552
+    adds the optional ``clearance`` field (default None preserves manual
+    primitive DRC lookup; Stage C plan requests pass ``clearance_mm``)."""
     import dataclasses
     import inspect
 
@@ -5225,6 +5413,7 @@ def test_public_router_signatures_unchanged() -> None:
         "layer_hint",
         "via_pairs",
         "width",
+        "clearance",
         "via_cost",
         "turn_penalty",
         "algorithm",
