@@ -26,12 +26,14 @@ from kcaa.tools.pcb_zone_tools import _parse_zone
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 KICAD10_BOARD = FIXTURE_DIR / "minimal_kicad10.kicad_pcb"
+FOOTPRINT_TSTAMP_BOARD = FIXTURE_DIR / "kicad10_footprint_local_tstamp.kicad_pcb"
 UNSUPPORTED_DIR = FIXTURE_DIR / "unsupported_format"
 KICAD7_BOARD = UNSUPPORTED_DIR / "kicad7_numbered_nets.kicad_pcb"
 KICAD8_BOARD = UNSUPPORTED_DIR / "kicad8_numbered_nets.kicad_pcb"
 MASQUERADE_NUMBERED = UNSUPPORTED_DIR / "kicad10_masquerade_numbered_nets.kicad_pcb"
 MASQUERADE_ZONE_NUMBERED = UNSUPPORTED_DIR / "kicad10_masquerade_zone_numbered_net.kicad_pcb"
 MASQUERADE_TSTAMP = UNSUPPORTED_DIR / "kicad10_masquerade_zone_tstamp.kicad_pcb"
+MASQUERADE_OBJECT_TSTAMP = UNSUPPORTED_DIR / "kicad10_masquerade_object_tstamp.kicad_pcb"
 
 UTC = "1e08b401-2611-467f-9f96-aea85e324fd5"
 SECOND_UUID = "c4f6bbf4-adaf-420b-8018-83250cf554c0"
@@ -216,6 +218,14 @@ UNSUPPORTED_CASES = [
             "dialects": {"zone_tstamp_id"},
         },
         id="masquerade-zone-tstamp",
+    ),
+    pytest.param(
+        MASQUERADE_OBJECT_TSTAMP,
+        {
+            "board_version": 20260206,
+            "dialects": {"tstamp_id"},
+        },
+        id="masquerade-object-tstamp",
     ),
 ]
 
@@ -637,6 +647,66 @@ def test_valid_kicad10_fixture_routing_plan_and_preflight(routing_tools):
     )
     assert preflight.get("success") is True, preflight
     assert preflight.get("dry_run") is True
+
+
+def test_footprint_local_tstamp_board_accepted_by_routing_and_query(
+    routing_tools, query_tools, tmp_path
+):
+    board = _copy_board(tmp_path, FOOTPRINT_TSTAMP_BOARD)
+    snapshot = _snapshot(board)
+
+    ratsnest = _run(query_tools["get_ratsnest"](pcb_path=str(board), ctx=None))
+    assert ratsnest.get("success") is not False, ratsnest
+    assert ratsnest.get("reason") != "unsupported_board_format", ratsnest
+    assert ratsnest["fully_routed"] is False
+    # The routed GND segment leaves only the VCC pads unconnected.
+    assert {item["net"] for item in ratsnest["unconnected"]} == {"VCC"}
+
+    planned = _run(routing_tools["pcb_route_plan"](str(board), nets=["VCC"], options=_options()))
+    assert planned.get("success") is True, planned
+    assert planned.get("reason") != "unsupported_board_format", planned
+    assert planned["summary"]["assigned"] >= 1
+
+    default_plan = _run(routing_tools["pcb_route_plan"](str(board), options=_options()))
+    assert default_plan.get("success") is True, default_plan
+    assert default_plan.get("reason") != "unsupported_board_format", default_plan
+
+    _assert_untouched(board, snapshot)
+    assert not list((tmp_path / "route-checkpoints").rglob("*.json"))
+
+
+def test_footprint_local_tstamp_board_accepted_by_review_tools(review_tools, monkeypatch, tmp_path):
+    import kcaa.tools.review_tools as review_module
+
+    board = _copy_board(tmp_path, FOOTPRINT_TSTAMP_BOARD)
+    snapshot = _snapshot(board)
+    drc_calls: list[str] = []
+
+    def fake_drc(pcb_path, **kwargs):
+        drc_calls.append(pcb_path)
+        return {
+            "success": True,
+            "violations": [],
+            "violation_count": 0,
+            "error_count": 0,
+            "warning_count": 0,
+            "exclusion_count": 0,
+            "kicad_version": "10.0.8",
+        }
+
+    monkeypatch.setattr(review_module, "run_drc_headless", fake_drc)
+
+    placement = _run(review_tools["pcb_review_placement"](pcb_path=str(board)))
+    assert placement.get("success") is True, placement
+    assert placement.get("reason") != "unsupported_board_format", placement
+    assert "legality" in placement
+
+    routing = _run(review_tools["pcb_review_routing"](pcb_path=str(board)))
+    assert routing.get("success") is True, routing
+    assert routing.get("reason") != "unsupported_board_format", routing
+    assert routing.get("drc", {}).get("success") is True, routing
+    assert drc_calls == [str(board)]
+    _assert_untouched(board, snapshot)
 
 
 # ---------------------------------------------------------------------------

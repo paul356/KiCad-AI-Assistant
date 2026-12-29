@@ -21,8 +21,9 @@ tools: [get_board_info, list_footprints, get_footprint, list_nets, list_vias]
 4. Call **list_nets** to enumerate nets with their pad counts
    (``classify=True`` adds netclass/type).  **list_vias** accepts a
    ``net`` filter.  KiCad 10 boards only: a pre-KiCad-10 board (old version
-   header, numbered net references, or ``(tstamp ...)`` zone ids) returns
-   ``success: false``, ``reason: "unsupported_board_format"`` with
+   header, numbered net references, or board/object-level ``(tstamp ...)``
+   ids outside footprints; footprint-local legacy tstamp tokens are ignored)
+   returns ``success: false``, ``reason: "unsupported_board_format"`` with
    ``board_version``/``format_dialect`` instead of an empty list.
 5. Call **get_ratsnest** to identify unconnected pads.  It rejects unsupported
    pre-KiCad-10 formats the same way (never reports ``fully_routed: true`` for

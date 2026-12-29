@@ -8,10 +8,12 @@ with its own evidence.
 
 **Board format policy:** the PCB routing and shared net/zone query tools
 support **KiCad 10 boards only**; legacy boards are never converted.  A board
-with a pre-KiCad-10 version, numbered net references, or `(tstamp ...)` zone
-ids returns a structured `unsupported_board_format` error (with
+with a pre-KiCad-10 version, numbered net references, or board/object-level
+`(tstamp ...)` ids outside footprints (zone tstamps included) returns a
+structured `unsupported_board_format` error (with
 `board_version`/`format_dialect`) instead of a partial or vacuous result, and
-no board/`.bak`/checkpoint is written.  `list_zones` returns only zones with a
+no board/`.bak`/checkpoint is written.  Legacy footprint-local `(tstamp ...)`
+tokens from allowed `.kicad_mod` seeds are ignored.  `list_zones` returns only zones with a
 valid stable `(uuid "...")`; `delete_zone` refuses empty/whitespace,
 duplicate/ambiguous and unknown ids without writing.  A zero-subnet route
 plan executes as a no-op with no checkpoint.
