@@ -200,7 +200,7 @@ needed, executes the selected subset, and reviews DRC separately with
 (project rule or default 0.5 mm), while `pcb_route_diff_pair` remains
 outside #560's Stage-C edge enforcement (envelope-only corridor and
 project edge clearance on paired vias only; see the manual/diff-pair
-scope note above).
+scope note below).
 
 The default contract is **net/subnet-level soft intent**: the plan reports
 ordered coarse region corridors, the corridor's layer sequence and a via
@@ -1049,7 +1049,7 @@ taxonomy.  Non-goals and remaining follow-ups:
   planning fixes, strict boolean option validation (`StrictBool`) and
   version `0.2.17`; no automatic DRC→rework loop, manual routing primitives
   with the pad-to-pad/points edge-clearance behavior above, and no one-shot
-  convergence requirement remain the scope boundaries above.
+  convergence requirement remain the scope boundaries listed here.
 
 ## Measuring copper length
 
