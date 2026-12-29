@@ -669,7 +669,8 @@ result = await pcb_route_execute(
   connected `#steiner` branch group (the same
   `_plan_steiner_groups` grouping used by plan/replan) are routed
   sequentially against one working in-memory board snapshot (the base
-  board plus earlier legs' staged copper and shove displacements), staged
+  board plus earlier legs' staged copper and shove displacements, visible
+  to later-leg via placement and via-check validation as well), staged
   together (segments, arcs, vias and displaced tracks) and committed in
   **one** `_commit_board_with_postcheck` call: one save, one pre-write
   identity check and one branch-level postcheck.  Intermediate
@@ -688,8 +689,12 @@ result = await pcb_route_execute(
   no isolated new island; a net with zero initial copper may form one
   island), that every resolved real plan pad centre and synthetic
   `#steiner` point is connected to one common anchor per net, and that no
-  newly staged track/arc endpoint is dangling; per-leg
-  corridor/layer/via/waypoint checks still run before staging.  A group is
+  newly staged track/arc endpoint is dangling, with expected plan points
+  preserving allowed copper layers (through-hole/multilayer pads accept
+  their copper layers; a via may join an endpoint layer it spans; a
+  wrong-layer free endpoint at a planned point is rejected before any
+  checkpoint/write); per-leg corridor/layer/via/waypoint checks still run
+  before staging.  A group is
   all-or-nothing:
   * a selector that omits group legs returns `route-failure` with
     `reason_code`/`failure_category: "steiner_branch_partial_selection"`

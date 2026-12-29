@@ -149,7 +149,8 @@ plan executes as a no-op with no checkpoint.
      write nothing.  Synthetic Steiner branch groups execute atomically:
      all legs are routed sequentially on one working in-memory board
      snapshot (including earlier legs' staged copper and shove
-     displacements), staged together and committed in one save with a
+     displacements, visible to later via placement/validation), staged
+     together and committed in one save with a
      combined foreign-net clearance/same-net-overlap audit and a
      branch-level postcheck (staged leg coverage, copper island partition,
      all resolved plan pad/Steiner endpoints connected; no isolated new

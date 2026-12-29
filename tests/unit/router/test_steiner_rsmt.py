@@ -258,6 +258,25 @@ def _write_multilayer_branch_steiner_board(tmp_path: Path) -> Path:
     return path
 
 
+def _write_shove_before_via_branch_steiner_board(tmp_path: Path) -> Path:
+    """Multilayer branch whose trunk shove clears a later leg's via site.
+
+    A B.Cu FOREIGN track at x=49.75 (y 45.4..46.2) initially overlaps the
+    ``S2->Q3`` automatic via site at (50.3, 46.3).  The first group leg
+    ``S1->S2`` on B.Cu shoves that track left to x~49.54, clearing the site
+    once later legs use the same working snapshot for via placement/checks.
+    """
+    path = _write_multilayer_branch_steiner_board(tmp_path)
+    text = path.read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    foreign = (
+        "\t(segment (start 49.75 45.4) (end 49.75 46.2) "
+        '(width 0.25) (layer "B.Cu") (net "FOREIGN"))\n'
+    )
+    path.write_text(text[:-1] + foreign + ")\n", encoding="utf-8")
+    return path
+
+
 def _assign(path: Path, *, nets: list[str] | None = None, max_iterations: int = 30) -> dict:
     return assign_subnets(
         str(path),

@@ -355,11 +355,13 @@ instead of relying on any automatic repair:
    Synthetic Steiner branch groups execute atomically: all legs of a
    connected `#steiner` group are routed sequentially on one working
    in-memory board snapshot (including earlier legs' staged copper and
-   shove displacements), staged together and committed in one save after a
-   combined foreign-net clearance/same-net-overlap audit and a branch-level
-   postcheck (staged leg coverage, copper island partition, all resolved
-   plan pad/Steiner endpoints connected; no isolated new island/dangling
-   group endpoint); intermediate `#steiner->#steiner` legs are never
+   shove displacements, visible to later via placement/validation), staged
+   together and committed in one save after a combined foreign-net
+   clearance/same-net-overlap audit and a branch-level postcheck (staged
+   leg coverage, copper island partition, all resolved plan pad/Steiner
+   endpoints connected with layer-aware expected endpoints; no isolated
+   new island/dangling group endpoint; wrong-layer free endpoints rejected
+   precommit); intermediate `#steiner->#steiner` legs are never
    written alone.  Groups
    are all-or-nothing: partial selection returns per-selected-leg
    `route-failure`/`steiner_branch_partial_selection`; a leg `skip: true`

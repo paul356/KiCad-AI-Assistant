@@ -19,17 +19,28 @@ Batch routing is split into agent-guided steps:
   (``plan_id``) and an LLM-readable report with soft corridor intent,
   iteration control/trend, taxonomy-classified unroutable reasons and
   hotspot summaries.  Nothing is written.
-* ``pcb_route_preflight`` is the read-only PNS dry-run for selected plan
-  subnets (feasibility, blocking class, gates and evidence, no writes).
+* ``pcb_route_preflight`` is a read-only **per-entry** PNS dry run for
+  selected plan subnets (feasibility, blocking class, gates and evidence,
+  no writes).  It does not enforce execute-time Steiner branch-group
+  partial-selection/mixed/skip refusals or branch-level atomic
+  commit/postcheck parity; ``pcb_route_execute`` owns those rules.
 * ``pcb_route_replan`` selectively recomputes remaining/failed subnet
   guides on the current board without writing copper or changing plan
   identity.
 * ``pcb_route_execute`` runs Stage C only for a selected subset of a plan:
   each subnet's plan corridor (or a caller-supplied anchor override) is
-  translated into the PNS waypoint chain and routed once.  Successful
-  subnets are written atomically after an automatic pre-execute
-  checkpoint; failures, corridor exits and via violations are returned as
-  structured per-subnet evidence for the agent to review and repair.
+  translated into the PNS waypoint chain and routed once.  Connected
+  synthetic ``#steiner`` Steiner branch groups execute all-or-nothing:
+  all group legs are routed sequentially on one in-memory working snapshot
+  (earlier staged copper and shove displacements are visible to later
+  legs, including via selection/validation), then staged together and
+  committed in one save after a combined clearance/overlap audit and a
+  branch-level postcheck (staged-leg coverage, copper island partition,
+  all resolved plan pad/Steiner endpoints, layer-aware endpoint support,
+  and dangling-endpoint rejection).  Successful subnets are written
+  atomically after an automatic pre-execute checkpoint; failures,
+  corridor exits and via violations are returned as structured per-subnet
+  evidence for the agent to review and repair.
 
 There is no automatic DRC loop or internal re-negotiation/retry: planning,
 preflight, review, execution, selective replan and independent DRC review
@@ -3530,6 +3541,7 @@ def _stage_steiner_group_legs(
             overrides.get(member_sid),
             working_data,
             cancel,
+            snapshot_vias=True,
         )
         if leg_failure is None and staged is None:
             leg_failure = _execution_result_stub(
@@ -3580,9 +3592,17 @@ def _steiner_group_plan_points(
     pcb_path: str,
     data: list,
     entries: Sequence[dict[str, Any]],
-) -> tuple[dict[str, list[tuple[float, float, str, str]]], str | None]:
-    """Resolve every plan group endpoint (real pads and synthetic Steiner points)."""
-    points_by_net: dict[str, list[tuple[float, float, str, str]]] = {}
+) -> tuple[dict[str, list[tuple[float, float, str, frozenset[str], str]]], str | None]:
+    """Resolve plan group endpoints with their anchor and allowed copper layers.
+
+    Each point is ``(x, y, path_layer, allowed_layers, label)``.  Real pads
+    use every copper layer their resolved pad carries (for example all
+    copper layers of a through-hole pad), while synthetic ``#steiner``
+    points use the path endpoint's layer.  A via at the point can still
+    join another layer through the separate same-net via support check.
+    """
+    points_by_net: dict[str, list[tuple[float, float, str, frozenset[str], str]]] = {}
+    geom: Any = None
     for entry in entries:
         if not isinstance(entry, dict):
             return {}, "Steiner branch plan entry is not a dict"
@@ -3611,13 +3631,27 @@ def _steiner_group_plan_points(
                         "cannot be resolved on the final board",
                     )
                 xy = (float(center[0]), float(center[1]))
+                if geom is None:
+                    geom = _build_geometry(pcb_path, data)
+                pad_layers: set[str] = set()
+                for pad in geom.pads.get(net, ()):
+                    if (
+                        pad.ref == ref
+                        and pad.number == pad_name
+                        and math.hypot(pad.x - xy[0], pad.y - xy[1])
+                        <= _STEINER_GROUP_ENDPOINT_TOL_MM
+                    ):
+                        pad_layers.update(pad.layers)
+                allowed_layers = frozenset(pad_layers) if pad_layers else frozenset({layer})
+            else:
+                allowed_layers = frozenset({layer})
             if layer is None:
                 return (
                     {},
                     f"Steiner branch plan endpoint {key} for {sid!r} has no copper layer",
                 )
             points_by_net.setdefault(net, []).append(
-                (float(xy[0]), float(xy[1]), layer, f"{sid}:{key}")
+                (float(xy[0]), float(xy[1]), layer, allowed_layers, f"{sid}:{key}")
             )
     return points_by_net, None
 
@@ -3779,8 +3813,20 @@ def _steiner_group_dangling_error(
     staged_legs: Sequence[_StagedRouteLeg],
     final_data: list,
     plan_entries: Sequence[dict[str, Any]],
+    *,
+    wrong_layer_only: bool = False,
 ) -> str | None:
-    """Reject any free end on newly staged group track/arc copper."""
+    """Reject any free end on newly staged group track/arc copper.
+
+    Expected plan endpoints carry their allowed copper layers.  A generated
+    segment/arc endpoint is only accepted at a planned point when its own
+    layer is allowed there (or it is otherwise supported by same-net copper
+    on that layer, including a via that legitimately joins layers).
+    ``wrong_layer_only`` restricts the scan to endpoints that coincide with
+    a planned point but use a disallowed layer, allowing the group precommit
+    check to reject the wrong-layer anchor before any checkpoint/write while
+    keeping ordinary dangling detection in the branch-level postcheck.
+    """
     points_by_net, err = _steiner_group_plan_points(pcb_path, final_data, plan_entries)
     if err is not None:
         return f"post-write connectivity check failed: {err}"
@@ -3794,7 +3840,7 @@ def _steiner_group_dangling_error(
         layer: str,
         x: float,
         y: float,
-        expected: Sequence[tuple[float, float]],
+        expected: Sequence[tuple[float, float, frozenset[str], str]],
         *,
         skip_segment: tuple[str, str, tuple[float, float], tuple[float, float], float]
         | None = None,
@@ -3803,8 +3849,11 @@ def _steiner_group_dangling_error(
         ]
         | None = None,
     ) -> bool:
-        for ex, ey in expected:
-            if math.hypot(x - ex, y - ey) <= _STEINER_GROUP_ENDPOINT_TOL_MM:
+        for ex, ey, allowed_layers, _label in expected:
+            if (
+                layer in allowed_layers
+                and math.hypot(x - ex, y - ey) <= _STEINER_GROUP_ENDPOINT_TOL_MM
+            ):
                 return True
         point = Point(x, y)
         for pad in geom.pads.get(net, ()):
@@ -3864,9 +3913,40 @@ def _steiner_group_dangling_error(
                 return True
         return False
 
+    def _planned_layers_note(
+        expected: Sequence[tuple[float, float, frozenset[str], str]], x: float, y: float
+    ) -> str:
+        planned = sorted(
+            {
+                allowed
+                for ex, ey, allowed_layers, _label in expected
+                if math.hypot(x - ex, y - ey) <= _STEINER_GROUP_ENDPOINT_TOL_MM
+                for allowed in allowed_layers
+            }
+        )
+        if not planned:
+            return ""
+        return f"; planned endpoint layer(s): {', '.join(planned)}"
+
+    def _wrong_layer_anchor(
+        layer: str,
+        x: float,
+        y: float,
+        expected: Sequence[tuple[float, float, frozenset[str], str]],
+    ) -> bool:
+        near = [
+            allowed_layers
+            for ex, ey, allowed_layers, _label in expected
+            if math.hypot(x - ex, y - ey) <= _STEINER_GROUP_ENDPOINT_TOL_MM
+        ]
+        return bool(near) and not any(layer in allowed for allowed in near)
+
     for leg in staged_legs:
         net = leg.net
-        expected = [(x, y) for x, y, _layer, _label in points_by_net.get(net, [])]
+        expected = [
+            (x, y, allowed_layers, label)
+            for x, y, _layer, allowed_layers, label in points_by_net.get(net, [])
+        ]
         for seg in leg.route_result.segments:
             skip_segment = (
                 seg.net,
@@ -3876,13 +3956,15 @@ def _steiner_group_dangling_error(
                 round(float(seg.width), 6),
             )
             for x, y in ((seg.x1, seg.y1), (seg.x2, seg.y2)):
-                if not _supported(
-                    net, seg.layer, float(x), float(y), expected, skip_segment=skip_segment
-                ):
+                fx, fy = float(x), float(y)
+                if wrong_layer_only and not _wrong_layer_anchor(seg.layer, fx, fy, expected):
+                    continue
+                if not _supported(net, seg.layer, fx, fy, expected, skip_segment=skip_segment):
                     return (
                         "post-write connectivity check failed: "
                         f"net {net!r} has a dangling group track endpoint at "
-                        f"({round(float(x), 4)}, {round(float(y), 4)}) on {seg.layer}"
+                        f"({round(fx, 4)}, {round(fy, 4)}) on {seg.layer}"
+                        f"{_planned_layers_note(expected, fx, fy)}"
                     )
         for arc in leg.route_result.arcs:
             skip_arc = (
@@ -3894,11 +3976,15 @@ def _steiner_group_dangling_error(
                 round(float(arc.width), 6),
             )
             for x, y in (arc.start, arc.end):
-                if not _supported(net, arc.layer, float(x), float(y), expected, skip_arc=skip_arc):
+                fx, fy = float(x), float(y)
+                if wrong_layer_only and not _wrong_layer_anchor(arc.layer, fx, fy, expected):
+                    continue
+                if not _supported(net, arc.layer, fx, fy, expected, skip_arc=skip_arc):
                     return (
                         "post-write connectivity check failed: "
                         f"net {net!r} has a dangling group arc endpoint at "
-                        f"({round(float(x), 4)}, {round(float(y), 4)}) on {arc.layer}"
+                        f"({round(fx, 4)}, {round(fy, 4)}) on {arc.layer}"
+                        f"{_planned_layers_note(expected, fx, fy)}"
                     )
     return None
 
@@ -3971,7 +4057,7 @@ def _steiner_group_connectivity_error(
                     end_layer=player,
                     data=final_data,
                 )
-                for px, py, player, _label in points_by_net.get(leg.net, [])
+                for px, py, player, _allowed, _label in points_by_net.get(leg.net, [])
             ):
                 return (
                     "post-write connectivity check failed: net "
@@ -3983,8 +4069,8 @@ def _steiner_group_connectivity_error(
     for net, points in points_by_net.items():
         if len(points) < 2:
             continue
-        ax, ay, alayer, alabel = points[0]
-        for px, py, player, plabel in points[1:]:
+        ax, ay, alayer, _aallowed, alabel = points[0]
+        for px, py, player, _pallowed, plabel in points[1:]:
             if not points_connected(
                 pcb_path,
                 net,
@@ -4044,6 +4130,8 @@ def _route_plan_entry_stage(
     override: dict[str, Any] | None,
     current_data: list,
     cancel: CancelToken,
+    *,
+    snapshot_vias: bool = False,
 ) -> tuple[_StagedRouteLeg | None, dict[str, Any] | None]:
     """Route and pre-validate one plan leg against the base board data.
 
@@ -4051,6 +4139,11 @@ def _route_plan_entry_stage(
     when routing, corridor, waypoint or via gates reject the leg.  The
     caller commits (or, for a Steiner branch group, stages together) only
     after every selected leg succeeds.
+
+    ``snapshot_vias`` is set by sequential Steiner branch staging so the
+    post-route proposed-via validation uses the working in-memory snapshot
+    (earlier staged copper/shoves); the non-group/preflight path keeps the
+    historical disk-based via validation.
     """
     sid = str(entry.get("subnet_id", ""))
     soft_corridor: dict[str, Any] | None = None
@@ -4233,7 +4326,10 @@ def _route_plan_entry_stage(
     ]
     if proposed:
         try:
-            violations = check_vias(plan.pcb_path, proposed, cancel=cancel)
+            if snapshot_vias:
+                violations = check_vias(plan.pcb_path, proposed, cancel=cancel, data=current_data)
+            else:
+                violations = check_vias(plan.pcb_path, proposed, cancel=cancel)
         except RouteCancelled:
             raise
         if violations:
@@ -4706,7 +4802,18 @@ def _execute_route_plan_sync(
                 clearance_mm,
             )
         )
-        precommit_error = coverage_error or clearance_error
+        wrong_layer_error = (
+            None
+            if coverage_error is not None or clearance_error is not None
+            else _steiner_group_dangling_error(
+                pcb_path,
+                staged_legs,
+                new_data,
+                expected_group_entries,
+                wrong_layer_only=True,
+            )
+        )
+        precommit_error = coverage_error or clearance_error or wrong_layer_error
         if precommit_error is not None:
             records = {}
             for member in group_selected:
@@ -4720,7 +4827,7 @@ def _execute_route_plan_sync(
                         failure_kind="steiner-branch-staging-incomplete",
                         suggestion=_STEINER_GROUP_RETRY_SUGGESTION,
                     )
-                else:
+                elif clearance_error is not None:
                     record = _steiner_group_failure_result(
                         member,
                         status="route-failure",
@@ -4732,6 +4839,15 @@ def _execute_route_plan_sync(
                             "(replan or route manually), then retry the complete branch; "
                             "no leg was written"
                         ),
+                    )
+                else:
+                    record = _steiner_group_failure_result(
+                        member,
+                        status="route-failure",
+                        reason=wrong_layer_error or "group endpoint has a disallowed layer",
+                        reason_code="steiner_branch_aborted",
+                        failure_kind="steiner-branch-invalid-endpoint-layer",
+                        suggestion=_STEINER_GROUP_RETRY_SUGGESTION,
                     )
                 records[member_sid] = (record, "failed")
             record_group(group_selected, records)
@@ -9330,8 +9446,9 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         groups used by plan/replan) execute atomically: all selected legs of
         a group are routed sequentially against one working in-memory board
         snapshot (base board plus earlier legs' staged copper and shove
-        displacements), their new copper (segments/arcs/vias and displaced
-        tracks) is staged together, and the whole branch is committed in
+        displacements, visible to later-leg via placement/validation), their
+        new copper (segments/arcs/vias and displaced tracks) is staged
+        together, and the whole branch is committed in
         **one** ``_commit_board_with_postcheck`` call (one save, one
         pre-write identity check, one branch-level postcheck).  Intermediate
         ``#steiner->#steiner`` legs are never written or connectivity-checked
@@ -9347,9 +9464,11 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         (no split, no increase, no isolated new island; zero-initial-copper
         nets may form one island), every resolved plan pad centre and
         synthetic Steiner point connects to one common anchor per net, and
-        no new track/arc endpoint is dangling; per-leg
-        corridor/layer/via/waypoint checks still run before staging.  A
-        group is all-or-nothing:
+        no new track/arc endpoint is dangling with allowed-layer-aware plan
+        endpoints (multilayer pads accept their copper layers, a via may
+        join a layer it spans, and a wrong-layer free endpoint at a planned
+        point is rejected precommit); per-leg corridor/layer/via/waypoint
+        checks still run before staging.  A group is all-or-nothing:
         * a selector omitting some legs returns ``route-failure`` with
           ``reason_code: "steiner_branch_partial_selection"`` for each
           selected leg and writes nothing;

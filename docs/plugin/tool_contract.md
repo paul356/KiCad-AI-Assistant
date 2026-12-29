@@ -1033,8 +1033,9 @@ Plan subnet IDs, pad resolution and validation (#553): a logical pin is one `(fo
 Atomic Steiner branch group execution (issue #559): all legs of each
 connected synthetic `#steiner` branch group (the same grouping used by
 plan/replan) are routed sequentially against one working in-memory board
-snapshot (base board plus earlier legs' staged copper/shove displacements),
-staged together (segments/arcs/vias and displaced tracks) and committed in
+snapshot (base board plus earlier legs' staged copper/shove displacements,
+visible to later via placement and via-check validation), staged together
+(segments/arcs/vias and displaced tracks) and committed in
 one `_commit_board_with_postcheck` call (one save, one backup path, one
 branch-level postcheck) — intermediate `#steiner->#steiner` legs are never
 written alone.  Before commit a defense-in-depth combined-board audit checks
@@ -1050,7 +1051,10 @@ group, copper-island partitioning for each involved net
 no isolated new island; zero-initial-copper nets may form one island), and
 that every resolved real plan pad centre and synthetic `#steiner` point is
 connected to one common anchor per net, with no dangling new track/arc
-endpoint; per-leg corridor/layer/via/waypoint checks remain.  Groups are
+endpoint and layer-aware expected endpoints (multilayer pads accept their
+copper layers, a via may join a layer it spans, and a wrong-layer free
+endpoint at a planned point is rejected precommit); per-leg
+corridor/layer/via/waypoint checks remain.  Groups are
 all-or-nothing:
 partial selector selection returns per-selected-leg `route-failure` with
 `reason_code`/`failure_category: "steiner_branch_partial_selection"`;
