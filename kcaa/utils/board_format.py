@@ -192,6 +192,12 @@ def detect_board_format_text(text: str) -> dict[str, Any] | None:
         if char.isspace():
             index += 1
             continue
+        if char == ";":
+            # sexpdata's default line comment: ``;`` outside a string skips
+            # everything through the end of the line, including parens/quotes.
+            newline = text.find("\n", index + 1)
+            index = length if newline == -1 else newline + 1
+            continue
         if char == "(":
             if not stack:
                 root_count += 1
@@ -231,7 +237,7 @@ def detect_board_format_text(text: str) -> dict[str, Any] | None:
         start = index
         while index < length:
             current = text[index]
-            if current.isspace() or current in '()"':
+            if current.isspace() or current in '()";':
                 break
             index += 1
         if index == start:
@@ -265,7 +271,13 @@ def load_supported_pcb(path: str) -> tuple[list[Any], dict[str, Any] | None]:
     issue = detect_board_format_text(raw)
     if issue is not None:
         return [], issue
-    return parse_pcb_text(raw, path), None
+    tree = parse_pcb_text(raw, path)
+    # Parsed-tree fallback: whatever the raw scanner skipped (comments,
+    # escaping edge cases) is caught before a caller can use the tree.
+    issue = detect_board_format(tree)
+    if issue is not None:
+        return [], issue
+    return tree, None
 
 
 def board_net_coverage(data: list[Any]) -> dict[str, Any]:

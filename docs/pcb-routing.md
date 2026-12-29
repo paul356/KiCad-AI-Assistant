@@ -36,9 +36,14 @@ review calls for a change.
   `clean` is `false`.
 * **Connectivity** — `compute_ratsnest(pcb_path)` reports unconnected pad
   pairs.  A connectivity error (for example `unsupported_board_format` from
-  zero net coverage) is returned explicitly and never becomes a vacuous
-  `clean: true` / `fully_routed: true` result; `connectivity.available` is
-  `false` with `fully_routed`/`unconnected_count` `null`.  `connectivity.by_net` groups them per net as
+  zero net coverage) makes `pcb_review_routing` return that error payload
+  directly: top-level `success: false`, `reason`, `error`,
+  `unconnected: []`, `unconnected_count: null`, `fully_routed: false` (no
+  `clean`, `summary` or `connectivity` object), so it never becomes a vacuous
+  `clean: true` / `fully_routed: true` result.  In a normal report
+  `connectivity` carries `available` and `error`; an unavailable block has
+  `available: false`, `error` explaining why, `fully_routed: null` and
+  `unconnected_count: null`.  `connectivity.by_net` groups pairs per net as
   `{"count": int, "pairs": [{"from": {"ref","pad","x","y"}, "to": ...}]}`.
   DRC items in the `unconnected_items` category are tallied separately in
   `drc_unconnected_count` and `drc_unconnected_by_net` (never merged into the
@@ -141,7 +146,7 @@ are empty while all keys remain present (`drc.groups: []`, `drc.by_type: {}`,
 | `clean` | See above. |
 | `summary` | `clean`, `pass`, `filter_matched`, `drc_available`, `drc_violation_count`, `drc_error_count`, `drc_warning_count`, `copper_violation_count`, `non_copper_violation_count`, `unconnected_count`, `unconnected_net_count`, `length_violation_count`, `skew_violation_count`, `affected_nets`, `affected_refs`.  `filter_matched` is `true` for whole-board reports and when at least one requested net exists on the board, `false` when a non-empty filter matched nothing.  All counts exclude excluded findings; `affected_nets`/`affected_refs` are the sorted unions of filtered non-excluded DRC, ratsnest and length/skew involvement. |
 | `drc` | `available`, `success`, `error`, `kicad_version`, `total_count`, `error_count`, `warning_count`, `exclusion_count`, `by_type`, `by_category` (`violations`, `unconnected_items`, `schematic_parity`), `non_copper_counts`, `groups` (`{type, severity, category, count, violations}`).  `total_count` and all buckets count included (non-excluded) findings only; `exclusion_count` counts excluded findings.  Each violation object includes `excluded` (always `false` for reported violations). |
-| `connectivity` | `fully_routed`, `unconnected_count`, `by_net`, `drc_unconnected_count`, `drc_unconnected_by_net`. |
+| `connectivity` | `available`, `error`, `fully_routed`, `unconnected_count`, `by_net`, `drc_unconnected_count`, `drc_unconnected_by_net`.  `available: false` with an explanatory `error` and `fully_routed`/`unconnected_count` `null` when connectivity is unavailable. |
 | `length` | `available`, `error`, `violations` (`{kind, net, pair, rule, actual, limit, detail}`), `nets_over`, `pairs_over`, `evaluated_nets`, `evaluated_pairs`.  `available: false` with an explanatory `error` when the board/pair length report fails or the `.kicad_dru`/rules summary is unavailable; violations/counts are then empty/0 and `clean` is `false`. |
 | `net_summary` | Per net: `segments`, `arcs`, `vias`, `layers`, `drc_violation_count`, `drc_by_type`, `unconnected_count`, `length_violations`, `length_mm`. |
 | `render` | `rendered`, `output_path`, `reason`.  With `include_image=False` this is always `{"rendered": False, "output_path": None, "reason": None}` and no file is written. |

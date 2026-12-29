@@ -95,11 +95,10 @@ def _board(
     extra: str = "",
 ) -> str:
     body_text = body if isinstance(body, str) else "\n".join(body)
-    net_decls = " ".join(f'(net {index} "{name}")' for index, name in enumerate(nets, 1))
+    net_decls = " ".join(f'(net "{name}")' for name in nets)
     return (
         '(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")\n'
         '  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))\n'
-        '  (net 0 "")\n'
         f"  {net_decls}\n"
         f"  (gr_line (start 0 0) (end {width} 0) (stroke (width 0.1) (type solid)) "
         '(layer "Edge.Cuts"))\n'

@@ -124,6 +124,23 @@ def _copy_board(tmp_path: Path, source: Path, name: str | None = None) -> Path:
     return dest
 
 
+def _commented_board(tmp_path: Path, source: Path, comment_style: str) -> Path:
+    text = source.read_text(encoding="utf-8")
+    if comment_style == "prepend":
+        commented = (
+            '; leading comment with (paren) and "quote" and \\\n;; second comment line\n' + text
+        )
+    else:
+        commented = text.replace(
+            "(kicad_pcb",
+            '(kicad_pcb ; inline comment (paren) "quote\n',
+            1,
+        )
+    dest = tmp_path / f"{comment_style}_{source.name}"
+    dest.write_text(commented, encoding="utf-8")
+    return dest
+
+
 def _zone_text(
     *,
     uuid: str | None = UTC,
@@ -293,6 +310,104 @@ def test_routing_tools_reject_unsupported_boards(source, expected, routing_tools
     _assert_unsupported(replanned, version=expected["board_version"], dialect=primary_dialect)
     assert replanned.get("written") is False
 
+    _assert_untouched(board, snapshot)
+    assert not list((tmp_path / "route-checkpoints").rglob("*.json"))
+
+
+@pytest.mark.parametrize("comment_style", ["prepend", "inline"])
+@pytest.mark.parametrize("source,expected", UNSUPPORTED_CASES)
+def test_commented_unsupported_boards_rejected_everywhere(
+    source,
+    expected,
+    comment_style,
+    routing_tools,
+    query_tools,
+    zone_tools,
+    review_tools,
+    monkeypatch,
+    tmp_path,
+):
+    import kcaa.tools.review_tools as review_module
+
+    board = _commented_board(tmp_path, source, comment_style)
+    snapshot = _snapshot(board)
+    primary_dialect = sorted(expected["dialects"])[0]
+    version = expected["board_version"]
+
+    list_nets = _run(query_tools["list_nets"](pcb_path=str(board), ctx=None))
+    _assert_unsupported(list_nets, version=version, dialect=primary_dialect)
+    assert list_nets.get("nets") == []
+
+    ratsnest = _run(query_tools["get_ratsnest"](pcb_path=str(board), ctx=None))
+    _assert_unsupported(ratsnest, version=version, dialect=primary_dialect)
+    assert ratsnest.get("unconnected") == []
+
+    zones = _run(zone_tools["list_zones"](pcb_path=str(board), ctx=None))
+    _assert_unsupported(zones, version=version, dialect=primary_dialect)
+    assert zones.get("zones") == []
+
+    deleted = _run(zone_tools["delete_zone"](pcb_path=str(board), zone_uuid=UTC, ctx=None))
+    _assert_unsupported(deleted, version=version, dialect=primary_dialect)
+    assert deleted.get("deleted") is False
+
+    for zone_type in ("copper_pour", "keepout"):
+        added = _run(
+            zone_tools["add_zone"](
+                pcb_path=str(board),
+                layer="F.Cu",
+                polygon_pts=[{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}],
+                ctx=None,
+                zone_type=zone_type,
+                net_name="GND" if zone_type == "copper_pour" else None,
+            )
+        )
+        _assert_unsupported(added, version=version, dialect=primary_dialect)
+
+    for nets in (None, ["GND"]):
+        planned = _run(routing_tools["pcb_route_plan"](str(board), nets=nets, options=_options()))
+        _assert_unsupported(planned, version=version, dialect=primary_dialect)
+        assert "plan_id" not in planned
+
+    fake_plan = "0123456789abcdef0123456789abcdef"
+    preflight = _run(
+        routing_tools["pcb_route_preflight"](plan_id=fake_plan, pcb_path=str(board), ctx=None)
+    )
+    _assert_unsupported(preflight, version=version, dialect=primary_dialect)
+    executed = _run(
+        routing_tools["pcb_route_execute"](plan_id=fake_plan, pcb_path=str(board), ctx=None)
+    )
+    _assert_unsupported(executed, version=version, dialect=primary_dialect)
+    assert executed.get("written") is False
+    assert executed.get("checkpoint_id") is None
+    replanned = _run(
+        routing_tools["pcb_route_replan"](plan_id=fake_plan, pcb_path=str(board), ctx=None)
+    )
+    _assert_unsupported(replanned, version=version, dialect=primary_dialect)
+    assert replanned.get("written") is False
+
+    drc_calls: list[str] = []
+
+    def fake_drc(pcb_path, **kwargs):
+        drc_calls.append(pcb_path)
+        return {
+            "success": True,
+            "violations": [],
+            "violation_count": 0,
+            "error_count": 0,
+            "warning_count": 0,
+            "exclusion_count": 0,
+            "kicad_version": "10.0.8",
+        }
+
+    monkeypatch.setattr(review_module, "run_drc_headless", fake_drc)
+
+    for tool_name in ("pcb_review_routing", "pcb_review_placement"):
+        result = _run(review_tools[tool_name](pcb_path=str(board)))
+        _assert_unsupported(result, version=version, dialect=primary_dialect)
+        assert result.get("clean") is not True
+        assert result.get("summary", {}).get("clean") is not True
+
+    assert drc_calls == []
     _assert_untouched(board, snapshot)
     assert not list((tmp_path / "route-checkpoints").rglob("*.json"))
 
