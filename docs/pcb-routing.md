@@ -266,8 +266,12 @@ selectors and replanned plans.  Effective clearance precedence is strict:
 * explicit clearance absent: preserve the design-rule lookup and fail
   loudly with an actionable error if rules are unavailable (the message
   names `clearance=` and `options.clearance_mm`);
-* malformed/corrupt `.kicad_pro`: still fail loudly instead of falling
-  back.
+* malformed/corrupt `.kicad_pro` (unreadable/non-UTF-8, invalid JSON,
+  explicit `null` or non-object `board`/`design_settings`/`rules`, or
+  non-numeric values for known numeric design rules such as `min_clearance`
+  or `min_copper_edge_clearance`): still fail loudly instead of falling
+  back.  Sections that are simply absent remain the legitimate
+  explicit-clearance fallback.
 
 Manual routing primitives (`pcb_route_pad_to_pad`, `pcb_route_points`,
 diff-pair routing) leave `RouteRequest.clearance=None` and keep their

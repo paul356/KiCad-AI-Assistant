@@ -512,7 +512,21 @@ def test_auto_route_pair_uses_explicit_clearance_when_design_rules_section_missi
     assert result.segments
 
 
-@pytest.mark.parametrize("pro_text", ["{not valid json", "[1, 2, 3]", '{"board": "corrupt"}'])
+@pytest.mark.parametrize(
+    "pro_text",
+    [
+        "{not valid json",
+        "[1, 2, 3]",
+        '{"board": "corrupt"}',
+        '{"board": null}',
+        '{"board": {"design_settings": null}}',
+        '{"board": {"design_settings": {"rules": null}}}',
+        '{"board": {"design_settings": {"rules": {"min_clearance": "oops"}}}}',
+        '{"board": {"design_settings": {"rules": {"min_clearance": null}}}}',
+        '{"board": {"design_settings": {"rules": {"min_clearance": 0.2, '
+        '"min_copper_edge_clearance": "oops"}}}}',
+    ],
+)
 @pytest.mark.parametrize("explicit_clearance", [None, 0.2])
 def test_auto_route_pair_rejects_malformed_project(
     tmp_path: Path,
@@ -535,6 +549,29 @@ def test_auto_route_pair_rejects_malformed_project(
         net="VCC",
         width=0.25,
         clearance=explicit_clearance,
+    )
+    with pytest.raises(RouteFailure, match="project file is malformed"):
+        auto_route_pair(req)
+
+
+def test_auto_route_pair_rejects_invalid_utf8_project(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    """An unreadable non-UTF-8 .kicad_pro fails as malformed, not a raw decode error."""
+    src = _fixture_pcb()
+    dst = tmp_path / "board.kicad_pcb"
+    dst.write_text(Path(src).read_text())
+    (tmp_path / "board.kicad_pro").write_bytes(b"\xff\xfe\x00\x00")
+
+    req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        clearance=0.2,
     )
     with pytest.raises(RouteFailure, match="project file is malformed"):
         auto_route_pair(req)

@@ -249,7 +249,9 @@ instead of relying on any automatic repair:
    `RouteRequest.width`/`clearance` for preflight/execute, overrides,
    selectors and replans: `max(project, explicit)` when project design
    rules resolve, explicit-only fallback when the board has no `.kicad_pro`
-   or design-rules section, malformed project still loud, and an actionable
+   or design-rules section, malformed/corrupt project (unreadable/non-UTF-8,
+   invalid JSON, explicit `null`/non-object nested sections, non-numeric
+   known design-rule values) still loud, and an actionable
    error when neither source exists; manual primitives keep
    `RouteRequest.clearance=None`); optional Stage A/B knobs:
    `pitch_mm`, `via_diameter_mm`, `via_penalty_mm`, `history_growth`,

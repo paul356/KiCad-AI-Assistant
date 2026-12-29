@@ -546,16 +546,16 @@ def auto_route_pair(
                 f"Pass width= explicitly in RouteRequest to skip DRC lookup."
             ) from exc
     explicit_clearance = float(req.clearance) if req.clearance is not None else None
+    malformed = _project_file_parse_error(req.pcb_path)
+    if malformed is not None:
+        raise RouteFailure(
+            "Cannot determine clearance: the project file is malformed "
+            f"({malformed}); fix or remove the .kicad_pro instead of "
+            "bypassing its design rules."
+        )
     try:
         project_clearance = _default_clearance(req.pcb_path, net=req.net)
     except (ProFileMissing, ProFileMalformed, DesignRulesUnavailable) as exc:
-        malformed = _project_file_parse_error(req.pcb_path)
-        if malformed is not None:
-            raise RouteFailure(
-                "Cannot determine clearance: the project file is malformed "
-                f"({malformed}); fix or remove the .kicad_pro instead of "
-                "bypassing its design rules."
-            ) from exc
         if explicit_clearance is None:
             raise RouteFailure(
                 f"Cannot determine clearance: {exc}. "
@@ -4948,12 +4948,34 @@ def _default_track_width(pcb_path: str, net: str) -> float:
     raise NetClassUnresolved(net, pro_path)
 
 
+def _invalid_design_rule_value(rules: dict, pro_path: str) -> str | None:
+    """Return a malformed-project description for an invalid numeric rule."""
+    from kcaa.utils.pcb_design_rules import _DESIGN_RULE_FIELD_MAP
+
+    for key in _DESIGN_RULE_FIELD_MAP.values():
+        if key not in rules:
+            continue
+        value = rules[key]
+        valid = not isinstance(value, bool) and (
+            (isinstance(value, int) and value >= 0)
+            or (isinstance(value, float) and math.isfinite(value) and value >= 0)
+        )
+        if not valid:
+            return (
+                f"{pro_path}: board.design_settings.rules.{key} "
+                f"is not a non-negative finite number: {value!r}"
+            )
+    return None
+
+
 def _project_file_parse_error(pcb_path: str) -> str | None:
     """Describe an unreadable/malformed existing ``.kicad_pro``.
 
-    Returns ``None`` when no project file exists (the explicit-clearance
-    fallback case) or when the project parses as a JSON object.  A
-    malformed/corrupt project must fail loudly instead of falling back.
+    Returns ``None`` only when no project file exists, or when the project
+    parses as a JSON object with absent or well-formed nested board sections.
+    Explicitly ``null``/non-object nested sections and non-numeric known
+    design-rule values are malformed and must fail loudly instead of falling
+    back to explicit clearance.
     """
     pro_path = _project_file_for(pcb_path)
     if pro_path is None or not os.path.exists(pro_path):
@@ -4961,24 +4983,30 @@ def _project_file_parse_error(pcb_path: str) -> str | None:
     try:
         with open(pro_path, encoding="utf-8") as f:
             data = json.load(f)
+    except UnicodeDecodeError as exc:
+        return f"{pro_path}: invalid UTF-8: {exc}"
     except json.JSONDecodeError as exc:
         return f"{pro_path}: invalid JSON: {exc}"
     except OSError as exc:
         return f"{pro_path}: cannot read: {exc}"
     if not isinstance(data, dict):
         return f"{pro_path}: top-level JSON is not an object"
-    board = data.get("board")
-    if board is not None and not isinstance(board, dict):
+    if "board" not in data:
+        return None
+    board = data["board"]
+    if not isinstance(board, dict):
         return f"{pro_path}: board is not an object"
-    if isinstance(board, dict):
-        design_settings = board.get("design_settings")
-        if design_settings is not None and not isinstance(design_settings, dict):
-            return f"{pro_path}: board.design_settings is not an object"
-        if isinstance(design_settings, dict):
-            rules = design_settings.get("rules")
-            if rules is not None and not isinstance(rules, dict):
-                return f"{pro_path}: board.design_settings.rules is not an object"
-    return None
+    if "design_settings" not in board:
+        return None
+    design_settings = board["design_settings"]
+    if not isinstance(design_settings, dict):
+        return f"{pro_path}: board.design_settings is not an object"
+    if "rules" not in design_settings:
+        return None
+    rules = design_settings["rules"]
+    if not isinstance(rules, dict):
+        return f"{pro_path}: board.design_settings.rules is not an object"
+    return _invalid_design_rule_value(rules, pro_path)
 
 
 def _default_clearance(pcb_path: str, net: str | None = None) -> float:

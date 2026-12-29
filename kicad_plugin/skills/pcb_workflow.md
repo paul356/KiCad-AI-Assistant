@@ -72,8 +72,10 @@ yet legally placed.  Continue with the placement/outline steps below.
    overrides, selectors and replans.  Effective clearance is
    `max(project, explicit)` when project design rules resolve; a board with
    no `.kicad_pro`/design-rules section (reference `.kicad_pcb`-only copy)
-   uses the explicit plan clearance directly, while a malformed `.kicad_pro`
-   and a missing-both case still fail loudly (the error names `clearance=`
+   uses the explicit plan clearance directly, while a malformed/corrupt
+   `.kicad_pro` (unreadable/non-UTF-8, invalid JSON, explicit `null`/non-object
+   nested sections, non-numeric known design-rule values) and a missing-both
+   case still fail loudly (the error names `clearance=`
    and `options.clearance_mm`).  Keep the selected
    `pcb_route_plan` / `pcb_route_preflight` / `pcb_route_execute` evidence
    separate from later repairs; never report a failed execute as a pass.

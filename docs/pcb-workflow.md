@@ -152,7 +152,9 @@ plan executes as a no-op with no checkpoint.
      (for example a reference `.kicad_pcb` copied alone), the explicit plan
      clearance is used directly and the request no longer fails with
      `Cannot determine clearance` or a missing-design-rules
-     `clearance_violation`.  A malformed `.kicad_pro` still fails loudly;
+     `clearance_violation`.  A malformed `.kicad_pro` (unreadable/non-UTF-8,
+     invalid JSON, explicit `null`/non-object nested sections, or non-numeric
+     known design-rule values) still fails loudly;
      if neither project rules nor explicit clearance is available, the
      structured error names `clearance=` and `options.clearance_mm`.
      Manual primitives (`pcb_route_pad_to_pad`, `pcb_route_points`,
