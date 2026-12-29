@@ -354,6 +354,116 @@ def _min_edge_clearance_to_blocker(result: dict) -> float:
     return min(distances)
 
 
+_ROUND_CAP_TRACK_START = (40.0, 30.42338834764832)
+_ROUND_CAP_TRACK_END = (41.0, 31.42338834764832)
+
+
+def _round_cap_clearance_board(tmp_path, name: str = "round_cap", *, wall: bool = False) -> Path:
+    """No-pro board whose direct route passes 0.1734 mm (true round-cap
+    edge distance) from a 45-degree foreign track endpoint; the old
+    flat-ended obstacle model saw 0.21 mm and routed straight through it.
+
+    The tiny anchor pad pins the foreign track endpoint so the PNS cannot
+    simply shove the track away; with ``wall=True`` a foreign-net pad spans
+    the board vertically so no compliant route exists.
+    """
+    if wall:
+        extra = (
+            '\t(footprint "WALL"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 40.0 30.0 0.0)\n"
+            '\t\t(property "Reference" "U1")\n'
+            '\t\t(pad "1" smd rect\n'
+            "\t\t\t(at 0.0 0.0)\n"
+            "\t\t\t(size 2.0 30.0)\n"
+            '\t\t\t(layers "F.Cu" "F.Mask")\n'
+            '\t\t\t(net "OBS")\n'
+            "\t\t)\n"
+            "\t)\n"
+        )
+    else:
+        extra = (
+            '\t(footprint "ANCHOR"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 40.0 30.42338834764832 0.0)\n"
+            '\t\t(property "Reference" "U1")\n'
+            '\t\t(pad "1" smd rect\n'
+            "\t\t\t(at 0.0 0.0)\n"
+            "\t\t\t(size 0.02 0.02)\n"
+            '\t\t\t(layers "F.Cu" "F.Mask")\n'
+            '\t\t\t(net "OBS")\n'
+            "\t\t)\n"
+            "\t)\n"
+            "\t(segment (start 40.0 30.42338834764832) "
+            "(end 41.0 31.42338834764832) "
+            '(width 0.25) (layer "F.Cu") (net "OBS"))\n'
+        )
+    board = tmp_path / f"{name}.kicad_pcb"
+    board.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "test")\n'
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(31 "B.Cu" signal)\n'
+        '\t\t(44 "Edge.Cuts" user)\n'
+        "\t)\n"
+        '\t(footprint "R"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 30.0 30.0 0.0)\n"
+        '\t\t(property "Reference" "R1")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0.0 0.0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "SIG")\n'
+        "\t\t)\n"
+        "\t)\n"
+        '\t(footprint "C"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 50.0 30.0 0.0)\n"
+        '\t\t(property "Reference" "C1")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0.0 0.0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "SIG")\n'
+        "\t\t)\n"
+        "\t)\n"
+        f"{extra}"
+        "\t(gr_rect\n"
+        "\t\t(start 20.0 20.0)\n"
+        "\t\t(end 60.0 40.0)\n"
+        "\t\t(stroke (width 0.1) (type solid))\n"
+        "\t\t(fill none)\n"
+        '\t\t(layer "Edge.Cuts")\n'
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return board
+
+
+def _min_clearance_to_round_track(
+    result: dict,
+    start: tuple[float, float],
+    end: tuple[float, float],
+    width: float,
+) -> float:
+    """Edge-to-edge distance from result copper to a round-capped track."""
+    from shapely.geometry import LineString
+
+    obstacle = LineString([start, end]).buffer(width / 2.0, cap_style="round", quad_segs=512)
+    distances = [
+        LineString([(seg["x1"], seg["y1"]), (seg["x2"], seg["y2"])])
+        .buffer(seg["width"] / 2.0, cap_style="round", quad_segs=512)
+        .distance(obstacle)
+        for seg in result["segments"]
+    ]
+    assert distances
+    return min(distances)
+
+
 def _mcp_result_payload(result) -> dict:
     structured = getattr(result, "structured_content", None)
     if isinstance(structured, dict):
@@ -973,6 +1083,51 @@ class TestManualExplicitClearance:
         assert "clearance must be a positive finite number" in result["error"]
         assert Path(routable_board).read_bytes() == before
         assert not os.path.exists(routable_board + ".bak")
+
+
+class TestManualExplicitClearanceRoundCap:
+    """Issue #568: explicit clearance must cover round track end caps."""
+
+    _BASE_ARGS = {
+        "ref_a": "R1",
+        "pad_a": "1",
+        "ref_b": "C1",
+        "pad_b": "1",
+        "net": "SIG",
+        "ctx": None,
+    }
+
+    def _call(self, tools, board, **kwargs):
+        params = dict(self._BASE_ARGS, pcb_path=str(board))
+        params.update(kwargs)
+        return _run(tools["pcb_route_pad_to_pad"](**params))
+
+    def test_no_pro_explicit_clearance_enforced_against_track_round_cap(
+        self, tools, tmp_path, isolated_project_search
+    ):
+        board = _round_cap_clearance_board(tmp_path)
+        assert not board.with_suffix(".kicad_pro").exists()
+        before = board.read_bytes()
+        result = self._call(tools, board, width=0.25, algorithm="pns", clearance=0.2)
+        assert "error" not in result, result
+        assert result.get("shoved") == []
+        clearance = _min_clearance_to_round_track(
+            result, _ROUND_CAP_TRACK_START, _ROUND_CAP_TRACK_END, 0.25
+        )
+        assert clearance >= 0.2 - 1e-6, result
+        assert board.read_bytes() != before
+        assert result["backup_path"] is not None
+
+    def test_impossible_route_fails_structured_and_writes_nothing(
+        self, tools, tmp_path, isolated_project_search
+    ):
+        board = _round_cap_clearance_board(tmp_path, name="round_cap_wall", wall=True)
+        before = board.read_bytes()
+        result = self._call(tools, board, width=0.25, algorithm="pns", clearance=0.2)
+        assert "error" in result, result
+        assert "No obstacle-avoiding path" in result["error"]
+        assert board.read_bytes() == before
+        assert not os.path.exists(str(board) + ".bak")
 
 
 class TestManualClearanceMcpBoundary:

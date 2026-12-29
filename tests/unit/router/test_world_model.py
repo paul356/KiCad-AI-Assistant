@@ -170,8 +170,10 @@ class TestTrackObstacle:
         assert o.layers == frozenset({"F.Cu"})
         assert o.net == "VCC"
         minx, miny, maxx, maxy = o.shape.bounds
-        assert minx == pytest.approx(10.0, abs=1e-6)
-        assert maxx == pytest.approx(20.0, abs=1e-6)
+        # KiCad track copper has round caps: the 0.5 mm wide track extends
+        # 0.25 mm beyond each centreline endpoint.
+        assert minx == pytest.approx(9.75, abs=1e-6)
+        assert maxx == pytest.approx(20.25, abs=1e-6)
         assert miny == pytest.approx(19.75, abs=1e-6)
         assert maxy == pytest.approx(20.25, abs=1e-6)
 
@@ -188,12 +190,13 @@ class TestTrackObstacle:
         m = build_world_model(path)
         o = m.obstacles[0]
         assert o.kind == "track"
-        minx, _, maxx, maxy = o.shape.bounds
+        minx, miny, maxx, maxy = o.shape.bounds
         assert minx == pytest.approx(9.9, abs=1e-6)
         assert maxx == pytest.approx(10.1, abs=1e-6)
-        assert maxy == pytest.approx(30.0, abs=1e-6)
+        assert miny == pytest.approx(19.9, abs=1e-6)
+        assert maxy == pytest.approx(30.1, abs=1e-6)
 
-    def test_diagonal_segment_builds_oriented_rect(self, tmp_path):
+    def test_diagonal_segment_builds_round_capped_shape(self, tmp_path):
         seg = [
             _sym("segment"),
             [_sym("start"), 0.0, 0.0],
@@ -206,11 +209,16 @@ class TestTrackObstacle:
         m = build_world_model(path)
         assert len(m.obstacles) == 1
         o = m.obstacles[0]
-        # Oriented rect should be a valid polygon with non-zero area
+        # Round-capped stadium: valid polygon with non-zero area and the
+        # cap radius extending past both endpoints on every side.
         assert o.shape.area > 0
-        # 45° line, length ~14.14, width 1 → bbox diagonal projection ~10.71
         minx, miny, maxx, maxy = o.shape.bounds
-        assert (maxx - minx) == pytest.approx(10.707, abs=1e-2)
+        assert (maxx - minx) == pytest.approx(11.0, abs=1e-2)
+        assert (maxy - miny) == pytest.approx(11.0, abs=1e-2)
+        # A flat-ended rectangle would miss the semicircular cap at the
+        # endpoint; the real copper includes it.
+        assert o.shape.contains(Point(-0.4, 0.0))
+        assert o.shape.contains(Point(10.28, 10.28))
 
     def test_net_filter_excludes_same_net_tracks(self, tmp_path):
         seg = [

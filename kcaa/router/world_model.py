@@ -11,7 +11,7 @@ Obstacle kinds
 
 * ``footprint`` — footprint courtyard AABB (always forbidden for tracks).
 * ``pad``       — pad rectangle (SMD) or circle (thru-hole), on its layers.
-* ``track``     — existing ``segment`` rectangle, on a single layer, on its net.
+* ``track``     — existing ``segment``/``arc`` copper shape, on its layer, on its net.
 * ``via``       — circle, on ``F.Cu`` and ``B.Cu``, on its net.
 * ``keepout``   — polygon from a ``(zone (keepout ...))`` node.
 
@@ -354,25 +354,9 @@ def _segment_obstacle(seg_node: list[Any], net_filter: str | None) -> Obstacle |
 
     x1, y1 = start
     x2, y2 = end
-    half = width / 2.0
     track_line = ((x1, y1), (x2, y2))
-    if x1 == x2:
-        minx, maxx = x1 - half, x1 + half
-        miny, maxy = min(y1, y2), max(y1, y2)
-    elif y1 == y2:
-        minx, maxx = min(x1, x2), max(x1, x2)
-        miny, maxy = y1 - half, y1 + half
-    else:
-        return Obstacle(
-            shape=_oriented_rect(x1, y1, x2, y2, width),
-            layers=frozenset({layer}),
-            net=net,
-            kind="track",
-            track_centerline=track_line,
-            track_width=width,
-        )
     return Obstacle(
-        shape=Polygon([(minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy)]),
+        shape=_segment_copper_shape(x1, y1, x2, y2, width),
         layers=frozenset({layer}),
         net=net,
         kind="track",
@@ -381,21 +365,15 @@ def _segment_obstacle(seg_node: list[Any], net_filter: str | None) -> Obstacle |
     )
 
 
-def _oriented_rect(x1: float, y1: float, x2: float, y2: float, width: float) -> Polygon:
-    """Axis-of-line perpendicular rectangle for a diagonal segment."""
-    dx, dy = x2 - x1, y2 - y1
-    length = math.hypot(dx, dy)
-    if length == 0:
-        return Polygon([(x1, y1), (x1, y1), (x1, y1), (x1, y1)])
-    px, py = -dy / length * (width / 2.0), dx / length * (width / 2.0)
-    return Polygon(
-        [
-            (x1 + px, y1 + py),
-            (x2 + px, y2 + py),
-            (x2 - px, y2 - py),
-            (x1 - px, y1 - py),
-        ]
-    )
+def _segment_copper_shape(x1: float, y1: float, x2: float, y2: float, width: float) -> Polygon:
+    """KiCad-style track copper: a round-capped stadium around the centreline.
+
+    KiCad copper extends past each endpoint by ``width / 2`` with a
+    semicircular cap.  A flat-ended rectangle under-reports clearance near
+    diagonal endpoints (the cap reaches farther toward a nearby route),
+    which let the PNS audit accept real DRC violations (#568).
+    """
+    return LineString([(x1, y1), (x2, y2)]).buffer(width / 2.0, cap_style="round", quad_segs=32)
 
 
 def _arc_obstacle(arc_node: list[Any], net_filter: str | None) -> Obstacle | None:
