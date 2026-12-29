@@ -5,6 +5,7 @@ from __future__ import annotations
 from shapely.geometry import Point, Polygon
 
 from kcaa.router.grid_a_star import (
+    hierarchical_a_star,
     multi_layer_a_star,
 )
 from kcaa.router.world_model import Obstacle
@@ -176,6 +177,27 @@ class TestMultiLayerAStar:
         from kcaa.router.grid_a_star import _VIA_COST
 
         assert _VIA_COST == 2.0
+
+
+# ── hierarchical_a_star ───────────────────────────────────────────────
+
+
+class TestHierarchicalAStar:
+    def test_coarse_endpoint_cell_clipping_obstacle_does_not_veto_fine_route(self):
+        # A 0.5 mm coarse cell around the start clips this tiny obstacle,
+        # while the 0.1 mm fine cell around the actual endpoint is free.
+        obstacle = _make_box_obstacle(30.35, 30.35, 0.1, 0.1, "F.Cu")
+        result = hierarchical_a_star(
+            [obstacle],
+            (30.0, 30.0),
+            (50.0, 30.0),
+            fine_resolution=0.1,
+            route_bbox=(0.0, 0.0, 60.0, 60.0),
+        )
+        assert result.path is not None
+        assert result.cells_visited > 0
+        assert result.path[0][:2] == (30.0, 30.0)
+        assert result.path[-1][:2] == (50.0, 30.0)
 
 
 # ── shortcut_path ─────────────────────────────────────────────────────
