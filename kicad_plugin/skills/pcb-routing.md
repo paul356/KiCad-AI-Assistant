@@ -15,6 +15,14 @@ unconnected ratsnest pairs, length/skew rule failures and per-net state.
 It never writes the board or creates a `.bak`, and it performs no automatic
 rework — use its evidence to decide which explicit routing tool to call next.
 
+> **KiCad 10 boards only.** `pcb_route_plan`, `pcb_route_preflight`,
+> `pcb_route_replan` and `pcb_route_execute` reject pre-KiCad-10 boards
+> (version < 20251028, numbered `(net <id> ...)` references, or
+> `(tstamp ...)` zone ids) with `success: false`,
+> `reason: "unsupported_board_format"` plus `board_version`/`format_dialect`;
+> never convert or partially parse them.  A zero-subnet plan executes as a
+> no-op with `checkpoint_id: null` and creates no checkpoint.
+
 1. Call **get_ratsnest** to list the real unrouted pads (world
    coordinates, net names).  Each unconnected pad yields one directed
    record: ``from`` is the unrouted pad and ``to`` is the nearest

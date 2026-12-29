@@ -989,6 +989,27 @@ automatic pick/best/restore. PCB checkpoint behavior remains
 
 ### 3.8 PCB route plan / preflight / replan / execute (soft-corridor default, issues #540/#543)
 
+**Board format policy (issue #550):** KiCad-AI-Assistant supports **KiCad 10
+boards only** and does not convert legacy formats.  `pcb_route_plan`,
+`pcb_route_preflight`, `pcb_route_replan`, `pcb_route_execute` and the shared
+query/zone tools (`list_nets`, `get_ratsnest`, `list_zones`, `add_zone`,
+`delete_zone`) detect the board version and dialect markers before using the
+board: pre-KiCad-10 version headers (`< 20251028`), numbered net references
+(`(net 0 "")`, `(net 1 "GND")`, etc. in pads/footprints/nets), and
+`(tstamp ...)` zone ids are unsupported even when the header claims a KiCad 10
+version.  Such calls return a structured error with `success: false`,
+`reason: "unsupported_board_format"`, `board_version`/`detected_version`,
+`format_dialect`, `detected_dialects`, `error` and `suggestion`, and write no
+board/`.bak`/checkpoint.  A board that contains pads/nets but whose net
+extraction yields zero nets fails the same way instead of returning an empty
+`all_routed`/`fully_routed` success.  `list_zones` returns only zones with a
+valid non-empty stable `(uuid "...")` id (zones without one are omitted, never
+reported as `uuid: ""`); `delete_zone` rejects empty/whitespace `zone_uuid`
+with `reason: "invalid_argument"`, duplicate/ambiguous ids with
+`reason: "ambiguous_zone_uuid"`, and unknown ids with `reason: "not_found"`,
+deleting and writing nothing on any rejection.  A zero-subnet plan executes as
+a no-op (`written: false`, `checkpoint_id: null`) and creates no checkpoint.
+
 `pcb_route_plan(pcb_path, nets=None, options=None, include_congestion_map=False, include_detailed_guide=False, max_hotspots=5)` is read-only (no board/schematic writes, no `.bak`) and returns:
 
 - top level: `success`, `plan_id`, `pcb_path`, `net_selection`, `options`, `detail` (`"soft"` default / `"full"` with `include_detailed_guide=True`), `summary`, `nets`, `subnets`, `unrouted` (plus `congestion_map` only when `include_congestion_map=True`).  `include_congestion_map` and `include_detailed_guide` are strict JSON booleans: only `true`/`false` are accepted; strings (`"yes"`/`"true"`/`"false"`/`"1"`), ints (`1`/`0`), floats, `null` and lists are rejected at the MCP schema boundary before planning (no plan stored, board untouched); direct calls return `{"error": "include_... must be a JSON boolean (true/false); ..."}`.

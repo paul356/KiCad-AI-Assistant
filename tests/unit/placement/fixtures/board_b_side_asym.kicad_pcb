@@ -28,11 +28,6 @@
 	(setup
 		(pad_to_mask_clearance 0)
 	)
-	(net 0 "")
-	(net 1 "NET_A")
-	(net 2 "NET_B")
-	(net 3 "VCC")
-	(net 4 "GND")
 	(gr_line
 		(start 0 0)
 		(end 40 0)

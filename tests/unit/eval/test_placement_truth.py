@@ -491,10 +491,10 @@ def test_prepare_working_copy_strips_author_copper(tmp_path):
         "  (version 20260206)\n"
         '  (generator "pcbnew")\n'
         '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
-        '  (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net 0))\n'
-        '  (arc (start 0 0) (mid 1 1) (end 2 0) (width 0.2) (layer "F.Cu") (net 0))\n'
-        '  (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0))\n'
-        '  (zone (net 0) (net_name "") (layer "F.Cu") '
+        '  (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+        '  (arc (start 0 0) (mid 1 1) (end 2 0) (width 0.2) (layer "F.Cu") (net "N1"))\n'
+        '  (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "N1"))\n'
+        '  (zone (net "N1") (layer "F.Cu") '
         "(polygon (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 0 1))))\n"
         ")\n",
         encoding="utf-8",

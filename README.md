@@ -4,6 +4,11 @@ KiCad AI Assistant is a KiCad action plugin that embeds an LLM-powered chat pane
 
 Tested on **KiCad 10.0 / Linux & Windows**.
 
+KiCad-AI-Assistant supports **KiCad 10 boards only**.  Pre-KiCad-10 board
+files are rejected by the shared PCB query/zone and routing tools with a
+structured `unsupported_board_format` error (detected `board_version` and
+`format_dialect`); they are never converted or partially parsed.
+
 [![CI](https://github.com/paul356/KiCad-AI-Assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/paul356/KiCad-AI-Assistant/actions/workflows/ci.yml)
 
 **Contributions welcome!** Bug reports, feature ideas, and pull requests are all appreciated — see [Contributing](#contributing) for how to get started.

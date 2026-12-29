@@ -48,6 +48,20 @@ _REFLOW_RE = re.compile(
 )
 
 
+def parse_pcb_text(raw: str, path: str) -> list[Any]:
+    """Parse *raw* board text and validate/upgrade the tree.
+
+    Shared by :func:`load_pcb` and format-policy callers that already hold
+    the file text, so a board is read once and the parsed tree is validated
+    by the same rules.
+    """
+    try:
+        data = sexpdata.loads(raw)
+    except Exception as exc:
+        raise ValueError(f"Failed to parse PCB file '{path}': {exc}") from exc
+    return validate_and_upgrade_board(data, path)
+
+
 def load_pcb(path: str) -> list[Any]:
     """Parse and validate a .kicad_pcb file and return its S-expression tree.
 
@@ -68,12 +82,7 @@ def load_pcb(path: str) -> list[Any]:
     :raises ValueError: If the file is not valid UTF-8, cannot be parsed, or
         is not a structurally valid KiCad PCB tree.
     """
-    raw = read_text_utf8(path)
-    try:
-        data = sexpdata.loads(raw)
-    except Exception as exc:
-        raise ValueError(f"Failed to parse PCB file '{path}': {exc}") from exc
-    return validate_and_upgrade_board(data, path)
+    return parse_pcb_text(read_text_utf8(path), path)
 
 
 def _reject_nested_footprints(node: list[Any], path: str) -> None:

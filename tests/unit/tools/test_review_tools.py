@@ -104,9 +104,8 @@ def _routing_board_text() -> str:
 \t\t(25 "Edge.Cuts" user)
 \t\t(31 "F.CrtYd" user)
 \t)
-\t(net 0 "")
-\t(net 1 "N1")
-\t(net 2 "N2")
+\t(net "N1")
+\t(net "N2")
 \t(gr_rect
 \t\t(start -5 -5)
 \t\t(end 25 5)
@@ -161,8 +160,7 @@ def _write_clean_routing_board(tmp_path: Path, name: str = "clean.kicad_pcb") ->
 \t\t(2 "B.Cu" signal)
 \t\t(25 "Edge.Cuts" user)
 \t)
-\t(net 0 "")
-\t(net 1 "N1")
+\t(net "N1")
 \t(gr_rect
 \t\t(start -5 -5)
 \t\t(end 25 5)
@@ -200,9 +198,8 @@ def _write_pair_board(tmp_path: Path, name: str = "pair_review.kicad_pcb") -> Pa
 \t\t(2 "B.Cu" signal)
 \t\t(25 "Edge.Cuts" user)
 \t)
-\t(net 0 "")
-\t(net 1 "USB_P")
-\t(net 2 "USB_N")
+\t(net "USB_P")
+\t(net "USB_N")
 \t(gr_rect
 \t\t(start -5 -5)
 \t\t(end 25 5)
@@ -812,8 +809,8 @@ class TestRoutingCleanAndFilters:
     def test_top_level_net_declaration_collected_and_filtered(self, tools, tmp_path, monkeypatch):
         board = _write_clean_routing_board(tmp_path, "floatnet.kicad_pcb")
         text = board.read_text(encoding="utf-8").replace(
-            '(net 1 "N1")',
-            '(net 1 "N1")\n\t(net 2 "FLOATNET")',
+            '(net "N1")',
+            '(net "N1")\n\t(net "FLOATNET")',
         )
         board.write_text(text, encoding="utf-8")
         violation = {

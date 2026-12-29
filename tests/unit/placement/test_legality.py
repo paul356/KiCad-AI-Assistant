@@ -157,7 +157,6 @@ def _zone(
         layer_node = "(layers " + " ".join(f'"{name}"' for name in layers) + ")"
     return f"""
     (zone
-        (net 0 "")
         {layer_node}
         (keepout
             {flags}

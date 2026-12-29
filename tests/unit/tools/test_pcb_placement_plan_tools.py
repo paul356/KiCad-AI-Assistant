@@ -293,7 +293,6 @@ def _unfillable_board(tmp_path: Path) -> Path:
     text = KEEPOUT_FIXTURE.read_text(encoding="utf-8")
     zone = """
     (zone
-        (net 0 "")
         (layer "F.Cu")
         (keepout
             (tracks not_allowed)

@@ -6,6 +6,16 @@ and bounded checkpoints.  There is **no automatic convergence loop**: the
 agent is the only decision-maker, and every write is an explicit tool call
 with its own evidence.
 
+**Board format policy:** the PCB routing and shared net/zone query tools
+support **KiCad 10 boards only**; legacy boards are never converted.  A board
+with a pre-KiCad-10 version, numbered net references, or `(tstamp ...)` zone
+ids returns a structured `unsupported_board_format` error (with
+`board_version`/`format_dialect`) instead of a partial or vacuous result, and
+no board/`.bak`/checkpoint is written.  `list_zones` returns only zones with a
+valid stable `(uuid "...")`; `delete_zone` refuses empty/whitespace,
+duplicate/ambiguous and unknown ids without writing.  A zero-subnet route
+plan executes as a no-op with no checkpoint.
+
 ## Loop overview
 
 0. **Schematic sync**
@@ -101,9 +111,10 @@ with its own evidence.
      neither aborts the selected sibling subnets.  Execute lazily saves a
      byte-exact automatic checkpoint immediately before the first actual
      copper write and returns `checkpoint_id`, checkpoint/board hashes and
-     `restore_guidance`; calls that write no copper create no checkpoint
-     and report `checkpoint_id: null` with no-checkpoint guidance.  The
-     board identity is re-checked immediately before checkpoint creation;
+     `restore_guidance`; calls that write no copper (including a
+     zero-subnet plan) create no checkpoint and report `checkpoint_id:
+     null` with no-checkpoint guidance.  The board identity is re-checked
+     immediately before checkpoint creation;
      if a foreign change lands before/during the checkpoint read, any
      just-created checkpoint file is discarded and the call returns
      `external_conflict` with `checkpoint_id: null`.  Checkpoint save
