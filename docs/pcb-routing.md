@@ -199,6 +199,25 @@ additional layer transitions or extra vias beyond the planned budget remains
 out of scope.
 Dense per-node anchor chains are an explicit debug/opt-in view only.
 
+**Board format policy (KiCad 10 only):** the routing entry points
+(`pcb_route_plan`, `pcb_route_preflight`, `pcb_route_replan`,
+`pcb_route_execute`) and the shared query/zone tools (`list_nets`,
+`get_ratsnest`, `list_zones`, `add_zone`, `delete_zone`) reject pre-KiCad-10
+boards early.  Detection is read-only and covers a board version below
+`20251028`, numbered net references (`(net <id> ...)` in pads/footprints/nets),
+and `(tstamp ...)` zone ids, even when the version header claims KiCad 10.
+Rejected calls return `{"success": false, "reason": "unsupported_board_format",
+"board_version", "format_dialect", "detected_dialects", "error", "suggestion"}`
+and never parse the old dialect into an empty `all_routed`/`fully_routed`
+success or write the board, `.bak` or a checkpoint.  A board with pads/nets
+whose net extraction yields zero nets fails explicitly for the same reason.
+`list_zones` omits zones lacking a valid stable `(uuid "...")` id (never
+returns `uuid: ""`); `delete_zone` rejects empty/whitespace ids
+(`invalid_argument`), duplicate/ambiguous ids (`ambiguous_zone_uuid`) and
+unknown ids (`not_found`) without modifying the board or creating a backup.
+`pcb_route_execute` on a zero-subnet plan writes nothing and creates no
+checkpoint (`checkpoint_id: null`).
+
 ### Stage A/B: `pcb_route_plan`
 
 `pcb_route_plan` is read-only: it builds the per-layer congestion map
@@ -550,7 +569,8 @@ result = await pcb_route_execute(
   per-board route lock **immediately before the first actual copper
   write**.  Calls that write no copper (all selected subnets skipped,
   unrouted, malformed, or failing route/corridor/via gates before any
-  commit; empty/no-write batches) create no checkpoint and report
+  commit; empty/no-write batches including a zero-subnet plan) create no
+  checkpoint and report
   `checkpoint_id: null` with `restore_guidance` explaining that no
   checkpoint was created because no copper write occurred.  The board
   identity is re-checked immediately before checkpoint creation; if a

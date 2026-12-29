@@ -40,6 +40,12 @@ from kcaa.tools.pcb_placement_helpers import (
     _classify_footprint,
     board_net_names,
 )
+from kcaa.utils.board_format import (
+    board_net_coverage,
+    format_issue_payload,
+    load_supported_pcb,
+    net_coverage_issue,
+)
 from kcaa.utils.pcb_board_utils import get_fp_courtyard_bbox, get_fp_edge_cuts_items
 from kcaa.utils.pcb_footprint_utils import (
     find_footprint,
@@ -142,6 +148,18 @@ def _resolve_excluded_nets(patterns: list[str], board_nets: set[str]) -> tuple[s
     return matched, unmatched
 
 
+def _ratsnest_error_payload(issue: dict[str, Any], *, get_connected_pads: bool) -> dict[str, Any]:
+    extra: dict[str, Any] = {
+        "unconnected": [],
+        "unconnected_count": None,
+        "fully_routed": False,
+    }
+    if get_connected_pads:
+        extra["connected_pads"] = []
+        extra["connected_count"] = None
+    return format_issue_payload(issue, **extra)
+
+
 def compute_ratsnest(
     pcb_path: str,
     *,
@@ -206,7 +224,9 @@ def compute_ratsnest(
         Nets with a single pad have no connection target, so they
         appear in neither ``unconnected`` nor ``connected_pads``.
     """
-    data = load_pcb(pcb_path)
+    data, issue = load_supported_pcb(pcb_path)
+    if issue is not None:
+        return _ratsnest_error_payload(issue, get_connected_pads=get_connected_pads)
 
     net_id_to_name, net_name_to_id = _collect_top_level_nets(data)
 
@@ -244,6 +264,18 @@ def compute_ratsnest(
                 abs_x = fp_x + rel_x * cos_t + rel_y * sin_t
                 abs_y = fp_y - rel_x * sin_t + rel_y * cos_t
                 pads_by_net[net_key].append((ref, str(pad_num), abs_x, abs_y))
+
+    if not pads_by_net:
+        coverage = board_net_coverage(data)
+        if (
+            coverage["pads_with_named_net"] > 0
+            or coverage["malformed_net_refs"] > 0
+            or coverage["numbered_net_refs"] > 0
+            or (coverage["pad_count"] > 0 and coverage["declared_named_nets"])
+        ):
+            return _ratsnest_error_payload(
+                net_coverage_issue(data), get_connected_pads=get_connected_pads
+            )
 
     # Drop whole excluded nets before any connectivity analysis: they
     # produce no ``unconnected``/``connected_pads`` record and the
@@ -424,12 +456,21 @@ async def build_indicators(pcb_path: str, *, data: list | None = None) -> dict[s
     routing_completion: dict[str, Any]
     try:
         ratsnest = compute_ratsnest(pcb_path, get_connected_pads=True)
-        routing_completion = {
-            "unconnected_count": ratsnest.get("unconnected_count"),
-            "fully_routed": ratsnest.get("fully_routed"),
-            "connected_count": ratsnest.get("connected_count"),
-            "applicability": "measured",
-        }
+        if ratsnest.get("success") is False:
+            routing_completion = {
+                "unconnected_count": None,
+                "fully_routed": None,
+                "connected_count": None,
+                "applicability": "unavailable",
+                "error": ratsnest.get("error", "ratsnest unavailable"),
+            }
+        else:
+            routing_completion = {
+                "unconnected_count": ratsnest.get("unconnected_count"),
+                "fully_routed": ratsnest.get("fully_routed"),
+                "connected_count": ratsnest.get("connected_count"),
+                "applicability": "measured",
+            }
     except Exception as exc:  # noqa: BLE001
         routing_completion = {
             "unconnected_count": None,
@@ -1243,7 +1284,9 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
              netclass (str or None), type (str or None), pair, role,
              gap, width, pair_source}.
         """
-        data = load_pcb(pcb_path)
+        data, issue = load_supported_pcb(pcb_path)
+        if issue is not None:
+            return format_issue_payload(issue, nets=[], count=0)
 
         net_id_to_name, net_name_to_id = _collect_top_level_nets(data)
         nets_by_name: dict[str, dict[str, Any]] = {}
@@ -1271,6 +1314,16 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                         if entry["net_id"] is None and net_id is not None:
                             entry["net_id"] = net_id
                         entry["pad_count"] += 1
+
+        if not nets_by_name:
+            coverage = board_net_coverage(data)
+            if (
+                coverage["pads_with_named_net"] > 0
+                or coverage["malformed_net_refs"] > 0
+                or coverage["numbered_net_refs"] > 0
+                or coverage["declared_named_nets"]
+            ):
+                return format_issue_payload(net_coverage_issue(data), nets=[], count=0)
 
         # Optional: resolve netclass & type from .kicad_pro
         if classify:

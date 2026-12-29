@@ -125,6 +125,14 @@ from kcaa.tools.render_board_tools import _validate_region, estimate_image_token
 from kcaa.tools.render_route_state import render_route_attempt
 from kcaa.utils import checkpoint_manager as _checkpoint_manager
 from kcaa.utils.atomic_io import atomic_write_with
+from kcaa.utils.board_format import (
+    board_net_coverage,
+    detect_board_format,
+    format_issue_payload,
+    load_supported_pcb,
+    net_coverage_issue,
+    read_board_format_issue,
+)
 from kcaa.utils.board_locks import route_lock_for
 from kcaa.utils.cancellation import CancelToken, RouteCancelled, check_cancel
 from kcaa.utils.config import (
@@ -937,6 +945,9 @@ def _run_global_route_job(job: _GlobalRouteJob) -> None:
         tree, pre_job_identity = _load_with_identity_sync(job.pcb_path)
         if pre_job_identity is None:
             raise RuntimeError("could not fingerprint the board at the assignment read")
+        issue = detect_board_format(tree)
+        if issue is not None:
+            raise ValueError(issue["error"])
 
         map_options = {
             key: job.options[key]
@@ -2390,9 +2401,12 @@ def _build_route_plan_sync(
     cancel: CancelToken,
 ) -> dict[str, Any]:
     try:
-        tree, identity = _load_with_identity_sync(pcb_path)
+        tree, issue = load_supported_pcb(pcb_path)
     except (OSError, ValueError) as exc:
         return {"error": f"Cannot read PCB: {exc}"}
+    if issue is not None:
+        return format_issue_payload(issue)
+    identity = _board_identity(pcb_path)
     if identity is None:
         return {"error": f"could not read board {pcb_path!r}"}
     map_options = {
@@ -2418,6 +2432,20 @@ def _build_route_plan_sync(
         return {"error": "route planning cancelled", "cancelled": True}
     except ValueError as exc:
         return {"error": str(exc)}
+    coverage = board_net_coverage(tree)
+    if (
+        coverage["pads_with_named_net"] > 0
+        or coverage["malformed_net_refs"] > 0
+        or coverage["numbered_net_refs"] > 0
+    ):
+        layer_names = [str(name) for name in map_payload["layers"]]
+        extracted = [
+            pad
+            for pad in _collect_pads(tree, {name: index for index, name in enumerate(layer_names)})
+            if pad.net
+        ]
+        if not extracted:
+            return format_issue_payload(net_coverage_issue(tree))
     if _board_identity(pcb_path) != identity:
         return {"error": "board changed during route planning; no plan created"}
     summary, net_intents, subnets, unrouted, entries = _build_plan_report(
@@ -4050,6 +4078,13 @@ def _preflight_route_plan_evaluate(
         current_data, digest = _load_with_identity_sync(pcb_path)
     except (OSError, ValueError) as exc:
         return _preflight_error_payload(plan_id, "read_failed", f"Cannot read PCB: {exc}", pcb_path)
+    format_issue = detect_board_format(current_data)
+    if format_issue is not None:
+        payload = _preflight_error_payload(
+            plan_id, "unsupported_board_format", format_issue["error"], pcb_path
+        )
+        payload.update(format_issue)
+        return payload
     if digest != plan.identity:
         return _preflight_error_payload(
             plan_id,
@@ -4709,6 +4744,13 @@ def _replan_route_plan_sync(
         tree, identity = _load_with_identity_sync(pcb_path)
     except (OSError, ValueError) as exc:
         return _replan_error_payload(plan_id, pcb_path, "read_failed", f"Cannot read PCB: {exc}")
+    format_issue = detect_board_format(tree)
+    if format_issue is not None:
+        payload = _replan_error_payload(
+            plan_id, pcb_path, "unsupported_board_format", format_issue["error"]
+        )
+        payload.update(format_issue)
+        return payload
     if identity != plan.identity:
         return _replan_error_payload(
             plan_id,
@@ -7730,6 +7772,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
             }
         if isinstance(max_hotspots, bool) or not isinstance(max_hotspots, int) or max_hotspots < 1:
             return {"error": "max_hotspots must be an int >= 1"}
+        if isinstance(pcb_path, str):
+            format_issue = await _board_format_issue_async(pcb_path)
+            if format_issue is not None:
+                return format_issue_payload(format_issue)
         try:
             validated = _validate_route_options(options)
         except ValueError as exc:
@@ -7916,6 +7962,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "pcb_path must be a non-empty string",
                 plan_id=plan_id,
             )
+        format_issue = await _board_format_issue_async(pcb_path)
+        if format_issue is not None:
+            payload = _execute_early_payload(
+                "unsupported_board_format",
+                format_issue["error"],
+                plan_id=plan_id,
+                pcb_path=pcb_path,
+            )
+            payload.update(format_issue)
+            return payload
         _prune_route_plans()
         with _ROUTE_PLANS_LOCK:
             plan = _ROUTE_PLANS.get(plan_id)
@@ -8075,6 +8131,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "invalid_argument",
                 "pcb_path must be a non-empty string",
             )
+        format_issue = await _board_format_issue_async(pcb_path)
+        if format_issue is not None:
+            payload = _preflight_error_payload(
+                plan_id,
+                "unsupported_board_format",
+                format_issue["error"],
+                pcb_path,
+            )
+            payload.update(format_issue)
+            return payload
         plan = _live_route_plan(plan_id)
         if plan is None:
             return _preflight_error_payload(
@@ -8222,6 +8288,16 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
                 "invalid_argument",
                 "pcb_path must be a non-empty string",
             )
+        format_issue = await _board_format_issue_async(pcb_path)
+        if format_issue is not None:
+            payload = _replan_error_payload(
+                plan_id,
+                pcb_path,
+                "unsupported_board_format",
+                format_issue["error"],
+            )
+            payload.update(format_issue)
+            return payload
         plan = _live_route_plan(plan_id)
         if plan is None:
             return _replan_error_payload(
@@ -9163,6 +9239,12 @@ def _load_with_identity_sync(pcb_path: str) -> tuple[list, tuple[int, str] | Non
     """
     data = load_pcb(pcb_path)
     return data, _board_identity(pcb_path)
+
+
+async def _board_format_issue_async(pcb_path: str) -> dict[str, Any] | None:
+    """Run the read-only board format scan in the dedicated board-I/O pool."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_BOARD_IO_EXECUTOR, read_board_format_issue, pcb_path)
 
 
 async def _load_with_identity(pcb_path: str) -> tuple[list, tuple[int, str] | None]:
