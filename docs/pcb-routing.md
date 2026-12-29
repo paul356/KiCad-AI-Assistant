@@ -340,9 +340,10 @@ the branch coordinate, the failed leg(s) and the fact that siblings were
 withheld.  The group's negotiated path usage is removed before overflow
 reporting and no partial/dangling branch is writable by
 `pcb_route_execute` (the entries have no guide and execute returns
-`status: "unrouted"` without calling the router).  This matches the
-internal-branch invariant: a synthetic junction is written only with all
-of its legs, never as a dangling stub.
+`status: "unrouted"` without calling the router, even when explicit
+waypoint overrides are supplied).  This matches the internal-branch
+invariant: a synthetic junction is written only with all of its legs,
+never as a dangling stub.
 
 ### Region-graph pad access (through-hole and large SMD pads)
 
@@ -376,7 +377,7 @@ in-repository routing fixture):
 | `THT_B` (1) | 0/1 planned | 1/1 planned | Same THT pad-isolation pattern. |
 | `TREE` (3) | 2/3 planned (partial Steiner branch) | 3/3 planned | 3-pad T net with a THT leg; all sibling legs now planned together. |
 | `SEALEDTREE` (3) | 2/3 planned (partial Steiner branch) | 0/3 planned, 3/3 `steiner_branch_incomplete` | One pad sealed by a four-layer keepout; group withheld all-or-nothing, zero dangling copper written on execute. |
-| **Total** | **4/8 planned** | **5/8 planned** (all 6 physically routable subnets: 4/6 -> 6/6) | No partial Steiner branch remains; r5-style J2 THT legs / TH1_SENSE Steiner pattern is covered by the same fixture geometry. |
+| **Total** | **4/8 planned** | **5/8 planned** (5/5 routable subnets: `THT_A` 1/1, `THT_B` 1/1, `TREE` 3/3; `SEALEDTREE` 0/3 withheld) | No partial Steiner branch remains; r5-style J2 THT legs / TH1_SENSE Steiner pattern is covered by the same fixture geometry. |
 
 ### Stage C: `pcb_route_execute`
 

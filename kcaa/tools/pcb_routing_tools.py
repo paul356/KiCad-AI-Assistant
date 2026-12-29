@@ -2167,22 +2167,28 @@ def _execute_route_plan_sync(
                 results.append(_execution_result_stub(entry, "skipped", reason="already_executed"))
                 skipped_ids.append(sid)
                 continue
+            # Withheld/unrouted entries have no route guide and must never
+            # be routed, including through an explicit waypoint override:
+            # e.g. the sibling legs of a `steiner_branch_incomplete` group
+            # are withheld together to avoid writing a dangling partial
+            # branch.  Keep the guard ahead of override handling so the
+            # execution contract is the same with and without overrides.
+            if entry.get("status") == "unrouted" or not entry.get("path"):
+                results.append(
+                    _execution_result_stub(
+                        entry,
+                        "unrouted",
+                        reason=str(entry.get("reason", "unrouted")),
+                        reason_code=str(entry.get("reason_code", "unrouted")),
+                    )
+                )
+                failed_ids.append(sid)
+                continue
             soft_corridor: dict[str, Any] | None = None
             if override is not None and "waypoints" in override:
                 waypoints = [dict(w) for w in override["waypoints"]]
                 use_soft_corridor = False
             else:
-                if entry.get("status") == "unrouted" or not entry.get("path"):
-                    results.append(
-                        _execution_result_stub(
-                            entry,
-                            "unrouted",
-                            reason=str(entry.get("reason", "unrouted")),
-                            reason_code=str(entry.get("reason_code", "unrouted")),
-                        )
-                    )
-                    failed_ids.append(sid)
-                    continue
                 waypoints = []
                 soft_corridor = _soft_corridor_payload(entry, plan.map_payload)
                 use_soft_corridor = True

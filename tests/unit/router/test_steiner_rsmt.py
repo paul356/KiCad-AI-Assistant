@@ -393,9 +393,9 @@ class TestThTAndSteinerBranchWithholding:
         )
         # Before #544 this fixture assigned 4/8 subnets: THT_A 0/1,
         # THT_B 0/1, TREE 2/3 (partial) and SEALEDTREE 2/3 (partial).
-        # After: 5/8 assigned; all 6 physically routable subnets are
-        # planned (4/6 -> 6/6) and SEALEDTREE is withheld 0/3, never a
-        # partial branch.
+        # After: 5/8 assigned; all 5 routable subnets are planned
+        # (THT_A 1/1, THT_B 1/1, TREE 3/3) and SEALEDTREE is withheld
+        # 0/3, never a partial branch.
         assert len(payload["subnets"]) == 5
         assert len(payload["unrouted"]) == 3
         routed_by_net = {}

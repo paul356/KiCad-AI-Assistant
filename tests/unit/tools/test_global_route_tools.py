@@ -1922,8 +1922,9 @@ def test_plan_tht_steiner_fixture_coverage_and_no_partial_branch(tmp_path):
     )
     assert plan["success"] is True
     # Before #544: 4/8 assigned (THT_A 0/1, THT_B 0/1, TREE 2/3,
-    # SEALEDTREE 2/3).  After: 5/8 assigned, all 6 routable subnets
-    # planned, and SEALEDTREE withheld all-or-nothing 0/3.
+    # SEALEDTREE 2/3).  After: 5/8 assigned, all 5 routable subnets
+    # planned (THT_A 1/1, THT_B 1/1, TREE 3/3), and SEALEDTREE withheld
+    # all-or-nothing 0/3.
     assert plan["summary"]["assigned"] == 5
     assert plan["summary"]["unassigned"] == 3
     assert plan["summary"]["all_routed"] is False
@@ -1973,6 +1974,110 @@ def test_execute_withheld_steiner_branch_writes_no_dangling_copper(monkeypatch, 
         assert "withheld" in record["reason"]
     assert Path(board).read_bytes() == before
     assert not Path(board + ".bak").exists()
+
+
+def test_execute_withheld_steiner_branch_override_cannot_bypass(monkeypatch, tools, tmp_path):
+    board = str(_write_tht_steiner_board(tmp_path))
+    plan = _plan(board, nets=["SEALEDTREE"], options=_options(max_iterations=5))
+    assert plan["subnets"] == []
+    assert len(plan["unrouted"]) == 3
+    before = Path(board).read_bytes()
+    calls = []
+
+    def forbidden_route(*args, **kwargs):
+        calls.append(1)
+        raise AssertionError("withheld Steiner legs must not be routed")
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", forbidden_route)
+    overrides = {
+        entry["subnet_id"]: {
+            "waypoints": [{"kind": "waypoint", "pos": [55.0, 56.0], "tol_mm": 0.25}],
+            "layer_hint": "F.Cu",
+        }
+        for entry in plan["unrouted"]
+    }
+    result = _execute(tools, plan["plan_id"], board, overrides=overrides)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_subnets"] == []
+    assert len(result["results"]) == 3
+    assert result["failed_subnets"] == [entry["subnet_id"] for entry in plan["unrouted"]]
+    for record in result["results"]:
+        assert record["status"] == "unrouted"
+        assert record["reason_code"] == "steiner_branch_incomplete"
+        assert "withheld" in record["reason"]
+    assert calls == []
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+
+
+def test_execute_tht_steiner_fixture_routes_without_zero_length_legs(monkeypatch, tools, tmp_path):
+    import kcaa.router.router as router_mod
+
+    real_engine = router_mod.route_engine
+    leg_lengths: list[float] = []
+
+    def checked_engine(start, end, *args, **kwargs):
+        leg_lengths.append(math.hypot(end[0] - start[0], end[1] - start[1]))
+        return real_engine(start, end, *args, **kwargs)
+
+    monkeypatch.setattr(router_mod, "route_engine", checked_engine)
+
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    single_board = str(_write_tht_steiner_board(single_dir))
+    single_plan = _plan(single_board, nets=["THT_A"], options=_options(max_iterations=30))
+    assert len(single_plan["subnets"]) == 1
+    assert single_plan["unrouted"] == []
+    leg_lengths.clear()
+    single_result = _execute(tools, single_plan["plan_id"], single_board)
+    assert single_result["success"] is True
+    assert single_result["written"] is True
+    assert single_result["failed_subnets"] == []
+    assert len(single_result["written_subnets"]) == 1
+    single_record = single_result["results"][0]
+    assert single_record["status"] == "written"
+    assert single_record["segments"]
+    assert leg_lengths and all(length > 1e-6 for length in leg_lengths)
+    assert all(
+        math.hypot(segment["x2"] - segment["x1"], segment["y2"] - segment["y1"]) > 1e-6
+        for segment in single_record["segments"]
+    )
+    assert _segments_for_net(load_pcb(single_board), "THT_A")
+
+    combined_dir = tmp_path / "combined"
+    combined_dir.mkdir()
+    combined_board = str(_write_tht_steiner_board(combined_dir))
+    combined_plan = _plan(
+        combined_board,
+        nets=["THT_A", "THT_B", "TREE"],
+        options=_options(max_iterations=30),
+    )
+    assert combined_plan["summary"]["assigned"] == 5
+    assert combined_plan["unrouted"] == []
+    leg_lengths.clear()
+    combined_result = _execute(tools, combined_plan["plan_id"], combined_board)
+    assert combined_result["success"] is True
+    assert combined_result["written"] is True
+    assert combined_result["failed_subnets"] == []
+    assert len(combined_result["written_subnets"]) == 5
+    assert len(combined_result["results"]) == 5
+    assert {record["net"] for record in combined_result["results"]} == {
+        "THT_A",
+        "THT_B",
+        "TREE",
+    }
+    assert all(record["status"] == "written" for record in combined_result["results"])
+    assert leg_lengths and all(length > 1e-6 for length in leg_lengths)
+    for record in combined_result["results"]:
+        assert record["segments"]
+        assert all(
+            math.hypot(segment["x2"] - segment["x1"], segment["y2"] - segment["y1"]) > 1e-6
+            for segment in record["segments"]
+        )
+    after = load_pcb(combined_board)
+    for net in ("THT_A", "THT_B", "TREE"):
+        assert _segments_for_net(after, net)
 
 
 _NON_BOOL_FLAG_VALUES = ["yes", "true", "false", "1", 1, 0, 1.0, [True], {"x": 1}, None]
