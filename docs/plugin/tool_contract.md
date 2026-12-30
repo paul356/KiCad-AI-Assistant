@@ -1045,7 +1045,12 @@ segments/arcs and identical same-net vias along the trimmed prefix
 (matching position, diameter, drill and layer set) trimmed/deduplicated
 from later legs and written once before staging; later-leg result geometry
 lists carry only their remaining unique copper, with logical start/end
-points preserved and deterministic ordering.  Before commit a
+points preserved and deterministic ordering, and `via_sites`/`layers_used`
+are recomputed to match the retained copper.  A group leg with no usable
+copper left after dropping zero-length/sub-tolerance geometry is rejected
+atomically (`steiner_branch_aborted` with
+`failure_kind: "steiner-branch-empty-leg"`) rather than reported written.
+Before commit a
 defense-in-depth combined-board audit checks staged group copper against
 final-board foreign-net obstacles (including displaced foreign tracks) with
 the plan clearance and rejects positive-length collinear same-net track/arc

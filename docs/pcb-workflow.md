@@ -164,7 +164,11 @@ plan executes as a no-op with no checkpoint.
      have their shared initial trunk segments/arcs, and identical same-net
      vias along the trimmed prefix (matching position, diameter, drill and
      layer set), trimmed/deduplicated from later legs and written once,
-     preserving root-to-pad coverage.  Residual positive-length collinear
+     preserving root-to-pad coverage; later-leg `via_sites`/`layers_used`
+     describe only retained copper.  A group leg emptied by dropping
+     zero-length/sub-tolerance geometry is rejected atomically
+     (`steiner_branch_aborted`/`steiner-branch-empty-leg`) even when existing
+     same-net copper connects its endpoints.  Residual positive-length collinear
      same-net overlap (self-overlap, overlap after divergence, duplicate
      injected copper or base-copper overlap), duplicate identical same-net
      vias, and foreign-net clearance collisions still reject the branch

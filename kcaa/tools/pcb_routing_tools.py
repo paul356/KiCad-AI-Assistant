@@ -4122,6 +4122,56 @@ def _crop_steiner_route_step(
     )
 
 
+def _steiner_via_sites_for_retained_vias(
+    via_sites: Any,
+    original_vias: Sequence[Any],
+    retained_vias: Sequence[Any],
+) -> list[Any]:
+    """Filter ``via_sites`` to sites matching retained vias after trim.
+
+    Sites are matched deterministically to original vias by position, then
+    matching ``to_layer``, then original order.  Sites that match a removed
+    via are dropped; retained sites and unrecognised sites (for example
+    pair-route boundary metadata whose position is not a via centre) are
+    preserved.  Missing/empty ``via_sites`` yields an empty list.
+    """
+    sites = list(via_sites or ())
+    if not sites:
+        return []
+    retained_ids = {id(via) for via in retained_vias}
+    matched: set[int] = set()
+    filtered: list[Any] = []
+    for site in sites:
+        matched_index: int | None = None
+        pos = site.get("pos") if isinstance(site, dict) else None
+        if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+            sx = round(float(pos[0]), 6)
+            sy = round(float(pos[1]), 6)
+            to_layer = site.get("to_layer")
+            candidates = [
+                index
+                for index, via in enumerate(original_vias)
+                if index not in matched
+                and round(float(via.x), 6) == sx
+                and round(float(via.y), 6) == sy
+            ]
+            if candidates and to_layer is not None:
+                layer_matches = [
+                    index
+                    for index in candidates
+                    if str(to_layer) in {str(layer) for layer in original_vias[index].layers}
+                ]
+                if layer_matches:
+                    candidates = layer_matches
+            if candidates:
+                matched_index = candidates[0]
+                matched.add(matched_index)
+        if matched_index is not None and id(original_vias[matched_index]) not in retained_ids:
+            continue
+        filtered.append(site)
+    return filtered
+
+
 def _trim_steiner_group_shared_root_copper(
     staged: _StagedRouteLeg,
     prior_legs: Sequence[_StagedRouteLeg],
@@ -4137,7 +4187,9 @@ def _trim_steiner_group_shared_root_copper(
     within one leg, with base-board copper, or between legs without a shared
     root stays in place for ``_steiner_group_clearance_error`` to reject.
     Identical same-net vias (same position, diameter, drill and layer set)
-    along the trimmed shared prefix are dropped from the later leg too.
+    along the trimmed shared prefix are dropped from the later leg too, and
+    the leg's ``via_sites``/``layers_used`` metadata is updated to describe
+    only its remaining copper.
     """
     if not prior_legs:
         return
@@ -4216,13 +4268,22 @@ def _trim_steiner_group_shared_root_copper(
     new_segments: list[OutputSegment] = []
     new_arcs: list[OutputArc] = []
     new_vias: list[OutputVia] = []
+    new_layers: list[str] = []
     remaining_track = 0.0
     cursor = 0.0
+
+    def _record_layer(layer: Any) -> None:
+        text = str(layer) if layer else ""
+        if text and text not in new_layers:
+            new_layers.append(text)
+
     for step in steps:
         if step.kind == "via":
             if id(step.obj) in removed_vias:
                 continue
             new_vias.append(step.obj)
+            _record_layer(step.layer)
+            _record_layer(step.to_layer)
             continue
         length = step.length
         step_start = cursor
@@ -4242,11 +4303,20 @@ def _trim_steiner_group_shared_root_copper(
             new_segments.append(cropped)
         else:
             new_arcs.append(cropped)
+        _record_layer(step.layer)
     if remaining_track <= tol:
         return
+    original_vias = list(staged.route_result.vias)
     staged.route_result.segments = new_segments
     staged.route_result.arcs = new_arcs
     staged.route_result.vias = new_vias
+    staged.route_result.via_sites = _steiner_via_sites_for_retained_vias(
+        getattr(staged.route_result, "via_sites", None),
+        original_vias,
+        new_vias,
+    )
+    staged.layers_used = list(new_layers)
+    staged.route_result.layers_used = list(new_layers)
 
 
 def _apply_route_result_to_data(data: list, route_result: Any) -> None:
@@ -4275,7 +4345,10 @@ def _stage_steiner_group_legs(
     whose synthetic ``#steiner`` root is shared with sibling legs has its
     duplicated initial trunk copper trimmed/deduplicated before it is
     applied, so the shared trunk is written exactly once while genuine
-    same-net overlaps remain for the combined clearance audit.
+    same-net overlaps remain for the combined clearance audit.  A leg that
+    has no usable copper left after degenerate/sub-tolerance geometry is
+    pruned is rejected atomically before any write, even if existing
+    same-net copper already connects its endpoints.
     """
     working_data = list(current_data)
     staged_legs: list[_StagedRouteLeg] = []
@@ -4308,6 +4381,24 @@ def _stage_steiner_group_legs(
             shared_roots_by_sid,
             root_legs,
         )
+        if (
+            not staged.route_result.segments
+            and not staged.route_result.arcs
+            and not staged.route_result.vias
+        ):
+            leg_failure = _steiner_group_failure_result(
+                member,
+                status="route-failure",
+                reason=(
+                    f"Steiner branch leg {member_sid!r} produced no usable copper "
+                    "after dropping zero-length/sub-tolerance geometry; "
+                    "no leg of this branch was written"
+                ),
+                reason_code="steiner_branch_aborted",
+                failure_kind="steiner-branch-empty-leg",
+                suggestion=_STEINER_GROUP_RETRY_SUGGESTION,
+            )
+            return staged_legs, working_data, leg_failure, member_sid
         staged_legs.append(staged)
         _apply_route_result_to_data(working_data, staged.route_result)
     return staged_legs, working_data, None, ""

@@ -2323,18 +2323,26 @@ def _stub_staged_leg(
     end=(1.0, 0.0),
     start_layer: str = "F.Cu",
     end_layer: str = "F.Cu",
+    via_sites=None,
+    layers_used=None,
 ):
+    route_result = SimpleNamespace(
+        segments=list(segments),
+        arcs=list(arcs),
+        vias=list(vias),
+    )
+    if via_sites is not None:
+        route_result.via_sites = via_sites
+    if layers_used is not None:
+        route_result.layers_used = layers_used
     return SimpleNamespace(
         sid=sid,
-        route_result=SimpleNamespace(
-            segments=list(segments),
-            arcs=list(arcs),
-            vias=list(vias),
-        ),
+        route_result=route_result,
         start_xy=start,
         end_xy=end,
         start_layer=start_layer,
         end_layer=end_layer,
+        layers_used=list(layers_used or ()),
     )
 
 
@@ -2377,11 +2385,15 @@ def _remove_hole_to_hole_rule(board: str) -> None:
     project_path.write_text(json.dumps(project, indent=2) + "\n", encoding="utf-8")
 
 
-def _append_board_segment(board: str, segment: str) -> None:
+def _append_board_nodes(board: str, nodes: str) -> None:
     path = Path(board)
     text = path.read_text(encoding="utf-8").rstrip()
     assert text.endswith(")")
-    path.write_text(text[:-1] + segment + ")\n", encoding="utf-8")
+    path.write_text(text[:-1] + nodes + ")\n", encoding="utf-8")
+
+
+def _append_board_segment(board: str, segment: str) -> None:
+    _append_board_nodes(board, segment)
 
 
 def _stage_group_against_base(
@@ -3829,6 +3841,208 @@ def test_execute_shared_root_group_rejects_base_same_net_overlap(tools, tmp_path
     assert plan_obj.executed == set()
 
 
+@pytest.mark.parametrize("with_base_copper", [False, True])
+def test_execute_shared_root_group_rejects_leg_emptied_by_degenerate_pruning(
+    monkeypatch, tools, tmp_path, with_base_copper
+):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    if with_base_copper:
+        _append_board_nodes(
+            board,
+            "".join(
+                [
+                    "\t(segment (start 68.7 25.0) (end 62.7 30.0) (width 0.25) "
+                    '(layer "B.Cu") (net "TH1_SENSE"))\n',
+                    "\t(via (at 68.7 25.0) (size 0.6) (drill 0.3) "
+                    '(layers "F.Cu" "B.Cu") (net "TH1_SENSE"))\n',
+                    "\t(via (at 62.7 30.0) (size 0.6) (drill 0.3) "
+                    '(layers "F.Cu" "B.Cu") (net "TH1_SENSE"))\n',
+                ]
+            ),
+        )
+    before = Path(board).read_bytes()
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_empty_j1(req, data=None, *, cancel=None):
+        width = req.width or 0.25
+        if req.ref_b == "J1" and req.pad_b == "2":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 68.7, 25.0, width, "F.Cu", req.net),
+                ],
+                start=(68.7, 25.0),
+                end=(62.7, 30.0),
+                layers_used=["F.Cu"],
+                algorithm="pns",
+            )
+        if req.ref_b == "J2" and req.pad_b == "6":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 60.0, 25.0, width, "F.Cu", req.net),
+                ],
+                start=(68.7, 25.0),
+                end=(60.0, 25.0),
+                layers_used=["F.Cu"],
+                algorithm="pns",
+            )
+        if req.ref_b == "TH1" and req.pad_b == "2":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 68.7, 22.0, width, "F.Cu", req.net),
+                ],
+                start=(68.7, 25.0),
+                end=(68.7, 22.0),
+                layers_used=["F.Cu"],
+                algorithm="pns",
+            )
+        return real_route(req, data=data, cancel=cancel)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_empty_j1)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    assert result["checkpoint_id"] is None
+    assert Path(board).read_bytes() == before
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+    by_id = {record["subnet_id"]: record for record in result["results"]}
+    primary = by_id[group_ids[0]]
+    assert primary["status"] == "route-failure"
+    assert primary["reason_code"] == "steiner_branch_aborted"
+    assert primary["failure_kind"] == "steiner-branch-empty-leg"
+    assert "produced no usable copper" in primary["reason"]
+    assert "no leg of this branch was written" in primary["reason"]
+    for sibling_id in group_ids[1:]:
+        sibling = by_id[sibling_id]
+        assert sibling["status"] == "route-failure"
+        assert sibling["reason_code"] == "steiner_branch_aborted"
+        assert sibling["failure_kind"] == "steiner-branch-aborted"
+        assert group_ids[0] in sibling["reason"]
+
+
+def test_execute_shared_root_group_trimmed_via_metadata_stays_consistent(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    real_corridor = routing_tools._safe_soft_corridor_payload
+
+    def allow_b_cu(entry, map_payload):
+        payload = real_corridor(entry, map_payload)
+        if payload is not None:
+            payload = dict(payload)
+            allowed = list(payload.get("allowed_layers", []))
+            if "B.Cu" not in allowed:
+                allowed.append("B.Cu")
+            payload["allowed_layers"] = allowed
+            payload["via_budget"] = max(int(payload.get("via_budget", 0)), 2)
+        return payload
+
+    monkeypatch.setattr(routing_tools, "_safe_soft_corridor_payload", allow_b_cu)
+    monkeypatch.setattr(routing_tools, "_route_outside_guide", lambda *args, **kwargs: None)
+
+    def fake_check_vias(pcb_path, vias, *, edge_clearance_mm=None, cancel=None, data=None):
+        return []
+
+    monkeypatch.setattr(routing_tools, "check_vias", fake_check_vias)
+    root = (68.7, 25.0)
+    root_via = OutputVia(68.7, 25.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "TH1_SENSE")
+    root_site = {"pos": [68.7, 25.0], "to_layer": "B.Cu"}
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_root_via(req, data=None, *, cancel=None):
+        width = req.width or 0.25
+        if req.ref_b == "J1" and req.pad_b == "2":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 66.0, 25.0, width, "B.Cu", req.net),
+                    OutputSegment(66.0, 25.0, 65.5, 25.5, width, "B.Cu", req.net),
+                    OutputSegment(65.5, 25.5, 64.5, 26.5, width, "B.Cu", req.net),
+                    OutputSegment(64.5, 26.5, 63.5, 27.5, width, "F.Cu", req.net),
+                    OutputSegment(63.5, 27.5, 63.5, 30.2, width, "F.Cu", req.net),
+                    OutputSegment(63.5, 30.2, 63.2, 30.5, width, "F.Cu", req.net),
+                    OutputSegment(63.2, 30.5, 62.7, 30.0, width, "F.Cu", req.net),
+                ],
+                vias=[
+                    root_via,
+                    OutputVia(64.5, 26.5, 0.6, 0.3, ("F.Cu", "B.Cu"), req.net),
+                ],
+                via_sites=[
+                    root_site,
+                    {"pos": [64.5, 26.5], "to_layer": "F.Cu"},
+                ],
+                start=root,
+                end=(62.7, 30.0),
+                layers_used=["F.Cu", "B.Cu", "F.Cu"],
+                algorithm="pns",
+            )
+        if req.ref_b == "J2" and req.pad_b == "6":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 66.0, 25.0, width, "B.Cu", req.net),
+                    OutputSegment(66.0, 25.0, 65.5, 25.5, width, "B.Cu", req.net),
+                    OutputSegment(65.5, 25.5, 60.5, 25.5, width, "B.Cu", req.net),
+                    OutputSegment(60.5, 25.5, 60.0, 25.0, width, "F.Cu", req.net),
+                ],
+                vias=[
+                    OutputVia(68.7, 25.0, 0.6, 0.3, ("F.Cu", "B.Cu"), req.net),
+                    OutputVia(60.5, 25.5, 0.6, 0.3, ("F.Cu", "B.Cu"), req.net),
+                ],
+                via_sites=[
+                    {"pos": [68.7, 25.0], "to_layer": "B.Cu"},
+                    {"pos": [60.5, 25.5], "to_layer": "F.Cu"},
+                ],
+                start=root,
+                end=(60.0, 25.0),
+                layers_used=["F.Cu", "B.Cu", "F.Cu"],
+                algorithm="pns",
+            )
+        if req.ref_b == "TH1" and req.pad_b == "2":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 68.7, 22.0, width, "F.Cu", req.net),
+                ],
+                start=root,
+                end=(68.7, 22.0),
+                layers_used=["F.Cu"],
+                algorithm="pns",
+            )
+        return real_route(req, data=data, cancel=cancel)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_root_via)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is True, result
+    assert result["written_ids"] == result["written_subnets"] == group_ids
+    assert plan_obj.executed == set(group_ids)
+    by_id = {record["subnet_id"]: record for record in result["results"]}
+    j1 = by_id[group_ids[0]]
+    j2 = by_id[group_ids[1]]
+    th1 = by_id[group_ids[2]]
+    assert j1["layers_used"] == ["F.Cu", "B.Cu", "F.Cu"]
+    assert len(j1["vias"]) == 2
+    assert j1["via_sites"] == [
+        {"pos": [68.7, 25.0], "to_layer": "B.Cu"},
+        {"pos": [64.5, 26.5], "to_layer": "F.Cu"},
+    ]
+    assert len(j2["segments"]) == 2
+    assert [(via["x"], via["y"]) for via in j2["vias"]] == [(60.5, 25.5)]
+    assert j2["via_sites"] == [{"pos": [60.5, 25.5], "to_layer": "F.Cu"}]
+    assert j2["layers_used"] == ["B.Cu", "F.Cu"]
+    assert th1["layers_used"] == ["F.Cu"]
+    assert th1["vias"] == []
+    assert th1["via_sites"] == []
+    for record in result["results"]:
+        assert len(record["vias"]) == len(record["via_sites"])
+    assert len(_vias_for_net(load_pcb(board), "TH1_SENSE")) == 3
+
+
 def test_steiner_route_path_steps_skips_degenerate_steps_and_rejects_ambiguous_graphs():
     route = SimpleNamespace(
         segments=[
@@ -4252,6 +4466,88 @@ def test_shared_root_trimmer_dedupes_root_via_and_shared_arc():
     remaining = arc_leg2.route_result.segments[0]
     assert (round(remaining.x1, 6), round(remaining.y1, 6)) == (2.0, 0.0)
     assert (round(remaining.x2, 6), round(remaining.y2, 6)) == (2.0, 4.0)
+
+
+def test_shared_root_trimmer_updates_via_sites_and_layers_for_mixed_vias():
+    root = ("N_MULTI", "F.Cu", 0.0, 0.0)
+    shared_sites = [
+        {"pos": [0.0, 0.0], "to_layer": "B.Cu"},
+        {"pos": [2.0, 0.0], "to_layer": "In1.Cu"},
+    ]
+    existing = _stub_staged_leg(
+        "existing",
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "B.Cu", "N_MULTI"),
+            OutputSegment(2.0, 0.0, 4.0, 0.0, 0.25, "In1.Cu", "N_MULTI"),
+        ],
+        vias=[
+            OutputVia(0.0, 0.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "N_MULTI"),
+            OutputVia(2.0, 0.0, 0.6, 0.3, ("B.Cu", "In1.Cu"), "N_MULTI"),
+        ],
+        via_sites=shared_sites,
+        layers_used=["F.Cu", "B.Cu", "In1.Cu"],
+        start=(0.0, 0.0),
+        end=(4.0, 0.0),
+        end_layer="In1.Cu",
+    )
+    retained_site = {"pos": [4.0, 0.0], "to_layer": "F.Cu"}
+    new = _stub_staged_leg(
+        "new",
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "B.Cu", "N_MULTI"),
+            OutputSegment(2.0, 0.0, 4.0, 0.0, 0.25, "In1.Cu", "N_MULTI"),
+            OutputSegment(4.0, 0.0, 6.0, 0.0, 0.25, "F.Cu", "N_MULTI"),
+        ],
+        vias=[
+            OutputVia(0.0, 0.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "N_MULTI"),
+            OutputVia(2.0, 0.0, 0.6, 0.3, ("B.Cu", "In1.Cu"), "N_MULTI"),
+            OutputVia(4.0, 0.0, 0.6, 0.3, ("In1.Cu", "F.Cu"), "N_MULTI"),
+        ],
+        via_sites=[*shared_sites, retained_site],
+        layers_used=["F.Cu", "B.Cu", "In1.Cu", "F.Cu"],
+        start=(0.0, 0.0),
+        end=(6.0, 0.0),
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        new,
+        [existing],
+        {"new": [(root, "from")], "existing": [(root, "from")]},
+        {root: {"new", "existing"}},
+    )
+    assert len(new.route_result.segments) == 1
+    assert new.route_result.segments[0].layer == "F.Cu"
+    assert [(via.x, via.y) for via in new.route_result.vias] == [(4.0, 0.0)]
+    assert new.route_result.via_sites == [retained_site]
+    assert new.route_result.layers_used == ["In1.Cu", "F.Cu"]
+    assert new.layers_used == ["In1.Cu", "F.Cu"]
+
+    # Missing/empty via_sites metadata is normalized without crashing.
+    root_none = ("N_NONE", "F.Cu", 0.0, 0.0)
+    existing_none = _stub_staged_leg(
+        "existing_none",
+        segments=[OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N_NONE")],
+        start=(0.0, 0.0),
+        end=(2.0, 0.0),
+    )
+    new_none = _stub_staged_leg(
+        "new_none",
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N_NONE"),
+            OutputSegment(2.0, 0.0, 4.0, 0.0, 0.25, "F.Cu", "N_NONE"),
+        ],
+        via_sites=None,
+        layers_used=["F.Cu"],
+        start=(0.0, 0.0),
+        end=(4.0, 0.0),
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        new_none,
+        [existing_none],
+        {"new_none": [(root_none, "from")], "existing_none": [(root_none, "from")]},
+        {root_none: {"new_none", "existing_none"}},
+    )
+    assert new_none.route_result.via_sites == []
+    assert new_none.route_result.layers_used == ["F.Cu"]
 
 
 def test_execute_steiner_group_via_after_shove_uses_working_snapshot(monkeypatch, tools, tmp_path):

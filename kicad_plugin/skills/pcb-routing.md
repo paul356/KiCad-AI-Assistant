@@ -406,7 +406,11 @@ instead of relying on any automatic repair:
    (matching width for track copper) have shared initial trunk segments/
    arcs and identical same-net vias along the trimmed prefix (matching
    position, diameter, drill and layer set) trimmed/deduplicated from later
-   legs and written once, preserving root-to-pad coverage; residual
+   legs and written once, preserving root-to-pad coverage, with later-leg
+   `via_sites`/`layers_used` recomputed to retained copper; a leg emptied by
+   dropping zero-length/sub-tolerance geometry is rejected atomically
+   (`steiner_branch_aborted`/`steiner-branch-empty-leg`) even if existing
+   same-net copper connects its endpoints; residual
    positive-length collinear same-net track/arc overlap (self-overlap,
    overlap after divergence, duplicate injected copper or base copper),
    duplicate identical same-net vias, and foreign-net clearance collisions

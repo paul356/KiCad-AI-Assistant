@@ -613,7 +613,12 @@ root to every pad and the per-leg result contract; only overlap along the
 shared initial prefix from a common root is allowed.  Trimming matches
 straight segments and arcs on the same net/layer/width and identical
 same-net vias (same position, diameter, drill and layer set) anywhere along
-the trimmed prefix.  Residual positive-length collinear same-net track/arc
+the trimmed prefix; later-leg `via_sites` and `layers_used` metadata are
+recomputed to describe only the retained copper.  A group leg that has no
+usable copper left after dropping zero-length/sub-tolerance geometry is
+rejected atomically (`steiner_branch_aborted` /
+`steiner-branch-empty-leg`), even if existing same-net copper already
+connects its endpoints.  Residual positive-length collinear same-net track/arc
 overlap (self-overlap or doubling-back within one leg, overlap between
 legs after they diverge, duplicated full legs, injected duplicate copper,
 or overlap with pre-existing base copper) and duplicate identical same-net
