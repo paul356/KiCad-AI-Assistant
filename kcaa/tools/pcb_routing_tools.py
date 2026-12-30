@@ -143,7 +143,11 @@ from kcaa.router.router import (
     resolve_route_edge_clearance_mm,
 )
 from kcaa.router.via_check import ProposedVia, check_vias
-from kcaa.router.world_model import _oriented_rect, build_world_model
+from kcaa.router.world_model import (
+    TRACK_COPPER_QUAD_SEGS,
+    _segment_copper_shape,
+    build_world_model,
+)
 from kcaa.tools.pcb_length_tools import _resolve_pairs
 from kcaa.tools.render_board_tools import _validate_region, estimate_image_token_cost
 from kcaa.tools.render_route_state import render_route_attempt
@@ -12862,13 +12866,8 @@ def _via_contact_layers(declared: Sequence[str], copper_layers: Sequence[str]) -
 
 
 def _segment_contact_shape(x1: float, y1: float, x2: float, y2: float, width: float) -> Any:
-    """Flat-ended track rectangle matching ``world_model._segment_obstacle``."""
-    half = width / 2.0
-    if x1 == x2:
-        return box(x1 - half, min(y1, y2), x1 + half, max(y1, y2))
-    if y1 == y2:
-        return box(min(x1, x2), y1 - half, max(x1, x2), y1 + half)
-    return _oriented_rect(x1, y1, x2, y2, width)
+    """Round-capped track copper matching ``world_model._segment_obstacle``."""
+    return _segment_copper_shape(x1, y1, x2, y2, width)
 
 
 def _new_copper_shapes(
@@ -12879,7 +12878,7 @@ def _new_copper_shapes(
 ) -> list[tuple[str, str, str, Any]]:
     """New route copper as ``(net, layer, kind, shapely shape)``.
 
-    Straight segments use the same flat-ended rectangle as
+    Straight segments use the same round-capped stadium as
     ``world_model._segment_obstacle``; arcs use the same sampled
     round-buffered polyline as ``world_model._arc_obstacle``; vias use
     their real diameter circle on every copper layer their barrel spans.
@@ -12907,7 +12906,16 @@ def _new_copper_shapes(
             continue
         line = LineString(points)
         shapes.append(
-            (arc.net, arc.layer, "track", line.buffer(arc.width / 2.0, cap_style="round"))
+            (
+                arc.net,
+                arc.layer,
+                "track",
+                line.buffer(
+                    arc.width / 2.0,
+                    cap_style="round",
+                    quad_segs=TRACK_COPPER_QUAD_SEGS,
+                ),
+            )
         )
     for via in vias:
         if via.diameter <= 0:

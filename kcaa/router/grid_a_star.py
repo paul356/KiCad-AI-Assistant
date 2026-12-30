@@ -408,17 +408,24 @@ def _nearest_free_cell(
     return gx, gy
 
 
-def _clamp_to_walkable(gx: int, gy: int, grid: GridMap) -> tuple[int, int]:
+def _clamp_to_walkable(
+    gx: int, gy: int, grid: GridMap, *, relocate_obstacle: bool = False
+) -> tuple[int, int]:
     """Relocate an A* anchor blocked by the board fence to a free cell.
 
     A start/end on a *fence*-blocked cell (outside the Edge.Cuts outline)
     moves to the nearest free cell — an edge-connector pad may straddle
     the outline.  An anchor blocked by a real obstacle stays put, so the
     search fails as before instead of silently bypassing a keepout.
+    ``relocate_obstacle`` is only for the coarse guide pass: a coarse cell
+    footprint can clip an obstacle near an otherwise-free endpoint; the
+    fine pass still validates the actual route with exact endpoints.
     """
     if grid.is_free(gx, gy):
         return gx, gy
-    if grid.fence_blocked is not None and grid.fence_blocked[gy * grid.width + gx]:
+    if relocate_obstacle or (
+        grid.fence_blocked is not None and grid.fence_blocked[gy * grid.width + gx]
+    ):
         return _nearest_free_cell(gx, gy, grid)
     return gx, gy
 
@@ -434,6 +441,7 @@ def grid_a_star(
     via_forbidden_zones: list | None = None,
     turn_penalty: float = _TURN_PENALTY,
     cancel: CancelToken | None = None,
+    relocate_obstacle_anchors: bool = False,
 ) -> AStarResult:
     """Run A* on one or more walkability grids.
 
@@ -458,6 +466,10 @@ def grid_a_star(
             where vias are forbidden (e.g. start/end pad AABBs).
         turn_penalty: Distance-equivalent cost added when the path
             changes direction.  0 disables (pure shortest path).
+        relocate_obstacle_anchors: Relocate an obstacle-blocked anchor
+            cell to the nearest free cell.  Used only by the coarse guide
+            pass; the fine pass keeps exact endpoints and validates the
+            final route.
 
     Returns:
         :class:`AStarResult` with ``path`` as ``list[(x, y, layer_idx)]``,
@@ -485,8 +497,12 @@ def grid_a_star(
     # fail the search (no silent bypass of keepouts).  When no free cell
     # exists nearby, the clamped cell is kept and the is_free guards
     # below fail the search.
-    sx, sy = _clamp_to_walkable(sx, sy, grids[start_layer_idx])
-    ex, ey = _clamp_to_walkable(ex, ey, grids[end_layer_idx])
+    sx, sy = _clamp_to_walkable(
+        sx, sy, grids[start_layer_idx], relocate_obstacle=relocate_obstacle_anchors
+    )
+    ex, ey = _clamp_to_walkable(
+        ex, ey, grids[end_layer_idx], relocate_obstacle=relocate_obstacle_anchors
+    )
 
     if not grids[start_layer_idx].is_free(sx, sy):
         return AStarResult(path=None)
@@ -721,7 +737,12 @@ def hierarchical_a_star(
         cancel=cancel,
     )
     coarse_result = grid_a_star(
-        [coarse_grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel
+        [coarse_grid],
+        start_world,
+        end_world,
+        turn_penalty=turn_penalty,
+        cancel=cancel,
+        relocate_obstacle_anchors=True,
     )
     if coarse_result.path is None:
         return AStarResult(path=None, cells_visited=coarse_result.cells_visited)
@@ -731,10 +752,10 @@ def hierarchical_a_star(
     simplified = simplify_path(coarse_xy)
     band = _band_bbox(simplified)
     band = (
-        max(bbox[0], band[0]),
-        max(bbox[1], band[1]),
-        min(bbox[2], band[2]),
-        min(bbox[3], band[3]),
+        max(bbox[0], min(band[0], start_world[0], end_world[0])),
+        max(bbox[1], min(band[1], start_world[1], end_world[1])),
+        min(bbox[2], max(band[2], start_world[0], end_world[0])),
+        min(bbox[3], max(band[3], start_world[1], end_world[1])),
     )
 
     check_cancel(cancel, "astar")

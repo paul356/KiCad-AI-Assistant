@@ -735,7 +735,7 @@ class TestFourLayerSameNetContact:
         assert pads_connected(board, "N", ("A", "1"), ("B", "1")) is True
 
     def test_segment_end_geometry_matches_world_model(self, tmp_path):
-        """Flat track ends touch exactly at the endpoint and leave a real gap open."""
+        """Round track caps touch when close and leave a real gap open."""
         from kcaa.tools import pcb_routing_tools as routing_tools
         from kcaa.utils.pcb_sexp_utils import load_pcb
 
@@ -760,9 +760,28 @@ class TestFourLayerSameNetContact:
         assert abs(result["collision"]["location"][0] - 40.0) <= 0.5
         assert abs(result["collision"]["location"][1] - 30.0) <= 0.5
 
-        gapped = _pad_board(
+        # At 0.05 mm apart the round caps (radius 0.1 each) still overlap:
+        # real KiCad copper is touching, unlike flat-ended rectangles.
+        cap_overlap = _pad_board(
             tmp_path,
             extra=[_segment(40.05, 30.0, 50.0, 30.0, "N")],
+            name="endpoint_cap_overlap",
+        )
+        overlap_result = routing_tools._same_net_contact_payload(
+            cap_overlap,
+            load_pcb(cap_overlap),
+            segments=[OutputSegment(30.0, 30.0, 40.0, 30.0, 0.2, "F.Cu", "N")],
+            arcs=[],
+            vias=[],
+            net_endpoints=[("N", {("A", "1"), ("B", "1")})],
+        )
+        assert overlap_result is not None
+        assert overlap_result["reason"] == "same_net_contact"
+
+        # A 0.25 mm endpoint gap leaves 0.05 mm between the two caps.
+        gapped = _pad_board(
+            tmp_path,
+            extra=[_segment(40.25, 30.0, 50.0, 30.0, "N")],
             name="endpoint_gap",
         )
         gap_result = routing_tools._same_net_contact_payload(

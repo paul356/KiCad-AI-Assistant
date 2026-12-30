@@ -281,17 +281,20 @@ def _write_shared_root_steiner_board(tmp_path: Path, *, solo_nets: bool = False)
 def _write_shove_branch_steiner_board(tmp_path: Path) -> Path:
     """Branch fixture plus a parallel foreign track leg 1 shoves into leg 5.
 
-    The FOREIGN track at x=50.25 (y 44.3..45.7) sits 0.3 mm from the first
-    synthetic->synthetic trunk at x=50.0.  PNS shoves it clear of leg 1
-    toward +x, into the clearance envelope of the later ``S2->Q4`` leg;
-    sequential staging makes that later leg see the displaced copper, while
-    base-snapshot staging leaves a clearance collision in the combined board.
+    The FOREIGN track at x=50.25 (y 44.35..45.65) sits alongside the first
+    synthetic->synthetic trunk at x=50.0.  Its endpoints keep the
+    round-cap plus clearance footprint inside the two Hanan-grid cell rows
+    so Stage A keeps the five-leg Steiner topology.  PNS shoves it clear of
+    leg 1 toward +x, into the clearance envelope of the later ``S2->Q4``
+    leg; sequential staging makes that later leg see the displaced copper,
+    while base-snapshot staging leaves a clearance collision in the
+    combined board.
     """
     path = _write_branch_steiner_board(tmp_path)
     text = path.read_text(encoding="utf-8").rstrip()
     assert text.endswith(")")
     foreign = (
-        "\t(segment (start 50.25 44.3) (end 50.25 45.7) "
+        "\t(segment (start 50.25 44.35) (end 50.25 45.65) "
         '(width 0.25) (layer "F.Cu") (net "FOREIGN"))\n'
     )
     path.write_text(text[:-1] + foreign + ")\n", encoding="utf-8")

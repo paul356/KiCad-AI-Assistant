@@ -1146,6 +1146,11 @@ plan with `pcb_route_plan` (`pcb_route_preflight`/`pcb_route_execute` use
 the plan's stored options, and `pcb_route_replan` cannot change Stage-A
 options), and `RouteRequest.clearance` for direct router use.  Both tools
 also resolve and enforce effective board-edge copper clearance (see 3.10).
+The explicit clearance gate covers actual round-capped track copper
+(including foreign track endpoints) for PNS placement, shove displacement
+and the final audit; an unsatisfiable route returns the existing structured
+`{"error": ...}` failure (with `failed_path` when available) and writes
+nothing (#568).
 The `options` contract (`via_pairs`, `turn_penalty`, `layer_hint`),
 connectivity guards, waypoint/dry-run behavior and write/backup semantics
 are unchanged.  `pcb_route_diff_pair` is unchanged: its `gap`/`via_gap` are
