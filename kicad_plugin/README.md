@@ -17,7 +17,7 @@ KiCad (GUI)
             └─ settings_dialog.py ← Settings dialog
 
 kcaa MCP server (subprocess, streamable-http on localhost)
-  └─ Profile: "plugin" — 130 tools; 25 are the milestone-1 schematic/symbol core below
+  └─ Profile: "plugin" — 163 tools; 27 are the milestone-1 schematic/symbol core below
 ```
 
 ## Installation
@@ -100,9 +100,9 @@ PyPI copy back.
 ### 3. Enable the KiCad API
 
 **Preferences → Plugins → Enable KiCad API.** The panel uses this IPC socket for
-**Reload PCB** and the `update_pcb_from_schematic` tool; without it those two
-fail, while file-based editing keeps working. This package does not declare
-the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
+**Reload PCB**; without it that feature fails, while file-based editing keeps
+working. This package does not declare the IPC runtime, so KiCad does not prompt
+for the toggle — enable it manually.
 
 ### 4. Open KiCad
 
@@ -130,12 +130,17 @@ Settings are stored under `<config>/kicad/<ver>/kcaa/kicad_ai_assistant.json`:
 
 ## Available Tools (Milestone 1)
 
-The plugin registers 130 tools in total. The 25 tools below are the milestone-1 schematic/symbol core:
+The plugin registers 163 tools in total (the full profile adds 6 kicad-cli-dependent tools including `schematic_review_wiring`, for 169 total). The 27 tools below are the milestone-1 schematic/symbol core:
 
 - **Netlist inspection:** `extract_schematic_netlist`, `find_component_connections`
 - **Symbol search:** `search_library_symbols`, `get_library_symbol`, `list_symbol_libraries`, `get_library_symbol_pins` + 4 more
-- **Component editing:** `add_symbol_to_schematic`, `remove_symbol_from_schematic`, `move_component`, `set_symbol_property` + 6 more
-- **Wire editing:** `connect_points_with_wire`, `connect_pins_with_wire`, `delete_wire_from_schematic`, `delete_junctions_from_schematic`, `prune_orphan_junctions`
+- **Component editing:** `add_symbol_to_schematic`, `remove_symbol_from_schematic`, `set_symbol_property`, `get_symbol_text`, `set_symbol_text` + 6 more
+- **Wire planning/editing:** `schematic_plan_wiring`, `schematic_apply_wiring_plan` (single-page and hierarchical multi-sheet, per-page atomic writes with rollback), `schematic_review_placement`, `delete_wire_from_schematic`, `delete_junctions_from_schematic`, `prune_orphan_junctions`
+
+The reviewed schematic → PCB agent loop (sync → placement plan/apply →
+route plan/execute → reviews/DRC → checkpoints) is documented in
+[`docs/pcb-workflow.md`](../docs/pcb-workflow.md) and exercised end to end by
+`tests/integration/test_sch_to_pcb_workflow.py`.
 
 See `docs/plugin/tool_contract.md` for full documentation.
 

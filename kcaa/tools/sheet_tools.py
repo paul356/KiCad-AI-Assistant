@@ -1635,7 +1635,7 @@ def register_sheet_tools(mcp: FastMCP) -> None:
             )
             from kcaa.tools.placement_helpers import PlacementHelpers
 
-            free_area = PlacementHelpers.find_free_area(
+            free_area = PlacementHelpers.find_free_region(
                 schematic_path=schematic_path,
                 width=eff_w,
                 height=eff_h,
@@ -1788,7 +1788,7 @@ def register_sheet_tools(mcp: FastMCP) -> None:
                 ):
                     from kcaa.tools.placement_helpers import PlacementHelpers
 
-                    free_area = PlacementHelpers.find_free_area(
+                    free_area = PlacementHelpers.find_free_region(
                         schematic_path=schematic_path,
                         width=eff_w,
                         height=eff_h,
@@ -1799,7 +1799,7 @@ def register_sheet_tools(mcp: FastMCP) -> None:
                     candidate = (free_area.get("candidates") or [{}])[0]
                     origin = candidate.get("origin")
                     log.info(
-                        "update_sheet_symbol: find_free_area returned %d candidates, "
+                        "update_sheet_symbol: find_free_region returned %d candidates, "
                         "picked origin=%s",
                         len(free_area.get("candidates") or []),
                         origin,

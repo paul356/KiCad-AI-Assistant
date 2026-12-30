@@ -34,7 +34,9 @@ import heapq
 import math
 import time
 
-from shapely.geometry import LineString, Point, box
+import numpy as np
+from shapely import intersects_xy
+from shapely.geometry import LineString, Point, Polygon, box
 
 from kcaa.utils.cancellation import CancelToken, check_cancel
 
@@ -162,6 +164,7 @@ def build_grid_map(
     resolution: float = GRID_RESOLUTION,
     margin: float = 2.0,
     fence_bbox: tuple[float, float, float, float] | None = None,
+    fence_polygon: Polygon | None = None,
     cancel: CancelToken | None = None,
 ) -> GridMap:
     """Rasterise *obstacles* onto a uniform grid.
@@ -189,6 +192,12 @@ def build_grid_map(
         margin: Extra space (mm) around the board bbox.
         fence_bbox: Optional ``(min_x, min_y, max_x, max_y)`` restricting
             free cells to its interior (default: no restriction).
+        fence_polygon: Optional allowed-region polygon (typically the board
+            outline shrunk by half the track width plus the effective
+            board-edge clearance, unioned with endpoint-pad exemption
+            zones).  Cells whose centre is outside it are marked blocked
+            and recorded in ``fence_blocked`` so A* can relocate an
+            edge-pad anchor to the nearest allowed cell.
 
     Returns:
         A populated :class:`GridMap`.
@@ -291,6 +300,38 @@ def build_grid_map(
                     blocked[gy * width + gx] = 1
                     fence_blocked[gy * width + gx] = 1
 
+    if fence_polygon is not None:
+        check_cancel(cancel, "grid-map")
+        if fence_blocked is None:
+            fence_blocked = bytearray(width * height)
+        if fence_polygon.is_empty:
+            for gy in range(height):
+                row = gy * width
+                for gx in range(width):
+                    blocked[row + gx] = 1
+                    fence_blocked[row + gx] = 1
+        else:
+            xs = origin_x + (np.arange(width, dtype=float) + 0.5) * resolution
+            ys = origin_y + (np.arange(height, dtype=float) + 0.5) * resolution
+            fy0, fy1 = fence_polygon.bounds[1], fence_polygon.bounds[3]
+            for gy in range(height):
+                now = time.monotonic()
+                if now >= next_check:
+                    next_check = now + 0.01
+                    check_cancel(cancel, "grid-map")
+                row = gy * width
+                cy = float(ys[gy])
+                if cy < fy0 or cy > fy1:
+                    for gx in range(width):
+                        blocked[row + gx] = 1
+                        fence_blocked[row + gx] = 1
+                    continue
+                inside = intersects_xy(fence_polygon, xs, np.full(width, cy))
+                for gx in range(width):
+                    if not inside[gx]:
+                        blocked[row + gx] = 1
+                        fence_blocked[row + gx] = 1
+
     return GridMap(
         width=width,
         height=height,
@@ -367,17 +408,24 @@ def _nearest_free_cell(
     return gx, gy
 
 
-def _clamp_to_walkable(gx: int, gy: int, grid: GridMap) -> tuple[int, int]:
+def _clamp_to_walkable(
+    gx: int, gy: int, grid: GridMap, *, relocate_obstacle: bool = False
+) -> tuple[int, int]:
     """Relocate an A* anchor blocked by the board fence to a free cell.
 
     A start/end on a *fence*-blocked cell (outside the Edge.Cuts outline)
     moves to the nearest free cell — an edge-connector pad may straddle
     the outline.  An anchor blocked by a real obstacle stays put, so the
     search fails as before instead of silently bypassing a keepout.
+    ``relocate_obstacle`` is only for the coarse guide pass: a coarse cell
+    footprint can clip an obstacle near an otherwise-free endpoint; the
+    fine pass still validates the actual route with exact endpoints.
     """
     if grid.is_free(gx, gy):
         return gx, gy
-    if grid.fence_blocked is not None and grid.fence_blocked[gy * grid.width + gx]:
+    if relocate_obstacle or (
+        grid.fence_blocked is not None and grid.fence_blocked[gy * grid.width + gx]
+    ):
         return _nearest_free_cell(gx, gy, grid)
     return gx, gy
 
@@ -393,6 +441,7 @@ def grid_a_star(
     via_forbidden_zones: list | None = None,
     turn_penalty: float = _TURN_PENALTY,
     cancel: CancelToken | None = None,
+    relocate_obstacle_anchors: bool = False,
 ) -> AStarResult:
     """Run A* on one or more walkability grids.
 
@@ -417,6 +466,10 @@ def grid_a_star(
             where vias are forbidden (e.g. start/end pad AABBs).
         turn_penalty: Distance-equivalent cost added when the path
             changes direction.  0 disables (pure shortest path).
+        relocate_obstacle_anchors: Relocate an obstacle-blocked anchor
+            cell to the nearest free cell.  Used only by the coarse guide
+            pass; the fine pass keeps exact endpoints and validates the
+            final route.
 
     Returns:
         :class:`AStarResult` with ``path`` as ``list[(x, y, layer_idx)]``,
@@ -444,8 +497,12 @@ def grid_a_star(
     # fail the search (no silent bypass of keepouts).  When no free cell
     # exists nearby, the clamped cell is kept and the is_free guards
     # below fail the search.
-    sx, sy = _clamp_to_walkable(sx, sy, grids[start_layer_idx])
-    ex, ey = _clamp_to_walkable(ex, ey, grids[end_layer_idx])
+    sx, sy = _clamp_to_walkable(
+        sx, sy, grids[start_layer_idx], relocate_obstacle=relocate_obstacle_anchors
+    )
+    ex, ey = _clamp_to_walkable(
+        ex, ey, grids[end_layer_idx], relocate_obstacle=relocate_obstacle_anchors
+    )
 
     if not grids[start_layer_idx].is_free(sx, sy):
         return AStarResult(path=None)
@@ -614,6 +671,7 @@ def hierarchical_a_star(
     route_bbox: tuple[float, float, float, float] | None = None,
     turn_penalty: float = _TURN_PENALTY,
     fence_bbox: tuple[float, float, float, float] | None = None,
+    fence_polygon: Polygon | None = None,
     cancel: CancelToken | None = None,
 ) -> AStarResult:
     """Run hierarchical A* with auto-detection of single-pass vs two-pass.
@@ -632,6 +690,10 @@ def hierarchical_a_star(
         fence_bbox: Optional board bbox; cells outside it are blocked in
             every pass (including the fine band, which may extend past
             the board), so the search cannot step outside the board.
+        fence_polygon: Optional allowed-region polygon (board outline
+            shrunk by half the track width plus effective board-edge
+            clearance); cells outside it are blocked in every pass with
+            the same ``fence_blocked`` anchor-relocation semantics.
 
     Returns:
         :class:`AStarResult`.
@@ -655,17 +717,32 @@ def hierarchical_a_star(
     check_cancel(cancel, "astar")
     if fine_cells < _SINGLE_PASS_THRESHOLD:
         grid = build_grid_map(
-            obstacles, bbox, resolution=fine_resolution, fence_bbox=fence_bbox, cancel=cancel
+            obstacles,
+            bbox,
+            resolution=fine_resolution,
+            fence_bbox=fence_bbox,
+            fence_polygon=fence_polygon,
+            cancel=cancel,
         )
         return grid_a_star([grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel)
 
     check_cancel(cancel, "astar")
     coarse_res = fine_resolution * COARSE_FACTOR
     coarse_grid = build_grid_map(
-        obstacles, bbox, resolution=coarse_res, fence_bbox=fence_bbox, cancel=cancel
+        obstacles,
+        bbox,
+        resolution=coarse_res,
+        fence_bbox=fence_bbox,
+        fence_polygon=fence_polygon,
+        cancel=cancel,
     )
     coarse_result = grid_a_star(
-        [coarse_grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel
+        [coarse_grid],
+        start_world,
+        end_world,
+        turn_penalty=turn_penalty,
+        cancel=cancel,
+        relocate_obstacle_anchors=True,
     )
     if coarse_result.path is None:
         return AStarResult(path=None, cells_visited=coarse_result.cells_visited)
@@ -675,15 +752,20 @@ def hierarchical_a_star(
     simplified = simplify_path(coarse_xy)
     band = _band_bbox(simplified)
     band = (
-        max(bbox[0], band[0]),
-        max(bbox[1], band[1]),
-        min(bbox[2], band[2]),
-        min(bbox[3], band[3]),
+        max(bbox[0], min(band[0], start_world[0], end_world[0])),
+        max(bbox[1], min(band[1], start_world[1], end_world[1])),
+        min(bbox[2], max(band[2], start_world[0], end_world[0])),
+        min(bbox[3], max(band[3], start_world[1], end_world[1])),
     )
 
     check_cancel(cancel, "astar")
     fine_grid = build_grid_map(
-        obstacles, band, resolution=fine_resolution, fence_bbox=fence_bbox, cancel=cancel
+        obstacles,
+        band,
+        resolution=fine_resolution,
+        fence_bbox=fence_bbox,
+        fence_polygon=fence_polygon,
+        cancel=cancel,
     )
     result = grid_a_star(
         [fine_grid], start_world, end_world, turn_penalty=turn_penalty, cancel=cancel
@@ -747,6 +829,7 @@ def multi_layer_a_star(
     via_forbidden_zones: list | None = None,
     turn_penalty: float = _TURN_PENALTY,
     fence_bbox: tuple[float, float, float, float] | None = None,
+    fence_polygon: Polygon | None = None,
     cancel: CancelToken | None = None,
 ) -> MultiLayerAStarResult:
     """Run A* across multiple copper layers.
@@ -768,6 +851,9 @@ def multi_layer_a_star(
             forbidden (e.g. start/end pad AABBs).
         fence_bbox: Optional board bbox; cells outside it are blocked on
             every layer grid.
+        fence_polygon: Optional allowed-region polygon (board outline
+            shrunk by half the track width plus effective board-edge
+            clearance); cells outside it are blocked on every layer grid.
 
     Returns:
         :class:`MultiLayerAStarResult`.
@@ -782,7 +868,12 @@ def multi_layer_a_star(
         obs = obstacles_by_layer.get(layer, [])
         grids_list.append(
             build_grid_map(
-                obs, route_bbox, resolution=fine_resolution, fence_bbox=fence_bbox, cancel=cancel
+                obs,
+                route_bbox,
+                resolution=fine_resolution,
+                fence_bbox=fence_bbox,
+                fence_polygon=fence_polygon,
+                cancel=cancel,
             )
         )
 
@@ -917,6 +1008,7 @@ def shortcut_path(
     obstacles: list,
     bbox: tuple[float, float, float, float],
     resolution: float = GRID_RESOLUTION,
+    fence_polygon: Polygon | None = None,
     cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Remove intermediate waypoints whose straight-line shortcut is clear.
@@ -932,7 +1024,13 @@ def shortcut_path(
     if len(pts) <= 2:
         return list(pts)
 
-    grid = build_grid_map(obstacles, bbox, resolution=resolution, cancel=cancel)
+    grid = build_grid_map(
+        obstacles,
+        bbox,
+        resolution=resolution,
+        fence_polygon=fence_polygon,
+        cancel=cancel,
+    )
     result = [pts[0]]
     i = 0
     while i < len(pts) - 1:
@@ -966,6 +1064,7 @@ def snap_to_45_path_safe(
     obstacles: list,
     bbox: tuple[float, float, float, float],
     resolution: float = GRID_RESOLUTION,
+    fence_polygon: Polygon | None = None,
     cancel: CancelToken | None = None,
 ) -> list[tuple[float, float]]:
     """Ensure every segment is 0/45/90°, avoiding obstacle overlap.
@@ -987,7 +1086,13 @@ def snap_to_45_path_safe(
     if len(pts) < 3:
         return list(pts)
 
-    grid = build_grid_map(obstacles, bbox, resolution=resolution, cancel=cancel)
+    grid = build_grid_map(
+        obstacles,
+        bbox,
+        resolution=resolution,
+        fence_polygon=fence_polygon,
+        cancel=cancel,
+    )
     result: list[tuple[float, float]] = [pts[0]]
 
     for i in range(1, len(pts)):

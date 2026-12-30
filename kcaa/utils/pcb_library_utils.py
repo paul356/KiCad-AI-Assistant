@@ -30,6 +30,9 @@ log = logging.getLogger(__name__)
 def _default_kicad_config_dirs() -> list[str]:
     """Return candidate KiCad config directories in priority order."""
     candidates = []
+    env_config = os.environ.get("KICAD_CONFIG_DIR")
+    if env_config:
+        candidates.append(os.path.expanduser(os.path.expandvars(env_config)))
     if sys.platform == "darwin":
         base = os.path.expanduser("~/Library/Preferences/kicad")
         for ver in ["10.0", "9.0", "8.0", "7.0"]:
@@ -42,7 +45,7 @@ def _default_kicad_config_dirs() -> list[str]:
         xdg = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
         for ver in ["10.0", "9.0", "8.0", "7.0"]:
             candidates.append(os.path.join(xdg, "kicad", ver))
-    return candidates
+    return list(dict.fromkeys(candidates))
 
 
 def find_fp_lib_tables(project_path: str | None = None) -> list[str]:
@@ -60,9 +63,22 @@ def find_fp_lib_tables(project_path: str | None = None) -> list[str]:
         if os.path.isfile(proj_table):
             tables.append(proj_table)
 
+    global_table_found = False
     for config_dir in _default_kicad_config_dirs():
         candidate = os.path.join(config_dir, "fp-lib-table")
         if os.path.isfile(candidate):
+            tables.append(candidate)
+            global_table_found = True
+
+    if not global_table_found:
+        # Fresh installs without a user global fp-lib-table still ship the
+        # standard library table under the KiCad template directory.
+        try:
+            template_dir = ServerConfig().kicad_template_dir
+        except Exception:
+            template_dir = ""
+        candidate = os.path.join(template_dir, "fp-lib-table") if template_dir else ""
+        if candidate and os.path.isfile(candidate):
             tables.append(candidate)
 
     return tables
@@ -83,10 +99,33 @@ def _build_env_map(project_dir: str | None = None) -> dict[str, str]:
       2. Any ``KICAD*`` environment variables set in the current process.
       3. ``KIPRJMOD`` set to *project_dir* if given.
     """
-    env: dict[str, str] = ServerConfig().get_env_vars()
+    cfg = ServerConfig()
+    env: dict[str, str] = cfg.get_env_vars()
+    resolved_footprint_dir = cfg.kicad_footprint_dir
+    footprint_keys = {
+        f"KICAD{cfg.kicad_version.split('.')[0]}_FOOTPRINT_DIR",
+        "KICAD_FOOTPRINT_DIR",
+    }
     for key, val in os.environ.items():
-        if key.startswith("KICAD"):
-            env[key] = val
+        if not key.startswith("KICAD"):
+            continue
+        if key in footprint_keys:
+            expanded = os.path.expanduser(val)
+            if not os.path.isdir(expanded) and os.path.isdir(resolved_footprint_dir):
+                # A stale/nonexistent KiCad-exported variable must not shadow
+                # the valid detected install footprint tree.
+                env[key] = resolved_footprint_dir
+                continue
+        env[key] = val
+    # Keep generic and versioned spellings usable in either table style.
+    major = cfg.kicad_version.split(".")[0]
+    for suffix in ("SYMBOL_DIR", "FOOTPRINT_DIR", "TEMPLATE_DIR", "3RD_PARTY"):
+        versioned = f"KICAD{major}_{suffix}"
+        generic = f"KICAD_{suffix}"
+        if versioned in env and generic not in env:
+            env[generic] = env[versioned]
+        elif generic in env and versioned not in env:
+            env[versioned] = env[generic]
     if project_dir:
         env["KIPRJMOD"] = project_dir
     return env

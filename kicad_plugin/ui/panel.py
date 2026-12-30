@@ -1197,8 +1197,8 @@ if _WX_AVAILABLE:
         def _check_kicad_ipc_environment(self) -> None:
             """Check that kipy is in the MCP venv and the KiCad IPC socket exists.
 
-            The "Reload PCB" feature and the ``update_pcb_from_schematic``
-            tool both depend on the kicad-python (kipy) module (installed in
+            The "Reload PCB" feature depends on the kicad-python (kipy)
+            module (installed in
             the plugin's .venv, *not* in KiCad's Python) and a live KiCad IPC
             socket (default ``/tmp/kicad/api.sock`` on Linux/macOS).
             If either is missing, surface a friendly warning in the
@@ -1229,8 +1229,7 @@ if _WX_AVAILABLE:
                         "text": (
                             "⚠ kicad-python (kipy) is not installed in the MCP "
                             "server's virtual environment. The 'Reload PCB' "
-                            "feature and the 'update_pcb_from_schematic' tool "
-                            "will be disabled. Run: "
+                            "feature will be disabled. Run: "
                             f".venv/bin/pip install kicad-python  "
                             f"(looked in {venv_site})"
                         ),
@@ -1290,8 +1289,7 @@ if _WX_AVAILABLE:
                         "type": "status",
                         "text": (
                             f"⚠ KiCad IPC API socket not available at {checked_path}. "
-                            "The 'Reload PCB' feature and 'update_pcb_from_schematic' "
-                            "tool require it. Enable it in KiCad: "
+                            "The 'Reload PCB' feature requires it. Enable it in KiCad: "
                             "Preferences → Preferences → Plugins → "
                             "'Enable KiCad API' (KiCad 10+)."
                         ),
@@ -2357,7 +2355,7 @@ if _WX_AVAILABLE:
                     turn_ended = True
                     turn_ctx = evt.get("ctx") or {}
                 if etype == "tool_call" and evt.get("name"):
-                    self._mark_tool_dirty(evt["name"], evt.get("args") or {})
+                    self._mark_tool_dirty(evt["name"], evt.get("args") or {}, evt.get("result"))
 
             # One merged render pass per tick: incremental stream update for
             # the draft, then a full conversation render for new entries.
@@ -2493,8 +2491,17 @@ if _WX_AVAILABLE:
             )
             wx.CallAfter(self._load_shell, "watchdog-retry")
 
-        def _mark_tool_dirty(self, name: str, args: dict) -> None:
-            """Track whether a tool call modified the PCB/schematic on disk."""
+        def _mark_tool_dirty(self, name: str, args: dict, result: Any = None) -> None:
+            """Track whether a tool call modified the PCB/schematic on disk.
+
+            Synthetic "not executed" results from an aborted batch carry
+            ``skipped: true``; they never touched a file, so they must not
+            trigger the board refresh or the manual-revert schematic notice.
+            Genuinely executed failures still mark dirty because a partial
+            write may have landed before the error.
+            """
+            if isinstance(result, dict) and result.get("skipped") is True:
+                return
             try:
                 from ..llm_client import _META_TOOL_NAMES, tool_call_is_dry_run
                 from ..tool_registry import get_tool_policy

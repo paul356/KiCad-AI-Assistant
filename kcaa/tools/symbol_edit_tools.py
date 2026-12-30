@@ -22,6 +22,7 @@ import sexpdata
 
 from kcaa.tools.sheet_tools import _normalize_collection, _sheet_dict_from_wrapper
 from kcaa.tools.symbol_tools import _not_found_scope, _scope_text
+from kcaa.utils.cache_paths import canonical_path
 from kcaa.utils.config import (
     config,
 )
@@ -198,12 +199,10 @@ def _target_project_of(table_path: str, project_dir: str | None) -> str:
     the global scope (``""``).
     """
     proj_real = _project_dir_of(project_dir) if project_dir else None
-    if (
-        proj_real
-        and table_path
-        and os.path.realpath(table_path) == os.path.join(proj_real, "sym-lib-table")
-    ):
-        return proj_real
+    if proj_real and table_path:
+        project_table = canonical_path(os.path.join(proj_real, "sym-lib-table"))
+        if canonical_path(table_path) == project_table:
+            return proj_real
     return ""
 
 
@@ -263,7 +262,7 @@ def _do_create_symbol_library(
                 return {"error": f"Project directory not found: {project_dir}"}
             library_file = os.path.join(project_dir, f"{nickname}.kicad_sym")
             uri = f"${{KIPRJMOD}}/{nickname}.kicad_sym"
-            table_path = os.path.join(project_dir, "sym-lib-table")
+            table_path = canonical_path(os.path.join(project_dir, "sym-lib-table"))
         else:
             library_file = os.path.join(_3rd_party_symbols_dir(), f"{nickname}.kicad_sym")
             ver_tag = config.kicad_version.split(".")[0]
@@ -1623,17 +1622,16 @@ def _build_property(
     rot: int,
     hide: bool = False,
     justify: str | None = None,
-    do_not_autoplace: bool = False,
     *,
     private: bool,
 ) -> list:
     """Build a (property "name" "value" (at x y rot) (effects ...)) raw list.
 
-    When *do_not_autoplace* is True, ``(do_not_autoplace yes)`` is appended
-    after the effects node so that KiCad's field auto-placer leaves this
-    property at its specified coordinates.  When *private* is True, the
-    ``private`` marker is inserted between ``property`` and the name, matching
-    KiCad's library-field grammar.
+    When *private* is True, the ``private`` marker is inserted between
+    ``property`` and the name, matching KiCad's library-field grammar.  The
+    ``(do_not_autoplace yes)`` opt-out is applied afterwards with
+    :func:`_mark_property_do_not_autoplace`, which keeps KiCad's canonical
+    child order (before ``effects``) for every property.
     """
     effects: list = [
         sexpdata.Symbol("effects"),
@@ -1664,8 +1662,6 @@ def _build_property(
             effects,
         ]
     )
-    if do_not_autoplace:
-        node.append([sexpdata.Symbol("do_not_autoplace"), sexpdata.Symbol("yes")])
     return node
 
 
@@ -1719,11 +1715,11 @@ def _set_property_at(prop_node: list, x: float, y: float, rotation: int = 0) -> 
             else:
                 sub.append(rotation)
             return
-    # No `(at ...)` node: field grammar puts it before effects, after the
-    # name/value atoms (and the optional `private` marker).
-    prefix = 2
+    # No `(at ...)` node: field grammar puts it after the name and value atoms
+    # (and the optional `private` marker).
+    prefix = 3
     if isinstance(prop_node[1], sexpdata.Symbol) and prop_node[1].value() == "private":
-        prefix = 3
+        prefix = 4
     prop_node.insert(
         prefix, [sexpdata.Symbol("at"), round(float(x), 4), round(float(y), 4), rotation]
     )
@@ -1764,6 +1760,385 @@ def _clear_property_horizontal_justify(prop_node: list) -> None:
             return
 
 
+# Flags KiCad accepts inside a property's ``(justify ...)`` node.  A missing
+# horizontal (left/right) or vertical (top/bottom) flag means "centred" on
+# that axis, so ``(justify ...)`` absent is fully centred.
+_PROPERTY_JUSTIFY_FLAGS: frozenset[str] = frozenset({"left", "right", "top", "bottom"})
+# Non-alignment tokens KiCad stores in the same node (``mirror`` is the only
+# current spelling).  They are preserved verbatim across a write and may be
+# passed through unchanged by callers replaying ``get_symbol_text`` output.
+_PROPERTY_JUSTIFY_PASSTHROUGH: frozenset[str] = frozenset({"mirror"})
+_PROPERTY_JUSTIFY_ALLOWED: frozenset[str] = _PROPERTY_JUSTIFY_FLAGS | _PROPERTY_JUSTIFY_PASSTHROUGH
+
+# set_symbol_text item grammar.  ``property_name`` is mandatory (no default):
+# the tool edits an existing property's text-field geometry by name.
+_SYMBOL_TEXT_ITEM_KEYS: frozenset[str] = frozenset(
+    {
+        "reference",
+        "property_name",
+        "x",
+        "y",
+        "relative_x",
+        "relative_y",
+        "rotation_deg",
+        "justify",
+        "visible",
+    }
+)
+_SYMBOL_TEXT_GEOMETRY_KEYS: frozenset[str] = _SYMBOL_TEXT_ITEM_KEYS - {
+    "reference",
+    "property_name",
+}
+_SYMBOL_TEXT_COORDINATE_KEYS: frozenset[str] = frozenset({"x", "y", "relative_x", "relative_y"})
+
+
+def _property_child(prop_node: list, tag: str) -> list | None:
+    """Return the first direct ``(tag ...)`` child of a property node."""
+    for child in prop_node:
+        if (
+            isinstance(child, list)
+            and len(child) >= 1
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == tag
+        ):
+            return child
+    return None
+
+
+# The order KiCad emits a property's list children.  ``effects`` always comes
+# last; a property-level ``hide`` sits directly after ``at``.
+_PROPERTY_CHILD_ORDER: tuple[str, ...] = (
+    "at",
+    "hide",
+    "show_name",
+    "do_not_autoplace",
+    "effects",
+)
+
+
+def _property_child_rank(child: object) -> int | None:
+    """Return a property child's rank in ``_PROPERTY_CHILD_ORDER``, if known."""
+    if not (isinstance(child, list) and child and isinstance(child[0], sexpdata.Symbol)):
+        return None
+    try:
+        return _PROPERTY_CHILD_ORDER.index(child[0].value())
+    except ValueError:
+        return None
+
+
+def _insert_property_child(prop_node: list, node: list, tag: str) -> None:
+    """Insert *node* into *prop_node* keeping KiCad's child order.
+
+    The new child is placed before the first known child with a later rank
+    (``at``, ``hide``, ``show_name``, ``do_not_autoplace``, ``effects``) and
+    appended when no such child exists.  Unknown children are skipped and
+    never reordered.
+    """
+    rank = _PROPERTY_CHILD_ORDER.index(tag)
+    for index, child in enumerate(prop_node):
+        child_rank = _property_child_rank(child)
+        if child_rank is not None and child_rank > rank:
+            prop_node.insert(index, node)
+            return
+    prop_node.append(node)
+
+
+def _ensure_property_effects(prop_node: list) -> list:
+    """Return the property's ``(effects ...)`` child, creating a minimal one.
+
+    KiCad's field grammar order is name, value, ``at``, ``hide``,
+    ``show_name``, ``do_not_autoplace``, ``effects``; a missing effects node
+    is therefore appended last, with the default 1.27 mm font so justify
+    flags have a home.
+    """
+    effects = _property_child(prop_node, "effects")
+    if effects is not None:
+        return effects
+    effects = [
+        sexpdata.Symbol("effects"),
+        [sexpdata.Symbol("font"), [sexpdata.Symbol("size"), 1.27, 1.27]],
+    ]
+    _insert_property_child(prop_node, effects, "effects")
+    return effects
+
+
+def _set_property_justify(prop_node: list, flags: list[str]) -> None:
+    """Write a property's ``(justify ...)`` atoms; ``[]`` removes alignment.
+
+    Flags are stored as bare sexpdata symbols (``(justify left)``), never as
+    strings or nested lists.  An empty list means "fully centred" for the
+    alignment axes, which the file expresses by omitting the node.  Tokens
+    outside ``left``/``right``/``top``/``bottom`` (e.g. ``mirror``) already
+    present are preserved after the requested flags, so a justify write never
+    drops a mirrored field's ``mirror`` token.
+    """
+    effects = _property_child(prop_node, "effects")
+    if effects is None:
+        if not flags:
+            return
+        effects = _ensure_property_effects(prop_node)
+    for index, child in enumerate(effects):
+        if (
+            isinstance(child, list)
+            and len(child) >= 1
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "justify"
+        ):
+            preserved = [
+                token
+                for token in child[1:]
+                if not (
+                    isinstance(token, sexpdata.Symbol) and token.value() in _PROPERTY_JUSTIFY_FLAGS
+                )
+            ]
+            requested = set(flags)
+            preserved = [
+                token
+                for token in preserved
+                if not (isinstance(token, sexpdata.Symbol) and token.value() in requested)
+            ]
+            if flags or preserved:
+                child[:] = [
+                    sexpdata.Symbol("justify"),
+                    *(sexpdata.Symbol(flag) for flag in flags),
+                    *preserved,
+                ]
+            else:
+                del effects[index]
+            return
+    if not flags:
+        return
+    justify = [sexpdata.Symbol("justify"), *(sexpdata.Symbol(flag) for flag in flags)]
+    font_index = next(
+        (
+            index
+            for index, child in enumerate(effects)
+            if isinstance(child, list)
+            and len(child) >= 1
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "font"
+        ),
+        None,
+    )
+    if font_index is None:
+        effects.insert(1, justify)
+    else:
+        effects.insert(font_index + 1, justify)
+
+
+def _property_justify_flags(prop_node: list) -> list[str]:
+    """Return a property's ``(justify ...)`` flag texts (``[]`` when absent)."""
+    effects = _property_child(prop_node, "effects")
+    if effects is None:
+        return []
+    justify = _property_child(effects, "justify")
+    if justify is None:
+        return []
+    return [atom.value() for atom in justify[1:] if isinstance(atom, sexpdata.Symbol)]
+
+
+def _clear_property_hide(prop_node: list) -> None:
+    """Remove every ``(hide ...)`` marker from a property node.
+
+    KiCad 10 writes the marker as a direct property child, KiCad 8/9 put it
+    inside ``(effects ...)``; both spellings are cleared so the property has
+    exactly one visibility state.
+    """
+    for parent in (prop_node, _property_child(prop_node, "effects")):
+        if parent is None:
+            continue
+        for index in range(len(parent) - 1, 0, -1):
+            child = parent[index]
+            if (
+                isinstance(child, list)
+                and len(child) >= 1
+                and isinstance(child[0], sexpdata.Symbol)
+                and child[0].value() == "hide"
+            ):
+                del parent[index]
+
+
+def _set_property_visible(prop_node: list, visible: bool) -> None:
+    """Write property-level ``(hide yes)``; remove hide for ``visible=True``.
+
+    KiCad 10 emits the marker directly on the property, immediately after
+    ``(at ...)`` and before ``(show_name ...)``/``(do_not_autoplace ...)``/
+    ``(effects ...)``.  Older files spell it inside ``(effects ...)``; either
+    spelling is removed first so both can be cleared by ``visible=True``.
+    """
+    _clear_property_hide(prop_node)
+    if visible:
+        return
+    _insert_property_child(prop_node, [sexpdata.Symbol("hide"), sexpdata.Symbol("yes")], "hide")
+
+
+def _property_visible(prop_node: list) -> bool:
+    """Return a property's visibility (a missing hide marker means visible)."""
+    if _flag_is_set(_property_child(prop_node, "hide")):
+        return False
+    effects = _property_child(prop_node, "effects")
+    if effects is not None and _flag_is_set(_property_child(effects, "hide")):
+        return False
+    return True
+
+
+def _property_do_not_autoplace(prop_node: list) -> bool:
+    """True when the field opted out of KiCad's auto-placer."""
+    return _flag_is_set(_property_child(prop_node, "do_not_autoplace"))
+
+
+def _mark_property_do_not_autoplace(prop_node: list) -> None:
+    """Set ``(do_not_autoplace yes)`` on a property, updating an existing node.
+
+    An absent node is inserted before ``(effects ...)`` (KiCad's field order)
+    rather than appended after it; an existing ``(do_not_autoplace no)`` is
+    flipped in place rather than duplicated, and moved before ``effects`` if
+    it was emitted after it.
+    """
+    node = _property_child(prop_node, "do_not_autoplace")
+    if node is None:
+        _insert_property_child(
+            prop_node,
+            [sexpdata.Symbol("do_not_autoplace"), sexpdata.Symbol("yes")],
+            "do_not_autoplace",
+        )
+        return
+    if len(node) > 1:
+        node[1] = sexpdata.Symbol("yes")
+    else:
+        node.append(sexpdata.Symbol("yes"))
+    effects = _property_child(prop_node, "effects")
+    if effects is not None and prop_node.index(node) > prop_node.index(effects):
+        prop_node.remove(node)
+        _insert_property_child(prop_node, node, "do_not_autoplace")
+
+
+def _write_property_geometry(
+    prop_node: list,
+    geometry: dict[str, Any],
+    anchor: tuple[float, float],
+) -> None:
+    """Apply a ``set_symbol_text`` item's geometry keys to one property.
+
+    *anchor* is the placed unit's own ``(at x y)``; ``relative_x`` /
+    ``relative_y`` are resolved against it (``world = anchor + offset``), so
+    every unit of a multi-unit symbol keeps its own world position.  Axes not
+    named in *geometry* (and ``rotation_deg`` when omitted) keep their current
+    values.  ``rotation_deg`` is rounded to an int and normalized to
+    ``[0, 360)``.  A coordinate write (``x``/``y``/``relative_x``/
+    ``relative_y``/``rotation_deg``) marks the property
+    ``(do_not_autoplace yes)`` so KiCad's field auto-placer and this module's
+    ``_place_symbol_fields`` leave the hand-placed field alone; a
+    ``justify``-only or ``visible``-only write does not pin the field.
+    """
+    coordinate_write = any(
+        key in geometry for key in ("x", "y", "relative_x", "relative_y", "rotation_deg")
+    )
+    if coordinate_write:
+        if _property_child(prop_node, "at") is None:
+            x, y, rot = float(anchor[0]), float(anchor[1]), 0
+        else:
+            x, y, rot = _get_property_at(prop_node)
+        if "x" in geometry:
+            x = float(geometry["x"])
+        elif "relative_x" in geometry:
+            x = float(anchor[0]) + float(geometry["relative_x"])
+        if "y" in geometry:
+            y = float(geometry["y"])
+        elif "relative_y" in geometry:
+            y = float(anchor[1]) + float(geometry["relative_y"])
+        if "rotation_deg" in geometry:
+            rot = int(round(float(geometry["rotation_deg"]))) % 360
+        _set_property_at(prop_node, x, y, rot)
+    if "justify" in geometry:
+        _set_property_justify(prop_node, list(geometry["justify"]))
+    if "visible" in geometry:
+        _set_property_visible(prop_node, bool(geometry["visible"]))
+    if coordinate_write:
+        _mark_property_do_not_autoplace(prop_node)
+
+
+def _property_value_text(prop_node: list) -> str:
+    """Return a property node's value atom as text (handles ``private``)."""
+    index = 1
+    if (
+        len(prop_node) > 1
+        and isinstance(prop_node[1], sexpdata.Symbol)
+        and prop_node[1].value() == "private"
+    ):
+        index = 2
+    index += 1
+    if index >= len(prop_node):
+        return ""
+    atom = prop_node[index]
+    return atom.value() if isinstance(atom, sexpdata.Symbol) else str(atom)
+
+
+def _property_node_by_name_casefold(sym_raw: list, name: str) -> list | None:
+    """Return the first property whose name matches *name* case-insensitively."""
+    target = name.casefold()
+    for child in sym_raw:
+        if not (
+            isinstance(child, list)
+            and len(child) >= 2
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "property"
+        ):
+            continue
+        child_name = _property_name(child)
+        if child_name is not None and child_name.casefold() == target:
+            return child
+    return None
+
+
+def _available_property_names(sym_raw: list) -> list[str]:
+    """Return a placed symbol's property names in file order, deduplicated."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for child in sym_raw:
+        if not (
+            isinstance(child, list)
+            and len(child) >= 2
+            and isinstance(child[0], sexpdata.Symbol)
+            and child[0].value() == "property"
+        ):
+            continue
+        name = _property_name(child)
+        if name is not None and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def _try_symbol_anchor(symbol: Any) -> tuple[float, float] | None:
+    """Return a placed symbol's ``(at x y)`` anchor, or ``None`` when absent."""
+    try:
+        at_value = symbol.at.value
+        return float(at_value[0]), float(at_value[1])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _symbol_anchor(symbol: Any) -> tuple[float, float]:
+    """Return a placed symbol's ``(at x y)`` anchor, defaulting to the origin.
+
+    This fallback is for the read side (``get_symbol_text``): a symbol
+    without ``(at ...)`` is reported at the drawing origin.  Writers that
+    resolve ``relative_x``/``relative_y`` must use ``_try_symbol_anchor`` and
+    reject the write instead of placing near the origin.
+    """
+    anchor = _try_symbol_anchor(symbol)
+    return anchor if anchor is not None else (0.0, 0.0)
+
+
+def _symbol_unit(symbol: Any) -> int:
+    """Return a placed symbol's unit number (1 when absent or unparseable)."""
+    try:
+        return int(symbol.unit.value)
+    except (AttributeError, TypeError, ValueError):
+        return 1
+
+
 def _place_symbol_fields(
     sym_node: list,
     lib_sym_raw: list,
@@ -1773,12 +2148,25 @@ def _place_symbol_fields(
     mirror: str | None = None,
     body_style: int = 1,
 ) -> None:
-    """Reposition Reference/Value above the rotated body, KiCad style.
+    """Reposition Reference/Value above the rotated body.
 
     The fields stay horizontal (angle ``0``) at every rotation.  Reference is
     centred on the body's world-space X centre and sits ``FIELD_GAP`` above
     the body's top edge; Value is ``_FIELD_VALUE_PITCH`` below Reference.
     Both lose any horizontal ``justify`` flag so KiCad renders them centred.
+
+    Fields carrying ``(do_not_autoplace yes)`` are left untouched: the marker
+    only stops this function (and KiCad's field auto-placer) from re-deriving
+    their position from the body bbox, so a hand-placed field written by
+    ``set_symbol_text`` is not undone by a later autoplace pass.  It does not
+    freeze such a field in absolute sheet coordinates:
+    ``_reposition_symbol_fields`` translates its offset with the symbol and
+    rotates that offset when the symbol rotates, preserving its position
+    relative to the body.  This deliberately differs from KiCad 10.0, whose
+    rotate path applies only the symbol-position delta to a suppressed field
+    and therefore keeps its absolute position through a rotation; a schematic
+    written here and then rotated in KiCad can place a marked field
+    differently than KiCad would, and vice versa.
 
     *lib_sym_raw* is the library ``(symbol ...)`` node for *sym_node*'s
     ``lib_id``; *anchor* is the member's world position, *unit* selects the
@@ -1803,7 +2191,7 @@ def _place_symbol_fields(
     val_y = ref_y + _FIELD_VALUE_PITCH
     for name, field_y in (("Reference", ref_y), ("Value", val_y)):
         node = _property_node_by_name(sym_node, name)
-        if node is None:
+        if node is None or _property_do_not_autoplace(node):
             continue
         _set_property_at(node, center_x, field_y, 0)
         _clear_property_horizontal_justify(node)
@@ -1826,12 +2214,23 @@ def _reposition_symbol_fields(
 ) -> None:
     """Move a placed symbol's fields to its new anchor and rotation.
 
-    Non-Reference/Value fields keep their offset from the anchor: they are
-    translated by ``(new - old)`` and, when the rotation changes, rotated in
-    the world frame by ``(new_rot - old_rot)``.  Reference/Value are re-placed
-    from the new body bbox when *reflow_fields* is true (the default);
-    otherwise they are translated like the other fields (pure moves keep the
-    old translate-only behaviour).
+    Every field keeps its offset from the anchor: it is translated by
+    ``(new - old)`` and, when the rotation changes, rotated in the world frame
+    by ``(new_rot - old_rot)``.  This is a deliberate divergence from KiCad
+    10.0, whose rotate path applies only the symbol-position delta to a field
+    with autoplace suppressed (``(do_not_autoplace yes)``) and therefore
+    keeps that field's absolute position through a rotation; here the marker
+    stops only the auto-placer, not this translate/rotate pass.  Consequently
+    a schematic written here and then rotated in KiCad can place a marked
+    field differently than KiCad would, and vice versa.
+
+    Reference/Value without ``(do_not_autoplace yes)`` are instead re-placed
+    from the new body bbox when *reflow_fields* is true (the default).  A
+    marked Reference/Value is hand-placed, so it participates in the
+    translate/rotate pass like every other marked property; the marker only
+    keeps ``_place_symbol_fields`` from re-deriving its position.  With
+    *reflow_fields* false every field, Reference/Value included, is
+    translated by the delta.
     """
     rotation_delta = (float(new_rot) - float(old_rot)) % 360.0
     for child in raw_tree:
@@ -1843,7 +2242,11 @@ def _reposition_symbol_fields(
         ):
             continue
         prop_name = _property_name(child)
-        if reflow_fields and prop_name in ("Reference", "Value"):
+        if (
+            reflow_fields
+            and prop_name in ("Reference", "Value")
+            and not _property_do_not_autoplace(child)
+        ):
             continue
         for sub in child[2:]:
             if (
@@ -1933,7 +2336,6 @@ def _build_placed_symbol(
                 world_y,
                 prop_rot,
                 hide=parsed.is_private or (pname not in _STANDARD_VISIBLE_PROPERTIES),
-                do_not_autoplace=not fields_autoplaced,
                 private=parsed.is_private,
             )
         )
@@ -1964,7 +2366,6 @@ def _build_placed_symbol(
             x,
             y,
             0,
-            do_not_autoplace=not fields_autoplaced,
             hide=reference.startswith("#"),
             private=False,
         ),
@@ -1974,7 +2375,6 @@ def _build_placed_symbol(
             x,
             y,
             0,
-            do_not_autoplace=not fields_autoplaced,
             private=False,
         ),
     ]
@@ -2010,8 +2410,22 @@ def _build_placed_symbol(
 
     # Position Reference/Value from the rotated body bbox rather than a
     # constant offset; KiCad keeps the text horizontal and centred above the
-    # body at every placement rotation.
+    # body at every placement rotation.  The (do_not_autoplace yes) opt-out is
+    # attached *after* this pass: it tells later autoplace passes to leave the
+    # fields alone, and must not suppress their initial placement.  Applying it
+    # to every property (not just Reference/Value) keeps KiCad's canonical
+    # child order -- (at ...) (do_not_autoplace ...) (effects ...) -- for all
+    # of them, including library-supplied fields.
     _place_symbol_fields(entry, lib_sym_raw, rotation, (x, y), unit, body_style=body_style)
+    if not fields_autoplaced:
+        for child in entry:
+            if (
+                isinstance(child, list)
+                and len(child) >= 2
+                and isinstance(child[0], sexpdata.Symbol)
+                and child[0].value() == "property"
+            ):
+                _mark_property_do_not_autoplace(child)
 
     return entry
 
@@ -4120,11 +4534,6 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         For multi-unit symbols, additional units are auto-stacked below the
         anchor at +10 mm Y intervals.
 
-        Tip: prefer ``place_symbol_relative`` when the new symbol should sit
-        next to an existing component, or call ``find_free_area`` (with
-        ``for_library``/``for_symbol``) to get a collision-free anchor before
-        calling this tool.
-
         Args:
             schematic_path: Absolute path to the target .kicad_sch file.
             library_name: Library name as returned by ``search_library_symbols`` in
@@ -4194,8 +4603,8 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         be targeted); system libraries are refused.
 
         This tool is definition-only: it never touches a schematic.  To place
-        an instance of the new symbol, call ``add_symbol_to_schematic`` (or
-        ``place_symbol_relative``) afterwards.
+        an instance of the new symbol, call ``add_symbol_to_schematic``
+        afterwards.
 
         Pin ``direction`` picks the body side the pin faces on:
         ``left`` / ``right`` / ``up`` / ``down``; pins on one side are spaced
@@ -4243,167 +4652,6 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
             body_height=body_height,
             project_dir=project_dir,
         )
-
-    @mcp.tool()
-    async def place_symbol_relative(
-        schematic_path: str,
-        library_name: str,
-        symbol_name: str,
-        anchor_reference: str,
-        side: str,
-        gap: float = 2.54,
-        rotation: int = 0,
-        value: str | None = None,
-        ctx: Context | None = None,
-    ) -> dict[str, Any]:
-        """Place a new symbol next to an existing component without computing
-        coordinates yourself.
-
-        Looks up ``anchor_reference`` in the schematic, reads its world-space
-        body bbox, picks an insertion point so the new symbol's body sits on
-        the requested ``side`` with ``gap`` mm clearance (centre-aligned on
-        the perpendicular axis), and inserts via the same path as
-        ``add_symbol_to_schematic``. Coordinates are then snapped to the
-        1.27 mm grid.
-
-        Use this in preference to absolute ``add_symbol_to_schematic`` calls
-        whenever you can describe the placement relative to an existing
-        reference (e.g. "decoupling cap to the right of U1").
-
-        Args:
-            schematic_path: Path to the .kicad_sch file.
-            library_name: Library name as accepted by
-                ``add_symbol_to_schematic``.
-            symbol_name: Symbol name within the library.
-            anchor_reference: Reference designator of the existing component
-                to anchor against (e.g. "U1").
-            side: One of ``"right"``, ``"left"``, ``"above"``, ``"below"``
-                (KiCad screen Y-down: "above" = smaller Y).
-            gap: Clearance in mm between the bboxes. Defaults to 2.54 mm.
-            rotation: Rotation for the new symbol. 0/90/180/270.
-            value: Optional Value override.
-
-        Returns:
-            Same shape as ``add_symbol_to_schematic`` plus ``anchor_bbox``
-            and ``side``. Returns ``{"error": ...}`` if the anchor can't be
-            found or has no bbox.
-        """
-        if side not in ("right", "left", "above", "below"):
-            return {"error": f"side must be right/left/above/below (got {side!r})"}
-        if gap < 0 or not math.isfinite(gap):
-            return {"error": f"gap must be a non-negative finite number (got {gap})"}
-
-        # Look up anchor's world bbox via netlist extraction. The netlist keeps
-        # bboxes per unit; fuse them for the anchor's occupied region.
-        try:
-            from kcaa.utils.netlist_parser import SchematicParser, component_body_bbox
-
-            # Geometry only: the anchor bbox never reads net membership.
-            comps = SchematicParser(schematic_path).parse_geometry().get("components", {}) or {}
-        except Exception as exc:
-            return {"error": f"Failed to read schematic geometry: {exc}"}
-        anchor = comps.get(anchor_reference)
-        if anchor is None:
-            return {"error": f"Anchor reference {anchor_reference!r} not found"}
-        bb_d = component_body_bbox(anchor)
-        if not bb_d:
-            return {
-                "error": (
-                    f"Anchor {anchor_reference!r} has no computable "
-                    "bbox (lib symbol missing or graphics-less)"
-                )
-            }
-
-        # We need the new symbol's lib bbox to centre it correctly.
-        try:
-            mgr = _get_index_manager(schematic_path)
-            lib_rec = mgr.get_library_by_name(library_name)
-            if lib_rec is None:
-                return {
-                    "error": (
-                        f"Library '{library_name}' not found in the index"
-                        f"{_not_found_scope(schematic_path, hint=False)}"
-                    )
-                }
-            sym_rec = mgr.get_symbol(library_name, symbol_name)
-            if sym_rec is None:
-                return {
-                    "error": (
-                        f"Symbol '{symbol_name}' not found in library "
-                        f"'{library_name}'{_not_found_scope(schematic_path, hint=False)}"
-                    )
-                }
-            new_lib_raw = extract_lib_symbol_raw(
-                lib_rec.file_path,
-                sym_rec.file_index,
-                symbol_name,
-                lib_rec.mtime,
-                lib_rec.file_size,
-            )
-            new_unit_bbs = compute_unit_bboxes(new_lib_raw)
-        except Exception as exc:
-            return {"error": f"Failed to inspect new symbol: {exc}"}
-
-        if not new_unit_bbs:
-            return {"error": "New symbol has no graphics; cannot compute relative placement"}
-
-        # Predict the world bbox for ALL units placed at sym=(0,0) using the
-        # same per-unit Y offset _do_add_symbol applies (unit_y = y + (N-1)*10).
-        # This must mirror that loop or multi-unit symbols will overlap the
-        # anchor or land off-centre.
-        per_unit_world: list[BBox] = []
-        for unit, lib_bb in sorted(new_unit_bbs.items()):
-            unit_y_off = (unit - 1) * 10.0
-            per_unit_world.append(lib_bbox_to_world(lib_bb, 0.0, unit_y_off, int(rotation), None))
-        ref_at_origin = union_bboxes(per_unit_world)
-        if ref_at_origin is None:
-            return {"error": "New symbol has no graphics; cannot compute relative placement"}
-        new_w = ref_at_origin.max_x - ref_at_origin.min_x
-        new_h = ref_at_origin.max_y - ref_at_origin.min_y
-        # Offset from sym placement (x,y) to bbox top-left corner.
-        off_dx = ref_at_origin.min_x  # i.e. bbox.min_x - sym_x   (sym_x=0)
-        off_dy = ref_at_origin.min_y
-
-        anchor_min_x = float(bb_d["min_x"])
-        anchor_min_y = float(bb_d["min_y"])
-        anchor_max_x = float(bb_d["max_x"])
-        anchor_max_y = float(bb_d["max_y"])
-        anchor_cx = (anchor_min_x + anchor_max_x) / 2.0
-        anchor_cy = (anchor_min_y + anchor_max_y) / 2.0
-
-        # Compute the desired top-left of the new bbox.
-        if side == "right":
-            new_min_x = anchor_max_x + gap
-            new_min_y = anchor_cy - new_h / 2.0
-        elif side == "left":
-            new_min_x = anchor_min_x - gap - new_w
-            new_min_y = anchor_cy - new_h / 2.0
-        elif side == "below":  # +Y in KiCad screen coords
-            new_min_x = anchor_cx - new_w / 2.0
-            new_min_y = anchor_max_y + gap
-        else:  # "above"
-            new_min_x = anchor_cx - new_w / 2.0
-            new_min_y = anchor_min_y - gap - new_h
-
-        # Translate bbox top-left back to the sym placement (x, y).
-        sym_x = new_min_x - off_dx
-        sym_y = new_min_y - off_dy
-
-        result = _do_add_symbol(
-            schematic_path=schematic_path,
-            library_name=library_name,
-            symbol_name=symbol_name,
-            x=sym_x,
-            y=sym_y,
-            rotation=rotation,
-            value=value,
-            fields_autoplaced=True,
-        )
-        if result.get("success"):
-            result["anchor_reference"] = anchor_reference
-            result["anchor_bbox"] = bb_d
-            result["side"] = side
-        return result
 
     @mcp.tool()
     async def create_symbol_library(
@@ -5435,6 +5683,460 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
         }
 
     @mcp.tool()
+    async def set_symbol_text(
+        schematic_path: str,
+        items: list[dict[str, Any]],
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Set geometry and visibility of a placed symbol's text field.
+
+        Use this to fix overlapping or misplaced schematic fields: move a
+        property's text, rotate it, align it, or hide/show it.  It never
+        changes the property's value (use ``set_symbol_property``) and never
+        moves the symbol body (use ``schematic_apply_placement_plan``).
+
+        Coordinates are mm, **+Y down**.  ``x``/``y`` are the **field text's
+        own absolute schematic coordinates** — KiCad 10 stores a placed
+        symbol's ``(property ... (at 163.83 104.1399 0))`` in drawing
+        coordinates, not as an offset from the symbol.  ``relative_x`` /
+        ``relative_y`` are offsets from the unit's own ``(at x y)`` anchor
+        (``world = anchor + offset``); on a symbol with more than one unit
+        placed in this file each unit resolves them against its own anchor.
+        Absolute ``x``/``y`` is rejected when the reference has more than one
+        unit placed in this file because one absolute point cannot describe
+        every unit — use ``relative_*`` there (a multi-unit part with a single
+        unit placed here is accepted).  A ``relative_*`` item for a unit whose
+        ``(at ...)`` node is missing is a per-item error rather than being
+        written near the drawing origin.  The absolute (``x``/``y``) and
+        relative (``relative_x``/``relative_y``) families are mutually
+        exclusive per item.
+
+        ``property_name`` is required and must match an **existing** property
+        case-insensitively; the matched node's original spelling is kept.
+        Symbol flags (``dnp``/``in_bom``/``on_board``/``exclude_from_sim``)
+        are not properties and are rejected — use ``set_symbol_property``'s
+        ``attributes``.  ``rotation_deg`` accepts an int or a float (``90.0``
+        is valid), is rounded to an int, and is normalized to ``[0, 360)``.
+        ``justify`` is a list drawn from ``left``/``right``/``top``/``bottom``
+        (case-insensitive, stored lowercase); ``[]`` clears alignment to
+        centred, and opposing flags (``left``+``right`` or
+        ``top``+``bottom``) are rejected.  Non-alignment tokens already in
+        the node (``mirror``) are preserved across a justify write and may be
+        passed through unchanged.  ``visible=False`` writes a
+        **property-level** ``(hide yes)`` immediately after ``(at ...)``
+        (before ``(show_name ...)``/``(do_not_autoplace ...)``/
+        ``(effects ...)``); ``visible=True`` removes both property-level and
+        effects-level hide markers.  Emitted property children follow KiCad's
+        order: ``at``, ``hide``, ``show_name``, ``do_not_autoplace``,
+        ``effects``.
+
+        A coordinate write (``x``/``y``/``relative_x``/``relative_y``/
+        ``rotation_deg``) marks the field ``(do_not_autoplace yes)``: the
+        auto-placer then leaves that field alone instead of re-deriving its
+        position from the body bounding box.  The field is still translated
+        with the symbol and, when the symbol rotates, its offset is rotated
+        around the anchor, preserving its position relative to the body — it
+        is not frozen at fixed absolute sheet coordinates.  This deliberately
+        differs from KiCad 10.0, where a field with autoplace suppressed keeps
+        its absolute position through a rotation because only the
+        symbol-position delta is applied; a schematic written here and then
+        rotated in KiCad can place a marked field differently than KiCad
+        would, and vice versa.  An **unmarked** Reference/Value is re-derived
+        from the new body bounding box when the symbol rotates.  A
+        ``justify``-only or ``visible``-only write does not mark the field.
+
+        All items are processed in one parse + one save (single ``.bak``).
+        Partial-apply: because property presence and multi-unit checks need
+        the parsed file, an item that fails them keeps its own error in
+        ``results`` while the remaining items are still applied and saved.
+        Unknown item keys, missing/empty ``property_name``, duplicate
+        ``(reference, property_name)`` pairs, invalid numbers/rotations/
+        justify flags, and absolute+relative mixing are rejected up front
+        without touching disk.
+
+        Args:
+            schematic_path: Absolute path to the target .kicad_sch file.
+            items: List of per-field specs.  Keys: ``reference`` (str,
+                required), ``property_name`` (str, required, no default),
+                ``x``/``y`` (absolute drawing mm), ``relative_x``/
+                ``relative_y`` (mm offset from the unit anchor),
+                ``rotation_deg`` (int or float), ``justify`` (list of
+                ``left``/``right``/``top``/``bottom`` plus pass-through
+                tokens such as ``mirror``), ``visible`` (bool).
+                Each item must set at least one geometry key.
+            ctx: MCP context (unused).
+
+        Returns:
+            dict with keys: success (bool — every item applied and count >
+            0), results (list in item order: {success, reference,
+            property_name, previous} where ``previous`` holds the original
+            values of only the keys that item changed, read from the first
+            unit placed in this file, or {error, reference, property_name}),
+            count, applied_count, failure_count,
+            backup_path (str or None), schematic_path.
+        """
+        if not schematic_path.endswith(".kicad_sch"):
+            return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
+        if not os.path.isfile(schematic_path):
+            return {"error": f"Schematic file not found: {schematic_path!r}"}
+        if not isinstance(items, list) or not items:
+            return {"error": "items must not be empty"}
+        flag_names = {flag.casefold() for flag in _SYMBOL_FLAG_NAME_SET}
+        for item in items:
+            if not isinstance(item, dict):
+                return {"error": "each item must be a dict"}
+            unknown = set(item) - _SYMBOL_TEXT_ITEM_KEYS
+            if unknown:
+                return {
+                    "error": (
+                        f"Unknown item fields: {sorted(unknown)}. "
+                        f"Valid: {sorted(_SYMBOL_TEXT_ITEM_KEYS)}"
+                    )
+                }
+            ref = item.get("reference")
+            if not isinstance(ref, str) or not ref:
+                return {"error": "items must not contain empty or missing references"}
+            name = item.get("property_name")
+            if not isinstance(name, str) or not name:
+                return {"error": "each item must contain a non-empty property_name"}
+            if name.casefold() in flag_names:
+                return {
+                    "error": (
+                        f"property_name {name!r} is a symbol flag, not a property; "
+                        "use set_symbol_property's attributes field instead"
+                    )
+                }
+            if not (_SYMBOL_TEXT_GEOMETRY_KEYS & set(item)):
+                return {
+                    "error": (
+                        f"item for {ref!r} ({name!r}) must set at least one geometry "
+                        f"field: {sorted(_SYMBOL_TEXT_GEOMETRY_KEYS)}"
+                    )
+                }
+            has_absolute = bool({"x", "y"} & set(item))
+            has_relative = bool({"relative_x", "relative_y"} & set(item))
+            if has_absolute and has_relative:
+                return {
+                    "error": (
+                        f"item for {ref!r} ({name!r}) must not mix absolute (x/y) "
+                        "and relative (relative_x/relative_y) coordinates"
+                    )
+                }
+            for key in _SYMBOL_TEXT_COORDINATE_KEYS:
+                if key not in item:
+                    continue
+                value = item[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return {"error": (f"{key} must be a number in mm, got {type(value).__name__}")}
+                try:
+                    numeric = float(value)
+                except (OverflowError, ValueError):
+                    return {"error": f"{key} must be a finite number"}
+                if not math.isfinite(numeric):
+                    return {"error": f"{key} must be a finite number"}
+            if "rotation_deg" in item:
+                rotation = item["rotation_deg"]
+                if isinstance(rotation, bool) or not isinstance(rotation, (int, float)):
+                    return {
+                        "error": (
+                            "rotation_deg must be a number (int or float), got "
+                            f"{type(rotation).__name__}"
+                        )
+                    }
+                try:
+                    numeric_rotation = float(rotation)
+                except (OverflowError, ValueError):
+                    return {"error": "rotation_deg must be a finite number"}
+                if not math.isfinite(numeric_rotation):
+                    return {"error": "rotation_deg must be a finite number"}
+            if "justify" in item:
+                justify = item["justify"]
+                if not isinstance(justify, list) or any(
+                    not isinstance(flag, str) for flag in justify
+                ):
+                    return {"error": "justify must be a list of flag strings"}
+                flags = [flag.lower() for flag in justify]
+                invalid = set(flags) - _PROPERTY_JUSTIFY_ALLOWED
+                if invalid:
+                    return {
+                        "error": (
+                            f"invalid justify flags: {sorted(invalid)}. "
+                            f"Valid: {sorted(_PROPERTY_JUSTIFY_ALLOWED)}"
+                        )
+                    }
+                if "left" in flags and "right" in flags:
+                    return {"error": "justify must not contain both 'left' and 'right'"}
+                if "top" in flags and "bottom" in flags:
+                    return {"error": "justify must not contain both 'top' and 'bottom'"}
+            if "visible" in item and not isinstance(item["visible"], bool):
+                return {"error": "visible must be a boolean"}
+
+        pairs = [(item["reference"], item["property_name"].casefold()) for item in items]
+        if len(set(pairs)) != len(pairs):
+            return {"error": "items must not contain duplicate (reference, property_name) pairs"}
+
+        try:
+            sch = safe_schematic(schematic_path)
+        except Exception as exc:
+            return {"error": f"Failed to open schematic: {exc}"}
+
+        def apply_one(item: dict[str, Any]) -> dict[str, Any]:
+            ref: str = item["reference"]
+            requested_name: str = item["property_name"]
+            units: list[Any] = []
+            try:
+                for sym in sch.symbol:
+                    try:
+                        if sym.property.Reference.value == ref:
+                            units.append(sym)
+                    except AttributeError:
+                        continue
+            except AttributeError:
+                pass
+            if not units:
+                return {
+                    "error": f"No symbol with reference {ref!r} found",
+                    "reference": ref,
+                    "property_name": requested_name,
+                }
+            if len(units) > 1 and ({"x", "y"} & set(item)):
+                return {
+                    "error": (
+                        f"{ref}: absolute x/y is rejected because {len(units)} units "
+                        "of this reference are placed in this file — each unit has "
+                        "its own anchor; use relative_x/relative_y instead"
+                    ),
+                    "reference": ref,
+                    "property_name": requested_name,
+                }
+            if {"relative_x", "relative_y"} & set(item):
+                for sym in units:
+                    if _try_symbol_anchor(sym) is None:
+                        return {
+                            "error": (
+                                f"{ref}: unit {_symbol_unit(sym)} has no (at ...) "
+                                "anchor; relative_x/relative_y cannot be resolved "
+                                "— use absolute x/y or repair the symbol first"
+                            ),
+                            "reference": ref,
+                            "property_name": requested_name,
+                        }
+
+            property_nodes: list[list] = []
+            canonical_name: str | None = None
+            for sym in units:
+                raw_tree = _symbol_raw_tree(sym)
+                node = (
+                    _property_node_by_name_casefold(raw_tree, requested_name)
+                    if raw_tree is not None
+                    else None
+                )
+                if node is None:
+                    available = _available_property_names(raw_tree or [])
+                    return {
+                        "error": (
+                            f"{ref}: property {requested_name!r} not found; "
+                            f"available properties: {available}"
+                        ),
+                        "reference": ref,
+                        "property_name": requested_name,
+                    }
+                property_nodes.append(node)
+                if canonical_name is None:
+                    canonical_name = _property_name(node) or requested_name
+
+            first_node = property_nodes[0]
+            first_anchor = _symbol_anchor(units[0])
+            if _property_child(first_node, "at") is None:
+                first_x, first_y, first_rot = first_anchor[0], first_anchor[1], 0
+            else:
+                first_x, first_y, first_rot = _get_property_at(first_node)
+
+            # ``previous`` reports the first unit placed in this file; the
+            # geometry is then applied to every placed unit of the reference.
+            previous: dict[str, Any] = {}
+            geometry: dict[str, Any] = {}
+            if "x" in item:
+                previous["x"] = round(first_x, 4)
+                geometry["x"] = float(item["x"])
+            if "y" in item:
+                previous["y"] = round(first_y, 4)
+                geometry["y"] = float(item["y"])
+            if "relative_x" in item:
+                previous["relative_x"] = round(first_x - first_anchor[0], 4)
+                geometry["relative_x"] = float(item["relative_x"])
+            if "relative_y" in item:
+                previous["relative_y"] = round(first_y - first_anchor[1], 4)
+                geometry["relative_y"] = float(item["relative_y"])
+            if "rotation_deg" in item:
+                previous["rotation_deg"] = int(first_rot)
+                geometry["rotation_deg"] = float(item["rotation_deg"])
+            if "justify" in item:
+                previous["justify"] = _property_justify_flags(first_node)
+                geometry["justify"] = list(dict.fromkeys(flag.lower() for flag in item["justify"]))
+            if "visible" in item:
+                previous["visible"] = _property_visible(first_node)
+                geometry["visible"] = item["visible"]
+
+            for sym, node in zip(units, property_nodes):
+                _write_property_geometry(node, geometry, _symbol_anchor(sym))
+            return {
+                "success": True,
+                "reference": ref,
+                "property_name": canonical_name,
+                "previous": previous,
+            }
+
+        results: list[dict[str, Any]] = []
+        for item in items:
+            try:
+                results.append(apply_one(item))
+            except Exception as exc:
+                log.warning(
+                    "set_symbol_text: reference %r property %r failed: %s",
+                    item.get("reference"),
+                    item.get("property_name"),
+                    exc,
+                )
+                results.append(
+                    {
+                        "error": f"{item.get('reference')}: {exc}",
+                        "reference": item.get("reference"),
+                        "property_name": item.get("property_name"),
+                    }
+                )
+
+        applied_count = sum(1 for result in results if result.get("success"))
+        backup_path: str | None = None
+        if applied_count > 0:
+            try:
+                backup_path = save_schematic(schematic_path, sch)
+            except OSError as exc:
+                return {"error": f"Failed to write schematic file: {exc}"}
+        return {
+            "success": applied_count == len(results) and len(results) > 0,
+            "results": results,
+            "count": len(results),
+            "applied_count": applied_count,
+            "failure_count": len(results) - applied_count,
+            "backup_path": backup_path,
+            "schematic_path": schematic_path,
+        }
+
+    @mcp.tool()
+    async def get_symbol_text(
+        schematic_path: str,
+        references: list[str] | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read text-field geometry for properties of placed schematic symbols.
+
+        Covers ``Reference``/``Value`` and every user property stored on a
+        placed ``(symbol ...)``.  Each item reports both the absolute drawing
+        position and the offset from its own unit's anchor, so callers can
+        detect overlapping fields and fix them with ``set_symbol_text``.
+
+        Schematic coordinates: mm, **+Y down**.  ``x``/``y`` are the field
+        text's own absolute coordinates as stored in the property's
+        ``(at x y rot)`` node — not an offset from the symbol.
+        ``relative_x``/``relative_y`` are that position minus the unit's own
+        ``(at x y)`` anchor (``relative = world - anchor``).
+        ``rotation_deg`` is the raw file angle as an int, ``justify`` is the
+        raw ``(justify ...)`` flag order (empty when centred), ``visible``
+        reflects a property-level or effects-level ``(hide yes)``, and
+        ``do_not_autoplace`` reflects ``(do_not_autoplace yes)``.
+
+        A property without an ``(at ...)`` node is reported at its unit's
+        anchor with rotation ``0`` rather than inventing a missing node.
+        Every unit of a multi-unit symbol is returned separately with its own
+        ``unit`` number; results follow file order.
+
+        Args:
+            schematic_path: Absolute path to the target .kicad_sch file.
+            references: Reference designators to inspect, e.g. ``["R1"]``.
+                ``None`` (default) returns every placed symbol.  Unknown
+                references are listed in ``not_found`` without aborting the
+                rest of the query.
+            ctx: MCP context (unused).
+
+        Returns:
+            dict with keys: items (list of per-property dicts:
+            {reference, unit, property_name, text, x, y, relative_x,
+            relative_y, rotation_deg, justify, visible, do_not_autoplace}),
+            count, not_found (unknown requested references).
+        """
+        if not schematic_path.endswith(".kicad_sch"):
+            return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
+        if not os.path.isfile(schematic_path):
+            return {"error": f"Schematic file not found: {schematic_path!r}"}
+        if references is not None and (
+            not isinstance(references, list)
+            or any(not isinstance(ref, str) or not ref for ref in references)
+        ):
+            return {"error": "references must be a list of non-empty strings"}
+
+        try:
+            sch = safe_schematic(schematic_path)
+        except Exception as exc:
+            return {"error": f"Failed to open schematic: {exc}"}
+
+        wanted = set(references) if references is not None else None
+        matched: set[str] = set()
+        items: list[dict[str, Any]] = []
+        try:
+            for sym in sch.symbol:
+                try:
+                    ref = sym.property.Reference.value
+                except AttributeError:
+                    continue
+                if wanted is not None and ref not in wanted:
+                    continue
+                matched.add(ref)
+                raw_tree = _symbol_raw_tree(sym)
+                if raw_tree is None:
+                    continue
+                anchor_x, anchor_y = _symbol_anchor(sym)
+                unit = _symbol_unit(sym)
+                for prop_node in raw_tree:
+                    if not (
+                        isinstance(prop_node, list)
+                        and len(prop_node) >= 2
+                        and isinstance(prop_node[0], sexpdata.Symbol)
+                        and prop_node[0].value() == "property"
+                    ):
+                        continue
+                    name = _property_name(prop_node)
+                    if name is None:
+                        continue
+                    if _property_child(prop_node, "at") is None:
+                        x, y, rotation = anchor_x, anchor_y, 0
+                    else:
+                        x, y, rotation = _get_property_at(prop_node)
+                    items.append(
+                        {
+                            "reference": ref,
+                            "unit": unit,
+                            "property_name": name,
+                            "text": _property_value_text(prop_node),
+                            "x": x,
+                            "y": y,
+                            "relative_x": round(x - anchor_x, 4),
+                            "relative_y": round(y - anchor_y, 4),
+                            "rotation_deg": int(rotation),
+                            "justify": _property_justify_flags(prop_node),
+                            "visible": _property_visible(prop_node),
+                            "do_not_autoplace": _property_do_not_autoplace(prop_node),
+                        }
+                    )
+        except AttributeError:
+            pass
+
+        not_found: list[str] = []
+        if references is not None:
+            not_found = list(dict.fromkeys(ref for ref in references if ref not in matched))
+        return {"items": items, "count": len(items), "not_found": not_found}
+
+    @mcp.tool()
     async def delete_symbol_property(
         schematic_path: str,
         reference: str,
@@ -5523,428 +6225,6 @@ def register_symbol_edit_tools(mcp: FastMCP) -> None:
 
         except Exception as exc:
             log.exception("Unexpected error in delete_symbol_property")
-            return {"error": str(exc), "success": False}
-
-    @mcp.tool()
-    async def move_component(
-        schematic_path: str,
-        reference: str,
-        x: float | None = None,
-        y: float | None = None,
-        rotation: int | None = None,
-        unit: int | None = None,
-        ctx: Context | None = None,
-    ) -> dict[str, Any]:
-        """Move and/or rotate a placed schematic component by a delta.
-
-        At least one of ``x``, ``y``, ``rotation`` must be provided; omitted
-        axes are left unchanged. ``x``/``y`` are **deltas** in mm (KiCad
-        screen convention, **+Y is down**), each auto-snapped to the 1.27 mm
-        (50-mil) grid so pins remain on KiCad's standard schematic grid and
-        existing wires stay connected. ``rotation`` is a **delta** in
-        degrees, restricted to 0/90/180/270 and applied per unit as
-        ``(old + rotation) % 360``. Read the current anchor from
-        ``extract_schematic_netlist`` and subtract to compute an absolute
-        move as a delta.
-
-        When ``unit`` is omitted, all units sharing the reference shift by
-        the same delta, preserving the units' relative layout (whole moves
-        may be nudged to the nearest free area when the target region is
-        occupied — see ``position_adjusted``). With ``unit=N`` only that
-        unit moves/rotates (equivalent to moving a single symbol; no
-        overlap-avoidance search). Reference / Value field positions shift
-        by the same delta as the moved unit(s). A backup (.kicad_sch.bak)
-        is written before saving.
-
-        Tip: to move a component to sit relative to another, prefer
-        ``place_symbol_relative`` (handles bbox + clearance for you). To find
-        free space, call ``find_free_area`` first.
-
-        Args:
-            schematic_path: Path to the .kicad_sch file.
-            reference: Reference designator (e.g. "R1") or a sheet name.
-            x: Delta X to apply in mm (auto grid-snapped).
-            y: Delta Y to apply in mm (auto grid-snapped).
-            rotation: Delta rotation in degrees; one of 0, 90, 180, or 270
-                (each moved unit becomes ``old + rotation``, normalized to
-                0-359).
-            unit: Which unit of a multi-unit symbol to move/rotate (positive
-                int, e.g. 1 or 2); omitted moves all units by the same delta.
-
-        Returns:
-            dict with keys: success, reference, unit, position ({x, y} of
-            the first moved unit's anchor after the move), rotation
-            (absolute rotation of that unit), units_updated, body_bbox
-            (world-space union of the moved units' bboxes after the move;
-            ``None`` for graphics-less symbols).
-        """
-        if not schematic_path.endswith(".kicad_sch"):
-            return {"error": f"Not a .kicad_sch file: {schematic_path!r}"}
-        if not os.path.isfile(schematic_path):
-            return {"error": f"Schematic file not found: {schematic_path!r}"}
-        if not reference:
-            return {"error": "reference must not be empty"}
-        if x is None and y is None and rotation is None:
-            return {"error": "At least one of x, y, or rotation must be provided"}
-        if x is not None and not math.isfinite(x):
-            return {"error": f"x must be a finite number (got {x!r})"}
-        if y is not None and not math.isfinite(y):
-            return {"error": f"y must be a finite number (got {y!r})"}
-        if rotation is not None and rotation not in (0, 90, 180, 270):
-            return {"error": f"rotation must be 0, 90, 180, or 270 (got {rotation!r})"}
-        if unit is not None and (not isinstance(unit, int) or isinstance(unit, bool) or unit < 1):
-            return {"error": f"unit must be a positive integer (got {unit!r})"}
-
-        try:
-            sch = safe_schematic(schematic_path)
-        except Exception as exc:
-            return {"error": f"Failed to open schematic: {exc}"}
-
-        try:
-            units: list[Any] = []
-            try:
-                for sym in sch.symbol:
-                    try:
-                        if sym.property.Reference.value != reference:
-                            continue
-                    except AttributeError:
-                        continue
-                    if unit is not None:
-                        try:
-                            sym_unit = int(sym.unit.value)
-                        except (AttributeError, ValueError, TypeError):
-                            sym_unit = 1
-                        if sym_unit != unit:
-                            continue
-                    units.append(sym)
-            except AttributeError:
-                pass
-
-            if not units:
-                if unit is not None:
-                    return {
-                        "error": f"Reference {reference!r} has no unit {unit}",
-                        "success": False,
-                    }
-                from kcaa.tools.sheet_tools import (
-                    _do_update_sheet_symbol,
-                    _list_sheet_symbols_impl,
-                )
-
-                sheet_info = next(
-                    (
-                        sheet
-                        for sheet in _list_sheet_symbols_impl(schematic_path).get("sheets", [])
-                        if sheet.get("sheet_name") == reference or sheet.get("uuid") == reference
-                    ),
-                    None,
-                )
-                if sheet_info is not None:
-                    if rotation is not None:
-                        return {"error": "rotation is not supported for sheet symbols"}
-                    # _do_update_sheet_symbol is absolute-position; convert
-                    # the requested deltas against the sheet's current anchor.
-                    sheet_pos = sheet_info.get("position") or {}
-                    abs_x = abs_y = None
-                    if x is not None:
-                        if sheet_pos.get("x") is None:
-                            return {
-                                "error": (
-                                    f"Cannot apply delta x={x!r}: sheet {reference!r} "
-                                    "has no current position"
-                                )
-                            }
-                        abs_x = float(sheet_pos["x"]) + x
-                    if y is not None:
-                        if sheet_pos.get("y") is None:
-                            return {
-                                "error": (
-                                    f"Cannot apply delta y={y!r}: sheet {reference!r} "
-                                    "has no current position"
-                                )
-                            }
-                        abs_y = float(sheet_pos["y"]) + y
-                    sheet_result = _do_update_sheet_symbol(
-                        schematic_path=schematic_path,
-                        sheet_identifier=reference,
-                        sheet_name=None,
-                        sheet_file=None,
-                        x=abs_x,
-                        y=abs_y,
-                        width=None,
-                        height=None,
-                    )
-                    if "error" in sheet_result:
-                        return sheet_result
-                    return {
-                        "success": True,
-                        "sheet_name": sheet_result.get("sheet_name")
-                        or sheet_info.get("sheet_name"),
-                        "position": sheet_result.get("position")
-                        or {
-                            "x": sheet_info.get("position", {}).get("x"),
-                            "y": sheet_info.get("position", {}).get("y"),
-                        },
-                        "type": "sheet",
-                    }
-                return {"error": f"No symbol or sheet named {reference!r} found"}
-
-            # Deltas are snapped to the 1.27 mm grid before application, so
-            # the resulting absolute anchor stays on-grid for on-grid
-            # symbols. Overlap avoidance runs in absolute coordinates
-            # (candidate = current anchor + snapped delta), then the final
-            # applied delta is whatever reaches the chosen absolute spot.
-            first_at = units[0].at.value
-            aligned_dx = _align_to_grid(x) if x is not None else 0.0
-            aligned_dy = _align_to_grid(y) if y is not None else 0.0
-            raw_new_x = float(first_at[0]) + aligned_dx
-            raw_new_y = float(first_at[1]) + aligned_dy
-            final_new_x = raw_new_x
-            final_new_y = raw_new_y
-            overlap_adjusted = False
-            grid_snapped = (x is not None and abs(aligned_dx - x) > 1e-6) or (
-                y is not None and abs(aligned_dy - y) > 1e-6
-            )
-            # Whole-component moves may nudge to free space; per-unit moves
-            # are precise operations on the unit's own footprint, so the
-            # union-bbox search does not apply.
-            if (x is not None or y is not None) and unit is None:
-                try:
-                    from kcaa.tools.placement_helpers import _find_free_area_impl
-                    from kcaa.tools.sheet_tools import _has_position_conflict
-                    from kcaa.utils.netlist_parser import SchematicParser, component_body_bbox
-
-                    # Geometry only: the overlap guard never reads net membership.
-                    comp_info = (
-                        SchematicParser(schematic_path).parse_geometry().get("components") or {}
-                    ).get(reference)
-                    bb_d = component_body_bbox(comp_info) if comp_info else None
-                    if bb_d:
-                        bbox_w = float(bb_d["max_x"]) - float(bb_d["min_x"])
-                        bbox_h = float(bb_d["max_y"]) - float(bb_d["min_y"])
-                        # Offset from body_bbox origin to symbol origin (at position).
-                        off_x = float(bb_d["min_x"]) - float(first_at[0])
-                        off_y = float(bb_d["min_y"]) - float(first_at[1])
-                        # Determine the UUID of the symbol to exclude it from
-                        # the obstacle list while it is being moved.
-                        try:
-                            sym_uuid = units[0]._pv._tree[
-                                next(
-                                    i
-                                    for i, c in enumerate(units[0]._pv._tree)
-                                    if isinstance(c, list)
-                                    and len(c) >= 1
-                                    and isinstance(c[0], sexpdata.Symbol)
-                                    and c[0].value() == "uuid"
-                                )
-                            ][1]
-                        except Exception:
-                            sym_uuid = None
-                        # Try target position first; only search for free area
-                        # if there is an actual conflict.
-                        target_bbox_x = raw_new_x + off_x
-                        target_bbox_y = raw_new_y + off_y
-                        has_conflict = _has_position_conflict(
-                            schematic_path,
-                            target_bbox_x,
-                            target_bbox_y,
-                            bbox_w,
-                            bbox_h,
-                            exclude_uuid=sym_uuid,
-                            exclude_refs={reference},
-                        )
-                        if has_conflict:
-                            log.info(
-                                "move_component: target (%s, %s) bbox %sx%s conflicts "
-                                "(ref=%s), searching free area",
-                                raw_new_x,
-                                raw_new_y,
-                                bbox_w,
-                                bbox_h,
-                                reference,
-                            )
-                            free = _find_free_area_impl(
-                                schematic_path=schematic_path,
-                                width=bbox_w,
-                                height=bbox_h,
-                                prefer_near={"x": raw_new_x, "y": raw_new_y},
-                                max_candidates=1,
-                                exclude_uuid=sym_uuid,
-                                exclude_refs={reference},
-                            )
-                            cand = (free.get("candidates") or [{}])[0]
-                            origin = cand.get("origin")
-                            if origin is not None:
-                                cand_x = float(origin["x"])
-                                cand_y = float(origin["y"])
-                                # Convert free-area bbox origin back to symbol origin.
-                                adj_x = cand_x - off_x
-                                adj_y = cand_y - off_y
-                                if x is None:
-                                    adj_x = raw_new_x
-                                if y is None:
-                                    adj_y = raw_new_y
-                                if abs(adj_x - raw_new_x) > 1e-6 or abs(adj_y - raw_new_y) > 1e-6:
-                                    final_new_x = _align_to_grid(adj_x)
-                                    final_new_y = _align_to_grid(adj_y)
-                                    overlap_adjusted = True
-                                    log.info(
-                                        "move_component: adjusted to nearest free (%s, %s) "
-                                        "from requested (%s, %s) (ref=%s)",
-                                        final_new_x,
-                                        final_new_y,
-                                        raw_new_x,
-                                        raw_new_y,
-                                        reference,
-                                    )
-                except (AttributeError, KeyError, TypeError, ValueError, OSError) as e:
-                    log.info(
-                        "move_component: overlap avoidance failed for %s — "
-                        "using requested coords: %s",
-                        reference,
-                        e,
-                    )
-                    pass
-
-            # Every scoped unit shifts by the same final delta (grid-snapped request,
-            # possibly adjusted to free space). Rotation is a per-unit delta,
-            # so each unit ends at (old + rotation) % 360 — relative unit
-            # orientations survive whole-component moves.
-            anchor_at2 = units[0].at.value
-            delta_x = final_new_x - float(anchor_at2[0])
-            delta_y = final_new_y - float(anchor_at2[1])
-
-            for sym in units:
-                at = sym.at.value
-                old_x = float(at[0])
-                old_y = float(at[1])
-                new_x = old_x + delta_x
-                new_y = old_y + delta_y
-                old_rot = at[2] if len(at) > 2 else 0
-                new_rot = (old_rot + rotation) % 360 if rotation is not None else old_rot
-                rotation_delta = float(rotation) if rotation is not None else 0.0
-                sym.at.value = _placement_at_value(at, new_x, new_y, new_rot)
-                # Translate every property, and when the symbol rotates,
-                # rotate the non-Reference/Value offsets around the anchor so
-                # those fields stay attached to their side of the body.
-                # Reference/Value are repositioned from the rotated body bbox
-                # below, matching KiCad's horizontal, centred-above placement.
-                # Also ensure fields_autoplaced is set so KiCad keeps the
-                # fields flagged as auto-placed for later move/rotate
-                # autoplace.
-                try:
-                    raw_tree = sym._pv._tree
-                    fa_found = False
-                    for child in raw_tree:
-                        if (
-                            isinstance(child, list)
-                            and len(child) >= 2
-                            and isinstance(child[0], sexpdata.Symbol)
-                            and child[0].value() == "fields_autoplaced"
-                        ):
-                            child[1] = sexpdata.Symbol("yes")
-                            fa_found = True
-                    if not fa_found:
-                        fa_node = [sexpdata.Symbol("fields_autoplaced"), sexpdata.Symbol("yes")]
-                        uuid_idx = next(
-                            (
-                                i
-                                for i, child in enumerate(raw_tree)
-                                if isinstance(child, list)
-                                and len(child) >= 1
-                                and isinstance(child[0], sexpdata.Symbol)
-                                and child[0].value() == "uuid"
-                            ),
-                            len(raw_tree),
-                        )
-                        raw_tree.insert(uuid_idx, fa_node)
-
-                    unit_no, body_style = _raw_placement_unit_style(raw_tree)
-                    try:
-                        mv = sym.mirror.value
-                        mirror_val = mv.value() if hasattr(mv, "value") else mv
-                    except AttributeError:
-                        mirror_val = None
-                    lib_raw = (
-                        _cached_lib_symbol_raw(sch, sym.lib_id.value) if rotation_delta else None
-                    )
-                    _reposition_symbol_fields(
-                        raw_tree,
-                        old_x=old_x,
-                        old_y=old_y,
-                        old_rot=old_rot,
-                        new_x=new_x,
-                        new_y=new_y,
-                        new_rot=new_rot,
-                        lib_sym_raw=lib_raw if lib_raw is not None else [],
-                        unit=unit_no,
-                        body_style=body_style,
-                        mirror=mirror_val,
-                        reflow_fields=bool(rotation_delta),
-                    )
-                except Exception:
-                    log.debug(
-                        "Failed to insert field_autoplace node, symbol position still applied"
-                    )
-
-            try:
-                save_schematic(schematic_path, sch)
-            except Exception as exc:
-                return {"error": f"Failed to save schematic: {exc}"}
-
-            final_at = units[0].at.value
-            # Compute updated body_bbox (best-effort) so the LLM doesn't need
-            # to re-extract the netlist after a move.
-            body_bbox = None
-            try:
-                lib_id = units[0].lib_id.value
-                wrapper = sch.lib_symbols._libsyms_by_id.get(lib_id)
-                lib_raw = None
-                if wrapper is not None:
-                    if isinstance(wrapper, list):
-                        lib_raw = wrapper
-                    else:
-                        pv = getattr(wrapper, "_pv", None)
-                        lib_raw = getattr(pv, "_tree", None) if pv is not None else None
-                if lib_raw is not None:
-                    placements: list[tuple[int, float, float, int, str | None]] = []
-                    for sym in units:
-                        try:
-                            unit_no = int(sym.unit.value)
-                        except (AttributeError, ValueError, TypeError):
-                            unit_no = 1
-                        at = sym.at.value
-                        rot = int(round(float(at[2]))) if len(at) > 2 else 0
-                        try:
-                            mv = sym.mirror.value
-                            mirror_val = mv.value() if hasattr(mv, "value") else mv
-                        except AttributeError:
-                            mirror_val = None
-                        placements.append((unit_no, float(at[0]), float(at[1]), rot, mirror_val))
-                    body_style = _raw_placement_unit_style(units[0]._pv._tree)[1]
-                    body_bbox = _placed_world_bbox(lib_raw, placements, style=body_style)
-            except Exception:
-                body_bbox = None
-            position_adjusted = overlap_adjusted or grid_snapped
-            out: dict[str, Any] = {
-                "success": True,
-                "reference": reference,
-                "unit": unit,
-                "position": {"x": final_at[0], "y": final_at[1]},
-                "rotation": final_at[2] if len(final_at) > 2 else 0,
-                "units_updated": len(units),
-                "body_bbox": body_bbox,
-                "position_adjusted": position_adjusted,
-                "file_modified": schematic_path,
-                "backup_path": schematic_path + ".bak",
-            }
-            if overlap_adjusted:
-                out["requested_position"] = {"x": raw_new_x, "y": raw_new_y}
-                out["note"] = "Position adjusted to nearest free area to avoid overlap."
-            return out
-
-        except Exception as exc:
-            log.exception("Unexpected error in move_component")
             return {"error": str(exc), "success": False}
 
     @mcp.tool()

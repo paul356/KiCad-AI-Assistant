@@ -26,6 +26,7 @@ import ntpath
 import os
 import platform
 import re
+import shutil
 
 from kcaa.utils.atomic_io import read_text_utf8
 
@@ -51,10 +52,25 @@ def _path_module_for(path: str):
     return os.path
 
 
+def _cli_paths_for_root(app_path: str) -> list[str]:
+    """Return the platform's canonical kicad-cli path(s) under *app_path*."""
+    module = _path_module_for(app_path)
+    if _SYSTEM == "Darwin":
+        return [module.join(app_path, "Contents", "MacOS", "kicad-cli")]
+    return [module.join(app_path, "bin", name) for name in _CLI_NAMES]
+
+
+def _existing_cli_path(directory: str) -> str | None:
+    """Return the first existing kicad-cli path under *directory*, if any."""
+    for candidate in _cli_paths_for_root(directory):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def _dir_has_cli(directory: str) -> bool:
     """Return True if ``directory/bin`` contains a kicad-cli executable."""
-    module = _path_module_for(directory)
-    return any(os.path.isfile(module.join(directory, "bin", name)) for name in _CLI_NAMES)
+    return _existing_cli_path(directory) is not None
 
 
 def _strip_structure_suffix(path: str) -> str | None:
@@ -70,11 +86,13 @@ def _strip_structure_suffix(path: str) -> str | None:
 
 
 def _ancestor_with_cli(path: str, max_levels: int = 4) -> str | None:
-    """Return the first ancestor (up to ``max_levels``) containing ``bin/kicad-cli``."""
+    """Return the first ancestor (up to ``max_levels``) containing the CLI."""
     module = _path_module_for(path)
     current: str = module.normpath(path)
-    for _ in range(max_levels):
-        if _dir_has_cli(current):
+    if os.path.isfile(current):
+        current = module.dirname(current)
+    for _ in range(max_levels + 1):
+        if _app_has_cli(current):
             return current
         parent = module.dirname(current)
         if not parent or parent == current:
@@ -83,12 +101,42 @@ def _ancestor_with_cli(path: str, max_levels: int = 4) -> str | None:
     return None
 
 
+def _path_is_within(path: str, root: str) -> bool:
+    """Return True when *path* resolves inside *root* (platform-aware)."""
+    module = _path_module_for(path)
+    try:
+        if module is ntpath:
+            check_path = os.path.realpath(path) if os.name == "nt" else path
+            check_root = os.path.realpath(root) if os.name == "nt" else root
+            normalized_path = ntpath.normcase(ntpath.normpath(check_path))
+            normalized_root = ntpath.normcase(ntpath.normpath(check_root))
+            return ntpath.commonpath([normalized_path, normalized_root]) == normalized_root
+        real_root = os.path.realpath(root)
+        real_path = os.path.realpath(path)
+        return os.path.commonpath([real_root, real_path]) == real_root
+    except (OSError, ValueError):
+        return False
+
+
 def _app_has_cli(app_path: str) -> bool:
-    """Check the platform's canonical CLI location under ``app_path``."""
-    if _SYSTEM == "Darwin":
-        module = _path_module_for(app_path)
-        return os.path.isfile(module.join(app_path, "Contents", "MacOS", "kicad-cli"))
-    return _dir_has_cli(app_path)
+    """Return True when *app_path* is a real KiCad install root.
+
+    Merely having ``<profile>/.local/bin/kicad-cli`` as a symlink to an AppDir
+    does not make ``<profile>/.local`` an install root.  Accept a root when
+    its KiCad data tree (``share/kicad/footprints``) is present or when its
+    CLI path really resolves inside the root.
+    """
+    cli = _existing_cli_path(app_path)
+    if cli is None:
+        return False
+    default_footprints = (
+        os.path.join(app_path, "Contents", "SharedSupport", "footprints")
+        if _SYSTEM == "Darwin"
+        else os.path.join(app_path, "share", "kicad", "footprints")
+    )
+    if os.path.isdir(default_footprints):
+        return True
+    return _path_is_within(cli, app_path)
 
 
 def _root_version_variants(version: str) -> list[str]:
@@ -97,6 +145,27 @@ def _root_version_variants(version: str) -> list[str]:
     if "." not in version:
         variants.append(f"{version}.0")
     return variants
+
+
+def _derive_app_path_from_cli() -> str | None:
+    """Derive the KiCad install root from a ``kicad-cli`` on ``PATH``.
+
+    A symlink such as ``~/.local/bin/kicad-cli -> <AppDir>/bin/kicad-cli`` is
+    resolved so the AppDir root (with ``share/kicad/footprints``) is found.
+    """
+    seen: set[str] = set()
+    for name in _CLI_NAMES:
+        found = shutil.which(name)
+        if not found:
+            continue
+        real = os.path.realpath(found)
+        if real in seen:
+            continue
+        seen.add(real)
+        root = _ancestor_with_cli(real)
+        if root and _app_has_cli(root):
+            return root
+    return None
 
 
 def _derive_app_path_from_library_dirs(version_tag: str) -> str | None:
@@ -289,16 +358,26 @@ class ServerConfig:
         self._kicad_template_dir = os.path.normpath(self._resolve_template_dir())
 
         # Environment variables for subprocess injection.
-        # Prefer os.environ values (e.g. set by KiCad) over our computed defaults.
+        # Prefer valid os.environ values (e.g. set by KiCad) over our computed
+        # defaults; a stale nonexistent footprint variable falls back to the
+        # resolved installed directory instead of poisoning ${KICADn_FOOTPRINT_DIR}.
         _default_env_vars = {
             f"KICAD{self._ver_tag}_SYMBOL_DIR": self._kicad_symbol_dir,
             f"KICAD{self._ver_tag}_FOOTPRINT_DIR": self._kicad_footprint_dir,
             f"KICAD{self._ver_tag}_3RD_PARTY": self._kicad_3rd_party,
             f"KICAD{self._ver_tag}_TEMPLATE_DIR": self._kicad_template_dir,
         }
+        resolved_dirs = {
+            f"KICAD{self._ver_tag}_SYMBOL_DIR": self._kicad_symbol_dir,
+            f"KICAD{self._ver_tag}_FOOTPRINT_DIR": self._kicad_footprint_dir,
+            f"KICAD{self._ver_tag}_TEMPLATE_DIR": self._kicad_template_dir,
+        }
         self._env_vars = {}
         for var, default_val in _default_env_vars.items():
-            self._env_vars[var] = os.environ.get(var, default_val)
+            if var in resolved_dirs:
+                self._env_vars[var] = resolved_dirs[var]
+            else:
+                self._env_vars[var] = os.environ.get(var, default_val)
 
     # ---------------------------------------------------------------------------
     # Version detection (static)
@@ -425,7 +504,11 @@ class ServerConfig:
         if env_path:
             path = os.path.expanduser(env_path)
         else:
-            derived = _derive_app_path_from_library_dirs(self._ver_tag)
+            # Prefer a verified CLI symlink target (the real AppDir) over
+            # roots inferred from possibly stale KICAD*_DIR variables.
+            derived = _derive_app_path_from_cli() or _derive_app_path_from_library_dirs(
+                self._ver_tag
+            )
             if derived:
                 path = derived
             elif self._system == "Darwin":
@@ -508,7 +591,8 @@ class ServerConfig:
             appdata = os.environ.get("APPDATA", os.path.expanduser("~"))
             return os.path.join(appdata, "kicad", kicad_version)
         else:
-            return os.path.expanduser(f"~/.config/kicad/{kicad_version}")
+            xdg = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+            return os.path.join(xdg, "kicad", kicad_version)
 
     @staticmethod
     def _default_3rd_party(kicad_version: str) -> str:
@@ -537,19 +621,96 @@ class ServerConfig:
             return os.path.expanduser(os.path.expandvars(env_path))
         return self._default_config_dir(self._kicad_version)
 
+    def _versioned_env_candidates(self, suffix: str) -> list[str]:
+        """Return expanded ``KICAD<n>_<suffix>``, ``KICAD_<suffix>`` values."""
+        candidates: list[str] = []
+        for name in (f"KICAD{self._ver_tag}_{suffix}", f"KICAD_{suffix}"):
+            value = os.environ.get(name)
+            if value:
+                candidates.append(os.path.expanduser(value))
+        return candidates
+
+    def _resolve_versioned_env(self, suffix: str) -> str | None:
+        """Return the preferred expanded versioned/generic env directory.
+
+        Prefer an existing directory over a stale declaration: a stale
+        ``KICAD10_FOOTPRINT_DIR`` must not shadow a valid generic
+        ``KICAD_FOOTPRINT_DIR``.  If neither exists, return the first
+        declared value (callers decide whether to autodetect).
+        """
+        candidates = self._versioned_env_candidates(suffix)
+        for value in candidates:
+            if os.path.isdir(value):
+                return value
+        return candidates[0] if candidates else None
+
+    def _autodetect_footprint_dir(self) -> str | None:
+        """Return an existing installed footprints dir from app detection."""
+        roots: list[str] = []
+        for root in (
+            _derive_app_path_from_cli(),
+            self._kicad_app_path,
+            _derive_app_path_from_library_dirs(self._ver_tag),
+        ):
+            if root and root not in roots:
+                roots.append(root)
+        for name in (f"KICAD{self._ver_tag}_TEMPLATE_DIR", "KICAD_TEMPLATE_DIR"):
+            template = os.environ.get(name)
+            if template:
+                root = _strip_structure_suffix(os.path.expanduser(template))
+                if root and root not in roots:
+                    roots.append(root)
+        stock = os.environ.get("KICAD_STOCK_DATA_HOME")
+        if stock:
+            stock_fp = os.path.join(os.path.expanduser(stock), "footprints")
+            if os.path.isdir(stock_fp):
+                return stock_fp
+        if _SYSTEM == "Darwin":
+            roots.append("/Applications/KiCad/KiCad.app")
+        elif _SYSTEM == "Windows":
+            program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"  # noqa: SIM112
+            kicad_root = os.path.join(program_files, "KiCad")
+            for variant in _root_version_variants(self._kicad_version or ""):
+                roots.append(os.path.join(kicad_root, variant))
+        elif _SYSTEM == "Linux":
+            roots.append("/usr")
+        for root in roots:
+            candidate = self._default_footprint_dir(root)
+            if os.path.isdir(candidate):
+                return candidate
+        return None
+
     def _resolve_symbol_dir(self) -> str:
         """Resolve KiCad symbol directory from environment or defaults."""
-        env_path = os.environ.get("KICAD_SYMBOL_DIR")
+        env_path = self._resolve_versioned_env("SYMBOL_DIR")
+        default = self._default_symbol_dir(self._kicad_app_path)
         if env_path:
-            return os.path.expanduser(env_path)
-        return self._default_symbol_dir(self._kicad_app_path)
+            if os.path.isdir(env_path):
+                return env_path
+            return default if os.path.isdir(default) else env_path
+        return default
 
     def _resolve_footprint_dir(self) -> str:
-        """Resolve KiCad footprint directory from environment or defaults."""
-        env_path = os.environ.get("KICAD_FOOTPRINT_DIR")
-        if env_path:
-            return os.path.expanduser(env_path)
-        return self._default_footprint_dir(self._kicad_app_path)
+        """Resolve KiCad footprint directory from environment or defaults.
+
+        A valid explicit footprint-dir override is honored. If it points at a
+        missing directory while a real installed footprint tree is detectable
+        (KICAD_APP_PATH, KICAD*_DIR vars, or kicad-cli on PATH), use the
+        installed tree so standard ``${KICAD<n>_FOOTPRINT_DIR}`` table entries
+        resolve out of the box.
+        """
+        candidates = self._versioned_env_candidates("FOOTPRINT_DIR")
+        for candidate in candidates:
+            if os.path.isdir(candidate):
+                return candidate
+        if candidates:
+            # Stale versioned/generic overrides must not win over an
+            # installed footprint tree.
+            return self._autodetect_footprint_dir() or candidates[0]
+        default = self._default_footprint_dir(self._kicad_app_path)
+        if os.path.isdir(default) or os.environ.get("KICAD_APP_PATH"):
+            return default
+        return self._autodetect_footprint_dir() or default
 
     def _resolve_3rd_party(self) -> str:
         """Resolve KiCad 3rd-party packages directory from environment or defaults."""
@@ -560,10 +721,13 @@ class ServerConfig:
 
     def _resolve_template_dir(self) -> str:
         """Resolve KiCad template directory from environment or defaults."""
-        env_path = os.environ.get("KICAD_TEMPLATE_DIR")
+        env_path = self._resolve_versioned_env("TEMPLATE_DIR")
+        default = self._default_template_dir(self._kicad_app_path)
         if env_path:
-            return os.path.expanduser(env_path)
-        return self._default_template_dir(self._kicad_app_path)
+            if os.path.isdir(env_path):
+                return env_path
+            return default if os.path.isdir(default) else env_path
+        return default
 
     # ---------------------------------------------------------------------------
     # Public properties

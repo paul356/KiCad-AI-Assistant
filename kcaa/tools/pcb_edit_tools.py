@@ -28,6 +28,7 @@ from kcaa.utils.pcb_board_utils import (
 )
 from kcaa.utils.pcb_footprint_utils import (
     _fp_property_is_hidden,
+    create_fp_property,
     find_footprint,
     find_fp_text_field,
     fp_world_to_local,
@@ -41,13 +42,6 @@ from kcaa.utils.sexp_utils import normalize_number
 from kcaa.utils.sexp_utils import sym_str as _sym
 
 log = logging.getLogger(__name__)
-
-# The TOOL_ACTION name used to synchronise the board from the schematic.
-# Verified by live testing against KiCad 10: this action opens the
-# "Update PCB from Schematic" dialog.  The action is registered under the
-# common tool namespace, not eeschema, so it works regardless of which
-# editor window currently has focus.
-_ACTION_UPDATE_PCB = "common.Control.updatePcbFromSchematic"
 
 _TEXT_ITEM_KEYS = frozenset(
     {
@@ -493,18 +487,27 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
         items: list[dict[str, Any]],
         ctx: Context | None,
     ) -> dict[str, Any]:
-        """Update a property on footprints of the PCB board.
+        """Create or update a property on footprints of the PCB board.
 
         Common property names: ``Reference``, ``Value``, ``Datasheet``,
-        ``Description``.  Custom user fields are also supported.
+        ``Description``.  Custom user fields (for example ``LCSC Part #``)
+        are created when absent: the new ``(property ...)`` node is cloned
+        from the footprint's own ``Value`` property, given a fresh uuid,
+        marked hidden like KiCad's other user fields, and inserted after the
+        footprint's last existing property child, still as a direct child of
+        the footprint.  Existing properties are updated
+        in place and keep their current visibility.
+
+        Note the parameter naming difference between the two sibling
+        property tools: this tool takes the new text as ``value``, while
+        ``set_symbol_property`` (schematic) takes ``property_value``.
 
         Each item in *items* carries its own property and value
         (``{"reference": ..., "property_name": ..., "value": ...}``).
         All items are processed in one parse + one save (single ``.bak``).
-        Partial-apply: a footprint that cannot be found or lacks the
-        property keeps its own error in ``results`` while the remaining
-        footprints are still applied and saved.  Empty, duplicate, or
-        malformed items are rejected up front.
+        Partial-apply: a footprint that cannot be found keeps its own error
+        in ``results`` while the remaining footprints are still applied and
+        saved.  Empty, duplicate, or malformed items are rejected up front.
 
         A .kicad_pcb.bak backup is created before writing.
 
@@ -518,7 +521,10 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
 
         Returns:
             dict with: results (per-footprint {reference, property_name,
-            previous_value, new_value} or {reference, error}),
+            previous_value, new_value, created} or {reference, error};
+            ``created`` is True when the property did not exist and was
+            added, False when an existing property was updated;
+            ``previous_value`` is None for a created property),
             success (all applied), count, applied_count, failure_count,
             backup_path, pcb_path.
         """
@@ -556,17 +562,17 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
                 return {"error": str(exc), "reference": ref}
 
             old_value = get_fp_property(fp, name)
-            if old_value is None:
-                return {
-                    "error": (
-                        f"Property '{name}' not found on footprint '{ref}'. "
-                        f"Use get_footprint to see available properties."
-                    ),
-                    "reference": ref,
-                }
-
-            updated = set_fp_property(fp, name, val)
-            if not updated:
+            created = old_value is None
+            if created:
+                if not create_fp_property(fp, name, val):
+                    return {
+                        "error": (
+                            f"Footprint '{ref}' has no Value property to clone "
+                            f"when creating '{name}'."
+                        ),
+                        "reference": ref,
+                    }
+            elif not set_fp_property(fp, name, val):
                 return {
                     "error": f"Failed to update property '{name}' on '{ref}'.",
                     "reference": ref,
@@ -578,6 +584,7 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
                 "property_name": name,
                 "previous_value": old_value,
                 "new_value": val,
+                "created": created,
             }
 
         results: list[dict[str, Any]] = []
@@ -853,92 +860,3 @@ def register_pcb_edit_tools(mcp: FastMCP) -> None:
             "backup_path": backup_path,
             "pcb_path": pcb_path,
         }
-
-    # ------------------------------------------------------------------
-    # update_pcb_from_schematic
-    # ------------------------------------------------------------------
-
-    @mcp.tool()
-    async def update_pcb_from_schematic(ctx: Context | None) -> dict[str, Any]:
-        """Trigger "Update PCB from Schematic" in the running KiCad instance.
-
-        Calls ``kicad.run_action("common.Control.updatePcbFromSchematic")``
-        via the KiCad IPC API.  This is equivalent to using
-        **Tools → Update PCB from Schematic** inside KiCad, opening the
-        interactive update dialog in the KiCad GUI.
-
-        Because this action opens a modal dialog, KiCad does not send a reply
-        back over the IPC socket until the user closes the dialog.  The tool
-        therefore treats a connection timeout as a successful dispatch
-        (the dialog is open and waiting for the user).
-
-        Requires KiCad 10+ to be running with the IPC API enabled.
-
-        WARNING: The underlying action name is part of an unstable KiCad
-        internal API and may change in future KiCad versions.
-
-        Returns:
-            dict with:
-                success (bool): True if the dialog was opened (or action dispatched).
-                action (str): The action name that was called.
-                status (str): Status description.
-                error (str): Present only on failure.
-        """
-        try:
-            import kipy.errors  # noqa: PLC0415
-            from kipy.proto.common import commands as _commands  # noqa: PLC0415
-
-            from kcaa.tools.kipy_tools import _connect  # noqa: PLC0415
-
-            kicad = _connect()
-            try:
-                response = kicad.run_action(_ACTION_UPDATE_PCB)
-                status_code = response.status
-                log.info("run_action(%r) status: %r", _ACTION_UPDATE_PCB, status_code)
-            except kipy.errors.ConnectionError as timeout_exc:
-                # A timeout means KiCad opened a modal dialog and is waiting
-                # for the user — this is the expected success path.
-                if "timed out" in str(timeout_exc).lower():
-                    log.info(
-                        "run_action(%r) timed out — dialog is open in KiCad",
-                        _ACTION_UPDATE_PCB,
-                    )
-                    return {
-                        "success": True,
-                        "action": _ACTION_UPDATE_PCB,
-                        "status": "dialog_opened",
-                    }
-                raise
-
-            if status_code == _commands.RAS_OK:
-                return {
-                    "success": True,
-                    "action": _ACTION_UPDATE_PCB,
-                    "status": "RAS_OK",
-                }
-            # Map known failure codes to human-readable messages.
-            _status_messages = {
-                _commands.RAS_UNKNOWN: "RAS_UNKNOWN — KiCad returned an unknown status",
-                _commands.RAS_INVALID: (
-                    "RAS_INVALID — action not found; make sure a PCB or schematic is open in KiCad"
-                ),
-                _commands.RAS_FRAME_NOT_OPEN: (
-                    "RAS_FRAME_NOT_OPEN — the required editor frame is not open; "
-                    "open the PCB editor in KiCad and try again"
-                ),
-            }
-            msg = _status_messages.get(
-                status_code,
-                f"Unexpected status code {status_code!r}",
-            )
-            return {
-                "success": False,
-                "action": _ACTION_UPDATE_PCB,
-                "status": status_code,
-                "error": msg,
-            }
-        except RuntimeError as exc:
-            return {"success": False, "error": str(exc)}
-        except Exception as exc:
-            log.exception("Unexpected error in update_pcb_from_schematic")
-            return {"success": False, "error": str(exc)}

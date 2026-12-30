@@ -133,6 +133,19 @@ def _make_fp_lib_table(tmp_path, entries: list[tuple[str, str]]) -> str:
     return str(path)
 
 
+def _make_symlinked_project_table(tmp_path, proj_name="projA", nickname="parts"):
+    """Create a project whose fp-lib-table is a symlink to a table elsewhere."""
+    proj_dir = tmp_path / proj_name
+    proj_dir.mkdir()
+    table_store = tmp_path / f"{proj_name}_tables"
+    table_store.mkdir()
+    _make_fp_lib_table(table_store, [(nickname, f"${{KIPRJMOD}}/{nickname}.pretty")])
+    os.symlink(table_store / "fp-lib-table", proj_dir / "fp-lib-table")
+    lib_dir = proj_dir / f"{nickname}.pretty"
+    lib_dir.mkdir()
+    return proj_dir, lib_dir
+
+
 class _MockMCP:
     def __init__(self):
         self.tools: dict = {}
@@ -963,14 +976,18 @@ class TestCreate3rdPartyLibrary:
             lib.library_name for lib in project["index_mgr"].get_all_libraries()
         ]
 
-    def test_collision_with_indexed_other_project_library(self, tools, tmp_path, project):
-        """A nickname indexed under any project blocks creation."""
+    def test_global_creation_not_blocked_by_other_project_library(self, tools, tmp_path, project):
+        """Global nicknames are scoped independently from project-local ones:
+        a sibling project's local nickname does not block global creation."""
         project["index_mgr"]._db.save_library(
             "OtherProjLib", "u", "/x", "d", "c", [], project="/other/project"
         )
         result = _run(tools["create_footprint_library"](name="OtherProjLib", ctx=None))
-        assert "error" in result
-        assert "already exists" in result["error"]
+        assert "error" not in result, result
+        assert result["library"] == "OtherProjLib"
+        rows = project["index_mgr"]._db.get_all_libraries(project=None)
+        by_project = {row.project: row for row in rows if row.library_name == "OtherProjLib"}
+        assert set(by_project) == {"", "/other/project"}
 
     def test_refuses_existing_directory(self, tools, tmp_path, project):
         """A pre-existing <name>.pretty directory blocks creation."""
@@ -1034,6 +1051,62 @@ class TestCreateProjectLibrary:
         assert "error" in result
         assert "already exists" in result["error"]
         assert not (proj_dir / "TestSys.pretty").exists()
+
+    def test_sibling_project_reuses_local_nickname(self, tools, tmp_path, project):
+        """A sibling project's local 'parts' library must not block creating a
+        same-nickname local library in another project; each indexes and
+        queries its own footprints independently, while same-project duplicate
+        creation is still rejected."""
+        proj_a = tmp_path / "projA"
+        proj_b = tmp_path / "projB"
+        proj_a.mkdir()
+        proj_b.mkdir()
+        created_a = _run(
+            tools["create_footprint_library"](name="parts", project_dir=str(proj_a), ctx=None)
+        )
+        assert "error" not in created_a, created_a
+        created_b = _run(
+            tools["create_footprint_library"](name="parts", project_dir=str(proj_b), ctx=None)
+        )
+        assert "error" not in created_b, created_b
+
+        real_a = os.path.realpath(str(proj_a))
+        real_b = os.path.realpath(str(proj_b))
+        (proj_a / "parts.pretty" / "FP_A.kicad_mod").write_text(
+            '(footprint "FP_A" (layer "F.Cu") (descr "A only"))', encoding="utf-8"
+        )
+        (proj_b / "parts.pretty" / "FP_B.kicad_mod").write_text(
+            '(footprint "FP_B" (layer "F.Cu") (descr "B only"))', encoding="utf-8"
+        )
+        db = project["index_mgr"]._db
+        assert (
+            project["index_mgr"].index_library(
+                "parts", str(proj_a / "parts.pretty"), project=real_a
+            )
+            == 1
+        )
+        assert (
+            project["index_mgr"].index_library(
+                "parts", str(proj_b / "parts.pretty"), project=real_b
+            )
+            == 1
+        )
+        rows = [r for r in db.get_all_libraries(None) if r.library_name == "parts"]
+        assert {r.project for r in rows} == {real_a, real_b}
+        assert [r.footprint_name for r in db.get_library_footprints("parts", project=real_a)] == [
+            "FP_A"
+        ]
+        assert [r.footprint_name for r in db.get_library_footprints("parts", project=real_b)] == [
+            "FP_B"
+        ]
+        assert db.get_footprint("parts", "FP_A", project=real_b) is None
+        assert db.get_footprint("parts", "FP_B", project=real_a) is None
+
+        duplicate = _run(
+            tools["create_footprint_library"](name="parts", project_dir=str(proj_a), ctx=None)
+        )
+        assert "error" in duplicate
+        assert "already exists" in duplicate["error"]
 
 
 class TestAddFootprints:
@@ -1209,6 +1282,33 @@ class TestAddFootprints:
         assert result["indexed"] == 3
         libs = project["index_mgr"]._db.get_all_libraries(project=os.path.realpath(str(tmp_path)))
         assert [lib.library_name for lib in libs] == ["TestSys"]
+
+    def test_add_into_symlinked_project_table_keeps_project_ownership(
+        self, tools, tmp_path, project
+    ):
+        """A symlinked project fp-lib-table must still classify add exports
+        as project-local, not global."""
+        proj_dir, lib_dir = _make_symlinked_project_table(tmp_path)
+        board = _make_board(proj_dir, name="board.kicad_pcb")
+        result = _run(
+            tools["add_footprints_to_library"](
+                pcb_path=board, footprints=["Connector_Odd"], library="parts", ctx=None
+            )
+        )
+        assert "error" not in result, result
+        assert result["exported_count"] == 1
+        real_proj = os.path.realpath(str(proj_dir))
+        rows = [
+            r for r in project["index_mgr"]._db.get_all_libraries(None) if r.library_name == "parts"
+        ]
+        assert [(r.project, r.dir_path) for r in rows] == [
+            (real_proj, os.path.realpath(str(lib_dir)))
+        ]
+        assert (
+            project["index_mgr"]._db.get_footprint("parts", "Connector_Odd", project=real_proj)
+            is not None
+        )
+        assert project["index_mgr"]._db.get_footprint("parts", "Connector_Odd", project="") is None
 
     def test_global_target_library_keeps_global_ownership(self, tools, tmp_path, project):
         """A library registered in the global user table stays globally owned.
@@ -1429,6 +1529,35 @@ class TestRemoveFootprintsFromLibrary:
         )
         assert "error" in result
 
+    def test_remove_from_symlinked_project_table_keeps_project_ownership(
+        self, tools, tmp_path, project
+    ):
+        """Removing footprints reindexes under the project scope even when the
+        project fp-lib-table is a symlink."""
+        proj_dir, lib_dir = _make_symlinked_project_table(tmp_path)
+        (lib_dir / "Connector_Odd.kicad_mod").write_text(
+            '(footprint "Connector_Odd" (layer "F.Cu"))', encoding="utf-8"
+        )
+        real_proj = os.path.realpath(str(proj_dir))
+        assert project["index_mgr"].index_library("parts", str(lib_dir), project=real_proj) == 1
+
+        result = _run(
+            tools["remove_footprints_from_library"](
+                library="parts",
+                footprints=["Connector_Odd"],
+                project_dir=str(proj_dir),
+                ctx=None,
+            )
+        )
+        assert "error" not in result, result
+        assert result["removed_count"] == 1
+        rows = [
+            r for r in project["index_mgr"]._db.get_all_libraries(None) if r.library_name == "parts"
+        ]
+        assert [(r.project, r.dir_path) for r in rows] == [
+            (real_proj, os.path.realpath(str(lib_dir)))
+        ]
+
     def test_refuses_system_footprint_library(self, tools, project, monkeypatch, tmp_path):
         """remove_footprints_from_library must refuse a library that
         resolves inside the KiCad system footprints dir."""
@@ -1552,6 +1681,22 @@ class TestDeleteFootprintLibrary:
         assert "success" not in result
         assert os.path.isdir(lib_dir)  # directory survives
 
+    def test_delete_in_symlinked_project_table_removes_project_row(self, tools, tmp_path, project):
+        """Deleting a library in a symlinked project fp-lib-table removes the
+        exact project-owned index row, not a global row."""
+        proj_dir, lib_dir = _make_symlinked_project_table(tmp_path)
+        real_proj = os.path.realpath(str(proj_dir))
+        assert project["index_mgr"].index_library("parts", str(lib_dir), project=real_proj) == 0
+
+        result = _run(
+            tools["delete_footprint_library"](library="parts", project_dir=str(proj_dir), ctx=None)
+        )
+        assert "error" not in result, result
+        assert result["deleted"] is True
+        assert result["index_removed"] is True
+        assert project["index_mgr"]._db.get_library_by_name_exact("parts", real_proj) is None
+        assert project["index_mgr"]._db.get_all_libraries(None) == []
+
     def test_delete_accepts_mcp_created_library(self, tools, project):
         """delete_footprint_library succeeds on a library created by
         create_footprint_library (lives in the 3rd-party footprints dir)."""
@@ -1559,6 +1704,30 @@ class TestDeleteFootprintLibrary:
         result = _run(tools["delete_footprint_library"](library="MyVendor", ctx=None))
         assert "error" not in result, result
         assert result["deleted"] is True
+
+    def test_delete_project_library_leaves_sibling_project_row(self, tools, tmp_path, project):
+        """Deleting project A's 'parts' library removes only A's index row;
+        sibling project B's same-nickname row survives."""
+        proj_a = tmp_path / "projA"
+        proj_b = tmp_path / "projB"
+        proj_a.mkdir()
+        proj_b.mkdir()
+        for proj in (proj_a, proj_b):
+            created = _run(
+                tools["create_footprint_library"](name="parts", project_dir=str(proj), ctx=None)
+            )
+            assert "error" not in created, created
+
+        real_a = os.path.realpath(str(proj_a))
+        real_b = os.path.realpath(str(proj_b))
+        deleted = _run(
+            tools["delete_footprint_library"](library="parts", project_dir=str(proj_a), ctx=None)
+        )
+        assert "error" not in deleted, deleted
+        assert deleted["deleted"] is True
+        db = project["index_mgr"]._db
+        assert db.get_library_by_name_exact("parts", real_a) is None
+        assert db.get_library_by_name_exact("parts", real_b) is not None
 
     def test_unregister_failure_reports_partial_state(self, tools, project, monkeypatch):
         """P3-1: unregister_library_in_table raising after the directory was

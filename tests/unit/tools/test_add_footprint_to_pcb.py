@@ -24,6 +24,7 @@ import sys
 import pytest
 import sexpdata
 
+from kcaa.utils.kicad_cli import find_kicad_cli
 from kcaa.utils.pcb_footprint_utils import (
     get_fp_property,
     iter_footprint_nodes,
@@ -61,6 +62,29 @@ FP_TABLE = """(fp_lib_table
 # The test footprint has exactly 2 pads; helper for the common "both
 # unconnected" case.
 UNCONNECTED = {"1": "", "2": ""}
+
+# Legacy KiCad ≤5 footprint file (module head, old fp_arc start/end/angle,
+# fp_text reference/value, unquoted atoms) with tricky text values.
+LEGACY_FOOTPRINT_MOD = (
+    '(module "LEGACY_CONN"\n'
+    "  (layer F.Cu)\n"
+    "  (tedit 5A0F0A2B)\n"
+    "  (at 0 0)\n"
+    '  (descr "legacy \\"quoted\\" \\\\ path (mid 1 2) (net 3) (footprint \\"fake\\") ü 中文")\n'
+    '  (tags "local (gr_line (start 0 0) (end 1 1))")\n'
+    "  (attr through_hole)\n"
+    "  (fp_text reference REF** (at 0 -3) (layer F.SilkS) hide)\n"
+    '  (fp_text value "LOVE (mid 1 2) \\"q\\" \\\\ end" (at 0 3) (layer F.Fab))\n'
+    "  (fp_arc (start 0 0) (end 1 0) (angle 90) (layer F.SilkS) (width 0.12))\n"
+    "  (fp_arc (start 5 5) (end 6 5) (angle -90) (layer F.Fab) (width 0.12))\n"
+    "  (fp_line (start -1 -1) (end 1 -1) (layer F.SilkS) (width 0.12))\n"
+    "  (pad 1 thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers *.Cu *.Mask))\n"
+    "  (pad 2 thru_hole circle (at 2.54 0) (size 1 1) (drill 0.5) (layers *.Cu *.Mask))\n"
+    ")\n"
+)
+
+_LEGACY_VALUE = 'LOVE (mid 1 2) "q" \\ end'
+_LEGACY_DESCR = 'legacy "quoted" \\ path (mid 1 2) (net 3) (footprint "fake") ü 中文'
 
 
 class _MockMCP:
@@ -252,6 +276,63 @@ class TestPlacement:
         node = _fp_node(board_with_table, "R7")
         assert node[1] == "TestLib:R_0402_1005Metric"
         assert res["results"][0]["result"]["pad_count"] == 2
+
+    def test_places_legacy_module_footprint_as_kicad10_footprint(
+        self, tools, board_with_table, lib_dir, tmp_path
+    ):
+        (lib_dir / "LEGACY_CONN.kicad_mod").write_text(LEGACY_FOOTPRINT_MOD, encoding="utf-8")
+
+        res = _add_one(
+            tools,
+            board_with_table,
+            "LEGACY_CONN",
+            "J2",
+            0.0,
+            20.0,
+            nets={"1": "/J2_1", "2": "/J2_2"},
+        )
+        assert res["success"] is True, res
+
+        raw = open(board_with_table, encoding="utf-8").read()
+        assert '(module "' not in raw
+        assert '\n(footprint "LEGACY_CONN"' in raw
+
+        node = _fp_node(board_with_table, "J2")
+        assert str(node[0]) == "footprint"
+        assert node[1] == "LEGACY_CONN"
+        assert get_fp_property(node, "Reference") == "J2"
+        assert get_fp_property(node, "Value") == _LEGACY_VALUE
+        descr = next(sub for sub in node if isinstance(sub, list) and str(sub[0]) == "descr")
+        assert descr[1] == _LEGACY_DESCR
+
+        arcs = [sub for sub in node if isinstance(sub, list) and str(sub[0]) == "fp_arc"]
+        assert len(arcs) == 2
+        for arc in arcs:
+            heads = {str(sub[0]) for sub in arc if isinstance(sub, list) and sub}
+            assert {"start", "mid", "end"} <= heads
+            assert "angle" not in heads
+
+        pads = _pads(node)
+        assert [_pad_net(pad) for pad in pads] == ["/J2_1", "/J2_2"]
+
+        cli = find_kicad_cli()
+        if cli:
+            proc = subprocess.run(
+                [
+                    cli,
+                    "pcb",
+                    "drc",
+                    "--output",
+                    str(tmp_path / "legacy-drc.rpt"),
+                    board_with_table,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            combined = proc.stdout + proc.stderr
+            assert "Failed to load board" not in combined, combined
+            assert proc.returncode != 3, combined
 
     def test_new_footprint_header_order_layer_uuid_at_before_pads(self, tools, board_with_table):
         # A newly placed footprint must be written in KiCad's own header

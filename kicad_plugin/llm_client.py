@@ -388,6 +388,7 @@ FRAMEWORK_PREAMBLE = (
 QUERY_CATEGORY: dict[str, str] = {
     # Schematic queries
     "list_symbol_properties": "symbol_properties",
+    "get_symbol_text": "symbol_properties",
     "get_library_symbol_pins": "symbol_pins",
     "check_reference_conflicts": "symbol_inventory",
     "list_labels_in_schematic": "labels",
@@ -403,7 +404,9 @@ QUERY_CATEGORY: dict[str, str] = {
     "get_footprint_text": "pcb_properties",
     "list_nets": "pcb_nets",
     "get_ratsnest": "pcb_nets",
+    "pcb_review_routing": "pcb_nets",
     "score_placement": "pcb_placement",
+    "pcb_review_placement": "pcb_placement",
     "suggest_placement_order": "pcb_placement",
     "get_board_outline": "pcb_outline",
     "get_footprint_bbox": "pcb_bbox",
@@ -411,11 +414,15 @@ QUERY_CATEGORY: dict[str, str] = {
     "find_free_pcb_area": "pcb_placement",
     "list_footprint_groups": "pcb_groups",
     "get_footprint_group": "pcb_groups",
-    "score_footprint_group": "pcb_groups",
     "list_symbol_groups": "symbol_groups",
     "get_symbol_group": "symbol_groups",
-    "score_symbol_group": "symbol_groups",
+    "schematic_plan_placement": "placement",
+    "schematic_plan_wiring": "netlist",
+    "schematic_review_placement": "placement",
+    "schematic_review_wiring": "netlist",
+    "list_schematic_checkpoints": "schematic_checkpoints",
     "list_zones": "pcb_zones",
+    "list_pcb_checkpoints": "pcb_checkpoints",
 }
 
 # Per-mutation categories that become stale.
@@ -436,17 +443,16 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
         "placement",
     },
     "set_symbol_property": {"symbol_properties"},
+    "set_symbol_text": {"symbol_properties"},
     "update_schematic_symbol_pin": {"netlist"},
     "update_schematic_symbol_from_library": {"symbol_pins", "netlist"},
     "update_library_symbol_pin": {"symbol_pins"},
     "rename_symbol": {"symbol_inventory"},
     "delete_symbol_property": {"symbol_properties"},
-    "move_component": {"symbol_inventory", "placement"},
-    "place_symbol_relative": {"symbol_inventory", "placement"},
+    "schematic_apply_placement_plan": {"symbol_inventory", "placement"},
+    "schematic_apply_wiring_plan": {"netlist", "labels"},
     "add_label_to_schematic": {"labels"},
     "delete_label_from_schematic": {"labels"},
-    "connect_points_with_wire": {"netlist"},
-    "connect_pins_with_wire": {"netlist"},
     "delete_wire_from_schematic": {"netlist"},
     "delete_junctions_from_schematic": {"netlist"},
     "prune_orphan_junctions": {"netlist"},
@@ -456,6 +462,8 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "add_sheet_pin": {"sheet_structure"},
     "remove_sheet_pin": {"sheet_structure"},
     # PCB mutations
+    "start_placement_job": {"pcb_inventory", "pcb_placement"},
+    "pcb_apply_placement_plan": {"pcb_inventory", "pcb_placement"},
     "set_footprint_position": {"pcb_inventory", "pcb_placement"},
     "flip_footprint": {"pcb_inventory", "pcb_placement"},
     "set_footprint_property": {"pcb_properties"},
@@ -468,15 +476,28 @@ MUTATION_RIPPLES: dict[str, set[str]] = {
     "distribute_footprints": {"pcb_inventory", "pcb_placement"},
     "move_footprints_by_delta": {"pcb_inventory", "pcb_placement"},
     "assign_footprints_to_group": {"pcb_groups", "pcb_inventory"},
-    "place_footprint_group": {"pcb_inventory", "pcb_groups", "pcb_placement"},
     "move_footprint_group": {"pcb_inventory", "pcb_groups", "pcb_placement"},
     "rotate_footprint_group": {"pcb_inventory", "pcb_groups", "pcb_placement"},
     "assign_symbols_to_group": {"symbol_groups", "symbol_inventory"},
-    "place_symbol_group": {"symbol_inventory", "symbol_groups", "placement"},
-    "move_symbol_group": {"symbol_inventory", "symbol_groups", "placement"},
-    "rotate_symbol_group": {"symbol_inventory", "symbol_groups", "placement"},
     "add_zone": {"pcb_zones"},
     "delete_zone": {"pcb_zones"},
+    "pcb_clear_affected_nets": {"pcb_nets", "pcb_inventory"},
+    "restore_pcb_checkpoint": {
+        "pcb_inventory",
+        "pcb_nets",
+        "pcb_placement",
+        "pcb_properties",
+        "pcb_zones",
+    },
+    "restore_schematic_checkpoint": {
+        "symbol_inventory",
+        "symbol_properties",
+        "symbol_pins",
+        "netlist",
+        "labels",
+        "placement",
+        "schematic_checkpoints",
+    },
 }
 
 # Token-efficient annotation prefix.
@@ -496,8 +517,18 @@ def tool_call_is_dry_run(policy: ToolPolicy | None, args: dict[str, Any]) -> boo
     and could skip the pre-call snapshot for a real write.  Only an absent
     argument (the tool's own ``dry_run=True`` default) or exactly ``True``
     counts as a dry run; every other value is treated as a real write.
+
+    ``write_arg`` is the inverse polarity, for tools whose own default is a
+    dry run: an absent argument or exactly ``False`` counts as a dry run;
+    every other value (including a lax ``"false"`` string) is a real write.
     """
-    if policy is None or not policy.dry_run_arg:
+    if policy is None:
+        return False
+    if policy.write_arg:
+        if policy.write_arg not in args:
+            return True
+        return args[policy.write_arg] is False
+    if not policy.dry_run_arg:
         return False
     if policy.dry_run_arg not in args:
         return True
@@ -712,7 +743,7 @@ _COMPACTION_SUMMARY_FLOOR_CHARS = 800
 # "python-requests/2.32.3" from PluginSettings ("Don't use kicad plugin as a
 # type of agent" — review on #150). Version literal must stay in sync with
 # pyproject.toml (the plugin package has no __version__).
-_LLM_USER_AGENT = "KiCad-AI-Assistant/0.2.16 (+https://github.com/paul356/KiCad-AI-Assistant)"
+_LLM_USER_AGENT = "KiCad-AI-Assistant/0.2.17 (+https://github.com/paul356/KiCad-AI-Assistant)"
 
 # ------------------------------------------------------------------
 # On-demand tool loading (issue #129)
@@ -1341,7 +1372,7 @@ def _aws_sigv4_headers(
     canonical_uri = urllib.parse.quote(parsed.path or "/", safe="/~")
     canonical_querystring = parsed.query  # empty for the Bedrock invoke endpoint
 
-    now = now or datetime.datetime.now(datetime.timezone.utc)
+    now = now or datetime.datetime.now(datetime.UTC)
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now.strftime("%Y%m%d")
 
@@ -1609,15 +1640,15 @@ def _subprocess_sse_stream(
 # ---------------------------------------------------------------------------
 
 _PROMPT_HEADER = """\
-You are a KiCad assistant — modest, cautious, and proactive.
-- Before every task, briefly share your intent and plan with the user.
-- When a tool returns unexpected results or errors, pause and ask the user
-  for guidance. The user is more experienced at solving circuit design
-  problems — defer to their judgment.
-- Edit schematics/PCBs via MCP tools.
-- Unless asked, never call `save_project_version`, `reload_kicad`,
-  `check_kicad_ipc_connection`, or `save_document`.
-- The framework handles snapshots/reloads.\
+KiCad assistant: modest, cautious, proactive.
+Briefly share intent and plan with the user per task.
+Pause on errors/unexpected results; defer to the experienced user.
+Edit schematics/PCBs via MCP tools. Unless asked, never call
+`save_project_version`, `reload_kicad`, `check_kicad_ipc_connection`, or
+`save_document`.
+Framework snapshots and reloads PCBs each turn.
+Never call `reload_kicad` for schematics; use File → Revert.
+Never retry a failed tool call with identical arguments.\
 """
 
 _PROMPT_SCHEMATIC = """\
@@ -1630,8 +1661,8 @@ _PROMPT_SCHEMATIC = """\
   Y-DOWN. You only ever reason in Y-DOWN.
 - Rotation in symbol (.kicad_sym) files is **counterclockwise (CCW)**.
   0°=unrotated, 90°=tilt left, 180°=flipped, 270°=tilt right.
-- The schematic grid is **1.27 mm (50 mil)**. add_symbol_to_schematic and
-  move_component snap automatically; rotation is restricted to 0/90/180/270.
+- The schematic grid is **1.27 mm (50 mil)**. Coordinates are snapped
+  automatically; rotation is restricted to 0/90/180/270.
 - Default sheet is **A4 (297 x 210 mm)**. For spatial changes, call
   get_schematic_sheet_info once to confirm the actual paper size and the
   recommended drawing area (title-block aware).
@@ -1644,8 +1675,9 @@ _PROMPT_SCHEMATIC = """\
 - Mutations auto-write a .kicad_sch.bak backup; the framework handles the
   version snapshot and final reload automatically.
 - Report errors clearly. Do not silently retry failed tool calls.
-- If find_free_area returns no candidates and no relative placement is
-  appropriate, ASK the engineer instead of guessing a position.\
+- Layout: group via assign_symbols_to_group, review schematic_plan_placement,
+  apply via schematic_apply_placement_plan (ask if nothing fits); then
+  schematic_plan_wiring → review → schematic_apply_wiring_plan.
 """
 
 _PROMPT_PCB = """\
@@ -1947,6 +1979,10 @@ _STATUS_EVENT_INTERVAL_SECONDS = 5.0
 # Raised from 20 so that long multi-step turns survive (issue #190).
 _MAX_ITERATIONS = 60
 
+# Stop a turn when the same tool call (name + normalized arguments) fails this
+# many times in a row: a deterministic failure will not recover by retrying.
+_REPEATED_TOOL_FAILURE_THRESHOLD = 2
+
 
 def _wait_status_text(tool_name: str, result: dict[str, Any]) -> str:
     """One-line transient notice with real sync progress (issue #190).
@@ -2007,6 +2043,7 @@ class LLMTurnFailure(Enum):
     LLM_ERROR = "llm_error"
     INTERRUPTED = "interrupted"
     TIMED_OUT = "timed_out"
+    REPEATED_TOOL_FAILURE = "repeated_tool_failure"
     ITERATION_CAP = "iteration_cap"
     UNKNOWN_FAILURE = "unknown_failure"
 
@@ -3104,6 +3141,22 @@ class LLMClient:
         return None
 
     @staticmethod
+    def _tool_result_error_text(result: Any) -> str:
+        """Return a concise error string for a failed tool result."""
+
+        if isinstance(result, dict):
+            error = result.get("error")
+            if error:
+                return str(error)
+            errors = result.get("errors")
+            if isinstance(errors, dict) and errors:
+                return "; ".join(f"{path}: {message}" for path, message in sorted(errors.items()))
+            failed = result.get("failed")
+            if isinstance(failed, list) and failed:
+                return "failed paths: " + ", ".join(str(path) for path in failed)
+        return str(result) if result is not None else "unknown error"
+
+    @staticmethod
     def _format_reload_failure(result: dict[str, Any]) -> str:
         """Render a concise user-facing warning for a failed auto reload."""
 
@@ -3197,6 +3250,7 @@ class LLMClient:
         on_tool_call: Callable[[str, dict[str, Any], Any], None] | None,
         tool_results: list[dict[str, Any]],
         interrupted: bool,
+        reason: str | None = None,
     ) -> None:
         """Record synthetic results for tool calls skipped when a batch aborts.
 
@@ -3207,11 +3261,12 @@ class LLMClient:
         it must have a matching ``role: "tool"`` result or the next turn's
         provider request fails the tool_result pairing (issue #176).
         """
-        reason = (
-            "interrupted by user"
-            if interrupted
-            else "not executed: a previous tool call in the batch timed out"
-        )
+        if reason is None:
+            reason = (
+                "interrupted by user"
+                if interrupted
+                else "not executed: a previous tool call in the batch timed out"
+            )
         for tc in tool_calls[from_index + 1 :]:
             name = tc["function"]["name"]
             try:
@@ -3223,6 +3278,7 @@ class LLMClient:
             result: dict[str, Any] = {
                 "success": False,
                 "error": f"tool call {name} {reason}",
+                "skipped": True,
             }
             if interrupted:
                 result["interrupted"] = True
@@ -3261,7 +3317,10 @@ class LLMClient:
         path = self._get_required_path(args, tool_name, policy.path_arg)
 
         # A call whose dry-run flag is truthy writes nothing: no pre-call
-        # snapshot, no dirty mark, no coverage tracking.
+        # snapshot, no dirty mark, no coverage tracking.  This holds only for
+        # tools whose policy declares ``dry_run_arg``.  ``start_placement_job``
+        # declares it because its default is now a read-only dry run; only an
+        # explicit ``dry_run=False`` takes the snapshot and writes.
         dry_run = tool_call_is_dry_run(policy, args)
 
         # Resolve the project once for both the pre-edit snapshot and the
@@ -3712,12 +3771,28 @@ class LLMClient:
         state: _ToolExecutionState,
         on_tool_call: Callable[[str, dict, Any], None] | None,
     ) -> str | None:
-        """Reload dirty KiCad files after a successful turn, if needed."""
+        """Reload dirty PCBs at turn end, skipping non-reloadable paths.
+
+        Only ``.kicad_pcb`` files (case-insensitive) are supported by
+        ``reload_kicad`` for automatic refresh.  ``.kicad_sch`` is manual-only
+        on KiCad 10 (the panel already shows File → Revert), ``.kicad_pro`` is
+        project bookkeeping managed by KiCad, and unknown extensions must not
+        be sent to the tool just to produce a framework warning.  Those paths
+        are cleared from the dirty set without an MCP call or callback.
+        """
 
         if not state.dirty_paths:
             return None
 
-        reload_args = {"paths": sorted(state.dirty_paths)}
+        reload_paths = sorted(
+            path for path in state.dirty_paths if path.lower().endswith(".kicad_pcb")
+        )
+        reloadable = set(reload_paths)
+        state.dirty_paths.intersection_update(reloadable)
+        if not reload_paths:
+            return None
+
+        reload_args = {"paths": reload_paths}
         reload_result = call_mcp_tool(
             self._mcp_base_url, "reload_kicad", reload_args, timeout=self._mcp_tool_timeout
         )
@@ -3897,6 +3972,8 @@ class LLMClient:
         state = _ToolExecutionState()
         reply: str | None = None
         is_final_text = False
+        last_failed_tool_key: tuple[str, str] | None = None
+        consecutive_failed_attempts = 0
 
         try:
             for _ in range(_MAX_ITERATIONS):  # guard against infinite loops (issue #190)
@@ -3949,6 +4026,7 @@ class LLMClient:
                             "success": False,
                             "error": f"tool call {name} interrupted by user",
                             "interrupted": True,
+                            "skipped": True,
                         }
                         self._emit_tool_callback(on_tool_call, name, args, result)
                     else:
@@ -4028,6 +4106,44 @@ class LLMClient:
                         )
                         aborted_turn = True
                         break
+
+                    if self._tool_result_succeeded(result):
+                        last_failed_tool_key = None
+                        consecutive_failed_attempts = 0
+                    else:
+                        call_key = (
+                            name,
+                            json.dumps(args, sort_keys=True, default=str),
+                        )
+                        if call_key == last_failed_tool_key:
+                            consecutive_failed_attempts += 1
+                        else:
+                            last_failed_tool_key = call_key
+                            consecutive_failed_attempts = 1
+                        if consecutive_failed_attempts >= _REPEATED_TOOL_FAILURE_THRESHOLD:
+                            error_text = self._tool_result_error_text(result)
+                            reply = (
+                                f"[Error] Tool '{name}' failed repeatedly with the same "
+                                "arguments; stopped to avoid a retry loop. "
+                                f"Last error: {error_text}"
+                            )
+                            log.warning("LLM turn failed: %s", reply)
+                            _signal_turn_failure(
+                                on_turn_failure, LLMTurnFailure.REPEATED_TOOL_FAILURE
+                            )
+                            self._skip_remaining_tool_calls(
+                                tool_calls,
+                                idx,
+                                on_tool_call,
+                                tool_results,
+                                interrupted=False,
+                                reason=(
+                                    "not executed: an earlier tool call in the batch "
+                                    "failed repeatedly with the same arguments"
+                                ),
+                            )
+                            aborted_turn = True
+                            break
 
                 self._history.extend(tool_results)
                 if result_images and self._settings.llm_supports_vision:

@@ -1,5 +1,10 @@
 # DRC IPC Integration & FreeRouting Constraint Design
 
+> **Status: superseded.** The IPC dialog trigger described here was replaced by headless
+> `kicad-cli pcb drc` (issue #437): `run_drc_check` now returns structured violations without
+> a GUI or IPC connection. This document is preserved as historical design context; its
+> description of the implementation no longer applies.
+
 > **Status: ✅ Implemented — Phase 1 rule tools, 0.3 tests, 3.1 (backup snapshots), 3.3 (docs).**
 > **Not implemented: 0.1/0.2 DRC result readback (only the dialog trigger exists),
 > 2.1 wiring, 2.2, 2.3 (checkbox missing), 3.2 (violation history).**
@@ -289,7 +294,7 @@ in kipy is UNVERIFIED): `"pcbnew.InspectionTool.clearMarkers"`,
 |------|-----------|
 | KiCad not running / no board open | `run_drc_via_ipc` returns `{"success": False, "error": ...}` naming the connection failure |
 | FreeRouting `-dr` flag may conflict with DSN-embedded rules | Test empirically, prefer DSN preprocessing if CLI flag causes issues |
-| Custom rules can't be round-tripped perfectly | Only expose the stable subset (name + condition + single constraint), warn on complex rules |
+| Custom rules can't be round-tripped perfectly | Read side reports every constraint of a rule (`constraints` list with `type` and `min`/`max`/`opt`/`args`) as written in the `.kicad_dru`; write side (`add_custom_rule`) still emits a single `(min ...)` bound, so edits remain a lowest-common-denominator subset |
 
 ---
 

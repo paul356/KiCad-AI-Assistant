@@ -592,6 +592,28 @@ def _asym_lib_raw() -> list:
     return sexpdata.loads(_ASYMMETRIC_LIB_TEXT)
 
 
+def _disk_symbol_nodes(path: str, reference: str) -> list[list]:
+    """Return the raw placed ``(symbol ...)`` nodes for *reference* from disk.
+
+    Reads the written file with sexpdata so assertions see exactly the
+    serialised atoms (position, rotation, justify flags), not skip's parsed
+    view or the production helpers.
+    """
+    tree = sexpdata.loads(Path(path).read_text())
+    return [
+        node
+        for node in tree
+        if _sexp_tag(node) == "symbol" and _property_pairs(node).get("Reference") == reference
+    ]
+
+
+def _disk_property_node(path: str, reference: str, name: str) -> list:
+    """Return the raw on-disk property node *name* of a single-unit symbol."""
+    nodes = _disk_symbol_nodes(path, reference)
+    assert len(nodes) == 1, f"expected one placed unit for {reference!r}, got {len(nodes)}"
+    return _raw_property_node(nodes[0], name)
+
+
 def _write_asym_schematic(
     path: Path,
     placements: list[tuple[str, float, float]],
@@ -691,6 +713,115 @@ class TestAddSymbolToSchematic:
         ref = result["reference_assigned"]
         assert ref.startswith("R"), f"expected reference like R1, got {ref!r}"
         assert result["units_added"] >= 1
+
+    def test_add_works_after_library_path_relocation(self, tools, tmp_sch, tmp_path):
+        """A symbol library indexed through a symlink alias stores its
+        canonical path and add_symbol_to_schematic still resolves it after
+        relocation (issue #536)."""
+        from kcaa.utils.symbol_index_manager import SymbolIndexManager
+        from kcaa.utils.symbol_index_reader import LibraryTableEntry
+
+        real_dir = tmp_path / "real_lib"
+        real_dir.mkdir()
+        real_lib = real_dir / "Device.kicad_sym"
+        real_lib.write_text(Path(TEST_SYM_PATH).read_text(encoding="utf-8"), encoding="utf-8")
+        alias_dir = tmp_path / "alias_lib"
+        os.symlink(real_dir, alias_dir)
+        alias_lib = alias_dir / "Device.kicad_sym"
+
+        class _Reader:
+            def get_libraries(self):
+                return [
+                    LibraryTableEntry(
+                        name="Device",
+                        lib_type="KiCad",
+                        uri=str(alias_lib),
+                        options="",
+                        descr="",
+                        table_path="",
+                    )
+                ]
+
+        mgr = SymbolIndexManager(_Reader(), db_path=":memory:")
+        try:
+            stats = mgr.sync()
+            assert stats.failed == 0
+            assert mgr.get_library_by_name("Device").file_path == os.path.realpath(str(real_lib))
+            with patch("kcaa.tools.symbol_edit_tools._get_index_manager", return_value=mgr):
+                result = asyncio.run(
+                    tools["add_symbol_to_schematic"](
+                        schematic_path=tmp_sch,
+                        library_name="Device",
+                        symbol_name="R_Small",
+                        x=50.0,
+                        y=50.0,
+                    )
+                )
+            assert result.get("success") is True, result
+            assert result["reference_assigned"].startswith("R")
+        finally:
+            mgr.close()
+
+    def test_add_works_after_old_to_new_library_path_relocation(self, tools, tmp_sch, tmp_path):
+        """A library indexed at old path A, then moved to new path B, is
+        relocated by sync to one canonical row and stays usable for add."""
+        from kcaa.utils.symbol_index_manager import SymbolIndexManager
+        from kcaa.utils.symbol_index_reader import LibraryTableEntry
+
+        old_dir = tmp_path / "old_lib"
+        new_dir = tmp_path / "new_lib"
+        old_dir.mkdir()
+        new_dir.mkdir()
+        old_lib = old_dir / "Device.kicad_sym"
+        old_lib.write_text(Path(TEST_SYM_PATH).read_text(encoding="utf-8"), encoding="utf-8")
+        new_lib = new_dir / "Device.kicad_sym"
+
+        class _MutableReader:
+            def __init__(self, uri: Path):
+                self.uri = uri
+
+            def get_libraries(self):
+                return [
+                    LibraryTableEntry(
+                        name="Device",
+                        lib_type="KiCad",
+                        uri=str(self.uri),
+                        options="",
+                        descr="",
+                        table_path="",
+                    )
+                ]
+
+        reader = _MutableReader(old_lib)
+        mgr = SymbolIndexManager(reader, db_path=str(tmp_path / "symbols.db"))
+        try:
+            assert mgr.sync().failed == 0
+            assert len(mgr.get_all_libraries()) == 1
+            assert mgr.get_library_by_name("Device").file_path == os.path.realpath(str(old_lib))
+
+            shutil.move(str(old_lib), str(new_lib))
+            reader.uri = new_lib
+            stats = mgr.sync()
+            assert stats.failed == 0
+            libs = mgr.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(new_lib))
+            assert not os.path.exists(old_lib)
+
+            with patch("kcaa.tools.symbol_edit_tools._get_index_manager", return_value=mgr):
+                result = asyncio.run(
+                    tools["add_symbol_to_schematic"](
+                        schematic_path=tmp_sch,
+                        library_name="Device",
+                        symbol_name="R_Small",
+                        x=50.0,
+                        y=50.0,
+                    )
+                )
+            assert result.get("success") is True, result
+            assert result["reference_assigned"].startswith("R")
+        finally:
+            mgr.close()
 
     def test_creates_backup(self, tools, tmp_sch):
         """A .bak file should appear next to the schematic after adding."""
@@ -1079,7 +1210,11 @@ class TestPlaceSymbolFieldPlacement:
     """Reference/Value follow the rotated body, not a constant offset (#380)."""
 
     @staticmethod
-    def _build(rotation: int, anchor: tuple[float, float] = (50.0, 60.0)) -> list:
+    def _build(
+        rotation: int,
+        anchor: tuple[float, float] = (50.0, 60.0),
+        fields_autoplaced: bool = True,
+    ) -> list:
         from kcaa.tools.symbol_edit_tools import _build_placed_symbol
 
         return _build_placed_symbol(
@@ -1093,12 +1228,14 @@ class TestPlaceSymbolFieldPlacement:
             "sch-uuid",
             "proj",
             _fixture_lib_symbol(),
+            fields_autoplaced=fields_autoplaced,
         )
 
+    @pytest.mark.parametrize("fields_autoplaced", [True, False])
     @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
-    def test_fields_sit_horizontally_above_the_rotated_body(self, rotation):
+    def test_fields_sit_horizontally_above_the_rotated_body(self, rotation, fields_autoplaced):
         anchor_x, anchor_y = 50.0, 60.0
-        raw = self._build(rotation, (anchor_x, anchor_y))
+        raw = self._build(rotation, (anchor_x, anchor_y), fields_autoplaced)
         half_height = _r_small_rotated_half_height(rotation)
 
         ref_x, ref_y, ref_rot = _raw_property_at(raw, "Reference")
@@ -1114,6 +1251,19 @@ class TestPlaceSymbolFieldPlacement:
         assert val_rot == 0
         assert _raw_property_justify(raw, "Reference") == []
         assert _raw_property_justify(raw, "Value") == []
+
+        expected_marker = None if fields_autoplaced else "yes"
+        for name in ("Reference", "Value", "Footprint"):
+            node = _raw_property_node(raw, name)
+            assert _flag_value(node, "do_not_autoplace") == expected_marker
+            tags = _child_tags(node)
+            if fields_autoplaced:
+                assert tags[-1] == "effects"
+            else:
+                # Every property -- not just Reference/Value -- must follow
+                # KiCad's canonical order: (at ...) (do_not_autoplace ...)
+                # (effects ...).
+                assert tags[-2:] == ["do_not_autoplace", "effects"]
 
 
 class TestNonReferenceFieldRotation:
@@ -2741,6 +2891,600 @@ class TestSetComponentProperty:
 
 
 # ---------------------------------------------------------------------------
+# TestSymbolText
+# ---------------------------------------------------------------------------
+
+
+class TestSymbolText:
+    """Text-field geometry for placed symbol properties (issue #399)."""
+
+    @staticmethod
+    def _set(tools, path, items):
+        return asyncio.run(tools["set_symbol_text"](schematic_path=path, items=items))
+
+    @staticmethod
+    def _get(tools, path, references=None):
+        return asyncio.run(tools["get_symbol_text"](schematic_path=path, references=references))
+
+    @staticmethod
+    def _get_property(tools, path, reference, name):
+        result = TestSymbolText._get(tools, path, [reference])
+        assert result["not_found"] == [], result
+        return next(
+            item
+            for item in result["items"]
+            if item["reference"] == reference and item["property_name"] == name
+        )
+
+    def test_writes_position_rotation_justify_and_property_level_hide(self, tools, tmp_sch):
+        result = self._set(
+            tools,
+            tmp_sch,
+            [
+                {
+                    "reference": "R1",
+                    "property_name": "Value",
+                    "x": 170.25,
+                    "y": 110.5,
+                    "rotation_deg": 90.0,
+                    "justify": ["Left"],
+                    "visible": False,
+                }
+            ],
+        )
+        assert result["success"] is True, result
+        assert result["count"] == 1
+        assert result["applied_count"] == 1
+        assert result["failure_count"] == 0
+
+        node = _disk_property_node(tmp_sch, "R1", "Value")
+        at = _sexp_child(node, "at")
+        assert at is not None
+        assert (at[1], at[2], at[3]) == (170.25, 110.5, 90)
+        assert isinstance(at[3], int)
+        assert _raw_property_justify(_disk_symbol_nodes(tmp_sch, "R1")[0], "Value") == ["left"]
+
+        # KiCad 10 writes (hide yes) on the property, right after (at ...),
+        # and not inside (effects ...).
+        hide = _sexp_child(node, "hide")
+        effects = _sexp_child(node, "effects")
+        assert hide is not None and hide[1].value() == "yes"
+        assert effects is not None
+        assert _sexp_child(effects, "hide") is None
+        assert node.index(hide) == node.index(at) + 1
+        assert node.index(hide) < node.index(effects)
+        assert _sexp_child(node, "do_not_autoplace")[1].value() == "yes"
+
+    @pytest.mark.parametrize(("requested", "saved"), [(90, 90), (90.0, 90), (-90, 270), (450, 90)])
+    def test_rotation_is_rounded_and_normalised(self, tools, tmp_sch, requested, saved):
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Value", "rotation_deg": requested}],
+        )
+        assert result["success"] is True, result
+        at = _sexp_child(_disk_property_node(tmp_sch, "R1", "Value"), "at")
+        assert at is not None
+        assert at[3] == saved
+        assert isinstance(at[3], int)
+        assert self._get_property(tools, tmp_sch, "R1", "Value")["rotation_deg"] == saved
+
+    def test_justify_empty_list_clears_alignment(self, tools, tmp_sch):
+        # Value starts with (justify left) in the fixture; [] means centred.
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Value", "justify": []}],
+        )
+        assert result["success"] is True, result
+        effects = _sexp_child(_disk_property_node(tmp_sch, "R1", "Value"), "effects")
+        assert effects is not None
+        assert _sexp_child(effects, "justify") is None
+        assert self._get_property(tools, tmp_sch, "R1", "Value")["justify"] == []
+
+    def test_visible_toggles_property_level_hide(self, tools, tmp_sch):
+        # R1's Footprint ships with a property-level (hide yes) after (at ...).
+        node = _disk_property_node(tmp_sch, "R1", "Footprint")
+        assert _sexp_child(node, "hide") is not None
+        assert _sexp_child(_sexp_child(node, "effects"), "hide") is None
+
+        shown = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Footprint", "visible": True}],
+        )
+        assert shown["success"] is True, shown
+        node = _disk_property_node(tmp_sch, "R1", "Footprint")
+        assert _sexp_child(node, "hide") is None
+        effects = _sexp_child(node, "effects")
+        assert effects is not None
+        assert _sexp_child(effects, "hide") is None
+        assert self._get_property(tools, tmp_sch, "R1", "Footprint")["visible"] is True
+
+        hidden = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Footprint", "visible": False}],
+        )
+        assert hidden["success"] is True, hidden
+        node = _disk_property_node(tmp_sch, "R1", "Footprint")
+        hide = _sexp_child(node, "hide")
+        assert hide is not None and hide[1].value() == "yes"
+        effects = _sexp_child(node, "effects")
+        assert effects is not None
+        assert _sexp_child(effects, "hide") is None
+        assert self._get_property(tools, tmp_sch, "R1", "Footprint")["visible"] is False
+
+    def test_visible_true_clears_effects_level_hide(self, tools, tmp_sch):
+        # R3's Description carries (hide yes) inside (effects ...), not on the
+        # property itself (tests/unit/tools/fixtures/tools_test.kicad_sch:91).
+        node = _disk_property_node(tmp_sch, "R3", "Description")
+        assert _sexp_child(node, "hide") is None
+        effects = _sexp_child(node, "effects")
+        assert effects is not None
+        assert _sexp_child(effects, "hide") is not None
+        assert self._get_property(tools, tmp_sch, "R3", "Description")["visible"] is False
+
+        shown = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R3", "property_name": "Description", "visible": True}],
+        )
+        assert shown["success"] is True, shown
+        node = _disk_property_node(tmp_sch, "R3", "Description")
+        assert _sexp_child(node, "hide") is None
+        effects = _sexp_child(node, "effects")
+        assert effects is not None
+        assert _sexp_child(effects, "hide") is None
+        assert self._get_property(tools, tmp_sch, "R3", "Description")["visible"] is True
+
+    def test_custom_property_is_matched_case_insensitively_and_keeps_its_value(
+        self, tools, tmp_sch
+    ):
+        added = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[{"reference": "R1", "property_name": "MPN", "property_value": "RC0402FR"}],
+            )
+        )
+        assert added.get("success") is True, added
+
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "mpn", "relative_x": 1.5}],
+        )
+        assert result["success"] is True, result
+        assert result["results"][0]["property_name"] == "MPN"
+
+        node = _disk_property_node(tmp_sch, "R1", "MPN")
+        at = _sexp_child(node, "at")
+        assert at is not None
+        assert float(at[1]) == pytest.approx(162.79)
+        # The text value is untouched; set_symbol_text only moves the field.
+        assert _property_pairs(_disk_symbol_nodes(tmp_sch, "R1")[0])["MPN"] == "RC0402FR"
+
+    def test_missing_or_empty_property_name_is_rejected_before_parsing(self, tools, tmp_sch):
+        before = Path(tmp_sch).read_bytes()
+        for item in (
+            {"reference": "R1", "x": 1.0},
+            {"reference": "R1", "property_name": "", "x": 1.0},
+        ):
+            result = self._set(tools, tmp_sch, [item])
+            assert "error" in result
+            assert "property_name" in result["error"]
+        assert Path(tmp_sch).read_bytes() == before
+        assert not os.path.exists(tmp_sch + ".bak")
+
+    def test_unknown_property_is_a_per_item_error_listing_available_names(self, tools, tmp_sch):
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "NOPE", "relative_x": 1.0}],
+        )
+        assert result["success"] is False
+        assert result["applied_count"] == 0
+        assert result["failure_count"] == 1
+        error = result["results"][0]["error"]
+        assert "NOPE" in error
+        assert "Reference" in error
+        assert "Value" in error
+        assert not os.path.exists(tmp_sch + ".bak")
+
+    def test_multi_unit_relative_offsets_use_each_anchor_and_absolute_is_rejected(
+        self, tools, tmp_multi_sch
+    ):
+        before = Path(tmp_multi_sch).read_bytes()
+        rejected = self._set(
+            tools,
+            tmp_multi_sch,
+            [{"reference": "U1", "property_name": "Value", "x": 10.0, "y": 20.0}],
+        )
+        assert rejected["success"] is False, rejected
+        assert rejected["applied_count"] == 0
+        assert "relative_x" in rejected["results"][0]["error"]
+        assert Path(tmp_multi_sch).read_bytes() == before
+        assert not os.path.exists(tmp_multi_sch + ".bak")
+
+        applied = self._set(
+            tools,
+            tmp_multi_sch,
+            [{"reference": "U1", "property_name": "Value", "relative_x": 2.54}],
+        )
+        assert applied["success"] is True, applied
+        nodes = _disk_symbol_nodes(tmp_multi_sch, "U1")
+        assert len(nodes) == 2
+        # U1's units are anchored at x=100 and x=120.
+        assert [_raw_property_at(node, "Value")[0] for node in nodes] == [102.54, 122.54]
+
+    @pytest.mark.parametrize(
+        ("items", "expected"),
+        [
+            (
+                [{"reference": "R1", "property_name": "Value", "x": 1.0, "relative_x": 1.0}],
+                "mix",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "x": 1.0, "bogus": 1}],
+                "bogus",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "justify": ["left", "right"]}],
+                "left",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "justify": ["diagonal"]}],
+                "justify",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "justify": ["top", "bottom"]}],
+                "top",
+            ),
+            (
+                [
+                    {"reference": "R1", "property_name": "Value", "x": 1.0},
+                    {"reference": "R1", "property_name": "value", "x": 2.0},
+                ],
+                "duplicate",
+            ),
+            (
+                [{"reference": "R1", "property_name": "dnp", "x": 1.0}],
+                "attributes",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "x": True}],
+                "number",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "relative_x": float("inf")}],
+                "finite",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "x": 10**400}],
+                "finite",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "rotation_deg": 10**400}],
+                "finite",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "rotation_deg": "90"}],
+                "rotation_deg",
+            ),
+            (
+                [{"reference": "R1", "property_name": "Value", "visible": 1}],
+                "boolean",
+            ),
+        ],
+    )
+    def test_batch_validation_rejects_without_touching_disk(self, tools, tmp_sch, items, expected):
+        before = Path(tmp_sch).read_bytes()
+        result = self._set(tools, tmp_sch, items)
+        assert "error" in result, result
+        assert expected in result["error"]
+        assert Path(tmp_sch).read_bytes() == before
+        assert not os.path.exists(tmp_sch + ".bak")
+
+    def test_partial_apply_writes_success_and_one_backup(self, tools, tmp_sch):
+        before = Path(tmp_sch).read_bytes()
+        result = self._set(
+            tools,
+            tmp_sch,
+            [
+                {"reference": "R1", "property_name": "MPN", "relative_x": 1.0},
+                {"reference": "R2", "property_name": "Value", "relative_x": 2.0},
+            ],
+        )
+        assert result["success"] is False
+        assert result["count"] == 2
+        assert result["applied_count"] == 1
+        assert result["failure_count"] == 1
+        assert "MPN" in result["results"][0]["error"]
+        assert result["results"][1]["success"] is True
+
+        assert _property_pairs(_disk_symbol_nodes(tmp_sch, "R1")[0]).get("MPN") is None
+        assert _raw_property_at(_disk_symbol_nodes(tmp_sch, "R2")[0], "Value")[0] == 102.0
+        assert Path(tmp_sch).read_bytes() != before
+        assert os.path.exists(tmp_sch + ".bak")
+        assert Path(tmp_sch + ".bak").read_bytes() == before
+
+    def test_get_reports_file_geometry_and_anchor_relative_offsets(self, tools, tmp_sch):
+        written = self._set(
+            tools,
+            tmp_sch,
+            [
+                {
+                    "reference": "R1",
+                    "property_name": "Value",
+                    "x": 170.5,
+                    "y": 110.25,
+                    "rotation_deg": -90,
+                    "justify": ["Right", "Top"],
+                    "visible": False,
+                }
+            ],
+        )
+        assert written["success"] is True, written
+
+        at = _sexp_child(_disk_property_node(tmp_sch, "R1", "Value"), "at")
+        assert at is not None
+        value = self._get_property(tools, tmp_sch, "R1", "Value")
+        assert (value["x"], value["y"]) == (float(at[1]), float(at[2]))
+        assert value["relative_x"] == round(float(at[1]) - 161.29, 4)
+        assert value["relative_y"] == round(float(at[2]) - 105.41, 4)
+        assert value["unit"] == 1
+        assert value["text"] == "R_Small"
+        assert value["rotation_deg"] == 270
+        assert value["justify"] == ["right", "top"]
+        assert value["visible"] is False
+        assert value["do_not_autoplace"] is True
+
+    def test_get_falls_back_to_anchor_when_property_has_no_at(self, tools, tmp_sch):
+        text = Path(tmp_sch).read_text()
+        needle = '(property "Value" "R_Small" (at 163.83 106.6799 0)'
+        assert needle in text
+        Path(tmp_sch).write_text(text.replace(needle, '(property "Value" "R_Small"', 1))
+
+        value = self._get_property(tools, tmp_sch, "R1", "Value")
+        assert (value["x"], value["y"]) == (161.29, 105.41)
+        assert (value["relative_x"], value["relative_y"]) == (0.0, 0.0)
+        assert value["rotation_deg"] == 0
+
+    def test_geometry_write_inserts_at_after_value_when_property_has_no_at(self, tools, tmp_sch):
+        text = Path(tmp_sch).read_text()
+        needle = '(property "Value" "R_Small" (at 163.83 106.6799 0)'
+        assert needle in text
+        Path(tmp_sch).write_text(text.replace(needle, '(property "Value" "R_Small"', 1))
+
+        result = self._set(
+            tools, tmp_sch, [{"reference": "R1", "property_name": "Value", "x": 170.0, "y": 110.0}]
+        )
+        assert result["success"] is True, result
+
+        node = _disk_property_node(tmp_sch, "R1", "Value")
+        _, _, value_atom = _property_parts(node)
+        assert _property_atom_text(value_atom) == "R_Small"
+        at = _sexp_child(node, "at")
+        assert at is not None
+        assert _flag_count(node, "at") == 1
+        # (property, name, value, at, ...): the new node must follow the value.
+        assert node.index(at) == 3
+        assert (at[1], at[2]) == (170.0, 110.0)
+
+    def test_private_grammar_write_inserts_at_after_value(self, tools, tmp_sch):
+        """The ``private`` marker shifts the at-node insertion index to 4.
+
+        KiCad's library grammar is ``(property private "Name" "Value" ...)``,
+        so the name is at index 2 and the value at index 3.  Inserting
+        ``(at ...)`` at index 3 would split the name/value pair.
+        """
+        text = Path(tmp_sch).read_text()
+        needle = '(property "Value" "R_Small" (at 163.83 106.6799 0)'
+        assert needle in text
+        Path(tmp_sch).write_text(
+            text.replace(needle, '(property private "KLC_X" "private value text"', 1)
+        )
+
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "KLC_X", "x": 170.0, "y": 110.0}],
+        )
+        assert result["success"] is True, result
+
+        node = _disk_property_node(tmp_sch, "R1", "KLC_X")
+        is_private, name_atom, value_atom = _property_parts(node)
+        assert is_private is True
+        assert _property_atom_text(name_atom) == "KLC_X"
+        assert _property_atom_text(value_atom) == "private value text"
+        at = _sexp_child(node, "at")
+        assert at is not None
+        assert _flag_count(node, "at") == 1
+        # (property, private, name, value, at, ...): index 4, not 3.
+        assert node.index(at) == 4
+        assert (at[1], at[2]) == (170.0, 110.0)
+
+    def test_relative_write_rejects_unit_without_anchor(self, tools, tmp_sch):
+        text = Path(tmp_sch).read_text()
+        needle = '(symbol (lib_id "Device:R_Small") (at 161.29 105.41 0) (unit 1)'
+        assert needle in text
+        Path(tmp_sch).write_text(
+            text.replace(needle, '(symbol (lib_id "Device:R_Small") (unit 1)', 1)
+        )
+        before = Path(tmp_sch).read_bytes()
+
+        result = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Value", "relative_x": 1.0}],
+        )
+        assert result["success"] is False, result
+        assert result["applied_count"] == 0
+        assert "no (at ...) anchor" in result["results"][0]["error"]
+        assert Path(tmp_sch).read_bytes() == before
+        assert not os.path.exists(tmp_sch + ".bak")
+
+    def test_repeated_identical_writes_are_idempotent_and_ordered(self, tools, tmp_sch):
+        items = [
+            {
+                "reference": "R1",
+                "property_name": "Value",
+                "x": 170.25,
+                "y": 110.5,
+                "rotation_deg": 90,
+                "justify": ["left"],
+                "visible": False,
+            }
+        ]
+        first = self._set(tools, tmp_sch, items)
+        assert first["success"] is True, first
+        after_first = Path(tmp_sch).read_bytes()
+
+        second = self._set(tools, tmp_sch, items)
+        assert second["success"] is True, second
+        assert Path(tmp_sch).read_bytes() == after_first
+
+        node = _disk_property_node(tmp_sch, "R1", "Value")
+        assert _child_tags(node) == [
+            "at",
+            "hide",
+            "show_name",
+            "do_not_autoplace",
+            "effects",
+        ]
+        assert _flag_count(node, "at") == 1
+        assert _flag_count(node, "hide") == 1
+        assert _flag_count(node, "do_not_autoplace") == 1
+        effects = _sexp_child(node, "effects")
+        assert effects is not None
+        assert _flag_count(effects, "justify") == 1
+
+    def test_existing_autoplace_marker_moves_before_effects(self, tools, tmp_sch):
+        text = Path(tmp_sch).read_text()
+        needle = '(property "Value" "10k" (at 101.778 100.0 90) (effects (font (size 1.27 1.27))))'
+        assert needle in text
+        with_marker = needle[:-1] + " (do_not_autoplace no))"
+        Path(tmp_sch).write_text(text.replace(needle, with_marker, 1))
+
+        result = self._set(
+            tools, tmp_sch, [{"reference": "R2", "property_name": "Value", "x": 105.0}]
+        )
+        assert result["success"] is True, result
+
+        node = _disk_property_node(tmp_sch, "R2", "Value")
+        assert _child_tags(node) == ["at", "do_not_autoplace", "effects"]
+        assert _flag_value(node, "do_not_autoplace") == "yes"
+
+    def test_non_coordinate_writes_do_not_pin_the_field(self, tools, tmp_sch):
+        # R2's Value starts without (do_not_autoplace ...).
+        node = _disk_property_node(tmp_sch, "R2", "Value")
+        assert _sexp_child(node, "do_not_autoplace") is None
+
+        for item in (
+            {"visible": False},
+            {"justify": ["left"]},
+        ):
+            result = self._set(
+                tools, tmp_sch, [{"reference": "R2", "property_name": "Value", **item}]
+            )
+            assert result["success"] is True, result
+            node = _disk_property_node(tmp_sch, "R2", "Value")
+            assert _sexp_child(node, "do_not_autoplace") is None
+
+        moved = self._set(
+            tools, tmp_sch, [{"reference": "R2", "property_name": "Value", "x": 105.0}]
+        )
+        assert moved["success"] is True, moved
+        node = _disk_property_node(tmp_sch, "R2", "Value")
+        assert _flag_value(node, "do_not_autoplace") == "yes"
+
+    def test_justify_write_preserves_mirror_token(self, tools, tmp_sch):
+        text = Path(tmp_sch).read_text()
+        needle = (
+            '(property "Value" "R_Small" (at 163.83 106.6799 0) (show_name no) '
+            "(do_not_autoplace no) (effects (font (size 1.27 1.27)) (justify left)))"
+        )
+        assert needle in text
+        Path(tmp_sch).write_text(
+            text.replace(needle, needle.replace("(justify left)", "(justify left mirror)"), 1)
+        )
+        read = self._get_property(tools, tmp_sch, "R1", "Value")
+        assert read["justify"] == ["left", "mirror"]
+
+        # Replaying get_symbol_text output must round-trip unchanged.
+        round_trip = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Value", "justify": read["justify"]}],
+        )
+        assert round_trip["success"] is True, round_trip
+        assert _raw_property_justify(_disk_symbol_nodes(tmp_sch, "R1")[0], "Value") == [
+            "left",
+            "mirror",
+        ]
+
+        # A write that only names alignment flags still keeps the mirror token.
+        replaced = self._set(
+            tools,
+            tmp_sch,
+            [{"reference": "R1", "property_name": "Value", "justify": ["right"]}],
+        )
+        assert replaced["success"] is True, replaced
+        assert _raw_property_justify(_disk_symbol_nodes(tmp_sch, "R1")[0], "Value") == [
+            "right",
+            "mirror",
+        ]
+
+    def test_get_all_references_and_not_found(self, tools, tmp_sch):
+        every = self._get(tools, tmp_sch, None)
+        assert every["not_found"] == []
+        assert {item["reference"] for item in every["items"]} == {
+            "R1",
+            "R2",
+            "R3",
+            "R4",
+            "R5",
+            "R6",
+            "R7",
+            "C1",
+        }
+        assert every["count"] == len(every["items"])
+
+        partial = self._get(tools, tmp_sch, ["R1", "Z99", "Z99"])
+        assert partial["not_found"] == ["Z99"]
+        assert {item["reference"] for item in partial["items"]} == {"R1"}
+
+    def test_get_multi_unit_returns_each_unit(self, tools, tmp_multi_sch):
+        values = [
+            item
+            for item in self._get(tools, tmp_multi_sch, ["U1"])["items"]
+            if item["property_name"] == "Value"
+        ]
+        assert [item["unit"] for item in values] == [1, 2]
+        assert [(item["x"], item["y"]) for item in values] == [
+            (163.83, 106.6799),
+            (163.83, 106.6799),
+        ]
+        # Unit anchors are x=100 and x=120.
+        assert [item["relative_x"] for item in values] == [63.83, 43.83]
+
+    def test_set_symbol_property_rejects_geometry_keys(self, tools, tmp_sch):
+        """Baseline: geometry lives in set_symbol_text, not set_symbol_property."""
+        before = Path(tmp_sch).read_bytes()
+        result = asyncio.run(
+            tools["set_symbol_property"](
+                schematic_path=tmp_sch,
+                items=[{"reference": "R1", "property_name": "Value", "x": 1.0}],
+            )
+        )
+        assert "error" in result
+        assert "Unknown item fields" in result["error"]
+        assert "x" in result["error"]
+        assert Path(tmp_sch).read_bytes() == before
+        assert not os.path.exists(tmp_sch + ".bak")
+
+
+# ---------------------------------------------------------------------------
 # TestListComponentProperties
 # ---------------------------------------------------------------------------
 
@@ -2759,6 +3503,9 @@ class TestListComponentProperties:
         names = [p["name"] for p in result["results"][0]["properties"]]
         assert "Reference" in names
         assert "Value" in names
+        # Baseline contract: properties carry name/value only, no geometry.
+        for prop in result["results"][0]["properties"]:
+            assert set(prop) == {"name", "value"}
 
     def test_returns_correct_values(self, tools, tmp_sch):
         """The values returned should match what is in the fixture schematic."""
@@ -3090,572 +3837,6 @@ class TestDeleteComponentProperty:
 # ---------------------------------------------------------------------------
 
 
-class TestMoveComponent:
-    def test_rotate_only_happy_path(self, tools, tmp_sch):
-        """move_component with only rotation should succeed."""
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-                rotation=90,
-            )
-        )
-        assert result.get("success") is True, result
-        assert result["rotation"] == 90
-        assert result["units_updated"] >= 1
-        assert "position" in result
-
-    def test_rotate_persists(self, tools, tmp_sch):
-        """The new rotation should be readable from the written file."""
-        asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-                rotation=180,
-            )
-        )
-        sch = skip.Schematic(tmp_sch)
-        for sym in sch.symbol:
-            try:
-                if sym.property.Reference.value == "R1":
-                    assert sym.at.value[2] == 180, f"Expected 180, got {sym.at.value[2]}"
-                    return
-            except AttributeError:
-                continue
-        pytest.fail("R1 not found in written schematic")
-
-    def test_rotate_position_preserved(self, tools, tmp_sch):
-        """x/y coordinates must not change when only the rotation is updated."""
-        sch_orig = skip.Schematic(tmp_sch)
-        orig_x = orig_y = None
-        for sym in sch_orig.symbol:
-            try:
-                if sym.property.Reference.value == "R1":
-                    orig_x, orig_y = sym.at.value[0], sym.at.value[1]
-                    break
-            except AttributeError:
-                continue
-        assert orig_x is not None, "R1 not found in fixture"
-
-        asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-                rotation=270,
-            )
-        )
-        sch = skip.Schematic(tmp_sch)
-        for sym in sch.symbol:
-            try:
-                if sym.property.Reference.value == "R1":
-                    assert sym.at.value[0] == orig_x, f"x changed: {sym.at.value[0]} != {orig_x}"
-                    assert sym.at.value[1] == orig_y, f"y changed: {sym.at.value[1]} != {orig_y}"
-                    return
-            except AttributeError:
-                continue
-        pytest.fail("R1 not found in written schematic")
-
-    @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
-    def test_rotation_repositions_fields_like_fresh_placement(self, tools, tmp_path, rotation):
-        """move_component(rotation=R) must match a fresh placement at R.
-
-        Uses an asymmetric body so 180/270 exercise a different bbox centre
-        and top edge than 0/90.
-        """
-        from kcaa.tools.symbol_edit_tools import _build_placed_symbol
-
-        schematic = tmp_path / "asym.kicad_sch"
-        lib_raw = _write_asym_schematic(schematic, [("U1", 50.0, 50.0)])
-
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=str(schematic),
-                reference="U1",
-                rotation=rotation,
-            )
-        )
-        assert result.get("success") is True, result
-
-        direct = _build_placed_symbol(
-            "Test:Asym",
-            50.0,
-            50.0,
-            rotation,
-            1,
-            "U1",
-            "Asym",
-            "sch-uuid",
-            "proj",
-            lib_raw,
-        )
-
-        sch = skip.Schematic(str(schematic))
-        moved = next(sym for sym in sch.symbol if sym.property.Reference.value == "U1")
-        moved_raw = moved._pv._tree
-
-        for name in ("Reference", "Value", "MPN"):
-            expected = _raw_property_at(direct, name)
-            actual = _raw_property_at(moved_raw, name)
-            assert actual[0] == pytest.approx(expected[0], abs=1e-6), name
-            assert actual[1] == pytest.approx(expected[1], abs=1e-6), name
-
-        if rotation == 90:
-            # Explicit world-side check: the MPN starts on the body's right
-            # at (x+5, y) and must end above the anchor, not below it.
-            mpn_x, mpn_y, _ = _raw_property_at(moved_raw, "MPN")
-            assert mpn_x == pytest.approx(50.0, abs=1e-6)
-            assert mpn_y == pytest.approx(45.0, abs=1e-6)
-
-    def test_rotation_uses_the_placement_body_style(self, tools, tmp_path):
-        """A De Morgan placement (body_style 2) must measure the style-2 box."""
-        schematic = tmp_path / "asym_style2.kicad_sch"
-        _write_asym_schematic(schematic, [("U1", 50.0, 50.0)], body_style=2)
-
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=str(schematic),
-                reference="U1",
-                rotation=180,
-            )
-        )
-        assert result.get("success") is True, result
-
-        sch = skip.Schematic(str(schematic))
-        moved = next(sym for sym in sch.symbol if sym.property.Reference.value == "U1")
-        moved_raw = moved._pv._tree
-
-        # Style-2 rectangle (-4,20)..(4,-10) rotated 180° at (50,50):
-        # world bbox x ∈ [46,54], y ∈ [40,70]; centred Reference at (50,37.4).
-        # Style 1 would give (51.0, 46.4).
-        assert _raw_property_at(moved_raw, "Reference")[:2] == pytest.approx((50.0, 37.4), abs=1e-6)
-        assert _raw_property_at(moved_raw, "Value")[:2] == pytest.approx((50.0, 39.8), abs=1e-6)
-
-    def test_move_xy_only(self, tools, tmp_sch):
-        """move_component with only x/y deltas should translate but not rotate."""
-        sch_orig = skip.Schematic(tmp_sch)
-        orig_x = orig_y = orig_rot = None
-        for sym in sch_orig.symbol:
-            try:
-                if sym.property.Reference.value == "R1":
-                    orig_x, orig_y = sym.at.value[0], sym.at.value[1]
-                    orig_rot = sym.at.value[2] if len(sym.at.value) > 2 else 0
-                    break
-            except AttributeError:
-                continue
-        assert orig_x is not None, "R1 not found in fixture"
-
-        dx = 55.88  # grid-aligned: 44 * 1.27
-        dy = 66.04  # grid-aligned: 52 * 1.27
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-                x=dx,
-                y=dy,
-            )
-        )
-        assert result.get("success") is True, result
-        assert abs(result["position"]["x"] - (orig_x + dx)) < 0.001
-        assert abs(result["position"]["y"] - (orig_y + dy)) < 0.001
-
-        sch = skip.Schematic(tmp_sch)
-        for sym in sch.symbol:
-            try:
-                if sym.property.Reference.value == "R1":
-                    assert abs(sym.at.value[0] - (orig_x + dx)) < 0.001, "x not updated"
-                    assert abs(sym.at.value[1] - (orig_y + dy)) < 0.001, "y not updated"
-                    if orig_rot is not None:
-                        assert sym.at.value[2] == orig_rot, "rotation should not change"
-                    return
-            except AttributeError:
-                continue
-        pytest.fail("R1 not found in written schematic")
-
-    def test_move_xy_and_rotation(self, tools, tmp_sch):
-        """move_component with x, y, and rotation deltas should update all three."""
-        sch_orig = skip.Schematic(tmp_sch)
-        orig_x = orig_y = orig_rot = None
-        for sym in sch_orig.symbol:
-            try:
-                if sym.property.Reference.value == "R1":
-                    orig_x, orig_y = sym.at.value[0], sym.at.value[1]
-                    orig_rot = sym.at.value[2] if len(sym.at.value) > 2 else 0
-                    break
-            except AttributeError:
-                continue
-        assert orig_x is not None and orig_rot is not None, "R1 not found in fixture"
-
-        dx = 12.7  # 10 * 1.27 — lands in free space, clear of the title block
-        dy = 25.4  # 20 * 1.27
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-                x=dx,
-                y=dy,
-                rotation=180,
-            )
-        )
-        assert result.get("success") is True, result
-        assert abs(result["position"]["x"] - (orig_x + dx)) < 0.001
-        assert abs(result["position"]["y"] - (orig_y + dy)) < 0.001
-        assert result["rotation"] == (orig_rot + 180) % 360
-
-        sch = skip.Schematic(tmp_sch)
-        for sym in sch.symbol:
-            try:
-                if sym.property.Reference.value == "R1":
-                    assert abs(sym.at.value[0] - (orig_x + dx)) < 0.001
-                    assert abs(sym.at.value[1] - (orig_y + dy)) < 0.001
-                    assert sym.at.value[2] == (orig_rot + 180) % 360
-                    return
-            except AttributeError:
-                continue
-        pytest.fail("R1 not found in written schematic")
-
-    def test_move_overlap_adjusts_to_nearest_free(self, tools, tmp_sch):
-        """Moving a component onto another should auto-adjust to the nearest
-        conflict-free position, not just any free spot."""
-        import sexpdata
-
-        from kcaa.tools.placement_helpers import PlacementHelpers
-        from kcaa.tools.sheet_tools import _align_to_grid
-        from kcaa.utils.netlist_parser import extract_netlist
-
-        # R2 is at (100, 100) — a delta landing R1 there guarantees overlap.
-        target_x = 100.0
-        target_y = 100.0
-
-        # Read R1's current at position and UUID from the fixture.
-        sch = skip.Schematic(tmp_sch)
-        r1_uuid = None
-        r1_at_x = r1_at_y = None
-        for sym in sch.symbol:
-            try:
-                if sym.property.Reference.value == "R1":
-                    r1_at = sym.at.value
-                    r1_at_x, r1_at_y = float(r1_at[0]), float(r1_at[1])
-                    # Extract UUID from S-expression tree.
-                    for i, child in enumerate(sym._pv._tree):
-                        if (
-                            isinstance(child, list)
-                            and len(child) >= 2
-                            and isinstance(child[0], sexpdata.Symbol)
-                            and child[0].value() == "uuid"
-                        ):
-                            r1_uuid = child[1]
-                            break
-                    break
-            except AttributeError:
-                continue
-        assert r1_uuid is not None, "R1 UUID not found"
-        assert r1_at_x is not None, "R1 position not found"
-
-        # Get R1's body_bbox dimensions (per-unit schema; R1 is unit 1).
-        netlist = extract_netlist(tmp_sch)
-        bb_d = (
-            (netlist.get("components") or {})
-            .get("R1", {})
-            .get("units", {})
-            .get("1", {})
-            .get("body_bbox")
-        )
-        assert bb_d is not None, "R1 body_bbox not in netlist"
-        bbox_w = float(bb_d["max_x"]) - float(bb_d["min_x"])
-        bbox_h = float(bb_d["max_y"]) - float(bb_d["min_y"])
-
-        # Independently compute the expected nearest free position.
-        snapped_w = _align_to_grid(bbox_w)
-        snapped_h = _align_to_grid(bbox_h)
-        snapped_tx = _align_to_grid(target_x)
-        snapped_ty = _align_to_grid(target_y)
-        candidate = PlacementHelpers.find_free_area(
-            schematic_path=tmp_sch,
-            width=snapped_w,
-            height=snapped_h,
-            prefer_near={"x": snapped_tx, "y": snapped_ty},
-            max_candidates=1,
-            exclude_uuid=r1_uuid,
-        )["candidates"][0]["origin"]
-        cand_x, cand_y = float(candidate["x"]), float(candidate["y"])
-
-        # find_free_area returns a bbox origin; move_component converts it to
-        # a symbol at-position via:  at = bbox_origin - (bb_min - original_at).
-        off_x = float(bb_d["min_x"]) - r1_at_x
-        off_y = float(bb_d["min_y"]) - r1_at_y
-        expected_x = _align_to_grid(cand_x - off_x)
-        expected_y = _align_to_grid(cand_y - off_y)
-
-        # move_component takes deltas; derive them so the snapped target lands
-        # on R2's spot.
-        delta_x = snapped_tx - r1_at_x
-        delta_y = snapped_ty - r1_at_y
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-                x=delta_x,
-                y=delta_y,
-            )
-        )
-        assert result["success"] is True, result
-        assert result["position_adjusted"] is True, (
-            f"Expected adjustment, got position={result.get('position')}"
-        )
-        # requested_position reflects the grid-snapped target, not raw input.
-        assert result["requested_position"] == pytest.approx({"x": snapped_tx, "y": snapped_ty})
-        assert result["position"]["x"] == pytest.approx(expected_x)
-        assert result["position"]["y"] == pytest.approx(expected_y)
-        assert result["note"] == "Position adjusted to nearest free area to avoid overlap."
-
-    def test_move_no_overlap_keeps_exact_position(self, tools, tmp_sch):
-        """When the delta lands in free space, move_component applies it as-is."""
-        sch_orig = skip.Schematic(tmp_sch)
-        orig_x = orig_y = None
-        for sym in sch_orig.symbol:
-            try:
-                if sym.property.Reference.value == "R1":
-                    orig_x, orig_y = sym.at.value[0], sym.at.value[1]
-                    break
-            except AttributeError:
-                continue
-        assert orig_x is not None, "R1 not found in fixture"
-
-        dx = 55.88  # 44 * 1.27 — grid-aligned
-        dy = 10.16  # 8 * 1.27 — lands far from the component cluster (~Y=100).
-
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-                x=dx,
-                y=dy,
-            )
-        )
-        assert result["success"] is True, result
-        assert result.get("position_adjusted") is False, (
-            f"Expected no adjustment at free position, got note={result.get('note')}"
-        )
-        assert abs(result["position"]["x"] - (orig_x + dx)) < 0.001
-        assert abs(result["position"]["y"] - (orig_y + dy)) < 0.001
-
-    def test_move_creates_backup(self, tools, tmp_sch):
-        """A .bak file should appear next to the schematic after moving."""
-        asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-                rotation=90,
-            )
-        )
-        assert os.path.exists(tmp_sch + ".bak")
-
-    def test_fields_autoplaced_added(self, tools, tmp_sch):
-        """fields_autoplaced must appear in the S-expression after move_component."""
-        import sexpdata
-
-        sch_before = skip.Schematic(tmp_sch)
-        r2_sym_before = None
-        for sym in sch_before.symbol:
-            try:
-                if sym.property.Reference.value == "R2":
-                    r2_sym_before = sym
-                    break
-            except AttributeError:
-                continue
-        assert r2_sym_before is not None, "R2 not found in fixture"
-        raw_before = r2_sym_before._pv._tree
-        fa_idx_before = -1
-        for i, child in enumerate(raw_before):
-            if (
-                isinstance(child, list)
-                and len(child) >= 1
-                and isinstance(child[0], sexpdata.Symbol)
-                and child[0].value() == "fields_autoplaced"
-            ):
-                fa_idx_before = i
-                break
-        assert fa_idx_before == -1, (
-            "Fixture R2 already has fields_autoplaced — pick a different reference"
-        )
-
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R2",
-                rotation=90,
-            )
-        )
-        assert result.get("success") is True, result
-
-        sch_after = skip.Schematic(tmp_sch)
-        for sym in sch_after.symbol:
-            try:
-                if sym.property.Reference.value == "R2":
-                    assert sym.at.value[2] == 90, f"Expected rotation 90, got {sym.at.value[2]}"
-                    raw_after = sym._pv._tree
-                    fa_present = any(
-                        isinstance(child, list)
-                        and len(child) >= 1
-                        and isinstance(child[0], sexpdata.Symbol)
-                        and child[0].value() == "fields_autoplaced"
-                        for child in raw_after
-                    )
-                    assert fa_present, "fields_autoplaced node not found in R2 after move"
-                    return
-            except AttributeError:
-                continue
-        pytest.fail("R2 not found in written schematic")
-
-    def test_fields_autoplaced_insert_ordering(self, tools, tmp_sch):
-        """When fields_autoplaced is inserted it must appear BEFORE the uuid node."""
-        import sexpdata
-
-        def _find_tag_idx(raw_tree, tag_name):
-            for i, child in enumerate(raw_tree):
-                if (
-                    isinstance(child, list)
-                    and len(child) >= 1
-                    and isinstance(child[0], sexpdata.Symbol)
-                    and child[0].value() == tag_name
-                ):
-                    return i
-            return -1
-
-        asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R2",
-                rotation=90,
-            )
-        )
-
-        sch = skip.Schematic(tmp_sch)
-        for sym in sch.symbol:
-            try:
-                if sym.property.Reference.value == "R2":
-                    raw_tree = sym._pv._tree
-                    fa_idx = _find_tag_idx(raw_tree, "fields_autoplaced")
-                    uuid_idx = _find_tag_idx(raw_tree, "uuid")
-                    assert fa_idx != -1, "fields_autoplaced node missing after move"
-                    assert uuid_idx != -1, "uuid node missing after move"
-                    assert fa_idx < uuid_idx, (
-                        f"fields_autoplaced (idx={fa_idx}) must precede uuid (idx={uuid_idx})"
-                    )
-                    return
-            except AttributeError:
-                continue
-        pytest.fail("R2 not found in written schematic")
-
-    def test_no_args_returns_error(self, tools, tmp_sch):
-        """Calling with no x/y/rotation should return an error."""
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-            )
-        )
-        assert "error" in result
-
-    def test_invalid_rotation(self, tools, tmp_sch):
-        """rotation=45 is not valid; should return an error dict."""
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-                rotation=45,
-            )
-        )
-        assert "error" in result
-
-    def test_non_finite_x(self, tools, tmp_sch):
-        """Non-finite x coordinate should be rejected."""
-        import math as _math
-
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="R1",
-                x=_math.inf,
-            )
-        )
-        assert "error" in result
-
-    def test_reference_not_found(self, tools, tmp_sch):
-        """A non-existent reference should return an error dict."""
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="ZZZNOTEXIST",
-                rotation=90,
-            )
-        )
-        assert "error" in result
-
-    def test_moves_sheet_by_name(self, tools, tmp_sheet_sch):
-        """x/y are deltas here too: the sheet shifts, not moves to an
-        absolute spot. Fixture starts the sheet at (50.8, 50.8)."""
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sheet_sch,
-                reference="Power",
-                x=68.58,  # 54 * 1.27
-                y=29.21,  # 23 * 1.27
-            )
-        )
-
-        assert result == {
-            "success": True,
-            "sheet_name": "Power",
-            "position": {"x": 119.38, "y": 80.01},
-            "type": "sheet",
-        }
-
-    def test_sheet_move_rejects_rotation(self, tools, tmp_sheet_sch):
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sheet_sch,
-                reference="Power",
-                rotation=90,
-            )
-        )
-
-        assert result == {"error": "rotation is not supported for sheet symbols"}
-
-    def test_empty_reference(self, tools, tmp_sch):
-        """An empty reference string should be rejected."""
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_sch,
-                reference="",
-                rotation=90,
-            )
-        )
-        assert "error" in result
-
-    def test_bad_extension(self, tools):
-        """A non-.kicad_sch path should be rejected immediately."""
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path="/tmp/bogus.txt",
-                reference="R1",
-                rotation=90,
-            )
-        )
-        assert "error" in result
-
-    def test_file_not_found(self, tools):
-        """A non-existent .kicad_sch path should return an error."""
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path="/tmp/does_not_exist.kicad_sch",
-                reference="R1",
-                rotation=90,
-            )
-        )
-        assert "error" in result
-
-
 # ---------------------------------------------------------------------------
 # Tests for cross-file _next_reference
 # ---------------------------------------------------------------------------
@@ -3691,132 +3872,6 @@ def _make_skip_symbol(ref: str, x: float, y: float, uid: str) -> str:
         f' (path "/fake" (reference "{ref}") (unit 1))))\n'
         f"  )\n"
     )
-
-
-class TestMoveComponentMultiUnit:
-    """move_component with unit scoping and multi-unit whole moves (issue #89)."""
-
-    @staticmethod
-    def _u1_units(path: str) -> dict:
-        """Return U1's nested units from extract_netlist for verification."""
-        from kcaa.utils.netlist_parser import extract_netlist
-
-        nl = extract_netlist(path)
-        comp = nl["components"]["U1"]
-        return {
-            int(unit_key): {
-                "position": unit_data.get("position"),
-                "pins": {
-                    p["num"]: (float(p["x"]), float(p["y"]), p["direction"])
-                    for p in unit_data.get("pins", [])
-                },
-            }
-            for unit_key, unit_data in comp["units"].items()
-        }
-
-    def test_whole_move_preserves_unit_offsets(self, tools, tmp_multi_sch):
-        """Whole-component delta move translates every unit by the same delta,
-        preserving relative unit layout and rotations."""
-        dx = 127.0  # 100 * 1.27 — grid-aligned
-        dy = 63.5  # 50 * 1.27 — grid-aligned
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_multi_sch,
-                reference="U1",
-                x=dx,
-                y=dy,
-            )
-        )
-        assert result.get("success") is True, result
-        assert result["unit"] is None
-        assert result["units_updated"] == 2
-        assert result["position_adjusted"] is False, result
-        units = self._u1_units(tmp_multi_sch)
-        u1, u2 = units[1], units[2]
-        # unit 1 lands on old + delta…
-        assert (u1["position"]["x"], u1["position"]["y"]) == pytest.approx((100.0 + dx, 100.0 + dy))
-        assert u1["position"]["rotation"] == 90
-        # …and unit 2 keeps its relative +20 mm x offset, rotation untouched.
-        assert (u2["position"]["x"], u2["position"]["y"]) == pytest.approx((120.0 + dx, 100.0 + dy))
-        assert (u2["position"]["x"] - u1["position"]["x"]) == pytest.approx(20.0)
-        assert u2["position"]["rotation"] == 0
-
-    def test_unit_scoped_move_touches_only_that_unit(self, tools, tmp_multi_sch):
-        """unit=N applies the delta to only that unit, leaving the others untouched."""
-        dx = 101.6  # 80 * 1.27 — grid-aligned
-        dy = 19.05  # 15 * 1.27 — grid-aligned
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_multi_sch,
-                reference="U1",
-                x=dx,
-                y=dy,
-                unit=2,
-            )
-        )
-        assert result.get("success") is True, result
-        assert result["unit"] == 2
-        assert result["units_updated"] == 1
-        units = self._u1_units(tmp_multi_sch)
-        assert (units[2]["position"]["x"], units[2]["position"]["y"]) == pytest.approx(
-            (120.0 + dx, 100.0 + dy)
-        )
-        assert units[2]["position"]["rotation"] == 0
-        assert units[2]["pins"]["3"] == pytest.approx((120.0 + dx, 100.0 + dy - 2.54, "up"))
-        # unit 1 anchor and pin world coordinates are untouched
-        assert (units[1]["position"]["x"], units[1]["position"]["y"]) == pytest.approx(
-            (100.0, 100.0)
-        )
-        assert units[1]["position"]["rotation"] == 90
-        assert units[1]["pins"]["1"] == pytest.approx((97.46, 100.0, "left"))
-
-    def test_unit_scoped_rotation_recomputes_pins(self, tools, tmp_multi_sch):
-        """Delta-rotating one unit about its own anchor moves that unit's pins."""
-        result = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_multi_sch,
-                reference="U1",
-                rotation=90,
-                unit=2,
-            )
-        )
-        assert result["success"] is True, result
-        assert result["rotation"] == 90
-        units = self._u1_units(tmp_multi_sch)
-        # unit 2: 0° + 90° delta -> 90°; pins rotate CCW about the anchor.
-        assert units[2]["position"]["rotation"] == 90
-        assert (units[2]["position"]["x"], units[2]["position"]["y"]) == pytest.approx(
-            (120.0, 100.0)
-        )
-        assert units[2]["pins"]["3"] == pytest.approx((117.46, 100.0, "left"))
-        assert units[2]["pins"]["4"] == pytest.approx((122.54, 100.0, "right"))
-        # unit 1 untouched (still 90°, pins unchanged)
-        assert units[1]["position"]["rotation"] == 90
-        assert units[1]["pins"]["1"] == pytest.approx((97.46, 100.0, "left"))
-
-    def test_unit_validation_errors(self, tools, tmp_multi_sch):
-        """Nonexistent or non-positive unit numbers are rejected."""
-        r = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_multi_sch,
-                reference="U1",
-                x=5.0,
-                unit=3,
-            )
-        )
-        assert "error" in r
-        assert "no unit 3" in r["error"]
-
-        r = asyncio.run(
-            tools["move_component"](
-                schematic_path=tmp_multi_sch,
-                reference="U1",
-                x=5.0,
-                unit=0,
-            )
-        )
-        assert "error" in r
-        assert "positive integer" in r["error"]
 
 
 class TestNextReferenceCrossFile:

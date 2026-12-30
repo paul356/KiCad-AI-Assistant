@@ -5,9 +5,11 @@ parsing, and database storage through sync() and search/lookup methods.
 import os
 from pathlib import Path
 
+from sqlalchemy import text
+
 from kcaa.utils.config import ServerConfig
 from kcaa.utils.symbol_index_manager import SymbolIndexManager
-from kcaa.utils.symbol_index_reader import SymbolIndexReader
+from kcaa.utils.symbol_index_reader import LibraryTableEntry, SymbolIndexReader
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -768,3 +770,331 @@ class TestSyncExistenceGuard:
             "C",
         }
         assert g_row.id != p_row.id
+
+
+# ---------------------------------------------------------------------------
+# Canonical paths: alias dedupe, relocation and failed-sync cleanup
+# ---------------------------------------------------------------------------
+
+
+class _StaticSymbolReader:
+    def __init__(self, entries: list[LibraryTableEntry]):
+        self._entries = entries
+
+    def get_libraries(self) -> list[LibraryTableEntry]:
+        return list(self._entries)
+
+
+def _lib_entry(name: str, uri) -> LibraryTableEntry:
+    return LibraryTableEntry(
+        name=name,
+        lib_type="KiCad",
+        uri=str(uri),
+        options="",
+        descr="",
+        table_path="",
+    )
+
+
+def _device_copy(tmp_path: Path) -> Path:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_file = real_dir / "Device.kicad_sym"
+    real_file.write_text(
+        (FIXTURES_DIR / "test_device.kicad_sym").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return real_file
+
+
+class TestCanonicalPathSync:
+    def test_two_alias_entries_index_one_canonical_row(self, tmp_path):
+        real_file = _device_copy(tmp_path)
+        alias_dir = tmp_path / "alias"
+        os.symlink(real_file.parent, alias_dir)
+        alias_file = alias_dir / real_file.name
+        mgr = SymbolIndexManager(
+            _StaticSymbolReader(
+                [
+                    _lib_entry("TestDevice", alias_file),
+                    _lib_entry("TestDevice", real_file),
+                ]
+            ),
+            db_path=":memory:",
+        )
+        try:
+            stats = mgr.sync()
+            assert stats.added == 1
+            assert stats.failed == 0
+            libs = mgr.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(real_file))
+            assert mgr.get_library_by_name("TestDevice") is not None
+            assert mgr.get_symbol("TestDevice", "R") is not None
+            assert mgr._db.get_symbol_file_index("TestDevice", "R") == 0
+            assert set(mgr._db.get_library_states("")) == {os.path.realpath(str(real_file))}
+        finally:
+            mgr.close()
+
+    def test_sync_relocates_row_inserted_after_db_open(self, tmp_path):
+        """A row indexed at old path A is relocated to new canonical path B
+        even when the DB was opened before A disappeared."""
+        old_dir = tmp_path / "old"
+        new_dir = tmp_path / "new"
+        old_dir.mkdir()
+        new_dir.mkdir()
+        old_file = old_dir / "Device.kicad_sym"
+        old_file.write_text(
+            (FIXTURES_DIR / "test_device.kicad_sym").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        new_file = new_dir / "Device.kicad_sym"
+
+        mgr = SymbolIndexManager(
+            _StaticSymbolReader([_lib_entry("TestDevice", new_file)]),
+            db_path=":memory:",
+        )
+        try:
+            os.replace(old_file, new_file)
+            checksum = mgr._compute_checksum(str(new_file))
+            stat = os.stat(new_file)
+            with mgr._db._engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO libraries "
+                        "(id, library_name, file_path, file_size, mtime, checksum, "
+                        " symbol_count, last_indexed, kicad_version, project) "
+                        "VALUES (1, 'TestDevice', :old, :size, :mtime, :checksum, 2, 1.0, '', '')"
+                    ),
+                    {
+                        "old": str(old_file),
+                        "size": stat.st_size,
+                        "mtime": stat.st_mtime,
+                        "checksum": checksum,
+                    },
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO symbols "
+                        "(library_name, symbol_name, library_id, description, keywords, "
+                        " pin_count, file_index) "
+                        "VALUES ('TestDevice', 'R', 1, 'Resistor', '', 2, 0), "
+                        "       ('TestDevice', 'C', 1, 'Capacitor', '', 2, 1)"
+                    )
+                )
+
+            stats = mgr.sync()
+            assert stats.failed == 0
+            libs = mgr.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(new_file))
+            assert mgr.get_symbol("TestDevice", "R") is not None
+            assert mgr._db.get_symbol_file_index("TestDevice", "C") == 1
+            assert mgr.get_symbol("TestDevice", "R").description == "Resistor"
+        finally:
+            mgr.close()
+
+    def test_sync_prepass_relocates_before_checksum_failure(self, tmp_path, monkeypatch):
+        """The sync pre-pass updates an old-path row to the new canonical path
+        before a later checksum failure, so the row is not stranded at old A."""
+        old_file = tmp_path / "old" / "Device.kicad_sym"
+        new_file = _device_copy(tmp_path)
+        mgr = SymbolIndexManager(
+            _StaticSymbolReader([_lib_entry("TestDevice", new_file)]),
+            db_path=":memory:",
+        )
+        try:
+            with mgr._db._engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO libraries "
+                        "(id, library_name, file_path, file_size, mtime, checksum, "
+                        " symbol_count, last_indexed, kicad_version, project) "
+                        "VALUES (1, 'TestDevice', :old, 1, 0.0, 'stale', 2, 1.0, '', '')"
+                    ),
+                    {"old": str(old_file)},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO symbols "
+                        "(library_name, symbol_name, library_id, description, keywords, "
+                        " pin_count, file_index) "
+                        "VALUES ('TestDevice', 'R', 1, 'Resistor', '', 2, 0), "
+                        "       ('TestDevice', 'C', 1, 'Capacitor', '', 2, 1)"
+                    )
+                )
+
+            orig_checksum = mgr._compute_checksum
+
+            def _boom(_path):
+                raise OSError("checksum failure")
+
+            monkeypatch.setattr(mgr, "_compute_checksum", _boom)
+            stats = mgr.sync()
+            assert stats.failed == 1
+            libs = mgr.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(new_file))
+            # Pre-pass moved the path only; existing symbols remain usable.
+            assert mgr.get_symbol("TestDevice", "R").description == "Resistor"
+
+            monkeypatch.setattr(mgr, "_compute_checksum", orig_checksum)
+            stats2 = mgr.sync()
+            assert stats2.failed == 0
+            assert len(mgr.get_all_libraries()) == 1
+            assert mgr.get_symbol("TestDevice", "C") is not None
+        finally:
+            mgr.close()
+
+    def test_symlinked_project_table_preserves_project_ownership_and_shadow(self, tmp_path):
+        """A symlinked project sym-lib-table must still mark its entries as
+        project-owned so they shadow same-nickname global libraries."""
+        db_path = tmp_path / "shared.db"
+        global_mgr = SymbolIndexManager(SymbolIndexReader(_FixtureConfig()), db_path=str(db_path))
+        global_mgr.sync()
+        global_path = os.path.realpath(str(FIXTURES_DIR / "test_device.kicad_sym"))
+
+        proj_dir = tmp_path / "proj"
+        proj_dir.mkdir()
+        proj_lib = proj_dir / "Shadow.kicad_sym"
+        proj_lib.write_text(
+            (FIXTURES_DIR / "test_power.kicad_sym").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        table_store = tmp_path / "table_store"
+        table_store.mkdir()
+        real_table = table_store / "project-sym-lib-table"
+        real_table.write_text(
+            "(sym_lib_table\n  (version 1)\n"
+            '  (lib (name "TestDevice") (type "KiCad") '
+            '(uri "${KIPRJMOD}/Shadow.kicad_sym") (options "") (descr "Project shadow"))\n'
+            ")\n",
+            encoding="utf-8",
+        )
+        os.symlink(real_table, proj_dir / "sym-lib-table")
+        proj_real = os.path.realpath(str(proj_dir))
+
+        proj_mgr = SymbolIndexManager(
+            SymbolIndexReader(_FixtureConfig(), project_dir=proj_real),
+            db_path=str(db_path),
+            project_path=proj_real,
+        )
+        stats = proj_mgr.sync()
+        assert stats.failed == 0
+        assert stats.removed == 0
+
+        proj_row = proj_mgr.get_library_by_name("TestDevice")
+        assert proj_row is not None
+        assert proj_row.project == proj_real
+        assert proj_row.file_path == os.path.realpath(str(proj_lib))
+        assert {s.symbol_name for s in proj_mgr.get_library_symbols("TestDevice")} == {
+            "VCC",
+            "GND",
+        }
+
+        fresh_global = SymbolIndexManager(SymbolIndexReader(_FixtureConfig()), db_path=str(db_path))
+        global_row = fresh_global.get_library_by_name("TestDevice")
+        assert global_row is not None
+        assert global_row.project == ""
+        assert global_row.file_path == global_path
+        assert {s.symbol_name for s in fresh_global.get_library_symbols("TestDevice")} == {
+            "R",
+            "C",
+        }
+
+    def test_failed_parse_sync_cleans_alias_rows_idempotently(self, tmp_path, monkeypatch):
+        real_file = _device_copy(tmp_path)
+        alias_file = tmp_path / "stale_alias.kicad_sym"
+        os.symlink(real_file, alias_file)
+        mgr = SymbolIndexManager(
+            _StaticSymbolReader([_lib_entry("TestDevice", real_file)]),
+            db_path=":memory:",
+        )
+        try:
+            with mgr._db._engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO libraries "
+                        "(id, library_name, file_path, file_size, mtime, checksum, "
+                        " symbol_count, last_indexed, kicad_version, project) "
+                        "VALUES "
+                        "(1, 'TestDevice', :alias, 1, 0.0, 'old', 1, 1.0, '', ''), "
+                        "(2, 'TestDevice', :real, 1, 0.0, 'old', 1, 2.0, '', '')"
+                    ),
+                    {"alias": str(alias_file), "real": str(real_file)},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO symbols "
+                        "(library_name, symbol_name, library_id, description, keywords, "
+                        " pin_count, file_index) "
+                        "VALUES ('TestDevice', 'R', 2, 'Resistor', '', 2, 0)"
+                    )
+                )
+
+            orig_parse = mgr._parse_library
+
+            def _boom(*_args, **_kwargs):
+                raise RuntimeError("parse boom")
+
+            monkeypatch.setattr(mgr, "_parse_library", _boom)
+            stats = mgr.sync()
+            assert stats.failed == 1
+            libs = mgr.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(real_file))
+            assert mgr.get_symbol("TestDevice", "R") is not None
+
+            # A second failed run is idempotent — no duplicate alias row.
+            mgr.sync()
+            assert len(mgr.get_all_libraries()) == 1
+
+            monkeypatch.setattr(mgr, "_parse_library", orig_parse)
+            stats2 = mgr.sync()
+            assert stats2.failed == 0
+            assert len(mgr.get_all_libraries()) == 1
+            assert mgr.get_symbol("TestDevice", "R") is not None
+        finally:
+            mgr.close()
+
+    def test_checksum_failure_leaves_no_duplicate_aliases(self, tmp_path, monkeypatch):
+        real_file = _device_copy(tmp_path)
+        alias_file = tmp_path / "alias2.kicad_sym"
+        os.symlink(real_file, alias_file)
+        mgr = SymbolIndexManager(
+            _StaticSymbolReader([_lib_entry("TestDevice", real_file)]),
+            db_path=":memory:",
+        )
+        try:
+            with mgr._db._engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO libraries "
+                        "(id, library_name, file_path, file_size, mtime, checksum, "
+                        " symbol_count, last_indexed, kicad_version, project) "
+                        "VALUES "
+                        "(1, 'TestDevice', :alias, 1, 0.0, 'old', 1, 1.0, '', ''), "
+                        "(2, 'TestDevice', :real, 1, 0.0, 'old', 1, 2.0, '', '')"
+                    ),
+                    {"alias": str(alias_file), "real": str(real_file)},
+                )
+
+            orig_checksum = mgr._compute_checksum
+
+            def _boom(_path):
+                raise OSError("checksum failure")
+
+            monkeypatch.setattr(mgr, "_compute_checksum", _boom)
+            stats = mgr.sync()
+            assert stats.failed == 1
+            assert len(mgr.get_all_libraries()) == 1
+            row = mgr.get_library_by_name("TestDevice")
+            assert row.file_path == os.path.realpath(str(real_file))
+
+            monkeypatch.setattr(mgr, "_compute_checksum", orig_checksum)
+            stats2 = mgr.sync()
+            assert stats2.failed == 0
+            assert len(mgr.get_all_libraries()) == 1
+            assert mgr.get_symbol("TestDevice", "R") is not None
+        finally:
+            mgr.close()

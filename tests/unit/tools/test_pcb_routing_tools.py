@@ -5,6 +5,7 @@ Unit tests for kcaa/tools/pcb_routing_tools.py (pcb_delete_tracks / pcb_delete_v
 import asyncio
 import json
 import os
+from pathlib import Path
 import shutil
 import struct
 import tempfile
@@ -280,6 +281,201 @@ _CLEAR_PRO = """{
   }
 }
 """
+
+
+def _route_pro_payload(clearance: float) -> dict:
+    return {
+        "board": {
+            "design_settings": {
+                "rules": {
+                    "min_clearance": clearance,
+                    "min_track_width": 0.2,
+                }
+            }
+        },
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "clearance": clearance,
+                    "track_width": 0.25,
+                    "via_diameter": 0.6,
+                    "via_drill": 0.3,
+                }
+            ]
+        },
+    }
+
+
+def _no_pro_board(tmp_path, name: str = "no_pro") -> Path:
+    board = tmp_path / f"{name}.kicad_pcb"
+    board.write_text(_CLEAR_BOARD, encoding="utf-8")
+    return board
+
+
+def _clearance_blocked_board(tmp_path, name: str, project_clearance: float) -> str:
+    board = tmp_path / f"{name}.kicad_pcb"
+    text = _CLEAR_BOARD.replace('\t(net "VCC")\n', '\t(net "VCC")\n\t(net "OTHER")\n')
+    block = (
+        '\t(footprint "BLOCK"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 46.0 32.0 0.0)\n"
+        '\t\t(property "Reference" "U1")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0.0 0.0)\n"
+        "\t\t\t(size 4.0 4.0)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "OTHER")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+    text = text.replace("\t(gr_rect", block + "\t(gr_rect")
+    board.write_text(text, encoding="utf-8")
+    board.with_suffix(".kicad_pro").write_text(
+        json.dumps(_route_pro_payload(project_clearance)), encoding="utf-8"
+    )
+    return str(board)
+
+
+def _min_edge_clearance_to_blocker(result: dict) -> float:
+    from shapely.geometry import LineString, Point, box
+
+    blocker = box(44.0, 30.0, 48.0, 34.0)
+    distances = [
+        LineString([(seg["x1"], seg["y1"]), (seg["x2"], seg["y2"])]).distance(blocker)
+        - seg["width"] / 2.0
+        for seg in result["segments"]
+    ]
+    distances.extend(
+        Point(via["x"], via["y"]).distance(blocker) - via["diameter"] / 2.0
+        for via in result.get("vias", [])
+    )
+    assert distances
+    return min(distances)
+
+
+_ROUND_CAP_TRACK_START = (40.0, 30.42338834764832)
+_ROUND_CAP_TRACK_END = (41.0, 31.42338834764832)
+
+
+def _round_cap_clearance_board(tmp_path, name: str = "round_cap", *, wall: bool = False) -> Path:
+    """No-pro board whose direct route passes 0.1734 mm (true round-cap
+    edge distance) from a 45-degree foreign track endpoint; the old
+    flat-ended obstacle model saw 0.21 mm and routed straight through it.
+
+    The tiny anchor pad pins the foreign track endpoint so the PNS cannot
+    simply shove the track away; with ``wall=True`` a foreign-net pad spans
+    the board vertically so no compliant route exists.
+    """
+    if wall:
+        extra = (
+            '\t(footprint "WALL"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 40.0 30.0 0.0)\n"
+            '\t\t(property "Reference" "U1")\n'
+            '\t\t(pad "1" smd rect\n'
+            "\t\t\t(at 0.0 0.0)\n"
+            "\t\t\t(size 2.0 30.0)\n"
+            '\t\t\t(layers "F.Cu" "F.Mask")\n'
+            '\t\t\t(net "OBS")\n'
+            "\t\t)\n"
+            "\t)\n"
+        )
+    else:
+        extra = (
+            '\t(footprint "ANCHOR"\n'
+            '\t\t(layer "F.Cu")\n'
+            "\t\t(at 40.0 30.42338834764832 0.0)\n"
+            '\t\t(property "Reference" "U1")\n'
+            '\t\t(pad "1" smd rect\n'
+            "\t\t\t(at 0.0 0.0)\n"
+            "\t\t\t(size 0.02 0.02)\n"
+            '\t\t\t(layers "F.Cu" "F.Mask")\n'
+            '\t\t\t(net "OBS")\n'
+            "\t\t)\n"
+            "\t)\n"
+            "\t(segment (start 40.0 30.42338834764832) "
+            "(end 41.0 31.42338834764832) "
+            '(width 0.25) (layer "F.Cu") (net "OBS"))\n'
+        )
+    board = tmp_path / f"{name}.kicad_pcb"
+    board.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "test")\n'
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(31 "B.Cu" signal)\n'
+        '\t\t(44 "Edge.Cuts" user)\n'
+        "\t)\n"
+        '\t(footprint "R"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 30.0 30.0 0.0)\n"
+        '\t\t(property "Reference" "R1")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0.0 0.0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "SIG")\n'
+        "\t\t)\n"
+        "\t)\n"
+        '\t(footprint "C"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 50.0 30.0 0.0)\n"
+        '\t\t(property "Reference" "C1")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0.0 0.0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "SIG")\n'
+        "\t\t)\n"
+        "\t)\n"
+        f"{extra}"
+        "\t(gr_rect\n"
+        "\t\t(start 20.0 20.0)\n"
+        "\t\t(end 60.0 40.0)\n"
+        "\t\t(stroke (width 0.1) (type solid))\n"
+        "\t\t(fill none)\n"
+        '\t\t(layer "Edge.Cuts")\n'
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return board
+
+
+def _min_clearance_to_round_track(
+    result: dict,
+    start: tuple[float, float],
+    end: tuple[float, float],
+    width: float,
+) -> float:
+    """Edge-to-edge distance from result copper to a round-capped track."""
+    from shapely.geometry import LineString
+
+    obstacle = LineString([start, end]).buffer(width / 2.0, cap_style="round", quad_segs=512)
+    distances = [
+        LineString([(seg["x1"], seg["y1"]), (seg["x2"], seg["y2"])])
+        .buffer(seg["width"] / 2.0, cap_style="round", quad_segs=512)
+        .distance(obstacle)
+        for seg in result["segments"]
+    ]
+    assert distances
+    return min(distances)
+
+
+def _mcp_result_payload(result) -> dict:
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, dict):
+        return structured
+    data = getattr(result, "data", None)
+    if isinstance(data, dict):
+        return data
+    for block in getattr(result, "content", []) or []:
+        text = getattr(block, "text", None)
+        if text:
+            return json.loads(text)
+    raise AssertionError(f"unexpected MCP call result: {result!r}")
 
 
 @pytest.fixture
@@ -633,6 +829,32 @@ class TestPcbRouteOptions:
             )
         )
 
+    def test_manual_pad_to_pad_clearance_default_and_explicit_propagation(
+        self, tools, routable_board, monkeypatch
+    ):
+        """Manual pad-to-pad keeps ``RouteRequest.clearance=None`` by
+        default (design-rule lookup) and forwards an explicit clearance."""
+        from kcaa.router.router import RouteRequest
+        from kcaa.tools import pcb_routing_tools as routing_tools
+
+        calls: list[RouteRequest] = []
+        real = routing_tools.auto_route_pair
+
+        def spy(req, *args, **kwargs):
+            calls.append(req)
+            return real(req, *args, **kwargs)
+
+        monkeypatch.setattr(routing_tools, "auto_route_pair", spy)
+        default = self._route(tools, routable_board, dry_run=True)
+        assert "error" not in default, default
+        assert len(calls) == 1
+        assert calls[0].clearance is None
+
+        explicit = self._route(tools, routable_board, dry_run=True, clearance=0.3)
+        assert "error" not in explicit, explicit
+        assert len(calls) == 2
+        assert calls[1].clearance == pytest.approx(0.3)
+
     def test_options_none_defaults_to_mitered45(self, tools, routable_board):
         """Omitting ``options`` routes with the fixed mitered45 corner
         shape: the unobstructed single-layer PNS skeleton emits plain
@@ -687,6 +909,369 @@ class TestPcbRouteOptions:
         assert wet["segment_count"] > 0
         assert wet["backup_path"] is not None
         assert open(routable_board, "rb").read() != before
+
+
+class TestManualExplicitClearance:
+    """Issue #561: manual pad-to-pad explicit clearance floor/fallback."""
+
+    _BASE_ARGS = {
+        "ref_a": "R1",
+        "pad_a": "1",
+        "ref_b": "C1",
+        "pad_b": "1",
+        "net": "VCC",
+        "ctx": None,
+    }
+
+    def _call(self, tools, board, **kwargs):
+        params = dict(self._BASE_ARGS, pcb_path=board)
+        params.update(kwargs)
+        return _run(tools["pcb_route_pad_to_pad"](**params))
+
+    @pytest.mark.parametrize("algorithm", ["pns", "astar"])
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_no_pro_board_routes_with_width_and_clearance(
+        self, tools, tmp_path, isolated_project_search, algorithm, dry_run
+    ):
+        from kcaa.router.length import pads_connected
+
+        board = _no_pro_board(tmp_path, name=f"no_pro_{algorithm}_{dry_run}")
+        assert not board.with_suffix(".kicad_pro").exists()
+        before = board.read_bytes()
+        result = self._call(
+            tools,
+            str(board),
+            width=0.25,
+            algorithm=algorithm,
+            dry_run=dry_run,
+            clearance=0.2,
+        )
+        assert "error" not in result, result
+        assert result["algorithm"] == algorithm
+        assert result["segment_count"] > 0
+        assert result["dry_run"] is dry_run
+        if dry_run:
+            assert result["backup_path"] is None
+            assert board.read_bytes() == before
+            assert not os.path.exists(str(board) + ".bak")
+        else:
+            assert result["backup_path"] is not None
+            assert Path(result["backup_path"]).read_bytes() == before
+            assert board.read_bytes() != before
+            assert pads_connected(str(board), "VCC", ("R1", "1"), ("C1", "1")) is True
+
+    def test_no_pro_board_explicit_clearance_governs_route_geometry(
+        self, tools, tmp_path, isolated_project_search
+    ):
+        board = _clearance_blocked_board(tmp_path, name="no_pro_blocked", project_clearance=0.2)
+        Path(board).with_suffix(".kicad_pro").unlink()
+        result = self._call(
+            tools,
+            board,
+            width=0.2,
+            algorithm="pns",
+            clearance=0.3,
+        )
+        assert "error" not in result, result
+        assert _min_edge_clearance_to_blocker(result) >= 0.28
+
+    def test_no_pro_board_without_clearance_stays_actionable(
+        self, tools, tmp_path, isolated_project_search
+    ):
+        board = _no_pro_board(tmp_path, name="no_pro_missing")
+        before = board.read_bytes()
+        result = self._call(tools, str(board), width=0.25, algorithm="pns")
+        assert "error" in result, result
+        msg = result["error"]
+        assert "Cannot determine clearance" in msg
+        assert "clearance=" in msg
+        assert "pcb_route_pad_to_pad" in msg
+        assert "pcb_route_points" in msg
+        assert "options.clearance_mm" in msg
+        assert "pcb_route_plan" in msg
+        assert "pcb_route_replan" in msg
+        assert board.read_bytes() == before
+        assert not os.path.exists(str(board) + ".bak")
+
+    @pytest.mark.parametrize(
+        ("project_clearance", "explicit_clearance"),
+        [(0.2, 0.3), (0.2, 0.1)],
+    )
+    def test_project_rules_and_explicit_clearance_use_max(
+        self, tools, tmp_path, project_clearance, explicit_clearance
+    ):
+        board = _clearance_blocked_board(
+            tmp_path, name=f"precedence_{explicit_clearance}", project_clearance=project_clearance
+        )
+        result = self._call(
+            tools,
+            board,
+            width=0.2,
+            algorithm="pns",
+            clearance=explicit_clearance,
+        )
+        assert "error" not in result, result
+        expected = max(project_clearance, explicit_clearance)
+        assert _min_edge_clearance_to_blocker(result) >= expected - 0.02
+
+    @pytest.mark.parametrize(
+        "pro_text",
+        [
+            "{not valid json",
+            json.dumps({"board": {"design_settings": {"rules": {"min_clearance": "oops"}}}}),
+        ],
+    )
+    def test_malformed_project_with_explicit_clearance_fails_loudly(
+        self, tools, tmp_path, pro_text
+    ):
+        board = _no_pro_board(tmp_path, name="malformed")
+        board.with_suffix(".kicad_pro").write_text(pro_text, encoding="utf-8")
+        before = board.read_bytes()
+        result = self._call(
+            tools,
+            str(board),
+            width=0.25,
+            algorithm="pns",
+            clearance=0.2,
+        )
+        assert "error" in result, result
+        assert "project file is malformed" in result["error"]
+        assert board.read_bytes() == before
+        assert not os.path.exists(str(board) + ".bak")
+
+    def test_missing_design_rules_section_uses_explicit_clearance(
+        self, tools, tmp_path, isolated_project_search
+    ):
+        from kcaa.router.length import pads_connected
+
+        board = _no_pro_board(tmp_path, name="missing_rules")
+        board.with_suffix(".kicad_pro").write_text(
+            json.dumps({"net_settings": {}}), encoding="utf-8"
+        )
+        before = board.read_bytes()
+        result = self._call(
+            tools,
+            str(board),
+            width=0.25,
+            algorithm="pns",
+            clearance=0.2,
+        )
+        assert "error" not in result, result
+        assert result["segment_count"] > 0
+        assert board.read_bytes() != before
+        assert pads_connected(str(board), "VCC", ("R1", "1"), ("C1", "1")) is True
+
+    @pytest.mark.parametrize("bad", [0, -0.1, float("nan"), float("inf"), True, False, "0.2"])
+    def test_invalid_clearance_rejected_before_lock_or_write(
+        self, tools, routable_board, monkeypatch, bad
+    ):
+        from kcaa.tools import pcb_routing_tools as routing_tools
+
+        def _fail_lock(*args, **kwargs):
+            raise AssertionError("invalid clearance must be rejected before board lock")
+
+        monkeypatch.setattr(routing_tools, "route_lock_for", _fail_lock)
+        before = Path(routable_board).read_bytes()
+        result = self._call(
+            tools,
+            routable_board,
+            width=0.2,
+            algorithm="pns",
+            clearance=bad,
+        )
+        assert "error" in result, result
+        assert "clearance must be a positive finite number" in result["error"]
+        assert Path(routable_board).read_bytes() == before
+        assert not os.path.exists(routable_board + ".bak")
+
+
+class TestManualExplicitClearanceRoundCap:
+    """Issue #568: explicit clearance must cover round track end caps."""
+
+    _BASE_ARGS = {
+        "ref_a": "R1",
+        "pad_a": "1",
+        "ref_b": "C1",
+        "pad_b": "1",
+        "net": "SIG",
+        "ctx": None,
+    }
+
+    def _call(self, tools, board, **kwargs):
+        params = dict(self._BASE_ARGS, pcb_path=str(board))
+        params.update(kwargs)
+        return _run(tools["pcb_route_pad_to_pad"](**params))
+
+    def test_no_pro_explicit_clearance_enforced_against_track_round_cap(
+        self, tools, tmp_path, isolated_project_search
+    ):
+        board = _round_cap_clearance_board(tmp_path)
+        assert not board.with_suffix(".kicad_pro").exists()
+        before = board.read_bytes()
+        result = self._call(tools, board, width=0.25, algorithm="pns", clearance=0.2)
+        assert "error" not in result, result
+        assert result.get("shoved") == []
+        clearance = _min_clearance_to_round_track(
+            result, _ROUND_CAP_TRACK_START, _ROUND_CAP_TRACK_END, 0.25
+        )
+        assert clearance >= 0.2 - 1e-6, result
+        assert board.read_bytes() != before
+        assert result["backup_path"] is not None
+
+    def test_impossible_route_fails_structured_and_writes_nothing(
+        self, tools, tmp_path, isolated_project_search
+    ):
+        board = _round_cap_clearance_board(tmp_path, name="round_cap_wall", wall=True)
+        before = board.read_bytes()
+        result = self._call(tools, board, width=0.25, algorithm="pns", clearance=0.2)
+        assert "error" in result, result
+        assert "No obstacle-avoiding path" in result["error"]
+        assert board.read_bytes() == before
+        assert not os.path.exists(str(board) + ".bak")
+
+
+class TestManualClearanceMcpBoundary:
+    """The real server schema advertises optional clearance and calls it."""
+
+    def test_schema_and_mcp_call_admit_optional_clearance(
+        self, tmp_path, isolated_project_search, monkeypatch
+    ):
+        from fastmcp import Client
+
+        from kcaa.server import create_server
+
+        monkeypatch.delenv("KICAD_MCP_PROFILE", raising=False)
+        board = _no_pro_board(tmp_path, name="mcp_clearance")
+        before = board.read_bytes()
+
+        async def scenario():
+            server = create_server(profile="plugin")
+            listed = {tool.name: tool for tool in await server.list_tools()}
+            for name in ("pcb_route_pad_to_pad", "pcb_route_points"):
+                schema = listed[name].to_mcp_tool().inputSchema
+                assert "clearance" not in schema.get("required", [])
+                prop = schema["properties"]["clearance"]
+                branches = prop.get("anyOf") or prop.get("oneOf") or [prop]
+                types = {branch.get("type") for branch in branches}
+                assert {"number", "null"} <= types, (name, prop)
+                assert prop.get("default", "missing") is None, (name, prop)
+
+            async with Client(server) as client:
+                pad_result = await client.call_tool(
+                    "pcb_route_pad_to_pad",
+                    {
+                        "pcb_path": str(board),
+                        "ref_a": "R1",
+                        "pad_a": "1",
+                        "ref_b": "C1",
+                        "pad_b": "1",
+                        "net": "VCC",
+                        "width": 0.25,
+                        "algorithm": "pns",
+                        "clearance": 0.2,
+                        "dry_run": True,
+                    },
+                )
+                pad_payload = _mcp_result_payload(pad_result)
+                assert "error" not in pad_payload, pad_payload
+                assert pad_payload["segment_count"] > 0
+                assert pad_payload["dry_run"] is True
+
+                points_result = await client.call_tool(
+                    "pcb_route_points",
+                    {
+                        "pcb_path": str(board),
+                        "net": "VCC",
+                        "start": {"x": 29.5, "y": 30.0, "layer": "F.Cu"},
+                        "end": {"x": 60.0, "y": 39.5, "layer": "F.Cu"},
+                        "width": 0.25,
+                        "algorithm": "pns",
+                        "clearance": 0.2,
+                        "dry_run": True,
+                    },
+                )
+                points_payload = _mcp_result_payload(points_result)
+                assert "error" not in points_payload, points_payload
+                assert points_payload["segment_count"] > 0
+
+        asyncio.run(scenario())
+        assert board.read_bytes() == before
+        assert not os.path.exists(str(board) + ".bak")
+
+    def test_mcp_boundary_rejects_bool_and_string_zero_structured(
+        self, tmp_path, routable_board, isolated_project_search, monkeypatch
+    ):
+        from fastmcp import Client
+        from fastmcp.exceptions import ToolError
+
+        from kcaa.server import create_server
+
+        monkeypatch.delenv("KICAD_MCP_PROFILE", raising=False)
+        board = _no_pro_board(tmp_path, name="mcp_boundary")
+        before = board.read_bytes()
+        project_before = Path(routable_board).read_bytes()
+
+        calls = {
+            "pcb_route_pad_to_pad": {
+                "pcb_path": str(board),
+                "ref_a": "R1",
+                "pad_a": "1",
+                "ref_b": "C1",
+                "pad_b": "1",
+                "net": "VCC",
+                "width": 0.25,
+                "algorithm": "pns",
+                "dry_run": True,
+            },
+            "pcb_route_points": {
+                "pcb_path": str(board),
+                "net": "VCC",
+                "start": {"x": 29.5, "y": 30.0, "layer": "F.Cu"},
+                "end": {"x": 60.0, "y": 39.5, "layer": "F.Cu"},
+                "width": 0.25,
+                "algorithm": "pns",
+                "dry_run": True,
+            },
+        }
+
+        async def scenario():
+            server = create_server(profile="plugin")
+            async with Client(server) as client:
+                for name, base in calls.items():
+                    for invalid in (True, False, "0.2"):
+                        with pytest.raises(ToolError) as excinfo:
+                            await client.call_tool(name, {**base, "clearance": invalid})
+                        msg = str(excinfo.value)
+                        assert "clearance" in msg, (name, invalid, msg)
+                        assert (
+                            "validation error" in msg.lower()
+                            or "Input should be a valid number" in msg
+                        ), (name, invalid, msg)
+
+                    zero_result = await client.call_tool(name, {**base, "clearance": 0})
+                    zero_payload = _mcp_result_payload(zero_result)
+                    assert "clearance must be a positive finite number" in zero_payload.get(
+                        "error", ""
+                    ), (name, zero_payload)
+
+                for name, base in calls.items():
+                    project_call = dict(base, pcb_path=routable_board)
+                    for clearance_arg in ({}, {"clearance": None}):
+                        result = await client.call_tool(name, {**project_call, **clearance_arg})
+                        payload = _mcp_result_payload(result)
+                        assert "error" not in payload, (
+                            name,
+                            clearance_arg,
+                            payload,
+                        )
+                        assert payload["segment_count"] > 0
+                        assert payload["dry_run"] is True
+
+        asyncio.run(scenario())
+        assert board.read_bytes() == before
+        assert Path(routable_board).read_bytes() == project_before
+        assert not os.path.exists(str(board) + ".bak")
+        assert not os.path.exists(routable_board + ".bak")
 
 
 class TestPcbRouteStrategy:
@@ -1894,3 +2479,80 @@ class TestRouteFailurePayload:
         assert board.read_bytes() == before
         assert os.stat(board).st_mtime_ns == mtime
         assert not Path(str(board) + ".bak").exists()
+
+
+# ---------------------------------------------------------------------------
+# Single-net byte-for-byte golden
+# ---------------------------------------------------------------------------
+
+_GOLDEN_BOARD = os.path.join(FIXTURE_DIR, "single_net_route_golden.kicad_pcb")
+
+
+def _golden_fixture(tmp_path):
+    """The golden comparison board: a checked-in KiCad 10 fixture plus pro."""
+    board = tmp_path / "golden.kicad_pcb"
+    shutil.copy(BOARD_FIXTURE, board)
+    pro = tmp_path / "golden.kicad_pro"
+    pro.write_text(_CLEAR_PRO, encoding="utf-8")
+    return str(board)
+
+
+class TestArcCopperResolution:
+    def test_new_copper_shapes_arc_uses_track_quad_segs(self):
+        from shapely.geometry import LineString
+
+        from kcaa.router.path_postprocess import OutputArc
+        from kcaa.router.pns.direction45 import ArcSeg
+        from kcaa.tools.pcb_routing_tools import _new_copper_shapes
+
+        arc = OutputArc(
+            start=(0.0, 0.0),
+            mid=(1.0, 1.0),
+            end=(2.0, 0.0),
+            width=0.3,
+            layer="F.Cu",
+            net="VCC",
+        )
+        shapes = _new_copper_shapes([], [arc], [], ["F.Cu"])
+        assert len(shapes) == 1
+        net, layer, kind, shape = shapes[0]
+        assert (net, layer, kind) == ("VCC", "F.Cu", "track")
+        sample = ArcSeg(start=(0.0, 0.0), mid=(1.0, 1.0), end=(2.0, 0.0), radius=1.0).as_polyline(
+            n=16
+        )
+        expected = LineString(sample).buffer(0.15, cap_style="round", quad_segs=32)
+        assert shape.equals_exact(expected, 1e-9)
+
+
+class TestSingleNetGolden:
+    """The pair work must not perturb single-net routing output at all.
+
+    The golden board was produced by the same call with the same fixture
+    on the commit this branch forked from; any byte difference is a
+    regression in the single-net path.
+    """
+
+    def test_single_net_route_matches_base_golden(self, tools, tmp_path, monkeypatch):
+        monkeypatch.delenv("KICAD_MCP_RENDER_ROUTE_PNG", raising=False)
+        board = _golden_fixture(tmp_path)
+
+        result = _run(
+            tools["pcb_route_pad_to_pad"](
+                pcb_path=board,
+                ref_a="R1",
+                pad_a="1",
+                ref_b="C1",
+                pad_b="1",
+                net="VCC",
+                ctx=None,
+                width=0.2,
+                algorithm="pns",
+            )
+        )
+
+        assert "error" not in result
+        with open(board, "rb") as fh:
+            written = fh.read()
+        with open(_GOLDEN_BOARD, "rb") as fh:
+            golden = fh.read()
+        assert written == golden, "single-net routing output drifted from the base tree"

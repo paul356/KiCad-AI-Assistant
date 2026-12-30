@@ -146,7 +146,7 @@ automated review/steering loop future
   router routes one net at a time over a world model (obstacles →
   visibility graph → A*), but nothing inspects the routed result or
   steers the router mid-flight. A congested corridor, a via farm or a
-  detour net is only caught afterwards by DRC (`run_drc_via_ipc`).
+  detour net is only caught afterwards by DRC (`run_drc_check`).
 - Raster feedback is implemented: `export_pcb_layer_image`
   (`kcaa/tools/render_board_tools.py`) returns an Image MCP content
   block for vision-capable models (`return report_text,
@@ -193,7 +193,7 @@ automated review/steering loop future
   settings-driven (`llm_supports_vision`), and the automated
   review/steering loop (fix items 2–4) is not implemented yet.
 - Visual review is a *hint*, not geometry truth — final acceptance must
-  stay with `run_drc_via_ipc`; the summary is a heuristic gate, not a
+  stay with `run_drc_check`; the summary is a heuristic gate, not a
   validation path.
 
 #### Validation
@@ -354,8 +354,8 @@ had it (separate, still-open improvement).
 
 #### Symptom
 
-The schematic wire-routing tools (`kcaa/tools/wire_edit_tools.py`:
-`connect_points_with_wire`, `add_wire_to_schematic`, `connect_pins_with_wire`)
+The removed schematic pair-wire tools (`kcaa/tools/wire_edit_tools.py`;
+superseded by #497's `schematic_plan_wiring` / `schematic_apply_wiring_plan`)
 build their obstacle set from only three kinds of geometry:
 
 - `_collect_existing_wires` — existing wire segments,
@@ -363,7 +363,7 @@ build their obstacle set from only three kinds of geometry:
 - `_collect_pin_symbol_stubs` — pin stub lines.
 
 **Labels never appear in the obstacle set.** `label` occurs in the file
-only in `connect_points_with_wire`'s docstring, as an optional *endpoint*
+only in the removed wire tool's docstring, as an optional *endpoint*
 input ("e.g. a net label position") — never as a path obstacle. The same
 holds for power-symbol tips (they are covered only because they are also
 pins) and for existing junction dots: none are anchor points the router
@@ -388,7 +388,7 @@ avoids.
 A candidate route that passes **through** a label anchor (not at an
 endpoint) merges that label's net with the new wire's net in KiCad —
 an unintended short or a silently renamed net. The same applies to
-power-symbol tips and existing junction dots. `connect_points_with_wire`
+power-symbol tips and existing junction dots. The removed pair-wire router
 using a label position as a *deliberate* endpoint should stay allowed,
 but the tools have no way to distinguish (no anchor check at all).
 
@@ -503,8 +503,10 @@ retained per maintainer decision)
    optional but at least one required per entry), `set_footprint_property`
    (`property_name` + `value`).  Targets may carry different values in one
    call.  One parse + one save per call, single `.bak`.  Per-target results
-   in `results[]`; partial-apply semantics (successful targets saved,
-   failures keep their per-ref error — per `docs/plugin/mutation_safety.md`).
+   in `results[]`; partial-apply semantics for placement collisions
+   (successful targets saved, failures keep their per-ref error — per
+   `docs/plugin/mutation_safety.md`).  Unknown references are validated
+   before any move and reject the whole batch with no file change.
    Duplicate references or unknown item fields are rejected.
    `set_net_class_rules` stays single-class.
 2. List tools stay lean (decided 2026-09-07 — filters/fields projection

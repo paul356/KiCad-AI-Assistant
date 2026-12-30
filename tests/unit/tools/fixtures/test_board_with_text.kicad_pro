@@ -1,0 +1,10 @@
+{
+  "board": {
+    "design_settings": {
+      "rules": {
+        "min_text_height": 0.8,
+        "min_text_thickness": 0.08
+      }
+    }
+  }
+}

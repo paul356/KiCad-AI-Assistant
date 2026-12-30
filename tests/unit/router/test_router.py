@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 import sexpdata
 
-from kcaa.router.path_postprocess import OutputSegment, OutputVia
+from kcaa.router.path_postprocess import OutputArc, OutputSegment, OutputVia
 from kcaa.router.router import (
     DesignRulesUnavailable,
     NetClassUnresolved,
@@ -37,19 +37,26 @@ from kcaa.router.router import (
     _default_track_width,
     _find_footprint,
     _find_pad_center,
+    _find_pad_net,
+    _find_pad_node,
     _find_pad_rotation,
     _find_pad_size,
     _get_pad_name,
     _layers_used,
+    _matching_pad_nodes,
+    _pad_layer_choice,
     _pad_layers,
     _pcb_layer_names,
     _project_file_for,
     _replace_pad_path,
+    _resolve_layers,
     _routing_layers,
     _same_net_pad_polygons,
     auto_route_pair,
     connect_with_via,
+    resolve_route_edge_clearance_mm,
 )
+from kcaa.router.via_check import ProposedVia, check_vias
 from kcaa.utils.pcb_sexp_utils import load_pcb
 
 # ---------------------------------------------------------------------------
@@ -153,21 +160,21 @@ def _min_pro_dict(
     track_width: float = 0.25,
     via_diameter: float = 0.6,
     via_drill: float = 0.3,
+    edge_clearance: float | None = None,
 ) -> dict:
     """Minimal .kicad_pro payload: design rules (min_clearance) + a Default
     netclass with track width and via sizing, so DRC lookups resolve for
     throwaway single-/double-layer test boards."""
+    rules = {
+        "min_clearance": clearance,
+        "min_track_width": track_width,
+        "min_via_size": via_diameter,
+        "min_through_drill": via_drill,
+    }
+    if edge_clearance is not None:
+        rules["min_copper_edge_clearance"] = edge_clearance
     return {
-        "board": {
-            "design_settings": {
-                "rules": {
-                    "min_clearance": clearance,
-                    "min_track_width": track_width,
-                    "min_via_size": via_diameter,
-                    "min_through_drill": via_drill,
-                }
-            }
-        },
+        "board": {"design_settings": {"rules": rules}},
         "net_settings": {
             "classes": [
                 {
@@ -313,6 +320,102 @@ def _fixture_pcb() -> str:
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"start_xy": (40.0, 45.0)}, "start_layer is required"),
+        ({"end_xy": (40.0, 45.0)}, "end_layer is required"),
+        ({"start_layer": "F.Cu"}, "start_layer is only valid"),
+        ({"end_layer": "F.Cu"}, "end_layer is only valid"),
+    ],
+)
+def test_virtual_endpoint_requires_a_matching_layer(kwargs, match) -> None:
+    """A coordinate endpoint and its explicit layer must be supplied together."""
+    req = RouteRequest(
+        pcb_path="unused",
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        **kwargs,
+    )
+    with pytest.raises(RouteFailure, match=match):
+        auto_route_pair(req)
+
+
+@pytest.mark.parametrize("layer", ["F.SilkS", "Edge.Cuts"])
+def test_virtual_endpoint_rejects_non_copper_layers(layer) -> None:
+    req = RouteRequest(
+        pcb_path=_fixture_pcb(),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        start_xy=(30.0, 30.0),
+        start_layer=layer,
+    )
+    with pytest.raises(RouteFailure, match="not a copper layer"):
+        auto_route_pair(req)
+
+
+def test_virtual_endpoint_rejects_non_finite_coordinates() -> None:
+    req = RouteRequest(
+        pcb_path="unused",
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        start_xy=(float("nan"), 30.0),
+        start_layer="F.Cu",
+    )
+    with pytest.raises(RouteFailure, match="finite"):
+        auto_route_pair(req)
+
+
+@pytest.mark.parametrize("xy", ["45", (40.0, 45.0, 50.0), (40.0,)])
+def test_virtual_endpoint_rejects_malformed_coordinates(xy) -> None:
+    """A coordinate must be a 2-element sequence, not a string or wrong arity."""
+    req = RouteRequest(
+        pcb_path="unused",
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        start_xy=xy,
+        start_layer="F.Cu",
+    )
+    with pytest.raises(RouteFailure, match="2-element"):
+        auto_route_pair(req)
+
+
+def test_auto_route_pair_routes_between_two_virtual_endpoints() -> None:
+    """Both ends can be Steiner branch coordinates: no pad lookup at all."""
+    req = RouteRequest(
+        pcb_path=_fixture_pcb(),
+        ref_a="#steiner",
+        pad_a="40.0,45.0",
+        ref_b="#steiner",
+        pad_b="50.0,45.0",
+        net="VCC",
+        width=0.25,
+        algorithm="pns",
+        start_xy=(40.0, 45.0),
+        end_xy=(50.0, 45.0),
+        start_layer="F.Cu",
+        end_layer="F.Cu",
+    )
+    result = auto_route_pair(req)
+    assert result.start == (40.0, 45.0)
+    assert result.end == (50.0, 45.0)
+    assert result.segments
+    assert all(segment.layer == "F.Cu" for segment in result.segments)
+
+
 def test_auto_route_pair_translates_pro_missing_into_route_failure(
     tmp_path: Path, isolated_project_search
 ) -> None:
@@ -340,12 +443,12 @@ def test_auto_route_pair_translates_pro_missing_into_route_failure(
     assert "width=" in msg  # the hint to pass width= explicitly
 
 
-def test_auto_route_pair_explicit_width_still_needs_pro_for_clearance(
+def test_auto_route_pair_explicit_width_still_needs_clearance_source(
     tmp_path: Path, isolated_project_search
 ) -> None:
-    """Clearance is no longer a request knob: even with width= passed
-    explicitly, a missing .kicad_pro blocks routing because clearance
-    always comes from the design rules."""
+    """Passing width= explicitly still needs a clearance source: with no
+    .kicad_pro and no explicit clearance, routing fails with an actionable
+    error that names both the request field and the plan option."""
     src = _fixture_pcb()
     dst = tmp_path / "board.kicad_pcb"
     dst.write_text(Path(src).read_text())
@@ -362,7 +465,268 @@ def test_auto_route_pair_explicit_width_still_needs_pro_for_clearance(
     )
     with pytest.raises(RouteFailure) as excinfo:
         auto_route_pair(req)
-    assert "clearance" in str(excinfo.value).lower()
+    msg = str(excinfo.value)
+    assert "clearance" in msg.lower()
+    assert "clearance=" in msg
+    assert "options.clearance_mm" in msg
+    assert "pcb_route_plan" in msg
+    assert "pcb_route_replan" in msg
+    assert "RouteRequest.clearance" in msg
+
+
+def test_auto_route_pair_routes_without_pro_using_explicit_clearance(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    """A board copied without its .kicad_pro routes when width and clearance
+    are explicit; the missing project no longer blocks Stage C."""
+    src = _fixture_pcb()
+    dst = tmp_path / "board.kicad_pcb"
+    dst.write_text(Path(src).read_text())
+    # Deliberately no .kicad_pro next to the board.
+
+    req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        clearance=0.2,
+    )
+    result = auto_route_pair(req)
+    assert result.segments
+
+
+def _write_round_cap_board(tmp_path: Path) -> str:
+    board = tmp_path / "round_cap_router.kicad_pcb"
+    board.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "test")\n'
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(31 "B.Cu" signal)\n'
+        '\t\t(44 "Edge.Cuts" user)\n'
+        "\t)\n"
+        '\t(footprint "R" (layer "F.Cu") (at 30.0 30.0 0.0) '
+        '(property "Reference" "R1")\n'
+        '\t\t(pad "1" smd rect (at 0.0 0.0) (size 0.5 0.5) '
+        '(layers "F.Cu" "F.Mask") (net "SIG"))\n'
+        "\t)\n"
+        '\t(footprint "C" (layer "F.Cu") (at 50.0 30.0 0.0) '
+        '(property "Reference" "C1")\n'
+        '\t\t(pad "1" smd rect (at 0.0 0.0) (size 0.5 0.5) '
+        '(layers "F.Cu" "F.Mask") (net "SIG"))\n'
+        "\t)\n"
+        '\t(footprint "ANCHOR" (layer "F.Cu") (at 40.0 30.42338834764832 0.0) '
+        '(property "Reference" "U1")\n'
+        '\t\t(pad "1" smd rect (at 0.0 0.0) (size 0.02 0.02) '
+        '(layers "F.Cu" "F.Mask") (net "OBS"))\n'
+        "\t)\n"
+        "\t(segment (start 40.0 30.42338834764832) "
+        "(end 41.0 31.42338834764832) "
+        '(width 0.25) (layer "F.Cu") (net "OBS"))\n'
+        "\t(gr_rect (start 20.0 20.0) (end 60.0 40.0) "
+        '(stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))\n'
+        ")\n",
+        encoding="utf-8",
+    )
+    return str(board)
+
+
+def test_auto_route_pair_pns_clearance_covers_track_round_cap(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    """Issue #568: the PNS engine and final audit must use round-capped
+    track copper, not a flat-ended rectangle, so a 45-degree track endpoint
+    keeps the full explicit clearance from the new route."""
+    from shapely.geometry import LineString
+
+    board = _write_round_cap_board(tmp_path)
+    req = RouteRequest(
+        pcb_path=board,
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="SIG",
+        width=0.25,
+        clearance=0.2,
+        algorithm="pns",
+    )
+    result = auto_route_pair(req)
+    obstacle = LineString([(40.0, 30.42338834764832), (41.0, 31.42338834764832)]).buffer(
+        0.125, cap_style="round", quad_segs=512
+    )
+    clearances = [
+        LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])
+        .buffer(seg.width / 2.0, cap_style="round", quad_segs=512)
+        .distance(obstacle)
+        for seg in result.segments
+    ]
+    assert result.shoved_tracks == []
+    assert clearances
+    assert min(clearances) >= 0.2 - 1e-6
+
+
+def test_auto_route_pair_uses_explicit_clearance_when_design_rules_section_missing(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    """A valid project with no design_rules section is the same explicit
+    fallback case as a missing project."""
+    src = _fixture_pcb()
+    dst = tmp_path / "board.kicad_pcb"
+    dst.write_text(Path(src).read_text())
+    (tmp_path / "board.kicad_pro").write_text(json.dumps({"net_settings": {}}))
+
+    req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        clearance=0.2,
+    )
+    result = auto_route_pair(req)
+    assert result.segments
+
+
+@pytest.mark.parametrize(
+    "pro_text",
+    [
+        "{not valid json",
+        "[1, 2, 3]",
+        '{"board": "corrupt"}',
+        '{"board": null}',
+        '{"board": {"design_settings": null}}',
+        '{"board": {"design_settings": {"rules": null}}}',
+        '{"board": {"design_settings": {"rules": {"min_clearance": "oops"}}}}',
+        '{"board": {"design_settings": {"rules": {"min_clearance": null}}}}',
+        '{"board": {"design_settings": {"rules": {"min_clearance": 0.2, '
+        '"min_copper_edge_clearance": "oops"}}}}',
+    ],
+)
+@pytest.mark.parametrize("explicit_clearance", [None, 0.2])
+def test_auto_route_pair_rejects_malformed_project(
+    tmp_path: Path,
+    isolated_project_search,
+    pro_text: str,
+    explicit_clearance: float | None,
+) -> None:
+    """A corrupt .kicad_pro is never silently bypassed by explicit clearance."""
+    src = _fixture_pcb()
+    dst = tmp_path / "board.kicad_pcb"
+    dst.write_text(Path(src).read_text())
+    (tmp_path / "board.kicad_pro").write_text(pro_text)
+
+    req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        clearance=explicit_clearance,
+    )
+    with pytest.raises(RouteFailure, match="project file is malformed"):
+        auto_route_pair(req)
+
+
+def test_auto_route_pair_rejects_invalid_utf8_project(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    """An unreadable non-UTF-8 .kicad_pro fails as malformed, not a raw decode error."""
+    src = _fixture_pcb()
+    dst = tmp_path / "board.kicad_pcb"
+    dst.write_text(Path(src).read_text())
+    (tmp_path / "board.kicad_pro").write_bytes(b"\xff\xfe\x00\x00")
+
+    req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        width=0.25,
+        clearance=0.2,
+    )
+    with pytest.raises(RouteFailure, match="project file is malformed"):
+        auto_route_pair(req)
+
+
+@pytest.mark.parametrize("bad", [0, -0.1, float("nan"), float("inf"), True, "0.2"])
+def test_auto_route_pair_rejects_invalid_explicit_clearance(bad) -> None:
+    req = RouteRequest(
+        pcb_path="unused",
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="VCC",
+        clearance=bad,
+    )
+    with pytest.raises(RouteFailure, match="clearance must be a positive finite number"):
+        auto_route_pair(req)
+
+
+def _make_clearance_blocked_board(tmp_path: Path, project_clearance: float) -> str:
+    pcb_path = Path(_make_clear_board(tmp_path))
+    _write_min_pro(pcb_path, clearance=project_clearance)
+    block = """\t(footprint "BLOCK"
+\t\t(layer "F.Cu")
+\t\t(at 46.0 32.0 0.0)
+\t\t(property "Reference" "U1")
+\t\t(pad "1" smd rect
+\t\t\t(at 0.0 0.0)
+\t\t\t(size 4.0 4.0)
+\t\t\t(layers "F.Cu" "F.Mask")
+\t\t\t(net "OTHER")
+\t\t)
+\t)
+"""
+    text = pcb_path.read_text()
+    pcb_path.write_text(text.replace("\t(gr_rect", block + "\t(gr_rect"))
+    return str(pcb_path)
+
+
+@pytest.mark.parametrize(
+    ("project_clearance", "explicit_clearance"),
+    [(0.1, 0.35), (0.35, 0.1)],
+)
+def test_explicit_clearance_precedence_uses_max(
+    tmp_path: Path, project_clearance: float, explicit_clearance: float
+) -> None:
+    """Project and explicit clearance combine as max(), never min().
+
+    The PNS walkaround must keep the larger value from the obstacle pad.
+    """
+    from shapely.geometry import LineString
+
+    pcb = _make_clearance_blocked_board(tmp_path, project_clearance)
+    result = auto_route_pair(
+        RouteRequest(
+            pcb_path=pcb,
+            ref_a="R1",
+            pad_a="1",
+            ref_b="C1",
+            pad_b="1",
+            net="VCC",
+            width=0.2,
+            clearance=explicit_clearance,
+            via_pairs=(),
+            algorithm="pns",
+        )
+    )
+    expected = max(project_clearance, explicit_clearance)
+    blocker = _rounded_square((46.0, 32.0), 4.0)
+    for seg in result.segments:
+        line = LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])
+        assert line.distance(blocker) >= expected - 0.01
 
 
 def test_final_path_drc_rejects_adjusted_geometry_violation() -> None:
@@ -1060,6 +1424,162 @@ def test_leg_boundary_merge_result_drives_the_emitted_segments(
     assert (mutilated.segments[0].x2, mutilated.segments[0].y2) == pytest.approx((40.0, 31.0))
 
 
+def _issue548_replanned_soft_corridor() -> dict:
+    """Short single-layer corridor whose anchors cut merged segments.
+
+    ``_soft_corridor_waypoints`` turns the 14 cell centres into 12 waypoint
+    gates.  PNS routes the chain as a staircase; the leg-boundary merge
+    collapses that staircase and ``_insert_collinear_anchors`` re-adds the
+    anchors as collinear split vertices, producing a replacement run longer
+    than the original node slice.
+    """
+    path = [(9 + i, 9 + int(i / 2)) for i in range(14)]
+    return {
+        "pitch_mm": 1.0,
+        "origin_mm": [20.0, 20.0],
+        "regions": [{"layer": "F.Cu", "col": col, "row": row} for col, row in path],
+        "allowed_layers": ["F.Cu"],
+        "preferred_layers": ["F.Cu"],
+        "via_budget": 0,
+        "soft_margin_mm": 1.0,
+        "via_preference": "minimize",
+    }
+
+
+def _make_issue548_anchor_split_board(tmp_path: Path) -> str:
+    pcb_path = tmp_path / "anchor_splice.kicad_pcb"
+    pcb_path.write_text(
+        """(kicad_pcb
+	(version 20260206)
+	(generator "test")
+	(layers
+		(0 "F.Cu" signal)
+		(44 "Edge.Cuts" user)
+	)
+	(net "VCC")
+	(footprint "R"
+		(layer "F.Cu")
+		(at 29.5 29.5 0.0)
+		(property "Reference" "R1")
+		(pad "1" smd rect
+			(at 0.0 0.0)
+			(size 0.5 0.5)
+			(layers "F.Cu" "F.Mask")
+			(net "VCC")
+		)
+	)
+	(footprint "C"
+		(layer "F.Cu")
+		(at 42.5 35.5 0.0)
+		(property "Reference" "C1")
+		(pad "1" smd rect
+			(at 0.0 0.0)
+			(size 0.5 0.5)
+			(layers "F.Cu" "F.Mask")
+			(net "VCC")
+		)
+	)
+	(gr_rect
+		(start 10.0 10.0)
+		(end 70.0 60.0)
+		(stroke (width 0.1) (type solid))
+		(fill none)
+		(layer "Edge.Cuts")
+	)
+)
+""",
+        encoding="utf-8",
+    )
+    _write_min_pro(pcb_path)
+    return str(pcb_path)
+
+
+def test_anchor_split_merge_replaces_longer_soft_corridor_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Anchor splits can make the merged run longer than the old node slice.
+
+    Regression for #548: splicing the merged polyline into the leg node list
+    must tolerate a replacement longer than ``nodes[start:stop+1]`` while
+    preserving endpoints, anchors, layer order and unique node ids.
+    """
+    import kcaa.router.router as router_module
+
+    corridor = _issue548_replanned_soft_corridor()
+    pcb = _make_issue548_anchor_split_board(tmp_path)
+    splice_lengths: list[tuple[int, int]] = []
+    real_replacement = getattr(router_module, "_merge_run_replacement", None)
+    if real_replacement is not None:
+
+        def recording_replacement(old_nodes, merged, layer, next_node_id):
+            replacement, next_id = real_replacement(old_nodes, merged, layer, next_node_id)
+            splice_lengths.append((len(old_nodes), len(merged)))
+            return replacement, next_id
+
+        monkeypatch.setattr(router_module, "_merge_run_replacement", recording_replacement)
+
+    postprocess_nodes: list[list] = []
+    real_postprocess = router_module.postprocess_path
+
+    def recording_postprocess(nodes, **kwargs):
+        postprocess_nodes.append(list(nodes))
+        return real_postprocess(nodes, **kwargs)
+
+    monkeypatch.setattr(router_module, "postprocess_path", recording_postprocess)
+
+    result = auto_route_pair(
+        RouteRequest(
+            pcb_path=pcb,
+            ref_a="R1",
+            pad_a="1",
+            ref_b="C1",
+            pad_b="1",
+            net="VCC",
+            width=0.2,
+            via_pairs=(),
+            algorithm="pns",
+            soft_corridor=corridor,
+        )
+    )
+
+    assert splice_lengths, "anchor-split merge splice did not run"
+    assert any(merged_len > old_len + 1 for old_len, merged_len in splice_lengths), (
+        f"fixture no longer produces a longer replacement: {splice_lengths}"
+    )
+    assert postprocess_nodes, "merged node list did not reach postprocess"
+    nodes = postprocess_nodes[0]
+    assert len(nodes) == splice_lengths[0][1]
+    node_ids = [node.node_id for node in nodes]
+    assert len(node_ids) == len(set(node_ids))
+    assert all(node.layer == "F.Cu" for node in nodes)
+    assert (nodes[0].x, nodes[0].y) == pytest.approx((29.5, 29.5))
+    assert (nodes[-1].x, nodes[-1].y) == pytest.approx((42.5, 35.5))
+
+    assert result.layers_used == ["F.Cu"]
+    assert result.vias == []
+    assert tuple(result.start) == pytest.approx((29.5, 29.5))
+    assert tuple(result.end) == pytest.approx((42.5, 35.5))
+
+    anchors = router_module._soft_corridor_waypoints(corridor)
+    assert anchors
+    emitted_pts = _route_polyline_sampled(result)
+    for anchor in anchors:
+        assert _point_polyline_distance(emitted_pts, tuple(anchor["pos"])) <= (
+            anchor["tol_mm"] + 1e-6
+        )
+
+    _check_segments_in_board(result.segments, (10.0, 10.0, 70.0, 60.0))
+    for segment in result.segments:
+        assert segment.layer == "F.Cu"
+        assert segment.width == pytest.approx(0.2)
+        dx = abs(segment.x2 - segment.x1)
+        dy = abs(segment.y2 - segment.y1)
+        assert dx < 1e-9 or dy < 1e-9 or abs(dx - dy) < 1e-9
+        assert math.hypot(dx, dy) >= 0.2 - 1e-9
+    for a, b, c in zip(emitted_pts, emitted_pts[1:], emitted_pts[2:]):
+        assert _turn_degrees(a, b, c) <= 45.0 + 1e-6
+
+
 def test_pad_entry_has_no_extra_corner_when_the_run_lands_on_the_pad_line(
     tmp_path: Path,
 ) -> None:
@@ -1160,6 +1680,86 @@ def test_check_segments_in_board_rejects_past_edge_without_pad_zone() -> None:
     with pytest.raises(RouteFailure) as excinfo:
         _check_segments_in_board(segs, (0.0, 0.0, 10.0, 10.0), pad_zones=[(9.9, 5.0, 1.0, 1.0)])
     assert "outside the Edge.Cuts boundary" in str(excinfo.value)
+
+
+def test_check_segments_in_board_enforces_edge_clearance() -> None:
+    """Post-check limits track copper edge (width/2 + edge clearance) from
+    Edge.Cuts; contact is legal, a smaller gap fails with board-edge detail."""
+    segs = [_seg(1.0, 0.5, 9.0, 0.5)]
+    # Required gap 0.125 + 0.5 = 0.625 > 0.5 -> rejected.
+    with pytest.raises(RouteFailure) as excinfo:
+        _check_segments_in_board(segs, (0.0, 0.0, 10.0, 10.0), edge_clearance=0.5)
+    assert "outside the Edge.Cuts boundary" in str(excinfo.value)
+    assert excinfo.value.detail["failure_kind"] == "board-edge"
+    assert excinfo.value.detail["constraint"] == "board_edge"
+    # Required gap 0.125 + 0.3 = 0.425 <= 0.5 -> accepted.
+    _check_segments_in_board(segs, (0.0, 0.0, 10.0, 10.0), edge_clearance=0.3)
+
+
+def test_check_segments_in_board_arc_audit_uses_true_curve_not_16_chords() -> None:
+    """A large-radius arc whose 16-chord sample stays inside the allowed box
+    while the true curve dips below the edge must be rejected."""
+    from shapely.geometry import box
+
+    from kcaa.router.world_model import _arc_to_line
+
+    radius = 10.0
+    sagitta = 0.02
+    step = 2.0 * math.acos(1.0 - sagitta / radius)
+    cx, cy = 50.0, 10.615  # true arc bottom at y=0.615 < 0.625 inset
+    start_angle = -math.pi / 2.0 - 7.5 * step
+    end_angle = start_angle + 16.0 * step
+    start = (cx + radius * math.cos(start_angle), cy + radius * math.sin(start_angle))
+    mid = (cx, cy - radius)
+    end = (cx + radius * math.cos(end_angle), cy + radius * math.sin(end_angle))
+    arc = OutputArc(start=start, mid=mid, end=end, width=0.25, layer="F.Cu", net="VCC")
+    allowed = box(0.625, 0.625, 99.375, 99.375)
+    assert allowed.covers(_arc_to_line(start, mid, end, n=16))
+    with pytest.raises(RouteFailure) as excinfo:
+        _check_segments_in_board([], (0.0, 0.0, 100.0, 100.0), edge_clearance=0.5, arcs=[arc])
+    assert excinfo.value.detail["failure_kind"] == "board-edge"
+    assert "Arc 0" in str(excinfo.value)
+
+
+def test_check_segments_in_board_enforces_edge_clearance_on_arcs() -> None:
+    arc = OutputArc(
+        start=(1.0, 0.5),
+        mid=(2.0, 0.5),
+        end=(3.0, 0.5),
+        width=0.25,
+        layer="F.Cu",
+        net="VCC",
+    )
+    with pytest.raises(RouteFailure) as excinfo:
+        _check_segments_in_board([], (0.0, 0.0, 10.0, 10.0), edge_clearance=0.5, arcs=[arc])
+    assert excinfo.value.detail["failure_kind"] == "board-edge"
+    assert "Arc 0" in str(excinfo.value)
+
+
+def test_check_segments_in_board_enforces_edge_clearance_around_openings() -> None:
+    from shapely.geometry import box
+
+    segs = [_seg(1.0, 5.0, 9.0, 5.0)]
+    with pytest.raises(RouteFailure) as excinfo:
+        _check_segments_in_board(
+            segs,
+            (0.0, 0.0, 10.0, 10.0),
+            edge_clearance=0.5,
+            openings=[box(4.0, 4.0, 6.0, 6.0)],
+        )
+    assert excinfo.value.detail["constraint"] == "board_edge"
+
+
+def test_check_segments_in_board_keeps_pad_zone_exemption_with_edge_clearance() -> None:
+    segs = [_seg(5.0, 5.0, 9.9, 5.0)]
+    # Board 0..10, inset 0.625 -> x max 9.375; the expanded pad zone around
+    # the edge-mounted endpoint pad still allows running onto the pad.
+    _check_segments_in_board(
+        segs,
+        (0.0, 0.0, 10.0, 10.0),
+        pad_zones=[(9.9, 5.0, 1.0, 1.0)],
+        edge_clearance=0.5,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1356,6 +1956,28 @@ def test_check_vias_in_board_degenerate_bbox():
     via = OutputVia(x=10.0, y=10.0, diameter=0.6, drill=0.3, layers=("F.Cu", "B.Cu"), net="VCC")
     with pytest.raises(RouteFailure, match="degenerate"):
         _check_vias_in_board([via], (10.0, 10.0, 10.0, 10.0))
+
+
+def test_check_vias_in_board_enforces_edge_clearance_radius_and_margin():
+    from shapely.geometry import box
+
+    via = OutputVia(x=0.7, y=5.0, diameter=0.6, drill=0.3, layers=("F.Cu", "B.Cu"), net="VCC")
+    # radius 0.3 + clearance 0.5 = 0.8 > 0.7 -> rejected.
+    with pytest.raises(RouteFailure, match="edge clearance") as excinfo:
+        _check_vias_in_board([via], (0.0, 0.0, 10.0, 10.0), edge_clearance=0.5)
+    assert excinfo.value.detail["failure_kind"] == "board-edge"
+    assert excinfo.value.detail["constraint"] == "board_edge"
+    # radius 0.3 + clearance 0.3 = 0.6 <= 0.7 -> accepted.
+    _check_vias_in_board([via], (0.0, 0.0, 10.0, 10.0), edge_clearance=0.3)
+    # Outline cutout clearance is enforced too.
+    with pytest.raises(RouteFailure) as excinfo:
+        _check_vias_in_board(
+            [OutputVia(x=5.0, y=5.0, diameter=0.6, drill=0.3, layers=("F.Cu", "B.Cu"), net="VCC")],
+            (0.0, 0.0, 10.0, 10.0),
+            edge_clearance=0.5,
+            openings=[box(4.0, 4.0, 6.0, 6.0)],
+        )
+    assert excinfo.value.detail["constraint"] == "board_edge"
 
 
 # ---------------------------------------------------------------------------
@@ -1694,6 +2316,220 @@ def test_duplicate_pad_name_resolves_to_layer_matching_pad(tmp_path: Path) -> No
     assert result.end == pytest.approx((64.0, 45.0), abs=0.1)
     assert result.layers_used == ["F.Cu", "B.Cu"]
     assert len(result.segments) > 0
+
+
+def _cross_layer_duplicate_pad_n1() -> str:
+    """N1: netless B.Cu pad declared before the net-'GND' F.Cu pad.
+
+    Both pads share number ``1``.  Net-aware lookups and routing must pick
+    the F.Cu GND pad at world (62, 45), never the netless B.Cu pad at
+    world (60, 45).
+    """
+    return (
+        "\n\t# ---- N1: cross-layer same-number pads; netless B.Cu first ----\n"
+        '\t(footprint "Test:Custom"\n'
+        '\t\t(layer "F.Cu")\n'
+        '\t\t(uuid "88888888-0000-0000-0000-000000000008")\n'
+        "\t\t(at 60.0 45.0 0.0)\n"
+        '\t\t(property "Reference" "N1")\n'
+        '\t\t(property "Value" "N1")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0.0 0.0)\n"
+        "\t\t\t(size 0.8 0.8)\n"
+        '\t\t\t(layers "B.Cu" "B.Mask")\n'
+        "\t\t)\n"
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 2.0 0.0)\n"
+        "\t\t\t(size 1.0 1.0)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "GND")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+
+
+def test_cross_layer_same_number_pad_net_preference_precedes_layer_filter(
+    tmp_path: Path,
+) -> None:
+    dst = _write_pns_board(tmp_path, _cross_layer_duplicate_pad_n1())
+    data = load_pcb(str(dst))
+    fp = _find_footprint(data, "N1")
+    assert fp is not None
+    assert len(_matching_pad_nodes(fp, "1")) == 2
+    assert len(_matching_pad_nodes(fp, "1", layer="F.Cu", net="GND")) == 1
+    assert _matching_pad_nodes(fp, "1", layer="B.Cu", net="GND") == []
+
+    # A net-matching pad on another layer must not fall back to the
+    # netless/foreign pad on the requested layer.
+    assert _find_pad_center(data, "N1", "1", "B.Cu", net="GND") is None
+    assert _find_pad_center(data, "N1", "1", "F.Cu", net="GND") == pytest.approx((62.0, 45.0))
+    assert _find_pad_size(data, "N1", "1", "B.Cu", net="GND") is None
+    assert _find_pad_size(data, "N1", "1", "F.Cu", net="GND") == (1.0, 1.0)
+    assert _find_pad_net(data, "N1", "1", "B.Cu", net="GND") is None
+    assert _find_pad_net(data, "N1", "1", "F.Cu", net="GND") == "GND"
+    assert _find_pad_node(data, "N1", "1", "B.Cu", net="GND") is None
+    node = _find_pad_node(data, "N1", "1", "F.Cu", net="GND")
+    assert node is not None
+    assert _clean_pad_size(node) == (1.0, 1.0)
+
+    # SMD net pad keeps its fixed F.Cu layer regardless of the hint; a
+    # virtual/Steiner endpoint chooses that same pad.
+    assert _pad_layer_choice(data, "N1", "1", "B.Cu", net="GND") == "F.Cu"
+    start_req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="#steiner",
+        pad_a="0",
+        ref_b="N1",
+        pad_b="1",
+        net="GND",
+        start_xy=(56.0, 45.0),
+        start_layer="F.Cu",
+        layer_hint="B.Cu",
+        width=0.25,
+    )
+    assert _resolve_layers(data, start_req) == ("F.Cu", "F.Cu")
+    end_req = RouteRequest(
+        pcb_path=str(dst),
+        ref_a="N1",
+        pad_a="1",
+        ref_b="#steiner",
+        pad_b="0",
+        net="GND",
+        end_xy=(56.0, 45.0),
+        end_layer="F.Cu",
+        layer_hint="B.Cu",
+        width=0.25,
+    )
+    assert _resolve_layers(data, end_req) == ("F.Cu", "F.Cu")
+
+    result = auto_route_pair(
+        RouteRequest(
+            pcb_path=str(dst),
+            ref_a="#steiner",
+            pad_a="0",
+            ref_b="N1",
+            pad_b="1",
+            net="GND",
+            start_xy=(56.0, 45.0),
+            start_layer="F.Cu",
+            layer_hint="B.Cu",
+            width=0.25,
+            algorithm="astar",
+        )
+    )
+    assert result.end == pytest.approx((62.0, 45.0), abs=0.1)
+    assert result.layers_used == ["F.Cu"]
+    assert len(result.segments) > 0
+    assert all(segment.layer == "F.Cu" for segment in result.segments)
+
+
+def _clean_pad_size(pad_node: list) -> tuple[float, float] | None:
+    for sub in pad_node:
+        if isinstance(sub, list) and sub and str(sub[0]) == "size" and len(sub) >= 3:
+            return float(sub[1]), float(sub[2])
+    return None
+
+
+def test_pending_layer_check_rejects_foreign_same_number_pad(tmp_path: Path) -> None:
+    dst = _write_pns_board(tmp_path, _cross_layer_duplicate_pad_n1())
+    with pytest.raises(
+        RouteFailure,
+        match=(
+            "anchor chain ends on layer 'B.Cu' but pad N1/1 is on 'F.Cu'; "
+            "add a via anchor that reaches the target layer"
+        ),
+    ):
+        auto_route_pair(
+            RouteRequest(
+                pcb_path=str(dst),
+                ref_a="R1",
+                pad_a="2",
+                ref_b="N1",
+                pad_b="1",
+                net="GND",
+                width=0.25,
+                algorithm="pns",
+                waypoints=[{"kind": "via", "pos": (45.0, 35.0), "to_layer": "B.Cu"}],
+            )
+        )
+
+
+def test_malformed_first_same_net_pad_skipped_by_all_pad_lookups(tmp_path: Path) -> None:
+    extra = (
+        "\n\t# ---- N1: malformed first same-net pad + valid later pad ----\n"
+        '\t(footprint "Test:Custom"\n'
+        '\t\t(layer "F.Cu")\n'
+        '\t\t(uuid "99999999-0000-0000-0000-000000000009")\n'
+        "\t\t(at 10.0 10.0 0.0)\n"
+        '\t\t(property "Reference" "N1")\n'
+        '\t\t(property "Value" "N1")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(size 0.9 0.9)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "GND")\n'
+        "\t\t)\n"
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 2.0 0.0 30.0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "GND")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+    dst = _write_pns_board(tmp_path, extra)
+    data = load_pcb(str(dst))
+
+    assert _find_pad_center(data, "N1", "1", net="GND") == pytest.approx((12.0, 10.0))
+    assert _find_pad_size(data, "N1", "1", "F.Cu", net="GND") == (0.5, 0.5)
+    assert _find_pad_rotation(data, "N1", "1", "F.Cu", net="GND") == pytest.approx(30.0)
+    assert _find_pad_net(data, "N1", "1", "F.Cu", net="GND") == "GND"
+    node = _find_pad_node(data, "N1", "1", "F.Cu", net="GND")
+    assert node is not None
+    assert _clean_pad_size(node) == (0.5, 0.5)
+    assert _find_pad_rotation(data, "N1", "1", "F.Cu", net="GND") == pytest.approx(30.0)
+
+    candidates = _collect_pad_candidates(data, "N1", "1", "F.Cu", net="GND")
+    assert len(candidates) == 1
+    center, size, net, layers, rot = candidates[0]
+    assert center == pytest.approx((12.0, 10.0))
+    assert size == (0.5, 0.5)
+    assert net == "GND"
+    assert "F.Cu" in layers
+    assert rot == pytest.approx(30.0)
+
+
+def test_find_footprint_prefers_padded_footprint_over_padless_duplicate_ref(
+    tmp_path: Path,
+) -> None:
+    extra = (
+        "\n\t# ---- D2: padless footprint sharing a reference with a real part ----\n"
+        '\t(footprint "Test:Empty"\n'
+        '\t\t(layer "F.Cu")\n'
+        '\t\t(uuid "aaaaaaaa-0000-0000-0000-000000000001")\n'
+        "\t\t(at 10.0 10.0 0.0)\n"
+        '\t\t(property "Reference" "D2")\n'
+        '\t\t(property "Value" "D2")\n'
+        "\t)\n"
+        '\t(footprint "Test:Custom"\n'
+        '\t\t(layer "F.Cu")\n'
+        '\t\t(uuid "aaaaaaaa-0000-0000-0000-000000000002")\n'
+        "\t\t(at 60.0 45.0 0.0)\n"
+        '\t\t(property "Reference" "D2")\n'
+        '\t\t(property "Value" "D2")\n'
+        '\t\t(pad "1" smd rect\n'
+        "\t\t\t(at 0.0 0.0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu" "F.Mask")\n'
+        '\t\t\t(net "GND")\n'
+        "\t\t)\n"
+        "\t)\n"
+    )
+    dst = _write_pns_board(tmp_path, extra)
+    data = load_pcb(str(dst))
+    fp = _find_footprint(data, "D2")
+    assert fp is not None
+    assert any(isinstance(child, list) and child and str(child[0]) == "pad" for child in fp)
+    assert _find_pad_center(data, "D2", "1", "F.Cu", net="GND") == pytest.approx((60.0, 45.0))
 
 
 def test_same_named_multi_pad_retries_blocked_first_candidate(tmp_path: Path) -> None:
@@ -2212,9 +3048,24 @@ def test_board_bbox_includes_footprint_edge_cuts_profile(tmp_path: Path) -> None
     assert bbox == (20.0, 20.0, 70.0, 64.0)
 
 
-def test_auto_route_pair_reaches_pad_in_footprint_drawn_bay(tmp_path: Path) -> None:
+def test_world_model_board_shape_includes_footprint_drawn_bay(tmp_path: Path) -> None:
+    """The physical board shape merges the footprint-drawn bay into the
+    main Edge.Cuts face while the max-area outline still excludes it."""
+    from kcaa.router.world_model import build_world_model
+
+    dst = _board_with_bay_connector(tmp_path)
+    world = build_world_model(str(dst))
+    assert world.board_outline is not None
+    assert world.board_outline.bounds == pytest.approx((20.0, 20.0, 70.0, 60.0))
+    assert world.board_shape is not None
+    assert world.board_shape.bounds == pytest.approx((20.0, 20.0, 70.0, 64.0))
+    assert world.board_shape.area > world.board_outline.area
+
+
+@pytest.mark.parametrize("algorithm", ["astar", "pns"])
+def test_auto_route_pair_reaches_pad_in_footprint_drawn_bay(tmp_path: Path, algorithm: str) -> None:
     """A route into a pad sitting in a footprint-drawn bay (above the gr-only
-    outline) must pass the board-bounds check once the outline includes the
+    outline) must succeed on both A* and PNS once board_shape includes the
     footprint Edge.Cuts profile."""
     dst = _board_with_bay_connector(tmp_path)
     req = RouteRequest(
@@ -2226,6 +3077,8 @@ def test_auto_route_pair_reaches_pad_in_footprint_drawn_bay(tmp_path: Path) -> N
         net="VCC",
         # R1/1 SMD F.Cu → X1/T THT; both share F.Cu → single-layer.
         width=0.25,
+        algorithm=algorithm,
+        via_pairs=(),
     )
     result = auto_route_pair(req)
     assert result.end == pytest.approx((64.0, 62.0), abs=0.02)
@@ -4570,6 +5423,276 @@ def test_astar_routes_inward_from_pad_on_board_edge(tmp_path: Path) -> None:
             assert -0.001 <= y <= 30.001
 
 
+def _make_edge_clearance_board(
+    tmp_path: Path,
+    *,
+    board_height: float = 20.0,
+    pad_y: float = 0.3,
+    project_edge: float | None = 0.5,
+    pad_b_layer: str = "F.Cu",
+) -> str:
+    pcb = f"""(kicad_pcb
+	(version 20260206)
+	(generator "test")
+	(layers
+		(0 "F.Cu" signal)
+		(31 "B.Cu" signal)
+		(44 "Edge.Cuts" user)
+	)
+	(net "VCC")
+	(footprint "R"
+		(layer "F.Cu")
+		(at 4.0 {pad_y} 0.0)
+		(property "Reference" "R1")
+		(pad "1" smd rect
+			(at 0.0 0.0)
+			(size 0.5 0.5)
+			(layers "F.Cu" "F.Mask")
+			(net "VCC")
+		)
+	)
+	(footprint "R"
+		(layer "{pad_b_layer}")
+		(at 16.0 {pad_y} 0.0)
+		(property "Reference" "R2")
+		(pad "1" smd rect
+			(at 0.0 0.0)
+			(size 0.5 0.5)
+			(layers "{pad_b_layer}" "{"F.Mask" if pad_b_layer == "F.Cu" else "B.Mask"}")
+			(net "VCC")
+		)
+	)
+	(gr_rect
+		(start 0.0 0.0)
+		(end 20.0 {board_height})
+		(stroke (width 0.1) (type solid))
+		(fill none)
+		(layer "Edge.Cuts")
+	)
+)
+"""
+    path = tmp_path / "edge_clearance.kicad_pcb"
+    path.write_text(pcb)
+    if project_edge is not None:
+        _write_min_pro(path, edge_clearance=project_edge)
+    return str(path)
+
+
+def test_resolve_route_edge_clearance_mm_precedence(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    pcb = tmp_path / "board.kicad_pcb"
+    pcb.write_text("(kicad_pcb)\n")
+    assert resolve_route_edge_clearance_mm(str(pcb)) == 0.5
+    assert resolve_route_edge_clearance_mm(str(pcb), 0.8) == 0.8
+    assert resolve_route_edge_clearance_mm(str(pcb), 0.0) == 0.0
+
+    pro = tmp_path / "board.kicad_pro"
+    pro.write_text(
+        json.dumps({"board": {"design_settings": {"rules": {"min_copper_edge_clearance": 0.3}}}})
+    )
+    assert resolve_route_edge_clearance_mm(str(pcb)) == 0.3
+    # Explicit can raise the rule but never weaken project design rules.
+    assert resolve_route_edge_clearance_mm(str(pcb), 0.1) == 0.3
+    assert resolve_route_edge_clearance_mm(str(pcb), 0.8) == 0.8
+
+    for bad in (True, False, -0.1, math.nan, math.inf, "0.5"):
+        with pytest.raises(RouteFailure, match="edge_clearance"):
+            resolve_route_edge_clearance_mm(str(pcb), bad)
+
+    pro.write_text("{malformed")
+    with pytest.raises(RouteFailure, match="malformed"):
+        resolve_route_edge_clearance_mm(str(pcb), 0.2)
+
+
+def test_astar_near_edge_route_respects_effective_edge_clearance(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    from shapely.geometry import LineString, box
+
+    pcb = _make_edge_clearance_board(tmp_path, pad_y=0.3, project_edge=0.5)
+    result = auto_route_pair(
+        RouteRequest(
+            pcb_path=pcb,
+            ref_a="R1",
+            pad_a="1",
+            ref_b="R2",
+            pad_b="1",
+            net="VCC",
+            width=0.25,
+            clearance=0.2,
+            edge_clearance=0.1,  # max(0.5, 0.1) -> 0.5
+            algorithm="astar",
+            via_pairs=(),
+        )
+    )
+    assert result.edge_clearance == pytest.approx(0.5)
+    assert result.start == pytest.approx((4.0, 0.3))
+    assert result.end == pytest.approx((16.0, 0.3))
+    edge = 0.5
+    allowed = box(0.0, 0.0, 20.0, 20.0).buffer(-(0.25 / 2.0 + edge))
+    for cx in (4.0, 16.0):
+        allowed = allowed.union(
+            box(cx - 0.25 - edge, 0.3 - 0.25 - edge, cx + 0.25 + edge, 0.3 + 0.25 + edge)
+        )
+    for seg in result.segments:
+        line = LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])
+        assert allowed.covers(line), (seg, allowed.distance(line))
+    # The straight y=0.3 run would violate edge clearance; the route must
+    # detour into the legal strip above y=0.625.
+    assert any(seg.y1 >= 0.624 or seg.y2 >= 0.624 for seg in result.segments)
+
+
+def test_route_near_edge_board_limit_failure_is_structured(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    pcb = _make_edge_clearance_board(tmp_path, board_height=1.0, pad_y=0.5, project_edge=None)
+    with pytest.raises(RouteFailure) as excinfo:
+        auto_route_pair(
+            RouteRequest(
+                pcb_path=pcb,
+                ref_a="R1",
+                pad_a="1",
+                ref_b="R2",
+                pad_b="1",
+                net="VCC",
+                width=0.25,
+                clearance=0.2,
+                algorithm="astar",
+                via_pairs=(),
+            )
+        )
+    assert excinfo.value.detail["failure_kind"] == "board-edge"
+    assert excinfo.value.detail["constraint"] == "board_edge"
+    assert excinfo.value.detail["edge_clearance"] == pytest.approx(0.5)
+
+
+def test_via_placement_board_edge_failure_preserves_detail(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    pcb = _make_edge_clearance_board(
+        tmp_path,
+        board_height=1.2,
+        pad_y=0.6,
+        project_edge=0.5,
+        pad_b_layer="B.Cu",
+    )
+    with pytest.raises(RouteFailure) as excinfo:
+        auto_route_pair(
+            RouteRequest(
+                pcb_path=pcb,
+                ref_a="R1",
+                pad_a="1",
+                ref_b="R2",
+                pad_b="1",
+                net="VCC",
+                width=0.1,
+                clearance=0.2,
+                edge_clearance=0.5,
+                algorithm="pns",
+                via_pairs=(("F.Cu", "B.Cu"),),
+            )
+        )
+    detail = excinfo.value.detail
+    assert detail["failure_kind"] == "board-edge"
+    assert detail["constraint"] == "board_edge"
+    assert detail["stage"] == "via-site"
+    assert detail["violation_kind"] == "board_edge"
+    assert detail["edge_clearance"] == pytest.approx(0.5)
+    assert "Board-edge clearance failed" in str(excinfo.value)
+
+
+def test_explicit_via_site_board_edge_failure_preserves_detail(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    pcb = _make_edge_clearance_board(
+        tmp_path,
+        board_height=1.2,
+        pad_y=0.6,
+        project_edge=0.5,
+        pad_b_layer="B.Cu",
+    )
+    with pytest.raises(RouteFailure) as excinfo:
+        auto_route_pair(
+            RouteRequest(
+                pcb_path=pcb,
+                ref_a="R1",
+                pad_a="1",
+                ref_b="R2",
+                pad_b="1",
+                net="VCC",
+                width=0.1,
+                clearance=0.2,
+                edge_clearance=0.5,
+                algorithm="pns",
+                via_pairs=(("F.Cu", "B.Cu"),),
+                waypoints=[{"kind": "via", "pos": (10.0, 0.6), "to_layer": "B.Cu", "tol_mm": 0.5}],
+            )
+        )
+    detail = excinfo.value.detail
+    assert detail["failure_kind"] == "board-edge"
+    assert detail["constraint"] == "board_edge"
+    assert detail["stage"] == "explicit-via-site"
+    assert detail["violation_kind"] == "board_edge"
+    assert detail["edge_clearance"] == pytest.approx(0.5)
+    assert "near requested (10.000, 0.600)" in str(excinfo.value)
+
+
+def test_via_check_uses_max_of_project_and_explicit_edge_clearance(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    pcb = tmp_path / "via_edge.kicad_pcb"
+    pcb.write_text(
+        """(kicad_pcb
+	(version 20260206)
+	(generator "test")
+	(layers
+		(0 "F.Cu" signal)
+		(31 "B.Cu" signal)
+		(44 "Edge.Cuts" user)
+	)
+	(gr_rect
+		(start 0.0 0.0)
+		(end 10.0 10.0)
+		(stroke (width 0.1) (type solid))
+		(fill none)
+		(layer "Edge.Cuts")
+	)
+)
+"""
+    )
+    _write_min_pro(pcb, edge_clearance=0.3)
+    via = ProposedVia(
+        x=0.5,
+        y=5.0,
+        diameter=0.6,
+        drill=0.3,
+        layers=("F.Cu", "B.Cu"),
+        net="VCC",
+    )
+    # radius 0.3 + project 0.3 = 0.6 > 0.5; explicit 0.0 cannot weaken it.
+    violations = check_vias(str(pcb), [via], edge_clearance_mm=0.0)
+    edge = [v for v in violations if v.kind == "board_edge"]
+    assert edge and edge[0].detail["edge_clearance"] == pytest.approx(0.3)
+    # Explicit 0.8 raises the rule: center 0.7 now fails (needs 1.1).
+    via_inside = ProposedVia(
+        x=0.7,
+        y=5.0,
+        diameter=0.6,
+        drill=0.3,
+        layers=("F.Cu", "B.Cu"),
+        net="VCC",
+    )
+    assert not [
+        v
+        for v in check_vias(str(pcb), [via_inside], edge_clearance_mm=0.0)
+        if v.kind == "board_edge"
+    ]
+    raised = check_vias(str(pcb), [via_inside], edge_clearance_mm=0.8)
+    raised_edge = [v for v in raised if v.kind == "board_edge"]
+    assert raised_edge and raised_edge[0].detail["edge_clearance"] == pytest.approx(0.8)
+
+
 def test_astar_pad_beyond_board_fails_with_board_bounds(tmp_path: Path) -> None:
     """A pad physically outside the Edge.Cuts outline fails the search
     cleanly, naming the board bounds, not the old misleading 'Segment 1
@@ -4940,7 +6063,16 @@ def test_issue359_pitch_pair_routes_in_both_directions(tmp_path: Path) -> None:
 def test_public_router_signatures_unchanged() -> None:
     """The #359 fix is internal: ``RouteRequest``, ``route_engine`` and
     ``EngineResult`` keep their public shape (``RouteFailure`` gained
-    optional diagnostics only)."""
+    optional diagnostics only).  #414 adds four optional, default-None
+    virtual endpoints (``start_xy``/``end_xy`` and their layers), which is
+    the authorized Stage-C extension; every real-pad request leaves them
+    unset and takes the historical path.  #540 adds the optional
+    ``soft_corridor`` request field for coarse Stage-C guidance.  #552
+    adds the optional ``clearance`` field (default None preserves manual
+    primitive DRC lookup; Stage C plan requests pass ``clearance_mm``).
+    #560 adds the optional ``edge_clearance`` request field and the
+    ``edge_clearance``/``edge_pad_zones`` engine constraints (default 0
+    keeps manual primitive behaviour; Stage C resolves the effective rule)."""
     import dataclasses
     import inspect
 
@@ -4957,6 +6089,8 @@ def test_public_router_signatures_unchanged() -> None:
         "extra_fixed",
         "net",
         "board_outline",
+        "edge_clearance",
+        "edge_pad_zones",
         "cancel",
     ]
     assert [f.name for f in dataclasses.fields(RouteRequest)] == [
@@ -4969,12 +6103,19 @@ def test_public_router_signatures_unchanged() -> None:
         "layer_hint",
         "via_pairs",
         "width",
+        "clearance",
+        "edge_clearance",
         "via_cost",
         "turn_penalty",
         "algorithm",
         "waypoints",
         "dry_run",
+        "start_xy",
+        "end_xy",
+        "start_layer",
+        "end_layer",
         "pad_b_override",
+        "soft_corridor",
     ]
     assert [f.name for f in dataclasses.fields(EngineResult)] == [
         "path",

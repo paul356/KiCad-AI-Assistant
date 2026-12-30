@@ -23,6 +23,7 @@ import time
 
 import skip.collection
 
+from kcaa.utils.cache_paths import canonical_path, canonical_path_key
 from kcaa.utils.skip_compat import safe_source_file
 from kcaa.utils.symbol_database import (
     DbStats,
@@ -158,6 +159,10 @@ class SymbolIndexManager:
              touched or copied); update mtime/size in DB without reparsing.
            - Different checksum → content changed; fully reparse and reindex.
 
+        Library paths are canonicalized (symlinks/AppImage aliases resolve to
+        one canonical path) and duplicate aliases of the same canonical file
+        collapse to one library identity before indexing.
+
         Pass force=True to bypass all change detection and reparse every file.
         Pass diagnose=True to enable memory/object diagnostics during parsing.
         Pass progress_callback(current, total, library_name) to receive
@@ -184,18 +189,17 @@ class SymbolIndexManager:
         lm = self._library_manager
         entries = lm.get_libraries()
         scope_id = self._project_id
-        # Only global + current-project libraries participate: other projects'
-        # rows must never be touched by this sync.
-        # {path: (id, mtime, size, checksum, owning_project)}
-        db_known = self._db.get_library_states(scope_id)
-        project_table = os.path.join(scope_id, "sym-lib-table") if scope_id else None
+        project_table = (
+            canonical_path(os.path.join(scope_id, "sym-lib-table")) if scope_id else None
+        )
 
-        current_paths: set[str] = set()
-
-        # Expand entries into (library_name, file_path) pairs.
-        # KiCad 10 sym-lib-table entries may point to a directory (.kicad_symdir)
-        # containing multiple .kicad_sym files rather than a single .kicad_sym file.
-        all_file_entries: list[tuple[str, str, str]] = []  # (library_name, file_path, project)
+        # Expand entries into (library_name, canonical_path, raw_path, project)
+        # tuples.  KiCad 10 sym-lib-table entries may point to a directory
+        # (.kicad_symdir) containing multiple .kicad_sym files rather than a
+        # single .kicad_sym file.  Entries that resolve to the same canonical
+        # path are aliases of one library identity and are deduplicated.
+        all_file_entries: list[tuple[str, str, str, str]] = []
+        seen_canonical_keys: set[str] = set()
         for entry in entries:
             raw_path = entry.uri
             if not raw_path:
@@ -204,24 +208,124 @@ class SymbolIndexManager:
             # the project; everything else (global user/system tables) is
             # global.
             entry_project = scope_id if entry.table_path == project_table else ""
+            candidates: list[tuple[str, str]] = []
             if os.path.isdir(raw_path):
                 try:
                     for fname in sorted(os.listdir(raw_path)):
                         if fname.endswith(".kicad_sym"):
                             stem = fname[: -len(".kicad_sym")]
-                            lib_name = f"{entry.name}/{stem}"
-                            all_file_entries.append(
-                                (lib_name, os.path.join(raw_path, fname), entry_project)
+                            candidates.append(
+                                (f"{entry.name}/{stem}", os.path.join(raw_path, fname))
                             )
                 except OSError as exc:
                     log.warning(f"Cannot list directory {raw_path}: {exc}")
                     stats.failed += 1
+                    continue
             else:
-                all_file_entries.append((entry.name, raw_path, entry_project))
+                candidates.append((entry.name, raw_path))
 
+            for lib_name, path in candidates:
+                canonical = canonical_path(path)
+                key = canonical_path_key(canonical)
+                if key in seen_canonical_keys:
+                    log.debug(
+                        "Skipping duplicate path alias for %s: %s (canonical %s)",
+                        lib_name,
+                        path,
+                        canonical,
+                    )
+                    continue
+                seen_canonical_keys.add(key)
+                all_file_entries.append((lib_name, canonical, path, entry_project))
+
+        # Self-heal duplicate rows (alias paths / repeated relocation) in this
+        # scope before reconciling table entries.  This runs independently of
+        # per-library parse/stat/checksum failures, so a failed sync still
+        # leaves no duplicate aliases behind.
+        self._db.heal_duplicates(scope_id)
+
+        def _load_state_maps():
+            states = self._db.get_library_states(scope_id)
+            records = {rec.id: rec for rec in self._db.get_all_libraries(scope_id)}
+            by_key: dict[str, dict] = {}
+            by_name: dict[tuple[str, str], dict] = {}
+            for path, (lib_id, db_mtime, db_size, db_checksum, row_project) in states.items():
+                rec = records.get(lib_id)
+                row_name = rec.library_name if rec is not None else ""
+                row_path = rec.file_path if rec is not None else path
+                key = canonical_path_key(row_path)
+                info = {
+                    "id": lib_id,
+                    "path": row_path,
+                    "mtime": db_mtime,
+                    "size": db_size,
+                    "checksum": db_checksum,
+                    "project": row_project,
+                    "name": row_name,
+                }
+                by_key[key] = info
+                by_name[(row_project, row_name)] = info
+            return states, records, by_key, by_name
+
+        db_known, records_by_id, state_by_key, state_by_name = _load_state_maps()
+        current_by_key = {
+            canonical_path_key(path): (lib_name, path, raw_path, entry_project)
+            for lib_name, path, raw_path, entry_project in all_file_entries
+        }
+
+        # Reconcile existing rows for current canonical paths before any
+        # parsing: update relocated/alias rows to the canonical path and drop
+        # extra alias rows for the same library identity in this scope.
+        chosen_for_key: dict[str, int | None] = {}
+        for lib_name, path, _raw_path, entry_project in all_file_entries:
+            key = canonical_path_key(path)
+            candidate = state_by_key.get(key) or state_by_name.get((entry_project, lib_name))
+            if candidate is None:
+                chosen_for_key[key] = None
+                continue
+            chosen_for_key[key] = candidate["id"]
+            if os.path.exists(path) and candidate["path"] != path:
+                try:
+                    self._db.touch_library(
+                        candidate["id"],
+                        candidate["mtime"],
+                        candidate["size"],
+                        candidate["checksum"],
+                        file_path=path,
+                    )
+                    candidate["path"] = path
+                except Exception as exc:
+                    log.warning(
+                        "Could not update library path %s → %s: %s",
+                        candidate["path"],
+                        path,
+                        exc,
+                    )
+
+        for path, (lib_id, _mtime, _size, _checksum, row_project) in db_known.items():
+            rec = records_by_id.get(lib_id)
+            row_path = rec.file_path if rec is not None else path
+            key = canonical_path_key(row_path)
+            entry = current_by_key.get(key)
+            if entry is None:
+                continue
+            lib_name, _path, _raw, entry_project = entry
+            if row_project != entry_project:
+                continue
+            target_id = chosen_for_key.get(key)
+            if target_id is None or lib_id == target_id:
+                continue
+            log.info("Removing stale alias library row: %s (%s)", lib_name, row_path)
+            self._db.delete_library(lib_id)
+            stats.removed += 1
+
+        # Refresh after pre-pass reconciliation.
+        db_known, records_by_id, state_by_key, state_by_name = _load_state_maps()
+
+        current_keys: set[str] = set()
         total = len(all_file_entries)
 
-        for i, (lib_name, path, entry_project) in enumerate(all_file_entries):
+        for i, (lib_name, path, _raw_path, entry_project) in enumerate(all_file_entries):
             if progress_callback is not None:
                 try:
                     progress_callback(i, total, lib_name)
@@ -232,7 +336,8 @@ class SymbolIndexManager:
                 stats.failed += 1
                 continue
 
-            current_paths.add(path)
+            key = canonical_path_key(path)
+            current_keys.add(key)
 
             try:
                 stat = os.stat(path)
@@ -243,22 +348,51 @@ class SymbolIndexManager:
                 stats.failed += 1
                 continue
 
-            if path in db_known:
-                lib_id, db_mtime, db_size, db_checksum, _row_project = db_known[path]
+            candidate = state_by_key.get(key) or state_by_name.get((entry_project, lib_name))
+            if candidate is not None:
+                lib_id = candidate["id"]
+                identity_changed = (
+                    candidate["name"] != lib_name or candidate["project"] != entry_project
+                )
 
-                if not force and db_mtime == cur_mtime and db_size == cur_size:
+                if (
+                    not force
+                    and not identity_changed
+                    and candidate["mtime"] == cur_mtime
+                    and candidate["size"] == cur_size
+                ):
                     # Fast path: metadata identical → assume unchanged.
+                    if candidate["path"] != path:
+                        self._db.touch_library(
+                            lib_id, cur_mtime, cur_size, candidate["checksum"], file_path=path
+                        )
                     log.debug(f"[{i + 1}/{total}] Unchanged: {lib_name}")
                     stats.skipped += 1
                     continue
 
                 # Metadata changed — compare content via checksum before reparsing.
-                new_checksum = self._compute_checksum(path)
-                if not force and new_checksum == db_checksum and db_checksum != "":
+                try:
+                    new_checksum = self._compute_checksum(path)
+                except OSError as exc:
+                    log.warning(f"[{i + 1}/{total}] Cannot checksum {path}: {exc}")
+                    stats.failed += 1
+                    continue
+                if (
+                    not force
+                    and not identity_changed
+                    and new_checksum == candidate["checksum"]
+                    and candidate["checksum"] != ""
+                ):
                     # File was touched/copied but content is identical → just
                     # update the stored mtime/size so the fast path fires next time.
                     log.debug(f"[{i + 1}/{total}] Metadata changed, content unchanged: {lib_name}")
-                    self._db.touch_library(lib_id, cur_mtime, cur_size, new_checksum)
+                    self._db.touch_library(
+                        lib_id,
+                        cur_mtime,
+                        cur_size,
+                        new_checksum,
+                        file_path=path if candidate["path"] != path else None,
+                    )
                     stats.skipped += 1
                     continue
 
@@ -279,7 +413,12 @@ class SymbolIndexManager:
                     stats.failed += 1
             else:
                 log.info(f"[{i + 1}/{total}] Adding: {lib_name}")
-                new_checksum = self._compute_checksum(path)
+                try:
+                    new_checksum = self._compute_checksum(path)
+                except OSError as exc:
+                    log.warning(f"[{i + 1}/{total}] Cannot checksum {path}: {exc}")
+                    stats.failed += 1
+                    continue
                 n = self._index_library(
                     lib_name,
                     path,
@@ -302,17 +441,16 @@ class SymbolIndexManager:
                 log.warning("progress_callback raised on completion: %s", exc)
 
         # Remove libraries no longer in the table.  Removal is gated on the
-        # file actually being GONE from disk — not on whether this scope
-        # "owns" the row.  A row whose file still exists was simply shadowed
-        # out of this scope's merged view by a same-nickname override
-        # (standard KiCad project-over-global precedence) or is invisible to
-        # this scope's reader; live files are never deleted.  db_known is
-        # already scope-limited to global + current project rows, so a
-        # project sync removes global leftovers (user's normal workflow) and
-        # rows of other projects never enter the loop.  The global sync
-        # (scope_id == '') behaves as before.
-        for path, (lib_id, _, _, _, _row_project) in db_known.items():
-            if path in current_paths:
+        # canonical file actually being GONE from disk — not on whether this
+        # scope "owns" the row.  A row whose file still exists was simply
+        # shadowed out of this scope's merged view by a same-nickname
+        # override (standard KiCad project-over-global precedence) or is
+        # invisible to this scope's reader; live files are never deleted.
+        # db_known is already scope-limited to global + current project rows,
+        # so a project sync removes global leftovers (user's normal workflow)
+        # and rows of other projects never enter the loop.
+        for path, (lib_id, _mtime, _size, _checksum, _row_project) in db_known.items():
+            if canonical_path_key(path) in current_keys:
                 continue
             # File still on disk -> not a leftover; it was shadowed out of
             # this scope's merged view by a same-nickname override or is
@@ -627,20 +765,21 @@ class SymbolIndexManager:
             falls back to the manager's own scope.
         :returns: Number of symbols stored, or -1 on failure.
         """
-        if not os.path.isfile(file_path):
+        canonical = canonical_path(file_path)
+        if not os.path.isfile(canonical):
             log.warning("index_library: not a file: %s", file_path)
             return -1
         try:
-            stat = os.stat(file_path)
+            stat = os.stat(canonical)
         except OSError as exc:
             log.warning("index_library: cannot stat %s: %s", file_path, exc)
             return -1
-        checksum = self._compute_checksum(file_path)
+        checksum = self._compute_checksum(canonical)
         if project is None:
             project = self._project_id
         return self._index_library(
             library_name,
-            file_path,
+            canonical,
             stat.st_mtime,
             stat.st_size,
             checksum,

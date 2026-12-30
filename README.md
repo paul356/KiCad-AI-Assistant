@@ -4,6 +4,11 @@ KiCad AI Assistant is a KiCad action plugin that embeds an LLM-powered chat pane
 
 Tested on **KiCad 10.0 / Linux & Windows**.
 
+KiCad-AI-Assistant supports **KiCad 10 boards only**.  Pre-KiCad-10 board
+files are rejected by the shared PCB query/zone and routing tools with a
+structured `unsupported_board_format` error (detected `board_version` and
+`format_dialect`); they are never converted or partially parsed.
+
 [![CI](https://github.com/paul356/KiCad-AI-Assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/paul356/KiCad-AI-Assistant/actions/workflows/ci.yml)
 
 **Contributions welcome!** Bug reports, feature ideas, and pull requests are all appreciated — see [Contributing](#contributing) for how to get started.
@@ -159,7 +164,7 @@ The short version of these instructions also ships inside the plugin zip (`kicad
 
 1. Open KiCad and load your project.
 2. Open the **PCB Editor**.
-3. Go to **Preferences → Plugins** and enable **Enable KiCad API**. The panel needs this IPC socket for **Reload PCB** and the `update_pcb_from_schematic` tool; without it those two fail, while file-based editing keeps working. This package does not declare the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
+3. Go to **Preferences → Plugins** and enable **Enable KiCad API**. The panel needs this IPC socket for **Reload PCB**; without it that feature fails, while file-based editing keeps working. This package does not declare the IPC runtime, so KiCad does not prompt for the toggle — enable it manually.
 4. Go to **Tools → External Plugins → Refresh Plugins**.
 5. Click **KiCad AI Assistant** in the plugin list to open the chat panel.
 6. Go to **Server → Settings** and enter your LLM API key.
@@ -236,7 +241,7 @@ kcaa
 - **PCB synchronisation** — Trigger *Update PCB from Schematic* via KiCad's IPC API
 - **PCB placement** — Query, move, rotate, flip, align, and distribute footprints; define or clear the board outline
 - **Design rules** — View and modify board-level design rules, net classes, and custom DRC rules
-- **DRC** — Open KiCad's DRC dialog from the plugin; violations are shown in KiCad
+- **DRC** — Run Design Rules Check headlessly via kicad-cli; structured violations are returned to the assistant
 - **Context management** — Automatic compaction of the LLM context window when it approaches the limit
 - **Session management** — Save, restore, and reset the current conversation; save design snapshots for rollback
 - **Skill system** — On-demand workflow guidance for the LLM via user-definable Markdown skill files
@@ -258,6 +263,7 @@ kcaa
 | `list_projects` | Find and list all KiCad projects |
 | `get_project_structure` | Get the structure and files of a KiCad project |
 | `open_project` | Open a KiCad project in KiCad |
+| `create_project` | Create a minimal KiCad project skeleton (project, empty schematic, empty two-layer board) in a directory |
 
 ### Symbol Library
 
@@ -284,18 +290,19 @@ kcaa
 |------|-------------|
 | `add_symbol_to_schematic` | Place a symbol on the schematic |
 | `create_symbol` | Define a new symbol into a symbol library (definition only — no schematic placement) |
-| `place_symbol_relative` | Place a symbol relative to an existing component |
 | `remove_symbol_from_schematic` | Remove placed symbol by reference |
-| `move_component` | Move and/or rotate a placed component |
 | `set_symbol_property` | Set property fields and DNP/BOM/board/simulation flags on a placed symbol |
 | `update_schematic_symbol_pin` | Rename a pin number and/or pin name in a schematic's cached `lib_symbols` copy |
 | `update_schematic_symbol_from_library` | Refresh a schematic's cached `lib_symbols` definition from the library (graphics, pins, unit sub-symbols and definition properties; placements keep their fields) |
 | `rename_symbol` | Rename a placed symbol's reference designator |
 | `list_symbol_properties` | List properties (name → value) of placed schematic symbols — no geometry, position, or nets |
+| `get_symbol_text` | Read a placed symbol property's text-field geometry (position, rotation, justify, visibility) |
+| `set_symbol_text` | Set a placed symbol property's text-field geometry (position, rotation, justify, visibility) |
 | `delete_symbol_property` | Delete a property from a placed symbol |
 | `check_reference_conflicts` | Check for duplicate reference designators |
-| `connect_points_with_wire` | Route a smart orthogonal wire between two points |
-| `connect_pins_with_wire` | Connect two symbol pins with a wire |
+| `schematic_plan_wiring` | Read-only deterministic net-based wiring plan (single-page or hierarchical multi-sheet: per-page routes, junctions, labels, local/global/hierarchical semantics, skipped items, conflicts, unresolved cross-page links) |
+| `schematic_review_wiring` | Read-only hierarchy wiring review (full profile): per-sheet logical-vs-geometric connectivity, label scope/sheet-pin checks, shorts, dangling wires, junction issues, aesthetics, per-sheet ERC and overlays |
+| `schematic_apply_wiring_plan` | Apply a wiring plan (subsets, page filter, strategy/label overrides, conflict/unresolved/legality checks, per-page atomic write + `.bak` with multi-file rollback) |
 | `delete_wire_from_schematic` | Remove wire segments by endpoints |
 | `delete_junctions_from_schematic` | Remove junction dots by coordinate |
 | `prune_orphan_junctions` | Delete unreferenced junction dots (no pin or label, at most one wire or bus) |
@@ -306,19 +313,17 @@ kcaa
 | `list_no_connects` | List all no-connect flags |
 | `remove_no_connect` | Remove no-connect flag(s) by coordinate |
 | `get_schematic_sheet_info` | Get drawing area, paper size, and grid |
-| `find_free_area` | Find candidate areas for placing a block |
 
-### Schematic Groups
+### Schematic Placement
 
 | Tool | Description |
 |------|-------------|
 | `assign_symbols_to_group` | Assign symbols to a named placement group (stored as the `placement_group` property) |
 | `list_symbol_groups` | List all symbol placement groups with member counts and bounding boxes |
 | `get_symbol_group` | Get a group's members, positions, anchor and bounding box |
-| `score_symbol_group` | Score intra-group spacing (mean nearest-neighbour distance and spread) |
-| `place_symbol_group` | Arrange a group in a grid around its anchor and drop it in a free sheet area |
-| `move_symbol_group` | Translate a whole group to a new anchor position, keeping its internal layout |
-| `rotate_symbol_group` | Rotate a whole group rigidly around its anchor (counter-clockwise positive) |
+| `schematic_plan_placement` | Read-only deterministic flow-aware placement plan (single-page or hierarchical multi-sheet: per-page groups/rows/cols/orientations, opaque sheet-block moves, metrics, predicted review alignment (`predicted_review`/`predicted_review_clean`), violations) |
+| `schematic_review_placement` | Read-only hierarchy placement review: per-sheet hard violations, opaque sheet-symbol class checks, ungrouped/unplaced/isolated symbols, origin-based alignment with genuine-drift detection, orientation/same-kind/group/spacing metrics and per-sheet overlays |
+| `schematic_apply_placement_plan` | Apply a plan (full, subset, page/sheet-block selectors or overrides) with hierarchy fingerprint, wire and hard-constraint validation, per-page atomic write + `.bak` with multi-file rollback |
 
 ### Schematic Analysis
 
@@ -371,7 +376,7 @@ kcaa
 | `list_tracks` | List track segments and arcs grouped into traces, optionally filtered by net and layer |
 | `list_vias` | List through-hole vias with position, size, drill, layers and net, optionally filtered by net |
 | `get_ratsnest` | Get unrouted ratsnest connections |
-| `score_placement` | Score the current PCB placement quality |
+| `score_placement` | Score the current PCB placement quality and report structured legality diagnostics (diagnostic only, never part of `J`) |
 | `suggest_placement_order` | Get recommended footprint placement order |
 
 ### PCB Editing
@@ -383,21 +388,40 @@ kcaa
 | `add_board_outline_segment` | Add a line segment to the board outline |
 | `add_board_outline_arc` | Add an arc to the board outline |
 | `set_board_outline_rect` | Set a rectangular board outline (with optional rounded corners) |
-| `set_footprint_property` | Set a property field on a footprint |
+| `pcb_add_text` | Add board-level text (`gr_text`) to a silk, fab or user layer |
+| `pcb_list_text` | List board-level text items, optionally filtered by layer |
+| `pcb_update_text` | Change a board text item's content, layer, position, angle or style |
+| `pcb_delete_text` | Delete a board text item by uuid |
+| `set_footprint_property` | Set or create a property field on a footprint |
 | `get_footprint_text` | Read a footprint text field's size, thickness, position, rotation, alignment, layer, and visibility |
 | `set_footprint_text` | Set a footprint text field's size, thickness, position, rotation, alignment, or visibility |
 | `add_footprints_to_pcb` | Import footprints from footprint libraries onto the board at given positions, assigning every pad's net |
 | `remove_footprints_from_pcb` | Remove footprints from the board by reference designator (batch) |
-| `update_pcb_from_schematic` | Trigger *Update PCB from Schematic* via KiCad IPC |
+| `sync_pcb_from_schematic` | Headless pure-file sync of schematic components+nets into the board, including hierarchical multi-sheet schematics (all pages, per-device sheet links, full hierarchical nets; dry-run by default) |
 
 ### PCB Routing
 
 | Tool | Description |
 |------|-------------|
 | `pcb_route_pad_to_pad` | Route a single track between two pads with the obstacle-avoiding router (PNS shove or grid A*), optionally across layers via through-vias |
+| `pcb_route_points` | Route between arbitrary points on a net's existing copper (pads, tracks/arcs, vias) for localized repair; validates endpoints, internally splits mid-segment/arc endpoints into real vertices, and applies the same connectivity/contact guards |
+| `pcb_route_plan` | Read-only coarse route plan (Stage A congestion map + Stage B subnet decomposition/negotiation): returns a `plan_id` and a concise soft-intent report with net/subnet coarse region corridors, corridor layer coverage, priority/difficulty/estimated cost, via budget/preference, iteration `stopped_reason`/`overflow_trend` (default `max_iterations=10`, `stagnation_patience=4`), unroutable reasons with failure taxonomy/groups, suggested actions and actionable hotspots; dense anchors/layer sequences/via points are opt-in (`include_detailed_guide=True`); writes nothing |
+| `pcb_route_preflight` | Read-only dry-run of selected route plan subnets through the same PNS soft-corridor/override request and gates as execute: reports per-subnet feasibility and `blocking_class` (`planning_unrouted`/`not_realizable_by_pns`/`actionable_constraint`), blocking reason, corridor/layer/via/pad/ref/hotspot evidence, failure taxonomy/suggested action and unchanged board hashes; cancellation returns structured `cancelled`, expired plans are unavailable without eviction; writes no board/copper/backup/checkpoint and never mutates/prunes the plan registry |
+| `pcb_route_replan` | Read-only selective replan of remaining/failed route plan subnet ids (or all remaining when `subnet_ids=None`) with optional partial Stage-B negotiation options (`max_iterations`, `stagnation_patience`, `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`, `history_growth`, `via_penalty_mm`) merged over the plan options; structural Stage-A options (`pitch_mm`, `track_width_mm`, `clearance_mm`, `via_diameter_mm`) require a fresh plan and are rejected before mutation; preserves plan id/board binding/executed set/successful copper and unselected entries/corridors, reports `replanned_subnet_ids`, `superseded_entries` (old/new status/category), updated options/summary/selected subnets, `written_ids: []`, `failed_ids` and remaining ids; no copper writes, registry pruning or automatic execute/DRC loop |
+| `pcb_route_execute` | Execute selected subnets of a route plan through PNS (Stage C only) using the soft corridor by default (corridor fixes layer sequence/via budget; PNS owns local detours and via-site tolerance), with optional selector and per-subnet overrides; lazy byte-exact pre-write checkpoint created only before the first copper write (none on no-write calls) with `checkpoint_id`/hashes/`restore_guidance`, structured failure categories/groups/suggested actions, consistent written/failed/remaining id aliases, atomic per-subnet writes, no automatic retry/rework/restore, stale-plan and external-conflict refusal |
+| `pcb_review_routing` | Read-only routing review report: DRC groups with net/reference attribution, unconnected ratsnest pairs, length/skew rule failures, per-net state and optional overlay PNG; never writes the board or reworks automatically |
+| `pcb_clear_affected_nets` | Report or remove copper owned by moved footprints' pad nets: read-only by default (`dry_run=True`), reports per-net track/arc/via counts, layers, bounds and connectivity (`connected: null` + `connectivity_error` if the check fails); explicit `dry_run=False` deletes only those nets' segments/arcs/vias while other nets, footprints and all zones stay byte-identical, with board lock, atomic write and `.bak`; no automatic replan |
 | `pcb_add_vias` | Add one or more through-hole vias in a single write, pre-checked against netclass and clearance rules |
 | `pcb_delete_tracks` | Delete track segments and arcs matched by their endpoint coordinates |
 | `pcb_delete_vias` | Delete vias matched by their (x, y) position |
+| `pcb_get_length_report` | Read-only measurement of written copper length for nets, groups, differential pairs or the whole board: pad-to-pad and all-copper bases, per-layer delay, pair skew/coupling, and comparison with the board's `.kicad_dru` length/skew constraints |
+| `pcb_route_diff_pair` | Route a differential pair as one corridor expanded into two coupled traces: edge-to-edge gap from the pair netclass, cocircular bends, paired layer-change vias (`via_gap` is a lower bound, never a cap); the board gains the complete pair or stays byte-identical |
+| `pcb_tune_length` | Tune nets to an absolute copper length or match a group to its longest member with arc-based meanders; `tolerance_mm` is required, tuning only adds length (never shortens a net or deletes vias), all-or-nothing with post-write re-measure and rollback |
+| `pcb_tune_diff_pair_skew` | Lengthen only the short side of a differential pair inside its uncoupled sub-runs to bound skew; the long side and coupled copper stay untouched, `max_uncoupled_mm` is a hard limit when provided, all-or-nothing with post-write re-measure and rollback |
+| `pcb_get_impedance` | Read-only closed-form impedance of a trace on one copper layer: Hammerstad-Jensen microstrip, embedded microstrip, IPC-2141A stripline and edge-coupled `Zdiff` from the board's own stackup, with the model's validity range and any out-of-range warning in the response |
+| `pcb_solve_impedance` | Read-only solver: bisect the width for a target `Z0`, or the gap (default) / width for a target `Zdiff`, bracketing inside the model's fit range; an unreachable target reports the reachable span, and no rule or netclass is ever written |
+| `set_stackup_layer` | Format-preserving edit of one existing stackup layer's dielectric `thickness_mm` and/or `epsilon_r`; validates before writing, keeps every other file byte, writes a `.bak` backup only on an actual change (a byte-identical no-op writes nothing and creates no backup), and leaves the derived board thickness and the impedance/length read tools immediately reflecting the corrected stackup |
+| `set_board_layer_count` | Change the board's copper layer count and layer roles to a 2/4/6-layer preset, updating both the `(layers ...)` table and the `(setup (stackup ...))` block together; defaults to `dry_run=True`, creates a standard FR4 stackup when absent, is a no-op for the current count, refuses removal when tracks/vias/pads/zones still use a layer being removed (listing conflicts), and writes atomically with a `.bak` backup |
 
 ### PCB Placement
 
@@ -408,7 +432,22 @@ kcaa
 | `align_footprints` | Align footprints to the same axis |
 | `distribute_footprints` | Distribute footprints evenly along an axis |
 | `move_footprints_by_delta` | Translate footprints by (dx, dy) |
-| `find_free_pcb_area` | Find an area free of existing footprints |
+| `start_placement_job` | Start a background analytic-placement job (global solve + hard legality gate: true-outline containment, keepouts and openings); defaults to `dry_run=True` (read-only); a gate failure writes nothing and reports structured violations; reports the shared placement objective before and after |
+| `pcb_plan_placement` | Compute a read-only, reviewable placement proposal with per-footprint `from`/`to` moves, objective comparison and legality payload; returns a fingerprint-bound `plan_id`, canonical `pcb_path` and exact stored targets (1 h TTL, single-use) without touching the board; plan/apply share the board lock |
+| `pcb_apply_placement_plan` | Apply a reviewed plan to its canonical `pcb_path` (all movable footprints or a `refs` subset) with optional per-footprint `overrides`; re-runs the hard legality gate on the final exact positions, refuses invalid/stale/expired/consumed/busy plans or write failures, and writes atomically with `.bak` after a board-fingerprint check |
+| `pcb_review_placement` | Read-only placement review report mirroring `score_placement` metrics/indicators with sorted blocking/diagnostic legality violations, HPWL/density hotspots and optional overlay PNG; never writes the board or auto-reworks |
+| `find_free_pcb_area` | Find an area free of existing footprints, keepouts and outside the true board outline |
+| `get_placement_job_status` | Poll a background analytic-placement job |
+| `cancel_placement_job` | Request cancellation of an analytic-placement job |
+
+See [the placement objective guide](docs/pcb-placement.md) for the objective
+terms, the smooth surrogate, legalization guarantees and lock semantics, and
+[the PCB agent workflow guide](docs/pcb-workflow.md) for the explicit
+plan → review → cleanup/checkpoint outer loop and stop criteria.  The
+[deterministic schematic → PCB reference baseline](docs/pcb-workflow.md#reference-schematic--pcb-baseline-deterministic-issue-499)
+is exercised by `tests/integration/test_sch_to_pcb_workflow.py` (ERC/review →
+sync → placement → routing → DRC clean, with a real negative control and
+tracked pilot gaps).
 
 ### PCB Groups
 
@@ -417,8 +456,6 @@ kcaa
 | `assign_footprints_to_group` | Assign footprints to a placement group |
 | `list_footprint_groups` | List all placement groups on the board |
 | `get_footprint_group` | Get details of a placement group |
-| `score_footprint_group` | Score intra-group placement quality |
-| `place_footprint_group` | Place all members of a group |
 | `move_footprint_group` | Translate a placed group |
 | `rotate_footprint_group` | Rotate a placed group around its anchor |
 
@@ -443,7 +480,7 @@ kcaa
 | `delete_net_class` | Delete a net class |
 | `add_custom_rule` | Add a custom DRC rule to the project |
 | `del_custom_rule` | Delete a custom DRC rule by name |
-| `run_drc_check` | Open the KiCad DRC dialog |
+| `run_drc_check` | Run Design Rules Check (headless kicad-cli) and return violations |
 | `analyze_bom` | Analyze the bill of materials |
 | `export_bom_csv` | Export the BOM to CSV |
 
@@ -454,6 +491,12 @@ kcaa
 | `save_project_version` | Save a project version archive (schematic+PCB+project file) |
 | `list_project_versions` | List saved project version archives |
 | `restore_project_version` | Restore project files together to a saved archive |
+| `save_pcb_checkpoint` | Save a lightweight byte-exact board checkpoint bound to the current SHA-256 (optional label/note/iteration); stored in the bounded user-data checkpoint directory, never inside the project/repository |
+| `list_pcb_checkpoints` | List saved board checkpoints newest-first with time, label, note, iteration, hash and id; read-only for the board |
+| `restore_pcb_checkpoint` | Restore one board checkpoint's exact bytes after validating id/archive/content hash, keeping the current board in `.bak`; atomic and explicit—no automatic best-round choice |
+| `save_schematic_checkpoint` | Save a byte-exact schematic checkpoint bound to the current SHA-256 (label/note/iteration/keep), stored under the bounded user-data checkpoint root, never in the project |
+| `list_schematic_checkpoints` | List saved schematic checkpoints newest-first with time, label, note, iteration, hash and id; read-only for the schematic |
+| `restore_schematic_checkpoint` | Restore one schematic checkpoint byte-exactly after id/archive/hash validation, keeping the current schematic in `.kicad_sch.bak`; explicit only |
 | `generate_pcb_thumbnail` | Render a PCB thumbnail image |
 | `export_pcb_layer_image` | Render the board — or a single copper layer — as an image returned to the model; writes a PNG file only when `output_dir` is given |
 
@@ -473,7 +516,7 @@ kcaa
 |------|-------------|
 | `check_kicad_ipc_connection` | Check if the KiCad IPC socket is responsive |
 | `save_document` | Save the active document in KiCad |
-| `reload_kicad` | Reload documents in the running KiCad editor |
+| `reload_kicad` | Explicit tool to reload KiCad documents in the running GUI (PCB via IPC; schematic via IPC where supported — on KiCad 10 use manual File → Revert; automatic end-of-turn refresh is PCB-only; do not retry failures) |
 
 ## Project Structure
 
@@ -517,8 +560,11 @@ kcaa/
 - Linux: Check the plugin log in `~/.config/kicad/` for Python tracebacks.
 - Windows: Check the plugin log in `%APPDATA%/kicad/` for Python tracebacks.
 
-**Schematic editor does not refresh after edits:**
-- This is a current KiCad IPC limitation. Use **File → Reload** or press **Ctrl+Z / Ctrl+Y** to trigger a refresh in the schematic editor.
+**Schematic editor does not refresh after edits (KiCad 10):**
+- On KiCad 10, the explicit `reload_kicad` tool cannot reload schematics via IPC. Your edits are already saved on disk; use **File → Revert** in the Schematic Editor to load them. Do not call or retry `reload_kicad` for schematics — the framework leaves schematic reloads to this manual step. On newer KiCad versions with IPC schematic revert support, the explicit `reload_kicad` tool can reload schematics when requested; the automatic end-of-turn refresh remains PCB-only.
+
+**Maximum tool-call iterations reached:**
+- The assistant allows at most 60 tool-call rounds per turn. This is a per-turn work cap, not a `reload_kicad` retry count (and the framework stops a turn early when the same failed tool call is repeated consecutively). For complex boards, split the work into stages — for example finish and review the schematic first, then placement, then routing — instead of asking for the whole board in one turn.
 
 **LLM API errors:**
 - Confirm the API key is correct in **Server → Settings**.

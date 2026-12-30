@@ -65,7 +65,7 @@ The spike passes if:
 
 ## 5. Planned PCB Tool Surface (Post-Milestone-1)
 
-The following tools are planned. None of these should be implemented until the feasibility spike passes.
+The following tools were planned for the PCB surface. Rows marked **implemented** have shipped; the rest remain unimplemented.
 
 | Tool | Operation | Risk |
 |------|-----------|------|
@@ -75,8 +75,10 @@ The following tools are planned. None of these should be implemented until the f
 | `set_footprint_property` | Update `value`, `reference`, or `datasheet` field | Medium — embedded in footprint S-expr |
 | `list_pcb_nets` | Enumerate board-level nets | Low — read-only |
 | `list_pcb_tracks` | Enumerate copper segments: layer, start, end, width | Low — read-only |
-| `add_pcb_text` | Add a `gr_text` item to a layer | Medium — requires correct syntax for the KiCad version |
-| `delete_pcb_text` | Remove a `gr_text` item | Medium — match by content + position |
+| `pcb_add_text` | Add a `gr_text` item to a silk, fab or user layer — **implemented** (#402) | Medium — version-specific syntax, covered by post-write verification |
+| `pcb_list_text` | Read board-level `gr_text` items, optionally by layer — **implemented** (#402) | Low — read-only |
+| `pcb_update_text` | Change a text item's content, layer, position, angle or style — **implemented** (#402) | Medium — covered by post-write verification |
+| `pcb_delete_text` | Remove a `gr_text` item by uuid — **implemented** (#402) | Medium — uuid-targeted removal |
 | `list_pcb_zones` | Enumerate copper pour zones: layer, net | Low — read-only |
 
 ### 5.1 Operations intentionally excluded from the PCB milestone

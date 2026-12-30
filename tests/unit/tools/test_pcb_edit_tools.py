@@ -59,6 +59,14 @@ def board_copy(tmp_path):
 
 
 @pytest.fixture
+def padded_board_copy(tmp_path):
+    """Copy the pad-bearing fixture PCB to a temp file."""
+    dest = tmp_path / "test_board.kicad_pcb"
+    shutil.copy(os.path.join(FIXTURE_DIR, "test_board.kicad_pcb"), dest)
+    return str(dest)
+
+
+@pytest.fixture
 def rotated_board_copy(board_copy):
     """Board copy with the R1 footprint rotated 30 degrees."""
     path = Path(board_copy)
@@ -283,6 +291,21 @@ class TestAddBoardOutlineArc:
         assert result["added"]["radius"] == pytest.approx(3.0)
 
 
+def _property_node(fp: list, name: str):
+    """Return the footprint's direct-child property node called *name*."""
+    from kcaa.utils.sexp_utils import sym_str as _sym
+
+    for sub in fp:
+        if (
+            isinstance(sub, list)
+            and len(sub) >= 3
+            and _sym(sub[0]) == "property"
+            and _sym(sub[1]) == name
+        ):
+            return sub
+    return None
+
+
 class TestSetFootprintProperty:
     def test_updates_value(self, tools, board_copy):
         result = _run(
@@ -293,6 +316,7 @@ class TestSetFootprintProperty:
             )
         )
         assert "error" not in result
+        assert result["results"][0]["created"] is False
         from kcaa.utils.pcb_footprint_utils import find_footprint, get_fp_property
         from kcaa.utils.pcb_sexp_utils import load_pcb
 
@@ -322,17 +346,131 @@ class TestSetFootprintProperty:
         assert result["results"][0]["reference"] == "U99"
         assert "error" in result["results"][0]
 
-    def test_error_on_missing_property(self, tools, board_copy):
+    def test_creates_missing_property(self, tools, board_copy):
         result = _run(
             tools["set_footprint_property"](
                 pcb_path=board_copy,
-                items=[{"reference": "R1", "property_name": "NoSuchProp", "value": "x"}],
+                items=[{"reference": "R1", "property_name": "MPN", "value": "RC0402FR-0710KL"}],
                 ctx=None,
             )
         )
-        assert result.get("success") is False, result
-        assert "error" in result["results"][0]
-        assert "NoSuchProp" in result["results"][0]["error"]
+        assert result.get("success") is True, result
+        item = result["results"][0]
+        assert item["created"] is True
+        assert item["previous_value"] is None
+        assert item["new_value"] == "RC0402FR-0710KL"
+
+        from kcaa.utils.pcb_footprint_utils import find_footprint, get_fp_property
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        data = load_pcb(board_copy)
+        fp = find_footprint(data, "R1")
+        assert get_fp_property(fp, "MPN") == "RC0402FR-0710KL"
+
+    def test_created_property_is_direct_child_with_full_shape(self, tools, padded_board_copy):
+        board_copy = padded_board_copy
+        result = _run(
+            tools["set_footprint_property"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "property_name": "LCSC Part #", "value": "C14663"}],
+                ctx=None,
+            )
+        )
+        assert result.get("success") is True, result
+
+        from kcaa.utils.pcb_footprint_utils import find_footprint
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+        from kcaa.utils.sexp_utils import sym_str as _sym
+
+        data = load_pcb(board_copy)
+        fp = find_footprint(data, "R1")
+        created = _property_node(fp, "LCSC Part #")
+        assert created is not None
+        value_node = _property_node(fp, "Value")
+        assert value_node is not None
+        # The new node is a direct child, not nested inside Value.
+        assert all(
+            not (isinstance(sub, list) and len(sub) > 0 and _sym(sub[0]) == "property")
+            for sub in value_node[3:]
+        )
+
+        keys = {_sym(sub[0]) for sub in created if isinstance(sub, list) and sub}
+        assert {"at", "layer", "hide", "uuid", "effects"} <= keys
+
+        created_uuid = next(
+            _sym(sub[1])
+            for sub in created
+            if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "uuid"
+        )
+        value_uuid = next(
+            _sym(sub[1])
+            for sub in value_node
+            if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "uuid"
+        )
+        assert created_uuid != value_uuid
+
+        # Placement: directly after the last pre-existing property child and
+        # before the first pad.  A plain append would fail both assertions.
+        created_index = fp.index(created)
+        pad_indices = [
+            index
+            for index, sub in enumerate(fp)
+            if isinstance(sub, list) and len(sub) >= 4 and _sym(sub[0]) == "pad"
+        ]
+        assert pad_indices, "R1 in test_board.kicad_pcb must have pads"
+        assert created_index < pad_indices[0]
+        existing_property_indices = [
+            index
+            for index, sub in enumerate(fp)
+            if sub is not created
+            and isinstance(sub, list)
+            and len(sub) >= 3
+            and _sym(sub[0]) == "property"
+        ]
+        assert created_index == existing_property_indices[-1] + 1
+
+    def test_batch_create_and_update(self, tools, board_copy):
+        """One call creates a new property and updates an existing one."""
+        result = _run(
+            tools["set_footprint_property"](
+                pcb_path=board_copy,
+                items=[
+                    {"reference": "R1", "property_name": "MPN", "value": "RC0402FR-0710KL"},
+                    {"reference": "R2", "property_name": "Value", "value": "33k"},
+                ],
+                ctx=None,
+            )
+        )
+        assert result.get("success") is True, result
+        assert result["applied_count"] == 2
+        assert result["results"][0]["created"] is True
+        assert result["results"][1]["created"] is False
+        assert result["results"][1]["previous_value"] == "22k"
+        assert len(list(Path(board_copy).parent.glob("*.bak"))) == 1
+
+        from kcaa.utils.pcb_footprint_utils import find_footprint, get_fp_property
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        data = load_pcb(board_copy)
+        assert get_fp_property(find_footprint(data, "R1"), "MPN") == "RC0402FR-0710KL"
+        assert get_fp_property(find_footprint(data, "R2"), "Value") == "33k"
+
+    def test_name_with_space_and_hash_round_trips(self, tools, board_copy):
+        result = _run(
+            tools["set_footprint_property"](
+                pcb_path=board_copy,
+                items=[{"reference": "R1", "property_name": "LCSC Part #", "value": "C14663"}],
+                ctx=None,
+            )
+        )
+        assert result.get("success") is True, result
+
+        from kcaa.utils.pcb_footprint_utils import find_footprint, get_fp_property
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        data = load_pcb(board_copy)
+        assert get_fp_property(find_footprint(data, "R1"), "LCSC Part #") == "C14663"
+        assert '(property "LCSC Part #" "C14663"' in Path(board_copy).read_text(encoding="utf-8")
 
     def test_unknown_item_field_rejected(self, tools, board_copy):
         result = _run(

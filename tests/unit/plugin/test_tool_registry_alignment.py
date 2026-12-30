@@ -59,6 +59,7 @@ _MANDATORY_SOURCES: frozenset[str] = frozenset(
         "pcb_placement_tools.py",
         "pcb_placement_helpers.py",
         "pcb_group_tools.py",
+        "pcb_impedance_tools.py",
         "pcb_library_tools.py",
         "pcb_zone_tools.py",
         "drc_tools.py",
@@ -344,3 +345,39 @@ def test_tools_have_valid_docstring_summary_line() -> None:
         "Every tool's first non-empty docstring line must be <= 100 chars "
         "(it is rendered as the tool summary in the prompt catalog):\n  " + "\n  ".join(problems)
     )
+
+
+def test_run_drc_check_has_intended_policy() -> None:
+    """persist_refill write switch: explicit snapshot/dirty only on real writes."""
+    from kicad_plugin.tool_registry import TOOL_POLICIES
+
+    policy = TOOL_POLICIES["run_drc_check"]
+    assert policy.kind == "file_mutation"
+    assert policy.path_arg == "project_path"
+    assert policy.auto_snapshot is True
+    assert policy.mark_dirty is True
+    assert policy.write_arg == "persist_refill"
+    assert policy.dry_run_arg is None
+
+
+def test_route_plan_and_execute_have_intended_policies() -> None:
+    """The agent-guided route plan/execute tools must have explicit policies."""
+    from kicad_plugin.tool_registry import TOOL_POLICIES
+
+    plan = TOOL_POLICIES["pcb_route_plan"]
+    assert plan.kind == "query"
+    assert plan.auto_snapshot is False
+    assert plan.mark_dirty is False
+
+    for name in ("pcb_route_preflight", "pcb_route_replan"):
+        read_only = TOOL_POLICIES[name]
+        assert read_only.kind == "query"
+        assert read_only.auto_snapshot is False
+        assert read_only.mark_dirty is False
+
+    execute = TOOL_POLICIES["pcb_route_execute"]
+    assert execute.kind == "file_mutation"
+    assert execute.path_arg == "pcb_path"
+    assert execute.auto_snapshot is True
+    assert execute.mark_dirty is True
+    assert execute.dry_run_arg is None

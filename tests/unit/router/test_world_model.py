@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 import sexpdata
+from shapely.geometry import Point
 
 from kcaa.router.world_model import (
     WorldModel,
@@ -169,8 +170,10 @@ class TestTrackObstacle:
         assert o.layers == frozenset({"F.Cu"})
         assert o.net == "VCC"
         minx, miny, maxx, maxy = o.shape.bounds
-        assert minx == pytest.approx(10.0, abs=1e-6)
-        assert maxx == pytest.approx(20.0, abs=1e-6)
+        # KiCad track copper has round caps: the 0.5 mm wide track extends
+        # 0.25 mm beyond each centreline endpoint.
+        assert minx == pytest.approx(9.75, abs=1e-6)
+        assert maxx == pytest.approx(20.25, abs=1e-6)
         assert miny == pytest.approx(19.75, abs=1e-6)
         assert maxy == pytest.approx(20.25, abs=1e-6)
 
@@ -187,12 +190,13 @@ class TestTrackObstacle:
         m = build_world_model(path)
         o = m.obstacles[0]
         assert o.kind == "track"
-        minx, _, maxx, maxy = o.shape.bounds
+        minx, miny, maxx, maxy = o.shape.bounds
         assert minx == pytest.approx(9.9, abs=1e-6)
         assert maxx == pytest.approx(10.1, abs=1e-6)
-        assert maxy == pytest.approx(30.0, abs=1e-6)
+        assert miny == pytest.approx(19.9, abs=1e-6)
+        assert maxy == pytest.approx(30.1, abs=1e-6)
 
-    def test_diagonal_segment_builds_oriented_rect(self, tmp_path):
+    def test_diagonal_segment_builds_round_capped_shape(self, tmp_path):
         seg = [
             _sym("segment"),
             [_sym("start"), 0.0, 0.0],
@@ -205,11 +209,16 @@ class TestTrackObstacle:
         m = build_world_model(path)
         assert len(m.obstacles) == 1
         o = m.obstacles[0]
-        # Oriented rect should be a valid polygon with non-zero area
+        # Round-capped stadium: valid polygon with non-zero area and the
+        # cap radius extending past both endpoints on every side.
         assert o.shape.area > 0
-        # 45° line, length ~14.14, width 1 → bbox diagonal projection ~10.71
         minx, miny, maxx, maxy = o.shape.bounds
-        assert (maxx - minx) == pytest.approx(10.707, abs=1e-2)
+        assert (maxx - minx) == pytest.approx(11.0, abs=1e-2)
+        assert (maxy - miny) == pytest.approx(11.0, abs=1e-2)
+        # A flat-ended rectangle would miss the semicircular cap at the
+        # endpoint; the real copper includes it.
+        assert o.shape.contains(Point(-0.4, 0.0))
+        assert o.shape.contains(Point(10.28, 10.28))
 
     def test_net_filter_excludes_same_net_tracks(self, tmp_path):
         seg = [
@@ -233,6 +242,28 @@ class TestTrackObstacle:
 
 
 class TestArcObstacle:
+    def test_arc_buffer_uses_track_quad_segs(self, tmp_path):
+        from shapely.geometry import LineString
+
+        from kcaa.router.pns.direction45 import ArcSeg
+
+        arc = [
+            _sym("arc"),
+            [_sym("start"), 0.0, 0.0],
+            [_sym("mid"), 1.0, 1.0],
+            [_sym("end"), 2.0, 0.0],
+            [_sym("width"), 0.3],
+            [_sym("layer"), "F.Cu"],
+            [_sym("net"), "VCC"],
+        ]
+        path = _write_pcb(tmp_path, _make_pcb(arcs=[arc]))
+        o = build_world_model(path).obstacles[0]
+        sample = ArcSeg(start=(0.0, 0.0), mid=(1.0, 1.0), end=(2.0, 0.0), radius=1.0).as_polyline(
+            n=16
+        )
+        expected = LineString(sample).buffer(0.15, cap_style="round", quad_segs=32)
+        assert o.shape.equals_exact(expected, 1e-9)
+
     def test_arc_becomes_track_obstacle(self, tmp_path):
         arc = [
             _sym("arc"),
@@ -358,6 +389,38 @@ class TestKeepoutObstacle:
         assert o.kind == "keepout"
         assert o.layers == frozenset({"F.Cu"})
         assert o.shape.area == pytest.approx(100.0, abs=1e-6)
+
+    def test_multi_layer_keepout_zone_becomes_obstacle(self, tmp_path):
+        zone = [
+            _sym("zone"),
+            [_sym("net"), ""],
+            [_sym("net_name"), ""],
+            [_sym("layers"), "F.Cu", "B.Cu"],
+            [
+                _sym("keepout"),
+                [_sym("tracks"), _sym("not_allowed")],
+            ],
+            [
+                _sym("polygon"),
+                [
+                    _sym("pts"),
+                    [_sym("xy"), 10.0, 10.0],
+                    [_sym("xy"), 20.0, 10.0],
+                    [_sym("xy"), 20.0, 20.0],
+                    [_sym("xy"), 10.0, 20.0],
+                ],
+            ],
+        ]
+        path = _write_pcb(tmp_path, _make_pcb(zones=[zone]))
+        m = build_world_model(path)
+        keepouts = [o for o in m.obstacles if o.kind == "keepout"]
+        assert len(keepouts) == 1
+        o = keepouts[0]
+        assert o.layers == frozenset({"F.Cu", "B.Cu"})
+        assert o.shape.area == pytest.approx(100.0, abs=1e-6)
+        assert o in m.on_layer("F.Cu")
+        assert o in m.on_layer("B.Cu")
+        assert m.on_layer("In1.Cu") == []
 
     def test_copper_pour_zone_is_not_obstacle(self, tmp_path):
         zone = [
@@ -486,6 +549,28 @@ class TestBoardOutline:
         assert abs(m.board_outline.area - 48.0) < 1e-9
         assert len(m.board_outline.interiors) == 1
 
+    def test_panel_outline_is_the_max_area_face(self, tmp_path):
+        # Two disjoint faces: 10x5 at x=0 and 10x3 at x=20.  The usable
+        # outline is the larger face; the gap between the boards is outside
+        # it, so the router's fence refuses copper there.
+        gr = [
+            _gr_line(0.0, 0.0, 10.0, 0.0),
+            _gr_line(10.0, 0.0, 10.0, 5.0),
+            _gr_line(10.0, 5.0, 0.0, 5.0),
+            _gr_line(0.0, 5.0, 0.0, 0.0),
+            _gr_line(20.0, 0.0, 30.0, 0.0),
+            _gr_line(30.0, 0.0, 30.0, 3.0),
+            _gr_line(30.0, 3.0, 20.0, 3.0),
+            _gr_line(20.0, 3.0, 20.0, 0.0),
+        ]
+        path = _write_pcb(tmp_path, _make_outline_pcb(gr))
+        m = build_world_model(path)
+        assert m.board_outline is not None
+        assert m.board_outline.bounds == (0.0, 0.0, 10.0, 5.0)
+        assert abs(m.board_outline.area - 50.0) < 1e-9
+        assert not m.board_outline.covers(Point(15.0, 1.0))
+        assert not m.board_outline.covers(Point(25.0, 1.0))
+
 
 class TestBareSymbolAtoms:
     def test_get_net_bare_name_is_plain_str(self):
@@ -493,6 +578,22 @@ class TestBareSymbolAtoms:
         name = _get_net([_sym("segment"), [_sym("net"), _sym("GND")]])
         assert name == "GND"
         assert type(name) is str
+
+    @pytest.mark.parametrize("name", ["", " ", "\t\n"])
+    def test_get_net_empty_or_whitespace_is_netless(self, name):
+        """Reproduces #558: empty/blank ``(net "")`` is netless, not a net."""
+        pad = [
+            _sym("pad"),
+            "",
+            _sym("np_thru_hole"),
+            [_sym("net"), name],
+        ]
+        assert _get_net(pad) is None
+
+    def test_get_net_preserves_valid_non_empty_names(self):
+        assert _get_net([_sym("pad"), [_sym("net"), "+3V3"]]) == "+3V3"
+        assert _get_net([_sym("pad"), [_sym("net"), "/USB/D+"]]) == "/USB/D+"
+        assert _get_net([_sym("pad"), [_sym("net"), "  GND"]]) == "  GND"
 
     def test_pad_copper_layers_bare_names_are_plain_str(self):
         """Reproduces #295: bare layer atoms must not leak Symbols."""

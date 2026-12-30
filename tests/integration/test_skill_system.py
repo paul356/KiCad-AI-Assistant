@@ -49,7 +49,10 @@ class TestGetSkillContent:
     @pytest.mark.parametrize(
         "skill_name,expected_keywords",
         [
-            ("schematic-placement", ["body_bbox", "find_free_area"]),
+            (
+                "schematic-placement",
+                ["body_bbox", "schematic_plan_placement", "schematic_apply_placement_plan"],
+            ),
             ("schematic-wiring", ["manhattan", "isotropic"]),
             ("pcb-query", ["ratsnest", "layer stack"]),
             ("pcb-placement", ["courtyard", "set_footprint_position"]),

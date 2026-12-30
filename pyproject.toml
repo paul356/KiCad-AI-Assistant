@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kcaa"
-version = "0.2.16"
+version = "0.2.17"
 description = "Model Context Protocol (MCP) server for KiCad electronic design automation (EDA) files"
 readme = "README.md"
 license = { text = "MIT" }
@@ -32,7 +32,6 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -40,7 +39,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed"
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "mcp[cli]>=1.0.0",
     "fastmcp>=2.0.0",
@@ -54,6 +53,7 @@ dependencies = [
     "numpy>=1.21",         # Bulk visibility-graph construction (shapely ufunc arrays)
     "certifi>=2026.2.25",
     "matplotlib>=3.8.0",
+    "scipy==1.15.3",       # Analytic placer: FFT Poisson density solve
 ] 
 
 [project.urls]
@@ -96,7 +96,7 @@ visualization = [
 ]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
@@ -247,3 +247,13 @@ exclude = ["**/*.db", "**/*.db-shm", "**/*.db-wal"]
 [tool.hatch.build.targets.sdist]
 include = ["kcaa/", "LICENSE", "README.md", "README_CN.md", "pyproject.toml"]
 exclude = ["**/*.db", "**/*.db-shm", "**/*.db-wal"]
+
+[tool.uv]
+# Python 3.11 is required by the fixed releases of Pillow, dnspython and
+# filelock. Sphinx on Python < 3.13 caps docutils < 0.23 and Safety 3.7 caps
+# filelock < 4, but both work with the fixed releases, so override those caps
+# instead of keeping vulnerable versions or downgrading Safety.
+override-dependencies = [
+    "docutils==0.23.1",
+    "filelock==4.3.0",
+]

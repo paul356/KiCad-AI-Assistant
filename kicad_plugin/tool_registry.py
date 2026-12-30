@@ -30,6 +30,12 @@ class ToolPolicy:
     # Optional hook run *after* the MCP tool returns, on the plugin side.
     # Receives the MCP result dict; returns the (possibly modified) result.
     post_process: PostProcessHook | None = None
+    # Argument name that, when exactly True, enables write side effects.
+    # Inverse polarity of dry_run_arg, for tools whose own default is
+    # read-only: an absent argument or exactly False keeps the call a dry
+    # run; every other value counts as a real write (same conservative
+    # identity discipline as dry_run_arg — pydantic coerces lax bools).
+    write_arg: str | None = None
 
 
 TOOL_POLICIES: dict[str, ToolPolicy] = {
@@ -37,6 +43,10 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "extract_schematic_netlist": ToolPolicy(kind="query"),
     "find_component_connections": ToolPolicy(kind="query"),
     # Project tools
+    # create_project creates a brand-new file set: there is nothing to
+    # snapshot and no open document to mark dirty, so it is a bare
+    # file_mutation like create_symbol/create_symbol_library below.
+    "create_project": ToolPolicy(kind="file_mutation"),
     "get_project_structure": ToolPolicy(kind="query", path_arg="project_path"),
     "list_projects": ToolPolicy(kind="query"),
     "open_project": ToolPolicy(kind="ipc_action", path_arg="project_path"),
@@ -63,12 +73,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "update_library_symbol_pin": ToolPolicy(kind="file_mutation"),
     "delete_symbol_library": ToolPolicy(kind="file_mutation"),
     "find_symbols_not_in_libraries": ToolPolicy(kind="query"),
-    "place_symbol_relative": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
     "remove_symbol_from_schematic": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",
@@ -76,6 +80,12 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         mark_dirty=True,
     ),
     "set_symbol_property": ToolPolicy(
+        kind="file_mutation",
+        path_arg="schematic_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "set_symbol_text": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",
         auto_snapshot=True,
@@ -100,13 +110,8 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         mark_dirty=True,
     ),
     "list_symbol_properties": ToolPolicy(kind="query"),
+    "get_symbol_text": ToolPolicy(kind="query"),
     "delete_symbol_property": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
-    "move_component": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",
         auto_snapshot=True,
@@ -174,18 +179,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         mark_dirty=True,
     ),
     # Wire edit tools
-    "connect_points_with_wire": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
-    "connect_pins_with_wire": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
     "delete_wire_from_schematic": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",
@@ -241,10 +234,47 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "get_footprint_text": ToolPolicy(kind="query"),
     "list_nets": ToolPolicy(kind="query"),
     "get_ratsnest": ToolPolicy(kind="query"),
+    "pcb_get_length_report": ToolPolicy(kind="query"),
+    "pcb_get_impedance": ToolPolicy(kind="query"),
+    "pcb_solve_impedance": ToolPolicy(kind="query"),
+    "set_stackup_layer": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "set_board_layer_count": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        dry_run_arg="dry_run",
+    ),
     "score_placement": ToolPolicy(kind="query"),
+    "pcb_review_routing": ToolPolicy(kind="query"),
+    "pcb_review_placement": ToolPolicy(kind="query"),
     "suggest_placement_order": ToolPolicy(kind="query"),
     "export_pcb_layer_image": ToolPolicy(kind="query"),
     # PCB placement tools
+    # The job is read-only by default (dry_run defaults to True); only an
+    # explicit dry_run=False writes, so the pre-call snapshot is skipped for
+    # the default dry-run call.
+    "start_placement_job": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        dry_run_arg="dry_run",
+    ),
+    "pcb_plan_placement": ToolPolicy(kind="query"),
+    "pcb_apply_placement_plan": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "get_placement_job_status": ToolPolicy(kind="query"),
+    "cancel_placement_job": ToolPolicy(kind="query"),
     "set_footprint_position": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
@@ -269,6 +299,13 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         auto_snapshot=True,
         mark_dirty=True,
     ),
+    "sync_pcb_from_schematic": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        dry_run_arg="dry_run",
+    ),
     # PCB edit tools
     "get_board_outline": ToolPolicy(kind="query"),
     "clear_board_outline": ToolPolicy(
@@ -290,6 +327,25 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         mark_dirty=True,
     ),
     "set_board_outline_rect": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_add_text": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_list_text": ToolPolicy(kind="query"),
+    "pcb_update_text": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_delete_text": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
         auto_snapshot=True,
@@ -318,7 +374,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     # Placement helpers
     "find_free_pcb_area": ToolPolicy(kind="query"),
     "get_schematic_sheet_info": ToolPolicy(kind="query"),
-    "find_free_area": ToolPolicy(kind="query"),
     # PCB group tools
     "assign_footprints_to_group": ToolPolicy(
         kind="file_mutation",
@@ -328,13 +383,6 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     ),
     "list_footprint_groups": ToolPolicy(kind="query"),
     "get_footprint_group": ToolPolicy(kind="query"),
-    "score_footprint_group": ToolPolicy(kind="query"),
-    "place_footprint_group": ToolPolicy(
-        kind="file_mutation",
-        path_arg="pcb_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
     "move_footprint_group": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
@@ -356,20 +404,19 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     ),
     "list_symbol_groups": ToolPolicy(kind="query"),
     "get_symbol_group": ToolPolicy(kind="query"),
-    "score_symbol_group": ToolPolicy(kind="query"),
-    "place_symbol_group": ToolPolicy(
-        kind="file_mutation",
+    "schematic_plan_placement": ToolPolicy(kind="query"),
+    "schematic_apply_placement_plan": ToolPolicy(kind="file_mutation"),
+    "schematic_plan_wiring": ToolPolicy(kind="query"),
+    "schematic_review_placement": ToolPolicy(kind="query"),
+    "schematic_review_wiring": ToolPolicy(kind="query"),
+    "save_schematic_checkpoint": ToolPolicy(kind="versioning", path_arg="schematic_path"),
+    "list_schematic_checkpoints": ToolPolicy(kind="query"),
+    "restore_schematic_checkpoint": ToolPolicy(
+        kind="versioning",
         path_arg="schematic_path",
-        auto_snapshot=True,
         mark_dirty=True,
     ),
-    "move_symbol_group": ToolPolicy(
-        kind="file_mutation",
-        path_arg="schematic_path",
-        auto_snapshot=True,
-        mark_dirty=True,
-    ),
-    "rotate_symbol_group": ToolPolicy(
+    "schematic_apply_wiring_plan": ToolPolicy(
         kind="file_mutation",
         path_arg="schematic_path",
         auto_snapshot=True,
@@ -396,7 +443,44 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         auto_snapshot=True,
         mark_dirty=True,
     ),
+    "pcb_route_points": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_route_diff_pair": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_tune_length": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    "pcb_tune_diff_pair_skew": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
     "pcb_add_vias": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+    ),
+    # Coarse route planning, feasibility preflight and selective replanning
+    # are read-only (no board writes/checkpoint/plan copper); detail execution
+    # writes selected subnets atomically under the route lock, so the plugin
+    # snapshots the board before and marks it dirty.
+    "pcb_route_plan": ToolPolicy(kind="query"),
+    "pcb_route_preflight": ToolPolicy(kind="query"),
+    "pcb_route_replan": ToolPolicy(kind="query"),
+    "pcb_route_execute": ToolPolicy(
         kind="file_mutation",
         path_arg="pcb_path",
         auto_snapshot=True,
@@ -417,9 +501,15 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "list_tracks": ToolPolicy(kind="query"),
     "list_vias": ToolPolicy(kind="query"),
     # DRC tools
+    # run_drc_check runs headless kicad-cli pcb drc. Read-only by default;
+    # persist_refill=True (KiCad 10+) refills zones AND writes the board, so
+    # that call gets the pre-call snapshot and the dirty mark.
     "run_drc_check": ToolPolicy(
-        kind="ipc_action",
+        kind="file_mutation",
         path_arg="project_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        write_arg="persist_refill",
     ),
     # ERC tool (headless kicad-cli, read-only)
     "run_erc": ToolPolicy(
@@ -482,10 +572,31 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "check_kicad_ipc_connection": ToolPolicy(kind="query"),
     "save_document": ToolPolicy(kind="ipc_action", path_arg="file_path"),
     "refill_zones": ToolPolicy(kind="ipc_action"),
-    "update_pcb_from_schematic": ToolPolicy(kind="ipc_action"),
     "reload_kicad": ToolPolicy(kind="ui_refresh", clear_dirty_paths_arg="paths"),
+    # PCB workflow tools (affected-net cleanup and board checkpoints)
+    # Cleanup defaults to dry_run=True; only explicit dry_run=False writes,
+    # so the plugin's snapshot/dirty side effects follow the same flag.
+    "pcb_clear_affected_nets": ToolPolicy(
+        kind="file_mutation",
+        path_arg="pcb_path",
+        auto_snapshot=True,
+        mark_dirty=True,
+        dry_run_arg="dry_run",
+    ),
+    "save_pcb_checkpoint": ToolPolicy(kind="versioning", path_arg="pcb_path"),
+    "list_pcb_checkpoints": ToolPolicy(kind="query"),
+    "restore_pcb_checkpoint": ToolPolicy(
+        kind="versioning",
+        path_arg="pcb_path",
+        mark_dirty=True,
+    ),
     # Version tools
     "save_project_version": ToolPolicy(
+        kind="versioning",
+        path_arg="project_file",
+        track_snapshot=True,
+    ),
+    "run_placement_gate": ToolPolicy(
         kind="versioning",
         path_arg="project_file",
         track_snapshot=True,
@@ -497,11 +608,13 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
         track_snapshot=True,
         mark_dirty=True,
     ),
-    # Full-profile tools (Claude Desktop etc.) — project management, validation,
-    # BOM/pattern analysis and export. None of these mutate project files, so
-    # no snapshot/dirty flags.
+    # Shared plugin/full tools — file-only validation and schematic pattern
+    # analysis (no kicad-cli dependency), exposed in both profiles.
     "validate_project": ToolPolicy(kind="query", path_arg="project_path"),
     "identify_circuit_patterns": ToolPolicy(kind="query", path_arg="schematic_path"),
+    # Full-profile-only tools (Claude Desktop etc.) — BOM analysis, CSV export
+    # and thumbnail generation (kicad-cli / KiCad Python module dependent).
+    # None of these mutate project files, so no snapshot/dirty flags.
     "analyze_bom": ToolPolicy(kind="query", path_arg="project_path"),
     "export_bom_csv": ToolPolicy(kind="query", path_arg="project_path"),
     "generate_pcb_thumbnail": ToolPolicy(kind="query", path_arg="project_path"),

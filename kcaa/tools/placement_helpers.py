@@ -139,7 +139,7 @@ def _default_title_block_bbox(sheet_w: float, sheet_h: float) -> BBox:
     )
 
 
-def _find_free_area_impl(
+def _find_free_region_impl(
     schematic_path: str,
     width: float | None = None,
     height: float | None = None,
@@ -267,7 +267,7 @@ def _find_free_area_impl(
                 continue
             if exclude_uuid and sheet.get("uuid") == exclude_uuid:
                 log.info(
-                    "find_free_area: sheet-symbol-own-bbox (%.1f,%.1f)-(%.1f,%.1f) w=%.1f h=%.1f name=%s",
+                    "find_free_region: sheet-symbol-own-bbox (%.1f,%.1f)-(%.1f,%.1f) w=%.1f h=%.1f name=%s",
                     bb.min_x,
                     bb.min_y,
                     bb.max_x,
@@ -287,7 +287,7 @@ def _find_free_area_impl(
     occupied.append(title_bb)
 
     log.info(
-        "find_free_area: occupied=%d (components=%d sheets=%d), margin=%.2f",
+        "find_free_region: occupied=%d (components=%d sheets=%d), margin=%.2f",
         len(occupied),
         len(ref_bboxes),
         len(sheet_result.get("sheets", [])) - (1 if exclude_uuid else 0),
@@ -301,7 +301,7 @@ def _find_free_area_impl(
     x_hi = sheet_w - edge - width
     y_hi = sheet_h - edge - height
     log.info(
-        "find_free_area: drawing_area sheet=%.0fx%.0f bbox=%.1fx%.1f edge=%.0f scan=(%.1f..%.1f, %.1f..%.1f) grid=%.2f",
+        "find_free_region: drawing_area sheet=%.0fx%.0f bbox=%.1fx%.1f edge=%.0f scan=(%.1f..%.1f, %.1f..%.1f) grid=%.2f",
         sheet_w,
         sheet_h,
         width,
@@ -315,7 +315,7 @@ def _find_free_area_impl(
     )
     if x_hi < x_lo or y_hi < y_lo:
         log.info(
-            "find_free_area: area too small — sheet=%.0fx%.0f target=%.1fx%.1f edge=%.1f",
+            "find_free_region: area too small — sheet=%.0fx%.0f target=%.1fx%.1f edge=%.1f",
             sheet_w,
             sheet_h,
             width,
@@ -368,7 +368,7 @@ def _find_free_area_impl(
         points.sort(key=lambda p: (p[0] - x_lo) + (p[1] - y_lo))
 
     log.info(
-        "find_free_area: %d grid points sorted, scanning nearest-first",
+        "find_free_region: %d grid points sorted, scanning nearest-first",
         len(points),
     )
 
@@ -392,7 +392,7 @@ def _find_free_area_impl(
                 if occ_key not in _conflict_logged:
                     _conflict_logged.add(occ_key)
                     log.info(
-                        "find_free_area: CONFLICT cand(%.2f,%.2f)-(%.2f,%.2f) %.1fx%.1f"
+                        "find_free_region: CONFLICT cand(%.2f,%.2f)-(%.2f,%.2f) %.1fx%.1f"
                         "  with occ(%.2f,%.2f)-(%.2f,%.2f) %.1fx%.1f",
                         cand.min_x,
                         cand.min_y,
@@ -423,21 +423,21 @@ def _find_free_area_impl(
                 break
 
     log.info(
-        "find_free_area: %d distinct occupied bboxes blocked positions (of %d total)",
+        "find_free_region: %d distinct occupied bboxes blocked positions (of %d total)",
         len(_conflict_logged),
         len(occupied),
     )
     if out:
         origin = out[0]["origin"]
         log.info(
-            "find_free_area: best origin=(%.1f, %.1f) — first hit after scanning "
+            "find_free_region: best origin=(%.1f, %.1f) — first hit after scanning "
             "%d points in distance order",
             origin["x"],
             origin["y"],
             scanned,
         )
     else:
-        log.warning("find_free_area: no free position found on sheet")
+        log.warning("find_free_region: no free position found on sheet")
 
     return {
         "candidates": out,
@@ -451,7 +451,7 @@ class PlacementHelpers:
     """Reusable placement helper logic shared across MCP tools."""
 
     @staticmethod
-    def find_free_area(
+    def find_free_region(
         schematic_path: str,
         width: float | None = None,
         height: float | None = None,
@@ -463,7 +463,7 @@ class PlacementHelpers:
         rotation: int = 0,
         exclude_uuid: str | None = None,
     ) -> dict[str, Any]:
-        return _find_free_area_impl(
+        return _find_free_region_impl(
             schematic_path=schematic_path,
             width=width,
             height=height,
@@ -490,7 +490,7 @@ def register_placement_helpers(mcp: FastMCP) -> None:
             a conservative bottom-right reservation; treat as a default
             assumption, not authoritative),
           * the grid size (1.27 mm) — every coordinate you pass to
-            ``add_symbol_to_schematic`` and ``move_component`` is auto-snapped
+            ``add_symbol_to_schematic`` and ``schematic_apply_placement_plan`` is auto-snapped
             to this grid.
 
         Coordinates are mm with +Y DOWN (KiCad screen convention).
@@ -526,66 +526,3 @@ def register_placement_helpers(mcp: FastMCP) -> None:
             "recommended_area": rec,
             "axis_convention": "mm, +Y is down (KiCad schematic screen coords)",
         }
-
-    @mcp.tool()
-    def find_free_area(
-        schematic_path: str,
-        width: float | None = None,
-        height: float | None = None,
-        prefer_near: dict[str, Any] | None = None,
-        margin: float = 3.81,
-        max_candidates: int = 5,
-        for_library: str | None = None,
-        for_symbol: str | None = None,
-        rotation: int = 0,
-    ) -> dict[str, Any]:
-        """Find candidate top-left anchors where a ``width`` x ``height`` mm
-        rectangle fits without overlapping placed symbols or the title block.
-
-        If ``for_library`` and ``for_symbol`` are supplied the tool also
-        returns a ready-to-use ``placement`` ``{x, y}`` for each candidate –
-        the value to pass directly as the ``x``/``y`` of
-        ``add_symbol_to_schematic``. ``width``/``height`` may be omitted in
-        that case; the symbol's own bbox (rotated) is used. This avoids the
-        common pitfall of treating ``origin`` (a bbox top-left) as if it
-        were the symbol's anchor point.
-
-        Args:
-            schematic_path: Path to .kicad_sch.
-            width: Width of the rectangle to fit, in mm. Required unless
-                ``for_library``/``for_symbol`` are given.
-            height: Height of the rectangle to fit, in mm. Same rule.
-            prefer_near: Optional bias. Either ``{"x": float, "y": float}``
-                or ``{"reference": "R1"}``. Candidates are sorted by
-                Euclidean distance from this point (or from the centre of
-                that component's bbox).
-            margin: Clearance to add around every existing component bbox
-                before testing overlap (mm). Default 3.81 mm (1.5 × 2.54).
-                Each existing symbol's bbox already includes its full
-                pin stubs, so this margin is pure extra breathing room for
-                wires and Reference/Value labels.
-            max_candidates: Maximum number of candidate anchors to return.
-            for_library: Optional library name of the symbol to be placed.
-                When provided together with ``for_symbol`` the result
-                includes ``placement`` (anchor coordinates) per candidate.
-            for_symbol: Optional symbol name within ``for_library``.
-            rotation: Rotation (0/90/180/270) the symbol will be placed at.
-                Used only when computing ``placement``.
-
-        Returns:
-            ``{"candidates": [{"origin": {"x": ..., "y": ...},
-                                "bbox": {min_x, min_y, max_x, max_y},
-                                "placement": {"x": ..., "y": ...}? }, ...]}``
-            sorted by preference. Empty list if nothing fits.
-        """
-        return PlacementHelpers.find_free_area(
-            schematic_path=schematic_path,
-            width=width,
-            height=height,
-            prefer_near=prefer_near,
-            margin=margin,
-            max_candidates=max_candidates,
-            for_library=for_library,
-            for_symbol=for_symbol,
-            rotation=rotation,
-        )

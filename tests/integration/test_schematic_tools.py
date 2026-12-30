@@ -4,13 +4,12 @@ Integration tests for schematic-related MCP tools.
 Covers:
   - Netlist tools:     extract_schematic_netlist, find_component_connections
   - Component edit:    list_symbol_properties, set_symbol_property,
-                       move_component, remove_symbol_from_schematic,
+                       remove_symbol_from_schematic,
                        add_label_to_schematic, list_labels_in_schematic,
                        delete_label_from_schematic, add_symbol_to_schematic,
                        delete_symbol_property
-  - Wire edit:        connect_pins_with_wire, connect_points_with_wire,
-                       delete_wire_from_schematic
-  - Placement helpers: get_schematic_sheet_info, find_free_area
+  - Wire edit:        delete_wire_from_schematic
+  - Placement helpers: get_schematic_sheet_info
 
 The tests start a real MCP server subprocess (plugin profile) and talk
 to it over the streamable-http JSON-RPC transport.  Mutation tests use
@@ -438,125 +437,9 @@ class TestListLabelsInSchematic:
         assert "error" in result
 
 
-class TestFindFreeArea:
-    def test_returns_candidates(self, mcp_server):
-        port, sid = mcp_server
-        result = _call_tool(
-            port,
-            sid,
-            "find_free_area",
-            {
-                "schematic_path": SCH_FIXTURE,
-                "width": 10.0,
-                "height": 10.0,
-            },
-        )
-        assert "error" not in result, result
-        assert "candidates" in result
-        assert len(result["candidates"]) > 0
-
-    def test_candidate_has_origin(self, mcp_server):
-        port, sid = mcp_server
-        result = _call_tool(
-            port,
-            sid,
-            "find_free_area",
-            {
-                "schematic_path": SCH_FIXTURE,
-                "width": 5.0,
-                "height": 5.0,
-            },
-        )
-        assert "error" not in result
-        c = result["candidates"][0]
-        assert "origin" in c or "placement" in c
-
-    def test_nonexistent_file_returns_error(self, mcp_server):
-        port, sid = mcp_server
-        result = _call_tool(
-            port,
-            sid,
-            "find_free_area",
-            {
-                "schematic_path": "/nonexistent/schematic.kicad_sch",
-                "width": 10.0,
-                "height": 10.0,
-            },
-        )
-        assert "error" in result
-
-
 # ===========================================================================
 # Mutation tools (use tmp_path copies)
 # ===========================================================================
-
-
-class TestMoveComponent:
-    def test_moves_component(self, mcp_server, tmp_path):
-        port, sid = mcp_server
-        sch = _copy_sch(tmp_path)
-        result = _call_tool(
-            port,
-            sid,
-            "move_component",
-            {
-                "schematic_path": sch,
-                "reference": "R1",
-                "x": 50.0,
-                "y": 50.0,
-            },
-        )
-        assert "error" not in result, result
-        assert result.get("success") is True
-
-    def test_creates_backup(self, mcp_server, tmp_path):
-        port, sid = mcp_server
-        sch = _copy_sch(tmp_path)
-        result = _call_tool(
-            port,
-            sid,
-            "move_component",
-            {
-                "schematic_path": sch,
-                "reference": "R1",
-                "x": 50.0,
-                "y": 50.0,
-            },
-        )
-        assert "error" not in result
-        bak = result.get("backup_path", "")
-        assert bak and os.path.isfile(bak)
-
-    def test_nonexistent_reference_returns_error(self, mcp_server, tmp_path):
-        port, sid = mcp_server
-        sch = _copy_sch(tmp_path)
-        result = _call_tool(
-            port,
-            sid,
-            "move_component",
-            {
-                "schematic_path": sch,
-                "reference": "U99",
-                "x": 50.0,
-                "y": 50.0,
-            },
-        )
-        assert "error" in result
-
-    def test_nonexistent_file_returns_error(self, mcp_server):
-        port, sid = mcp_server
-        result = _call_tool(
-            port,
-            sid,
-            "move_component",
-            {
-                "schematic_path": "/nonexistent/schematic.kicad_sch",
-                "reference": "R1",
-                "x": 50.0,
-                "y": 50.0,
-            },
-        )
-        assert "error" in result
 
 
 class TestSetComponentProperty:
@@ -912,112 +795,6 @@ class TestAddSymbolToSchematic:
 # ===========================================================================
 # Wire edit tools
 # ===========================================================================
-
-
-class TestConnectPinsWithWire:
-    def test_nonexistent_file_returns_error(self, mcp_server):
-        port, sid = mcp_server
-        result = _call_tool(
-            port,
-            sid,
-            "connect_pins_with_wire",
-            {
-                "schematic_path": "/nonexistent/schematic.kicad_sch",
-                "from_ref": "R1",
-                "from_pin": "1",
-                "to_ref": "R2",
-                "to_pin": "1",
-            },
-        )
-        assert "error" in result
-
-    def test_not_kicad_sch_returns_error(self, mcp_server, tmp_path):
-        port, sid = mcp_server
-        fake = tmp_path / "test.txt"
-        fake.write_text("not a schematic")
-        result = _call_tool(
-            port,
-            sid,
-            "connect_pins_with_wire",
-            {
-                "schematic_path": str(fake),
-                "from_ref": "R1",
-                "from_pin": "1",
-                "to_ref": "R2",
-                "to_pin": "1",
-            },
-        )
-        assert "error" in result
-
-    def test_nonexistent_pin_returns_error(self, mcp_server, tmp_path):
-        port, sid = mcp_server
-        sch = _copy_sch(tmp_path)
-        result = _call_tool(
-            port,
-            sid,
-            "connect_pins_with_wire",
-            {
-                "schematic_path": sch,
-                "from_ref": "U99",
-                "from_pin": "1",
-                "to_ref": "R1",
-                "to_pin": "1",
-            },
-        )
-        assert "error" in result
-
-
-class TestConnectPointsWithWire:
-    def test_nonexistent_file_returns_error(self, mcp_server):
-        port, sid = mcp_server
-        result = _call_tool(
-            port,
-            sid,
-            "connect_points_with_wire",
-            {
-                "schematic_path": "/nonexistent/schematic.kicad_sch",
-                "start_x": 100.0,
-                "start_y": 100.0,
-                "end_x": 150.0,
-                "end_y": 100.0,
-            },
-        )
-        assert "error" in result
-
-    def test_zero_length_wire_returns_error(self, mcp_server, tmp_path):
-        port, sid = mcp_server
-        sch = _copy_sch(tmp_path)
-        result = _call_tool(
-            port,
-            sid,
-            "connect_points_with_wire",
-            {
-                "schematic_path": sch,
-                "start_x": 100.0,
-                "start_y": 100.0,
-                "end_x": 100.0,
-                "end_y": 100.0,
-            },
-        )
-        assert "error" in result
-
-    def test_adds_wire_between_points(self, mcp_server, tmp_path):
-        port, sid = mcp_server
-        sch = _copy_sch(tmp_path)
-        result = _call_tool(
-            port,
-            sid,
-            "connect_points_with_wire",
-            {
-                "schematic_path": sch,
-                "start_x": 50.8,
-                "start_y": 50.8,
-                "end_x": 60.96,
-                "end_y": 50.8,
-            },
-        )
-        # May succeed or error depending on wire routing; just check no crash
-        assert isinstance(result, dict)
 
 
 class TestDeleteWireFromSchematic:

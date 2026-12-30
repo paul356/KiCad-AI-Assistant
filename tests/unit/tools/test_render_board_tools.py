@@ -29,9 +29,11 @@ from kcaa.tools import render_board_tools as _render_module  # noqa: E402
 from kcaa.tools.render_board_tools import (  # noqa: E402
     _BG_COLOR,
     _MAX_RENDER_WIDTH_PX,
+    _SILK_COLOR,
     BoardData,
     _board_outline,
     _bounds,
+    _draw_arc,
     _draw_board_layers,
     _draw_shape,
     _new_board_figure,
@@ -1010,9 +1012,10 @@ class TestTextVariableExpansion:
         assert "LEGACY_REF" not in all_labels
         assert "LEGACY_VAL" not in all_labels
 
-    def test_fp_text_user_expands_to_defaults_without_properties(self, tmp_path):
-        """Without property nodes the variables use their defaults; legacy
-        ``fp_text reference``/``value`` text is not used as a fallback."""
+    def test_fp_text_user_expands_normalized_legacy_reference_and_value(self, tmp_path):
+        """A KiCad 6/7-shaped footprint with only ``fp_text reference/value``
+        is normalized to properties on load; reference/value labels and text
+        variables use the normalized values."""
         board_path = tmp_path / "legacy_only.kicad_pcb"
         board_path.write_text(
             "(kicad_pcb\n"
@@ -1039,10 +1042,9 @@ class TestTextVariableExpansion:
         )
         board = parse_board(str(board_path))
         user_labels = {t["label"] for t in board.texts if t["text_kind"] == "user"}
-        assert user_labels == {"?", ""}
+        assert user_labels == {"LEGACY_REF", "LEGACY_VAL"}
         all_labels = {t["label"] for t in board.texts}
-        assert "LEGACY_REF" not in all_labels
-        assert "LEGACY_VAL" not in all_labels
+        assert {"LEGACY_REF", "LEGACY_VAL"} <= all_labels
 
 
 class TestToolRegistration:
@@ -1192,3 +1194,459 @@ def test_net_exclusion_helper_stays_in_sync():
     assert _net_exclusion_helper_dump(_render_module) == _net_exclusion_helper_dump(
         _pcb_query_module
     )
+
+
+# --- #401: gr_arc sweep direction -------------------------------------------
+# A KiCad arc carries start/mid/end; the mid point alone decides whether the
+# arc runs counter-clockwise or clockwise.  The drawing path used to normalise
+# the end azimuth into [t1, t1 + 2pi) and stretch it to mid, which can only
+# express counter-clockwise sweeps, so a clockwise 90 deg fillet was drawn as
+# its 315 deg complement and stopped at mid.  The tests below pin the direction
+# against literal sweep angles, not against the code under test.
+
+
+class _RecordingAxes:
+    """Minimal Axes stand-in that records every plotted polyline."""
+
+    def __init__(self) -> None:
+        self.lines: list[tuple[list[float], list[float]]] = []
+
+    def plot(self, xs, ys, **kwargs) -> None:
+        self.lines.append((list(xs), list(ys)))
+
+
+def _plotted_arc(entry: dict) -> list[tuple[float, float]]:
+    ax = _RecordingAxes()
+    _draw_arc(ax, entry, "green", 1.0, 1.0, 1)
+    assert len(ax.lines) == 1, f"expected one polyline, got {len(ax.lines)}"
+    xs, ys = ax.lines[0]
+    return list(zip(xs, ys))
+
+
+def _signed_sweep_deg(pts: list[tuple[float, float]], center: tuple[float, float]) -> float:
+    """Total signed angular travel of a sampled arc about ``center``.
+
+    Positive is counter-clockwise.  Each step is wrapped into (-180, 180] so
+    the sum is the real accumulated sweep rather than a net displacement.
+    """
+    cx, cy = center
+    prev = math.atan2(pts[0][1] - cy, pts[0][0] - cx)
+    total = 0.0
+    for x, y in pts[1:]:
+        cur = math.atan2(y - cy, x - cx)
+        step = cur - prev
+        while step > math.pi:
+            step -= 2 * math.pi
+        while step < -math.pi:
+            step += 2 * math.pi
+        total += step
+        prev = cur
+    return math.degrees(total)
+
+
+def _circle_point(center: tuple[float, float], radius: float, deg: float) -> tuple[float, float]:
+    a = math.radians(deg)
+    return (center[0] + radius * math.cos(a), center[1] + radius * math.sin(a))
+
+
+def _arc_triplet(
+    center: tuple[float, float], radius: float, start_deg: float, mid_deg: float, end_deg: float
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
+    return (
+        _circle_point(center, radius, start_deg),
+        _circle_point(center, radius, mid_deg),
+        _circle_point(center, radius, end_deg),
+    )
+
+
+def _min_distance(pt: tuple[float, float], pts: list[tuple[float, float]]) -> float:
+    return min(math.hypot(pt[0] - x, pt[1] - y) for x, y in pts)
+
+
+def test_draw_arc_clockwise_quarter_sweeps_90_degrees():
+    """#401: an R1 clockwise corner fillet renders as 90 deg, not 315 deg."""
+    start = (100.33, 11.16)
+    mid = (100.037107, 10.452893)
+    end = (99.33, 10.16)
+    center = (99.33, 11.16)
+
+    pts = _plotted_arc({"start": start, "mid": mid, "end": end})
+
+    # n = max(8, int((pi/2) / (pi/90))) = 45, so 46 sampled points.
+    assert len(pts) == 46
+    assert math.isclose(pts[0][0], start[0], abs_tol=1e-9)
+    assert math.isclose(pts[0][1], start[1], abs_tol=1e-9)
+    assert math.isclose(pts[-1][0], end[0], abs_tol=1e-9)
+    assert math.isclose(pts[-1][1], end[1], abs_tol=1e-9)
+    sweep = _signed_sweep_deg(pts, center)
+    assert math.isclose(sweep, -90.0, abs_tol=0.5), f"swept {sweep:.3f} deg, expected -90"
+
+
+def _pre_fix_draw_arc_points(
+    start: tuple[float, float],
+    mid: tuple[float, float],
+    end: tuple[float, float],
+) -> list[tuple[float, float]]:
+    """Sampling arithmetic of ``_draw_arc`` at commit 2c6bae8 — the oracle.
+
+    Frozen on purpose.  It normalises the end azimuth into [t1, t1 + 2pi)
+    and stretches it to mid, which is only correct where mid already lies on
+    the counter-clockwise sweep; it exists solely to prove that
+    counter-clockwise output is unchanged bit-for-bit.
+    """
+    (x1, y1), (x2, y2), (x3, y3) = start, mid, end
+    d = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(d) < 1e-12:
+        return [start, end]
+    ux = (
+        (x1 * x1 + y1 * y1) * (y2 - y3)
+        + (x2 * x2 + y2 * y2) * (y3 - y1)
+        + (x3 * x3 + y3 * y3) * (y1 - y2)
+    ) / d
+    uy = (
+        (x1 * x1 + y1 * y1) * (x3 - x2)
+        + (x2 * x2 + y2 * y2) * (x1 - x3)
+        + (x3 * x3 + y3 * y3) * (x2 - x1)
+    ) / d
+    r = math.hypot(x1 - ux, y1 - uy)
+    t1 = math.atan2(y1 - uy, x1 - ux)
+    t2 = math.atan2(y3 - uy, x3 - ux)
+    tm = math.atan2(y2 - uy, x2 - ux)
+    while tm < t1:
+        tm += 2 * math.pi
+    while t2 < t1:
+        t2 += 2 * math.pi
+    if tm > t2:
+        t2 = tm
+    n = max(8, int(abs(t2 - t1) / (math.pi / 90)))
+    ts = [t1 + (t2 - t1) * i / n for i in range(n + 1)]
+    return [(ux + r * math.cos(t), uy + r * math.sin(t)) for t in ts]
+
+
+_CCW_ARCS = [
+    # 90 deg, from -90 to 0.
+    _arc_triplet((0.0, 0.0), 10.0, -90.0, -45.0, 0.0),
+    # 45 deg, from 0 to 45.
+    _arc_triplet((0.0, 0.0), 10.0, 0.0, 22.5, 45.0),
+    # 30 deg whose start is not at angle 0.
+    _arc_triplet((0.0, 0.0), 10.0, 180.0, 195.0, 210.0),
+    # 20 deg crossing the atan2 branch cut: the raw end azimuth is below the
+    # start azimuth even though the arc runs counter-clockwise.
+    _arc_triplet((0.0, 0.0), 10.0, 170.0, 180.0, 190.0),
+]
+
+
+@pytest.mark.parametrize("start,mid,end", _CCW_ARCS)
+def test_draw_arc_counter_clockwise_matches_previous_sampling(start, mid, end):
+    """Counter-clockwise arcs must sample exactly as they did before #401."""
+    pts = _plotted_arc({"start": start, "mid": mid, "end": end})
+    assert pts == _pre_fix_draw_arc_points(start, mid, end)
+    assert _signed_sweep_deg(pts, (0.0, 0.0)) > 0
+
+
+_DIRECTION_ARCS = [
+    # 60 deg clockwise about the origin, R5: mid sits 30 deg after start.
+    ((0.0, 0.0), *_arc_triplet((0.0, 0.0), 5.0, 60.0, 30.0, 0.0), -60.0),
+    # The same 60 deg arc traversed counter-clockwise.
+    ((10.0, 5.0), *_arc_triplet((10.0, 5.0), 5.0, -30.0, 0.0, 30.0), 60.0),
+    # 120 deg clockwise whose start is not at angle 0.
+    ((10.0, 5.0), *_arc_triplet((10.0, 5.0), 5.0, 200.0, 140.0, 80.0), -120.0),
+]
+
+
+@pytest.mark.parametrize("center,start,mid,end,expected_sweep", _DIRECTION_ARCS)
+def test_draw_arc_direction_follows_mid_side(center, start, mid, end, expected_sweep):
+    """The sweep sign must follow the side of the start->end chord mid is on."""
+    pts = _plotted_arc({"start": start, "mid": mid, "end": end})
+
+    assert math.isclose(pts[0][0], start[0], abs_tol=1e-9)
+    assert math.isclose(pts[0][1], start[1], abs_tol=1e-9)
+    assert math.isclose(pts[-1][0], end[0], abs_tol=1e-9)
+    assert math.isclose(pts[-1][1], end[1], abs_tol=1e-9)
+    sweep = _signed_sweep_deg(pts, center)
+    assert math.isclose(sweep, expected_sweep, abs_tol=0.5), (
+        f"swept {sweep:.3f} deg, expected {expected_sweep:.0f}"
+    )
+    # A dropped or mirrored direction would leave mid off the polyline.
+    assert _min_distance(mid, pts) < 1e-6, "mid point is not on the sampled arc"
+
+
+# 10 x 6 mm board with R1 fillets at every corner, in KiCad's 3-point form.
+_ROUNDED_BOARD = """(kicad_pcb
+  (version 20260206)
+  (generator "pcbnew")
+  (generator_version "10.0")
+  (general (thickness 1.6))
+  (paper "A4")
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (gr_line (start 1 0) (end 9 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 10 1) (end 10 5) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 9 6) (end 1 6) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 0 5) (end 0 1) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_arc (start 1 0) (mid 0.292893218813452 0.292893218813452) (end 0 1)
+    (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_arc (start 10 1) (mid 9.707106781186548 0.292893218813452) (end 9 0)
+    (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_arc (start 9 6) (mid 9.707106781186548 5.707106781186548) (end 10 5)
+    (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_arc (start 0 5) (mid 0.292893218813452 5.707106781186548) (end 1 6)
+    (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+)
+"""
+
+
+def test_rounded_board_outline_arcs_meet_straight_edges(tmp_path):
+    """#401: every fillet must end on the straight edge it joins."""
+    board_path = tmp_path / "rounded.kicad_pcb"
+    board_path.write_text(_ROUNDED_BOARD, encoding="utf-8")
+    board = parse_board(str(board_path))
+
+    fig, ax = plt.subplots()
+    try:
+        _draw_board_layers(ax, board)
+        arc_lines: list[list[tuple[float, float]]] = []
+        straight_ends: list[tuple[float, float]] = []
+        for line in ax.lines:
+            xs = [float(v) for v in line.get_xdata()]
+            ys = [float(v) for v in line.get_ydata()]
+            if len(xs) > 2:
+                arc_lines.append(list(zip(xs, ys)))
+            else:
+                straight_ends.extend([(xs[0], ys[0]), (xs[-1], ys[-1])])
+    finally:
+        plt.close(fig)
+
+    assert len(arc_lines) == 4, f"expected four fillets, drew {len(arc_lines)}"
+    assert len(straight_ends) == 8
+    worst = 0.0
+    for arc in arc_lines:
+        for p in (arc[0], arc[-1]):
+            worst = max(worst, _min_distance(p, straight_ends))
+    assert worst < 1e-6, f"arc endpoint is {worst:.6f} mm from the nearest straight edge end"
+
+
+# --- #402: board-level gr_text rendering -----------------------------------
+# Board-level text (gr_text) is not a footprint property, so the footprint
+# text parser never saw it.  These tests pin the parse (layer, anchor, file
+# angle) and the drawn rotation sign: the file angle is CCW-positive on
+# screen, so a 90 deg item must advance upwards on a +Y-down canvas.
+
+TEXT_FIXTURE = os.path.join(FIXTURE_DIR, "test_board_with_text.kicad_pcb")
+
+
+def _board_text_layer(layer=None, xmax=50.0, ymax=40.0):
+    board = parse_board(TEXT_FIXTURE)
+    fig, ax, _, _ = _new_board_figure(0.0, 0.0, xmax, ymax, 100)
+    try:
+        _draw_board_layers(
+            ax,
+            board,
+            layer=layer,
+            show_pad_labels=False,
+            show_footprint_refs=False,
+        )
+    finally:
+        plt.close(fig)
+    return board, ax
+
+
+class TestBoardTextRendering:
+    def test_parse_board_text_items(self):
+        board = parse_board(TEXT_FIXTURE)
+        texts = {(t["layer"], t["label"]): t for t in board.texts if t.get("text_kind") == "board"}
+        assert ("F.SilkS", "SILK TOP") in texts
+        top = texts[("F.SilkS", "SILK TOP")]
+        assert top["at"] == (25.0, 10.0)
+        assert top["rot"] == 0.0
+        assert top["size"] == 1.0
+        assert top["mirror"] is False
+
+        assert ("B.SilkS", "SILK BOTTOM") in texts
+        bottom = texts[("B.SilkS", "SILK BOTTOM")]
+        assert bottom["at"] == (25.0, 30.0)
+        assert bottom["rot"] == 90.0
+        assert bottom["mirror"] is True
+
+    def test_silk_layer_draws_board_text(self):
+        _board, ax = _board_text_layer(layer="F.SilkS")
+        labels = {t.get_text() for t in ax.texts}
+        assert {"SILK TOP", "UP"} <= labels
+        # Back-side, fab and user text are filtered out of an F.SilkS render.
+        assert not {"SILK BOTTOM", "B SILK", "FAB NOTE", "DWG", "U1"} & labels
+
+    def test_ninety_degree_text_reads_bottom_to_top(self):
+        _board, ax = _board_text_layer(layer="F.SilkS")
+        up = next(t for t in ax.texts if t.get_text() == "UP")
+        assert up.get_rotation() == 90.0
+
+        # On the +Y-down board canvas the text's advance direction is
+        # (cos θ, -sin θ): 90 deg gives (0, -1), i.e. upwards on screen,
+        # which is reading bottom→top.  A -90 deg rotation would give
+        # (0, +1) and read top→bottom instead.  Both assertions are font-
+        # and backend-independent by construction.
+        theta = math.radians(up.get_rotation())
+        assert (math.cos(theta), -math.sin(theta)) == pytest.approx((0.0, -1.0))
+
+    def test_mirrored_text_is_drawn_with_reflected_glyphs(self, tmp_path):
+        # Rotation 0 keeps the composite transform's X column sign readable.
+        source = open(TEXT_FIXTURE, encoding="utf-8").read()
+        board_path = tmp_path / "mirrored.kicad_pcb"
+        board_path.write_text(source.replace("(at 25 30 90)", "(at 25 30)"), encoding="utf-8")
+
+        board = parse_board(str(board_path))
+        fig, ax, _, _ = _new_board_figure(0.0, 0.0, 50.0, 40.0, 100)
+        try:
+            _draw_board_layers(
+                ax,
+                board,
+                layer=None,
+                show_pad_labels=False,
+                show_footprint_refs=False,
+            )
+            # Mirrored text cannot be a Text artist: it is a reflected path.
+            assert not any(t.get_text() == "SILK BOTTOM" for t in ax.texts)
+            silk = [
+                p
+                for p in ax.patches
+                if isinstance(p, mpatches.PathPatch)
+                and mcolors.to_hex(p.get_facecolor()).lower() == _SILK_COLOR.lower()
+            ]
+            assert silk, "mirrored board text was not drawn as a path patch"
+            matrix = silk[0].get_transform().get_matrix()
+            assert matrix[0][0] < 0, "glyphs are not reflected horizontally"
+        finally:
+            plt.close(fig)
+
+    def test_justify_maps_to_text_alignment(self, tmp_path):
+        board_path = tmp_path / "justify.kicad_pcb"
+        board_path.write_text(_JUSTIFIED_BOARD, encoding="utf-8")
+        board = parse_board(str(board_path))
+        assert board.texts[0]["justify"] == ["left", "top"]
+
+        fig, ax, _, _ = _new_board_figure(0.0, 0.0, 40.0, 30.0, 100)
+        try:
+            _draw_board_layers(
+                ax,
+                board,
+                layer="F.SilkS",
+                show_pad_labels=False,
+                show_footprint_refs=False,
+            )
+            text = next(t for t in ax.texts if t.get_text() == "J")
+            assert text.get_ha() == "left"
+            assert text.get_va() == "top"
+        finally:
+            plt.close(fig)
+
+
+_JUSTIFIED_BOARD = """(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(25 "Edge.Cuts" user)
+	)
+	(gr_text "J"
+		(at 10 20)
+		(layer "F.SilkS")
+		(uuid "aaaaaaaa-0000-0000-0000-0000000000ff")
+		(effects
+			(font
+				(size 1 1)
+			)
+			(justify left top)
+		)
+	)
+	(embedded_fonts no)
+)
+"""
+
+
+def test_fab_text_not_drawn_in_silk_render():
+    _board, ax = _board_text_layer(layer="F.SilkS")
+    labels = {t.get_text() for t in ax.texts}
+    assert "SILK TOP" in labels
+    assert "FAB NOTE" not in labels
+    assert not {"DWG", "U1"} & labels
+
+
+def test_fab_text_drawn_in_fab_render_only():
+    _board, ax = _board_text_layer(layer="F.Fab")
+    labels = {t.get_text() for t in ax.texts}
+    assert "FAB NOTE" in labels
+    # Neither the other-side silk nor any user-layer board text is drawn.
+    assert not {"SILK TOP", "UP", "SILK BOTTOM", "B SILK", "DWG", "U1"} & labels
+
+
+def test_full_board_render_draws_all_board_text():
+    _board, ax = _board_text_layer(layer=None)
+    labels = {t.get_text() for t in ax.texts}
+    assert {"SILK TOP", "UP", "FAB NOTE", "B SILK", "DWG", "U1"} <= labels
+
+
+def _silk_text_patches(ax):
+    return [
+        p
+        for p in ax.patches
+        if isinstance(p, mpatches.PathPatch)
+        and mcolors.to_hex(p.get_facecolor()).lower() == _SILK_COLOR.lower()
+    ]
+
+
+def test_front_copper_render_keeps_front_silk_text():
+    _board, ax = _board_text_layer(layer="F.Cu")
+    labels = {t.get_text() for t in ax.texts}
+    assert {"SILK TOP", "UP"} <= labels
+    # The opposite side, fab and user text are not reference silkscreen.
+    assert not {"B SILK", "SILK BOTTOM", "FAB NOTE", "DWG", "U1"} & labels
+    # No mirrored back-side silk path is drawn either.
+    assert _silk_text_patches(ax) == []
+
+
+def test_back_copper_render_keeps_back_silk_text():
+    _board, ax = _board_text_layer(layer="B.Cu")
+    labels = {t.get_text() for t in ax.texts}
+    assert "B SILK" in labels
+    assert not {"SILK TOP", "UP", "FAB NOTE", "DWG", "U1"} & labels
+    # The mirrored back-side silk item is kept as reference (drawn as a path).
+    assert _silk_text_patches(ax)
+
+
+def test_user_drawings_render_shows_only_its_layer():
+    for requested in ("User.Drawings", "Dwgs.User"):
+        _board, ax = _board_text_layer(layer=requested)
+        assert {t.get_text() for t in ax.texts} == {"DWG"}
+
+
+def test_user_1_render_shows_only_its_layer():
+    _board, ax = _board_text_layer(layer="User.1")
+    assert {t.get_text() for t in ax.texts} == {"U1"}
+
+
+def test_mirrored_text_at_ninety_degrees():
+    """Mirror + rotation: the reflected block advances down-screen.
+
+    A non-mirrored 90 deg item advances up-screen (covered above); the
+    reflection reverses the block, so its local +X maps to the opposite
+    screen direction.  The composite transform's first column is the
+    display-space image of that local axis.
+    """
+    _board, ax = _board_text_layer(layer="B.SilkS")
+    assert not any(t.get_text() == "SILK BOTTOM" for t in ax.texts)
+
+    silk = [
+        p
+        for p in ax.patches
+        if isinstance(p, mpatches.PathPatch)
+        and mcolors.to_hex(p.get_facecolor()).lower() == _SILK_COLOR.lower()
+    ]
+    assert silk, "mirrored board text was not drawn as a path patch"
+    matrix = silk[0].get_transform().get_matrix()
+    assert abs(matrix[0][0]) < 1e-9, "90 deg item must not advance horizontally"
+    assert matrix[1][0] < 0, "mirrored 90 deg text must advance down-screen"

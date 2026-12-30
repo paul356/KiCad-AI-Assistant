@@ -2,7 +2,11 @@
 Tests for SymbolDatabase — SQLAlchemy/SQLite storage layer for indexed symbols.
 """
 
+import os
+import sqlite3
+
 import pytest
+from sqlalchemy import text
 
 from kcaa.utils.symbol_database import SymbolDatabase, SymbolRecord
 
@@ -681,3 +685,245 @@ class TestProjectScope:
         assert db.get_stats("/pA").symbol_count == 2
         assert db.get_stats("").library_count == 1
         assert db.get_stats("").symbol_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Canonical path identity, dedupe and tolerant accessors
+# ---------------------------------------------------------------------------
+
+
+class TestCanonicalPathIdentity:
+    def test_save_same_canonical_alias_replaces_one_row(self, tmp_path):
+        real = tmp_path / "Device.kicad_sym"
+        real.write_text("(kicad_symbol_lib)", encoding="utf-8")
+        alias = tmp_path / "alias.kicad_sym"
+        os.symlink(real, alias)
+        db = SymbolDatabase(":memory:")
+        try:
+            db.save_library(
+                "Device",
+                str(alias),
+                1.0,
+                100,
+                "",
+                _make_symbols("Device", [("R", "Resistor", "", 2)]),
+            )
+            assert set(db.get_library_states()) == {os.path.realpath(str(real))}
+            assert db.get_library_by_name("Device").file_path == os.path.realpath(str(real))
+
+            db.save_library(
+                "Device",
+                str(real),
+                2.0,
+                100,
+                "",
+                _make_symbols("Device", [("C", "Capacitor", "", 2)]),
+            )
+            libs = db.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(real))
+            assert {s.symbol_name for s in db.get_library_symbols("Device")} == {"C"}
+        finally:
+            db.close()
+
+    def test_relocation_replaces_same_project_identity_only(self, db):
+        db.save_library(
+            "Shared",
+            "/pA/v1/Shared.kicad_sym",
+            1.0,
+            100,
+            "",
+            _make_symbols("Shared", [("A", "A", "", 1)]),
+            project="/pA",
+        )
+        db.save_library(
+            "Shared",
+            "/pB/Shared.kicad_sym",
+            1.0,
+            100,
+            "",
+            _make_symbols("Shared", [("B", "B", "", 1)]),
+            project="/pB",
+        )
+        db.save_library(
+            "Shared",
+            "/pA/v2/Shared.kicad_sym",
+            2.0,
+            100,
+            "",
+            _make_symbols("Shared", [("A2", "A2", "", 1)]),
+            project="/pA",
+        )
+
+        assert db.get_library_by_name_exact("Shared", "/pA").file_path == "/pA/v2/Shared.kicad_sym"
+        assert db.get_library_by_name_exact("Shared", "/pB").file_path == "/pB/Shared.kicad_sym"
+        assert {s.symbol_name for s in db.get_library_symbols("Shared", "/pA")} == {"A2"}
+        assert {s.symbol_name for s in db.get_library_symbols("Shared", "/pB")} == {"B"}
+
+    def test_manual_duplicate_alias_rows_accessors_are_tolerant(self, tmp_path):
+        real = tmp_path / "Dup.kicad_sym"
+        real.write_text("(kicad_symbol_lib)", encoding="utf-8")
+        alias = tmp_path / "alias.kicad_sym"
+        os.symlink(real, alias)
+        db = SymbolDatabase(":memory:")
+        try:
+            with db._engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO libraries "
+                        "(id, library_name, file_path, file_size, mtime, checksum, "
+                        " symbol_count, last_indexed, kicad_version, project) "
+                        "VALUES "
+                        "(1, 'Dup', :alias, 100, 1.0, 'alias', 1, 1.0, '', ''), "
+                        "(2, 'Dup', :real, 100, 1.0, 'real', 1, 2.0, '', '')"
+                    ),
+                    {"alias": str(alias), "real": str(real)},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO symbols "
+                        "(library_name, symbol_name, library_id, description, keywords, "
+                        " pin_count, file_index) "
+                        "VALUES "
+                        "('Dup', 'C', 1, 'Capacitor alias', 'c', 2, 0), "
+                        "('Dup', 'R', 2, 'Resistor real', 'r', 2, 1)"
+                    )
+                )
+
+            # Legacy duplicates (same nickname/scope, alias paths) must never
+            # surface as SQLAlchemy MultipleResultsFound.
+            assert db.get_symbol("Dup", "R").description == "Resistor real"
+            assert db.get_symbol("Dup", "C") is None
+            assert db.get_symbol_file_index("Dup", "R") == 1
+            assert [s.symbol_name for s in db.get_library_symbols("Dup")] == ["R"]
+            assert db.get_library_by_name("Dup").id == 2
+            assert db.get_library_by_name_exact("Dup", "").id == 2
+            states = db.get_library_states()
+            assert set(states) == {os.path.realpath(str(real))}
+            assert states[os.path.realpath(str(real))][0] == 2
+        finally:
+            db.close()
+
+
+def _create_legacy_v3_symbol_db(db_path, rows):
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE libraries ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "library_name VARCHAR NOT NULL, "
+        "file_path VARCHAR NOT NULL UNIQUE, "
+        "file_size INTEGER NOT NULL DEFAULT 0, "
+        "mtime FLOAT NOT NULL DEFAULT 0.0, "
+        "checksum VARCHAR NOT NULL DEFAULT '', "
+        "symbol_count INTEGER NOT NULL DEFAULT 0, "
+        "last_indexed FLOAT NOT NULL DEFAULT 0.0, "
+        "kicad_version VARCHAR NOT NULL DEFAULT '', "
+        "project VARCHAR NOT NULL DEFAULT '')"
+    )
+    conn.execute(
+        "CREATE TABLE symbols ("
+        "library_name VARCHAR NOT NULL, "
+        "symbol_name VARCHAR NOT NULL, "
+        "library_id INTEGER NOT NULL, "
+        "description VARCHAR NOT NULL DEFAULT '', "
+        "keywords VARCHAR NOT NULL DEFAULT '', "
+        "pin_count INTEGER NOT NULL DEFAULT 0, "
+        "file_index INTEGER NOT NULL DEFAULT 0, "
+        "PRIMARY KEY (library_id, symbol_name))"
+    )
+    for row in rows:
+        conn.execute(
+            "INSERT INTO libraries "
+            "(id, library_name, file_path, symbol_count, last_indexed, project) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                row["id"],
+                row["library_name"],
+                row["file_path"],
+                len(row["symbols"]),
+                row.get("last_indexed", 1.0),
+                row.get("project", ""),
+            ),
+        )
+        for symbol_name, description in row["symbols"]:
+            conn.execute(
+                "INSERT INTO symbols "
+                "(library_name, symbol_name, library_id, description, pin_count, file_index) "
+                "VALUES (?, ?, ?, ?, 2, 0)",
+                (row["library_name"], symbol_name, row["id"], description),
+            )
+    conn.commit()
+    conn.close()
+
+
+class TestLegacyDuplicateMigration:
+    def test_legacy_alias_rows_collapse_without_integrity_error(self, tmp_path):
+        real = tmp_path / "Device.kicad_sym"
+        real.write_text("(kicad_symbol_lib)", encoding="utf-8")
+        alias = tmp_path / "alias.kicad_sym"
+        os.symlink(real, alias)
+        db_path = tmp_path / "legacy.db"
+        _create_legacy_v3_symbol_db(
+            db_path,
+            [
+                {
+                    "id": 1,
+                    "library_name": "Device",
+                    "file_path": str(real),
+                    "symbols": [("R", "Resistor real")],
+                },
+                {
+                    "id": 2,
+                    "library_name": "Device",
+                    "file_path": str(alias),
+                    "symbols": [("C", "Capacitor alias")],
+                    "last_indexed": 5.0,
+                },
+            ],
+        )
+
+        db = SymbolDatabase(str(db_path))
+        try:
+            libs = db.get_all_libraries()
+            assert len(libs) == 1
+            assert libs[0].file_path == os.path.realpath(str(real))
+            assert db.get_symbol("Device", "R").description == "Resistor real"
+            assert {s.symbol_name for s in db.get_library_symbols("Device")} == {"R"}
+            assert any(r.symbol_name == "R" for r in db.search("Resistor"))
+        finally:
+            db.close()
+
+    def test_legacy_same_project_nickname_different_paths_collapses(self, tmp_path):
+        lib1 = tmp_path / "v1" / "Shared.kicad_sym"
+        lib2 = tmp_path / "v2" / "Shared.kicad_sym"
+        lib1.parent.mkdir()
+        lib2.parent.mkdir()
+        lib1.write_text("(kicad_symbol_lib)", encoding="utf-8")
+        lib2.write_text("(kicad_symbol_lib)", encoding="utf-8")
+        db_path = tmp_path / "legacy2.db"
+        _create_legacy_v3_symbol_db(
+            db_path,
+            [
+                {
+                    "id": 1,
+                    "library_name": "Shared",
+                    "file_path": str(lib1),
+                    "symbols": [("OLD", "Old symbol")],
+                },
+                {
+                    "id": 2,
+                    "library_name": "Shared",
+                    "file_path": str(lib2),
+                    "symbols": [("NEW", "New symbol")],
+                    "last_indexed": 9.0,
+                },
+            ],
+        )
+        db = SymbolDatabase(str(db_path))
+        try:
+            assert len(db.get_all_libraries()) == 1
+            assert db.get_library_by_name("Shared").file_path == str(lib2)
+            assert db.get_symbol("Shared", "NEW").description == "New symbol"
+            assert db.get_symbol("Shared", "OLD") is None
+        finally:
+            db.close()

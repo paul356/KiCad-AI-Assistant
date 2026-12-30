@@ -137,6 +137,8 @@ def route_engine(
     extra_fixed: Sequence[Obstacle] = (),
     net: str | None = None,
     board_outline: Polygon | None = None,
+    edge_clearance: float = 0.0,
+    edge_pad_zones: Sequence[Polygon] = (),
     cancel: CancelToken | None = None,
 ) -> EngineResult:
     """Route ``start`` → ``end`` through the obstacle set with walkaround
@@ -163,7 +165,13 @@ def route_engine(
     given, every exploration (lane / walkaround / detour) is confined to
     it: a candidate polyline that leaves the outline is rejected instead
     of being emitted, and the final audit re-checks the route against it
-    so a detour can never escape the board.
+    so a detour can never escape the board.  ``edge_clearance`` adds the
+    board-edge copper rule to that confinement: the centerline is limited
+    to the outline shrunk by ``track_width / 2 + edge_clearance`` so the
+    track copper edge keeps the effective board-edge clearance.
+    ``edge_pad_zones`` are optional endpoint-pad exemption polygons
+    (already expanded by the edge clearance) unioned into the allowed
+    region for edge-mounted pads that legitimately straddle the outline.
 
     Output contract: whatever leaves the engine is DRC-clean **or the
     route fails loudly** —
@@ -180,14 +188,21 @@ def route_engine(
     skeleton = trace.as_polyline(arc_pts=16)
 
     # Edge.Cuts constraint: the route COPPER must stay inside the outer
-    # outline, so the centerline is confined to the outline shrunk by
-    # half the track width (mirrors ``_check_segments_in_board``).  A
-    # degenerate outline (board narrower than the track) removes the
-    # constraint — the tool-layer audit reports it.
+    # outline with the effective board-edge clearance, so the centerline is
+    # confined to the outline shrunk by ``track_width / 2 + edge_clearance``
+    # (mirrors ``_check_segments_in_board``).  Endpoint pad exemption zones
+    # (expanded by the edge clearance) are unioned in so edge-mounted pads
+    # remain routable.  A degenerate outline removes the constraint — the
+    # tool-layer postcheck reports it before anything is written.
     if board_outline is not None and not board_outline.is_empty:
-        board_limit = board_outline.buffer(-(track_width / 2.0))
+        inset = track_width / 2.0 + max(0.0, float(edge_clearance))
+        board_limit = board_outline.buffer(-inset)
         if board_limit is None or board_limit.is_empty:
             board_limit = None
+        for zone in edge_pad_zones:
+            if zone is None or zone.is_empty:
+                continue
+            board_limit = zone if board_limit is None else board_limit.union(zone)
     else:
         board_limit = None
 
@@ -878,7 +893,9 @@ def route_engine(
     if board_limit is not None and not _line_in_board(out_path, board_limit):
         raise PnsFailure(
             f"route left the Edge.Cuts outline (centerline not fully inside "
-            f"board shrunk by {track_width / 2.0:.4f} mm)",
+            f"board shrunk by {track_width / 2.0 + max(0.0, float(edge_clearance)):.4f} mm"
+            f": track half-width {track_width / 2.0:.4f} mm plus edge clearance "
+            f"{max(0.0, float(edge_clearance)):.4f} mm)",
             last_path=list(out_path),
             frames=frames,
         )

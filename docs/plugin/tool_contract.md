@@ -1,12 +1,12 @@
 # KiCad MCP Plugin — Tool Contract (Schematic/Symbol Surface)
 
-> **Scope:** This document defines the tool contract for the plugin's schematic/symbol editing surface. It is not an exhaustive list of the plugin profile: some registered schematic/symbol tools have no contract here (e.g. `place_symbol_relative`, `rename_symbol`, `check_reference_conflicts`), and `get_project_structure` and `run_drc_check` are exposed by the profile but sit outside §1. Later milestones added PCB library, PCB editing, query, routing, zones, placement and groups; hierarchical sheets; no-connect flags; DRC/ERC; versioning; skills; layer export; KiCad IPC — those are documented in the README and are outside §3. The symbol/footprint library-management tools were also added after milestone 1 and *are* covered here (§1, §3.3).
+> **Scope:** This document defines the tool contract for the plugin's schematic/symbol editing surface. It is not an exhaustive list of the plugin profile: some registered schematic/symbol tools have no contract here (e.g. `rename_symbol`, `check_reference_conflicts`), and `get_project_structure` and `run_drc_check` are exposed by the profile but sit outside §1. Later milestones added PCB library, PCB editing, query, routing, zones, placement and groups; hierarchical sheets; no-connect flags; DRC/ERC; versioning; skills; layer export; KiCad IPC — those are documented in the README and are outside §3. The symbol/footprint library-management tools were also added after milestone 1 and *are* covered here (§1, §3.3).
 
 ---
 
 ## Naming conventions
 
-- **Path validation (ERC/subprocess surface only):** `run_erc` — and any tool that goes through `SecureSubprocessRunner` — requires its file, output-directory and working-directory arguments to resolve, after `realpath` (so `..` and symlinks included), **inside the open project or one of the KiCad directories** (the KiCad user directory, the symbol/footprint/third-party directories, `KICAD_SEARCH_PATHS`). The server's process working directory is not a trust root, and under the plugin it is the plugin data directory. Paths outside those roots are rejected with an `outside trusted directories` error. Other tools do **not** validate path arguments yet.
+- **Path validation (ERC/subprocess surface only):** `run_erc` / `run_drc_check` — and any tool that goes through `SecureSubprocessRunner` — requires its file, output-directory and working-directory arguments to resolve, after `realpath` (so `..` and symlinks included), **inside the open project or one of the KiCad directories** (the KiCad user directory, the symbol/footprint/third-party directories, `KICAD_SEARCH_PATHS`). The server's process working directory is not a trust root, and under the plugin it is the plugin data directory. Paths outside those roots are rejected with an `outside trusted directories` error. Other tools do **not** validate path arguments yet.
 - A `library_` prefix means a **definition inside a library**: `get_library_symbol`, `get_library_symbol_pins`, `get_library_footprint`, `search_library_symbols`, `search_library_footprints`, `list_library_symbols`, `list_library_footprints`. These take `library_name` plus the object name and **never return placement**.
 - No prefix means an **object placed on a board or in a schematic**. Reference-addressed tools take `pcb_path` / `schematic_path` plus `references[]`: `get_footprint`, `get_footprint_bbox`, `list_symbol_properties`. `list_footprints` instead takes `pcb_path` plus an optional `ref_prefix` and lists matching footprints.
 - `extract_schematic_netlist` returns the whole netlist, and with it the placement (`position`, `rotation`, `body_bbox`) of **every** symbol placed in a schematic (`components[ref].units[n].position`). For a **single reference**, `find_component_connections(project_path, component_ref)` returns that reference's own `component_info` (also with `units[n].position`) and its connections, without the whole netlist.
@@ -42,13 +42,19 @@
 | `remove_symbol_from_schematic` | `symbol_edit_tools` | Remove one or more components by reference designator |
 | `set_symbol_property` | `symbol_edit_tools` | Set or create a named property and/or the DNP, BOM, board and simulation flags on one or more components (batch, partial-apply) |
 | `list_symbol_properties` | `symbol_edit_tools` | Return all properties and the DNP/BOM/board/simulation flags for one or more components (batch) |
+| `get_symbol_text` | `symbol_edit_tools` | Read text-field geometry (position, rotation, justify, visibility) for properties of placed schematic symbols |
+| `set_symbol_text` | `symbol_edit_tools` | Set text-field geometry (position, rotation, justify, visibility) for existing properties of placed schematic symbols (batch, partial-apply) |
 | `delete_symbol_property` | `symbol_edit_tools` | Delete a named property from a component |
-| `move_component` | `symbol_edit_tools` | Move a component to new coordinates, optionally changing rotation |
 | `add_label_to_schematic` | `symbol_edit_tools` | Place a net label at specific coordinates |
 | `list_labels_in_schematic` | `symbol_edit_tools` | Return all net labels and their positions |
 | `delete_label_from_schematic` | `symbol_edit_tools` | Remove a net label by text and coordinates |
-| `connect_pins_with_wire` | `wire_edit_tools` | Connect two component pins automatically, resolving their schematic positions |
-| `connect_points_with_wire` | `wire_edit_tools` | Draw an orthogonal wire between two raw coordinates, placing a junction at an existing wire endpoint or on a wire's interior (splitting the wire there) |
+| `schematic_plan_wiring` | `schematic_wiring_plan_tools` | Read-only deterministic net-based wiring plan for single-page or hierarchical multi-sheet schematics (per-page routes, junctions, labels, conflicts, unresolved cross-page links) |
+| `schematic_apply_wiring_plan` | `schematic_wiring_plan_tools` | Apply a reviewed wiring plan (subset/page filter/strategy/label overrides) with conflict, unresolved and hierarchy netlist-equivalence checks; transactional multi-page atomic writes with rollback |
+| `schematic_review_placement` | `schematic_review_tools` | Strictly read-only placement review on the current file (hard violations, readability metrics, optional PNG overlay) |
+| `schematic_review_wiring` | `schematic_review_tools` | Strictly read-only wiring review (logical/geometric connectivity, labels, aesthetics, existing ERC summary, optional PNG overlay) |
+| `save_schematic_checkpoint` | `schematic_checkpoint_tools` | Save a byte-exact schematic checkpoint under the bounded user-data store |
+| `list_schematic_checkpoints` | `schematic_checkpoint_tools` | List saved schematic checkpoints newest-first (read-only) |
+| `restore_schematic_checkpoint` | `schematic_checkpoint_tools` | Explicit byte-exact restore with id/hash validation and pre-restore `.bak` |
 | `delete_wire_from_schematic` | `wire_edit_tools` | Remove a wire segment matching given start/end coordinates |
 | `delete_junctions_from_schematic` | `wire_edit_tools` | Remove junction dots matching given coordinates |
 | `prune_orphan_junctions` | `wire_edit_tools` | Delete unreferenced junction dots — no pin or label and at most one wire or bus (dry run by default) |
@@ -64,7 +70,12 @@ A typical LLM editing session follows this pattern:
 3. **Place / edit / connect** — use the symbol-editing and wire-editing tools to make changes. After placing a symbol, call `extract_schematic_netlist` to get the new pin positions before routing wires.
 4. **Verify** — call `extract_schematic_netlist` again after all edits. Confirm expected nets exist in `analysis.signal_nets` or `analysis.power_nets` and that `analysis.floating_nets` is empty.
 
-> **Tip:** `connect_pins_with_wire` is the preferred wiring tool when the two endpoints are component pins — it resolves positions automatically. Use `connect_points_with_wire` only when routing to/from known coordinates (e.g. a label or an existing wire endpoint).
+> **Profiles:** the plugin profile (file-only, no kicad-cli) registers
+> `schematic_review_placement`, the schematic checkpoint tools and the
+> planning/apply tools; `schematic_review_wiring` (logical netlist + ERC
+> baseline from kicad-cli) is registered in the full profile only.
+>
+> **Tip:** Use `schematic_plan_wiring` → review → `schematic_apply_wiring_plan` for net-based wiring. Existing pair-wire helpers were removed in #497; clean up existing wires/junctions with the retained delete/prune primitives and re-plan.
 
 ---
 
@@ -174,11 +185,10 @@ geometry pass, but they do not decide connectivity: KiCad does, and its
 `nets` are copied verbatim. `include_wire_topology` names wires from the
 geometric point table derived from those same KiCad nets.
 
-`move_component` takes **deltas** (x/y shifts in mm, rotation increment)
-and accepts a `unit` number to move/rotate one unit individually
-(omitted = move all units together by the same delta, preserving their
-relative layout). Read the current anchor from `position` and subtract to
-express an absolute move as a delta.
+Symbol moves are applied through `schematic_plan_placement` and
+`schematic_apply_placement_plan` (plan → review/adjust → apply) with
+fingerprint, wired-symbol and hard-geometry validation; read the current
+anchor from `position` when reviewing a plan.
 
 **When to use:** At the start of every session and after any structural edit to verify the result.
 
@@ -304,7 +314,9 @@ All tools in this group write a backup to `<schematic_path>.bak` before saving.
   load + save, which only added fields such as `(do_not_autoplace no)` and
   `(body_style 1)`.  The editor recomputes field positions only when the symbol is
   moved/rotated or autoplace is triggered again, and `do_not_autoplace` opts an
-  individual field out of that recomputation.
+  individual field out of that recomputation. That marker does **not** freeze a
+  field in absolute sheet coordinates: a hand-placed field still translates and
+  rotates with the symbol, keeping its offset from the anchor.
 
 **Success response:** `{"success": true, "reference_assigned": "R3", "units_added": 1, "position": {"x": ..., "y": ...}}`
 
@@ -328,7 +340,7 @@ The library is created empty and indexed immediately, so `search_library_symbols
 
 #### `create_symbol(library, symbol_name, pins, reference_prefix="U", value=None, body_width=None, body_height=None, project_dir=None)`
 
-**Purpose:** Defines a brand-new symbol (rectangular body + one pin per entry) into an existing **user symbol library** (`.kicad_sym`) — **definition-only**. The schematic is never touched. To place an instance of the new symbol afterwards, call `add_symbol_to_schematic` (or `place_symbol_relative`) with `library_name` + `symbol_name`. Unlike `add_symbol_to_schematic`, no external library lookup is needed — the definition is generated from the `pins` argument. `library` must already exist — call `create_symbol_library` first.
+**Purpose:** Defines a brand-new symbol (rectangular body + one pin per entry) into an existing **user symbol library** (`.kicad_sym`) — **definition-only**. The schematic is never touched. To place an instance of the new symbol afterwards, call `add_symbol_to_schematic` with `library_name` + `symbol_name`. Unlike `add_symbol_to_schematic`, no external library lookup is needed — the definition is generated from the `pins` argument. `library` must already exist — call `create_symbol_library` first.
 
 **Key parameters:**
 - `library` (`str`) — target library nickname; **must already exist** (create it with `create_symbol_library` first). Resolved through sym-lib-table.
@@ -566,22 +578,243 @@ All four `attributes` keys are always present; each is `true` / `false`, or `nul
 
 ---
 
+#### `get_symbol_text(schematic_path, references=None)`
+
+**Purpose:** Returns the text-field geometry of every property on placed schematic symbols, one item per `(unit, property)` in file order. Use it to find fields that overlap the symbol body or each other before calling `set_symbol_text`.
+
+**Key parameters:**
+- `references` (`list[str] | None`) — optional reference designators. `None` returns every placed symbol; unknown references are listed in `not_found` without aborting the rest of the query.
+
+**Success response:** `{"items": [{"reference": "R1", "unit": 1, "property_name": "Value", "text": "10k", "x": 163.83, "y": 106.68, "relative_x": 2.54, "relative_y": 1.27, "rotation_deg": 0, "justify": ["left"], "visible": true, "do_not_autoplace": true}], "count": 1, "not_found": []}`
+
+`x`/`y` are the field **text's own** absolute schematic coordinates in mm (**+Y down**), exactly as stored in the property's `(at x y rot)` node — not an offset from the symbol. `relative_x`/`relative_y` are `x`/`y` minus that unit's own `(at x y)` anchor. `rotation_deg` is the raw file angle as an int. `justify` preserves file order and is empty when centred. `visible` is `false` when either the property-level or effects-level `(hide yes)` is present. A property without an `(at ...)` node is reported at its unit's anchor with rotation `0`; a unit whose own `(at ...)` is missing is reported at the drawing origin (`0, 0`). This read-side fallback is informational — `set_symbol_text` rejects relative writes on such a unit instead of writing near the origin.
+
+---
+
+#### `set_symbol_text(schematic_path, items)`
+
+**Purpose:** Sets the position, rotation, justification and visibility of a property's text field on a placed symbol. The property's value is not changed (use `set_symbol_property`) and the symbol body is not moved (use `schematic_apply_placement_plan`). All items are processed in one parse and one save (single `.bak`). Partial-apply: a missing reference/property or a multi-unit absolute write keeps a per-item error while the remaining items are still applied and saved. Unknown keys, missing/empty `property_name`, duplicate `(reference, property_name)` pairs, invalid numbers/rotations/justify flags, and absolute+relative mixing are rejected before the file is parsed; validation failures never touch disk.
+
+**Key parameters:**
+- `items` (`list[dict]`) — each entry is `{"reference", "property_name", "x", "y", "relative_x", "relative_y", "rotation_deg", "justify", "visible"}`. `reference` and `property_name` are required; `property_name` has **no default**, must be a non-empty string, and must match an existing property case-insensitively (the file's original spelling is kept for writes). Symbol flags (`dnp`, `in_bom`, `on_board`, `exclude_from_sim`) are rejected — use `set_symbol_property`'s `attributes`. At least one geometry key is required.
+- **Coordinates:** `x`/`y` are the field text's **own absolute** schematic coordinates in mm (**+Y down**) — the property's `(at ...)` node already stores drawing coordinates, not a symbol-relative offset. `relative_x`/`relative_y` are offsets from the unit's own `(at x y)` anchor (`world = anchor + offset`). The absolute and relative families are **mutually exclusive as a group**: an item may use `x`/`y` or `relative_x`/`relative_y`, never both. Absolute `x`/`y` is rejected when **more than one unit of the reference is placed in this file** (each placed unit has its own anchor); a multi-unit part with only one unit placed here is accepted. A `relative_*` item whose unit has no `(at ...)` anchor is a per-item error — it is never resolved against the drawing origin. (`get_symbol_text`, by contrast, reports such a symbol at the drawing origin for reads.)
+- `rotation_deg` — int or float (`90.0` is valid), rounded to an int and normalized to `[0, 360)`.
+- `justify` — list of `left`/`right`/`top`/`bottom` (case-insensitive, stored lowercase); `[]` clears alignment to centred; `left`+`right` or `top`+`bottom` is rejected. Tokens outside those four (e.g. `mirror`) already in the node are preserved across the write and may also be passed through unchanged, so `get_symbol_text` output round-trips mirrored fields.
+- `visible` — bool. `false` writes a **property-level** `(hide yes)` immediately after `(at ...)`, before `(show_name ...)`, `(do_not_autoplace ...)` and `(effects ...)`; `true` removes both property-level and effects-level hide markers.
+
+Emitted property children follow KiCad's order: `(at ...)`, `(hide ...)`, `(show_name ...)`, `(do_not_autoplace ...)`, `(effects ...)` last.
+
+Only a coordinate write (`x`/`y`/`relative_x`/`relative_y`/`rotation_deg`) marks the property `(do_not_autoplace yes)` (an existing `(do_not_autoplace no)` is flipped in place). The auto-placer then leaves that field alone instead of re-deriving its position from the body bounding box. The field is still translated with the symbol and, when the symbol rotates, its offset is rotated around the anchor, preserving its position relative to the body — it is not frozen at fixed absolute sheet coordinates. This deliberately **differs from KiCad 10.0**, where a field with autoplace suppressed keeps its absolute position through a rotation because only the symbol-position delta is applied; a schematic written here and then rotated in KiCad can place a marked field differently than KiCad would, and vice versa. An **unmarked** Reference/Value is re-derived from the new body bounding box when the symbol rotates. A `justify`-only or `visible`-only write leaves `do_not_autoplace` untouched.
+
+**Success response:** `{"success": true, "results": [{"success": true, "reference": "R1", "property_name": "Value", "previous": {"relative_x": 2.54, "rotation_deg": 0, "visible": true}}], "count": 1, "applied_count": 1, "failure_count": 0, "backup_path": "...", "schematic_path": "..."}`
+
+`previous` holds the original values of only the keys that item changed, read from the first unit of the reference placed in this file. A failed item is `{"error": "...", "reference": "R1", "property_name": "Value"}`; a missing property error lists the symbol's available property names in file order.
+
+---
+
 #### `delete_symbol_property(schematic_path, reference, property_name)`
 
 **Purpose:** Deletes a non-mandatory property from a component. Cannot delete `Reference` or `Value`.
 
 ---
 
-#### `move_component(schematic_path, reference, x, y, rotation=None, unit=None)`
+#### `schematic_plan_placement(schematic_path, group_order=None, min_clearance_mm=2.54)`
 
-**Purpose:** Shifts a component by a delta, optionally updating rotation. `x`/`y` are **deltas** in mm (each snapped to the 1.27 mm grid, **+Y is down**); `rotation` is a **delta** in degrees applied as `old + rotation` per unit (0/90/180/270). Omitted axes are left unchanged. All units of the reference share the same shift; `unit=N` limits the move/rotate to that unit of a multi-unit symbol (no overlap-avoidance search).
+**Purpose:** Computes a deterministic, strictly read-only flow-aware placement
+plan from the `placement_group` symbol properties and geometric connectivity.
+Groups follow `group_order` first and a signal-net connectivity-derived order
+otherwise (shared power/GND rails are excluded from inter-group weights);
+inside each group, series chains share a row, parallel 2-pin branches sharing
+two signal nets use rows above/below the trunk (even when a net touches more
+than two connected nodes), power/GND symbols align on a rail column and
+decoupling devices sit next to their power row. Rotations are 0/90/180/270
+only; multi-pin pin-1 direction accounts for an existing mirror without
+changing it. Plan `predicted_review` and `metrics.alignment_violations` use
+the shared bbox-overlap placement-origin alignment geometry (same rule as
+`schematic_review_placement`); apply-time metrics verify selected moves
+against independent layout row/column anchors and the same origin baseline,
+and orientation metrics against the role rule table. Alignment shares the
+reviewer's placement-origin convention: symbols aligned by origin in a
+row/column are not flagged for mixed-shape pin-mean or body-center offsets
+(connectors of different pin counts, IC vs power/mounting symbols), while
+genuine origin drift is reported. All coordinates are on the 1.27 mm grid
+inside the usable page area (margins and title block excluded).
+Returns `plan_id` (bound to the file/hierarchy fingerprint and options),
+`groups`, per-unit `moves`, `metrics`, `predicted_review`,
+`predicted_review_clean`, `violations` and `ungrouped`. `predicted_review`
+reports the predicted `schematic_review_placement` alignment status for the
+planned movers at their planned geometry with the review field names:
+`clean` (alignment-clean boolean), `alignment_violations`,
+`alignment_deviations` (group/axis/ref/unit/baseline/reference/deviation and
+message), `alignment_baselines` and `alignment_max_deviation_mm` (entries
+carry `sheet_path`/`sheet_file` like review); `predicted_review_clean`
+mirrors `clean`, and `metrics.alignment_violations` equals the predicted
+count. Sheet blocks use review identifiers in predicted entries:
+`#SHEET_<uuid>` refs, resolved `placement_group` (or `__ungrouped__`) and
+`kind: "sheet_symbol"`. Single-page
+payloads keep that schema plus these added keys. For hierarchical multi-sheet
+input (root or child page) every reachable page is planned independently;
+the payload adds `pages[]` (each page also carries `predicted_review`),
+flattens top-level items with `sheet_path`/`sheet_file`, aggregates `metrics`
+(and `predicted_review`) with `page_count`/`per_page`, and adds
+`parameters.sheet_paths`. Parent sheet symbols become opaque
+`sheet_symbol`/`sheet_block` movers (bbox plus sheet pins; translation only,
+never rotation or child expansion) in their `placement_group` or implicit
+`sheets` group. Cycles, reused child files (`sheet_reuse`), missing children
+and contradictory project metadata return `unsupported` with
+`hierarchy_error`. The planner never returns an out-of-bounds plan; the file
+bytes, mtime and backups are untouched.
 
-**Key parameters:**
-- `x`, `y` (`float | None`) — delta in mm.
-- `rotation` (`int | None`) — delta in degrees (0/90/180/270).
-- `unit` (`int | None`) — optional unit to scope the move to.
+#### `schematic_review_placement(schematic_path, groups=None, min_clearance_mm=2.54, include_image=False, output_dir=None, sheet_paths=None, sheet_path=None)`
 
-**Success response:** `{"success": true, "reference": "R1", "unit": null, "position": {"x": ..., "y": ...}, "rotation": ..., "units_updated": 1, "body_bbox": {...}}` — `position`/`rotation` are the new **absolute** anchor and rotation of the first moved unit; `body_bbox` is the world-space union of the moved units after the move.
+**Purpose:** Strictly read-only hierarchy-wide placement/readability review
+(no apply, no writes, no `.bak`, no mtime change). The root and every
+reachable child `.kicad_sch` are enumerated recursively (cycle-safe) with
+stable `sheet_path` (`/<root_uuid>/<sheet_uuid>...`) and relative
+`sheet_file` identities. Each sheet is reviewed independently: parent pages
+treat sub-sheet symbols as opaque block symbols (bbox/overlap/clearance/row-
+col alignment/spacing as their own `sheet_symbol` class; no component pin-1 or
+same-kind rules and no child expansion), while child pages are reviewed on
+their own paper/title block. Every item/entry carries `sheet_path` and
+`sheet_file`. Returns per-sheet `sheets[]` (each with `sheet_path`,
+`sheet_file`, `clean`, `summary`, `violations`, `ungrouped`, `unplaced`,
+`metrics`, `render`) plus aggregate `clean`, `summary`, `violations`,
+`ungrouped`, `unplaced` and `metrics` (single-sheet reports keep the existing
+top-level fields directly). Hard violations cover out-of-page, title-block
+intrusion, symbol/sheet-symbol overlap, off-grid 1.27 mm, illegal rotation,
+clearance and pin-on-other-net wire/label or non-own no-connect collisions
+(a no-connect flag on its own uniquely placed pin is intentional and
+exempt); `metrics` includes alignment
+violations/deviations/baselines/max deviation, orientation inconsistency,
+same-kind alignment, group bbox/density/blank ratio, spacing distribution,
+isolated symbols, estimated crossings/wirelength and `sheet_symbols`;
+multi-sheet aggregate `metrics` concatenates alignment deviations/baselines
+and takes the maximum deviation across sheets. Findings use a two-tier
+contract: every finding keeps its existing fields and gains `severity:
+"blocking" | "advisory"`; report top level and each sheet carry
+`summary.blocking_count`/`summary.advisory_count` and additive
+`blocking_findings`/`advisory_findings` arrays (existing `violations`,
+`ungrouped`, `unplaced` and metrics arrays remain unchanged). **Blocking**:
+any `violations` entry (all hard rules above), non-empty `unplaced`,
+non-empty `ungrouped`, filter mismatch/no match and `success: false`.
+**Advisory**: `isolated_symbol` (power symbols and valid isolated cases are
+not hidden), `orientation_inconsistency`, alignment deviations and
+`same_kind_misaligned`; they stay visible with severity/counts but do not
+fail `clean`. `clean` is true only when the filter matched and there are no
+blocking findings; empty filters are never clean. Aggregate `clean` is true
+when all selected sheets have only advisory findings, counts sum per sheet,
+and any blocking finding keeps it false. `groups`
+and `sheet_paths`/`sheet_path` filter the report; unmatched names are in
+`unmatched_groups`/`unmatched` and `unmatched_sheet_paths`.
+`alignment_violations`/`alignment_deviations` compare placement origins
+(row/column baselines) within bbox-overlap candidate groups: mixed-shape
+pin-mean/body-center offsets do not flag symbols that share their placement
+origin, while genuine origin row/column drift beyond the fixed tolerance
+still does; same-kind alignment still uses the geometry baseline and keeps
+its existing rules. With
+`include_image=True`, per-sheet overlays are returned as `(json_text, Image)`
+(first sheet image) and, with `output_dir`, written as
+`review_placement_<sheet_token>_<stem>.png` (single-sheet keeps
+`review_placement_<stem>.png`); each `sheets[].render` records
+`{rendered, output_path, reason}` and render failure never fails structured
+fields.
+
+#### `schematic_review_wiring(schematic_path, nets=None, include_image=False, output_dir=None, sheet_paths=None, sheet_path=None)`
+
+**Purpose:** Strictly read-only hierarchy wiring review. Recursively reviews
+every reachable sheet with `sheet_path`/`sheet_file` attribution and
+per-sheet ERC/clean. Local labels are per-sheet scoped (geometric union-find
+never merges same-name local labels from different child pages); cross-page
+connectivity only uses global labels and hierarchical label ↔ parent sheet
+pin pairs. Reports missing/mismatched hierarchical-label↔sheet-pin issues,
+global-label scope (`global_labels`, `global_label_scope`),
+`hierarchical_connections`, `cross_sheet_connections`, `local_label_scopes`,
+`cross_sheet_unconnected` (missing/mismatched hierarchical links and logical
+nets not realized by actual sheet geometry/links) and
+`cross_sheet_extra_connections` (actual global/hierarchical links joining
+pins from distinct logical nets), each located by `sheet_path`/`sheet_file`.
+`nets` is matched once across the selected hierarchy scope (a net present on
+any selected sheet is not unmatched on another), and `sheet_paths` filters
+attached cross-sheet issues to selected sheets while still evaluating the
+whole hierarchy; per-sheet `hierarchy_issues`/`cross_sheet_*` and `clean`
+reflect the issues touching that sheet. Per sheet it compares the logical netlist baseline with
+geometric connectivity (unconnected pins/nets, shorts, dangling wire ends,
+missing/extra junctions), reports label issues (stacked same-point duplicates,
+conflicting names on one node, invalid/misnamed/unattached labels and overlaps
+with symbols/text/wires — distinct-position same-text labels are valid
+connectivity and are not flagged), aesthetic metrics (wirelength, detour,
+crossings, edge hugging, tight channels, unaligned stubs, label overlaps), and
+embeds existing `run_erc` output unchanged (aggregated per sheet/ref/net) in
+`erc`. Findings use a two-tier contract: every finding keeps its existing
+fields and gains `severity: "blocking" | "advisory"`; report top level and
+each sheet carry `summary.blocking_count`/`summary.advisory_count` and
+additive `blocking_findings`/`advisory_findings` arrays (existing
+`label_issues`, connectivity arrays, metrics and counts remain unchanged).
+**Blocking**: `unconnected_pins`, `unconnected_nets`,
+`multi_connections`/shorts, `dangling_wire_ends`, `missing_junctions`,
+`extra_junctions`, cross-sheet unconnected (`logical_net_not_realized`)/extra
+connections, hierarchy structural issues (`hierarchical_label_missing_sheet_pin`,
+`hierarchical_label_shape_mismatch`, `sheet_pin_missing_hierarchical_label`;
+their legacy `cross_sheet_unconnected` mirrors are not repeated in
+`blocking_findings`), `label_unattached`, `stacked_label`,
+`conflicting_label_names`, `invalid_label_name`, `label_overlap_wire`, ERC
+unavailable or non-zero counted errors/warnings, baseline unavailable and
+filter mismatch/no match. **Advisory**: `label_overlap_symbol`,
+`label_overlap_text`, `long_wire`, `wire_crossing`, `edge_hugging_wire`,
+`tight_channel_wire` and `unaligned_stub` remain fully visible with severity
+`advisory` but do not fail `clean`. `erc` keeps KiCad's original violation
+`severity` (`error`/`warning`) unchanged; the normalized ERC entries added to
+`blocking_findings` carry `severity: "blocking"` and preserve the original in
+`source_severity` (the severity-field collision is explicit and tested).
+`clean` requires matched filters (when supplied), no blocking findings,
+baseline netlist available, and ERC available with zero counted findings;
+advisory-only findings keep `clean: true`, while unavailable ERC keeps the
+report usable with `clean: false`. A non-empty `nets` or `sheet_paths` filter
+matching nothing returns `filter_matched: false` and `clean: false`.
+Aggregate `clean` stays true when every selected sheet has only advisory
+findings. Top-level normalized arrays deduplicate identical canonical findings
+across sheets using full-field JSON identity (distinct findings and synthetic
+preconditions with different fields or `sheet_path` are retained), and
+top-level counts match those arrays; per-sheet counts remain local. Legacy
+detailed arrays (`hierarchy_issues`, `cross_sheet_unconnected`,
+`cross_sheet_extra_connections`, `label_issues`) keep mirrors and
+touched-sheet views. Overlay convention matches
+placement review (`review_wiring_<sheet_token>_<stem>.png`; single-sheet
+keeps `review_wiring_<stem>.png`). Review only reports — never fixes or
+rolls back. Registered in the full profile only (kicad-cli netlist/ERC
+dependency); plugin profile registers the file-only placement review.
+
+#### `schematic_apply_placement_plan(plan_id, refs=None, units=None, overrides=None, sheet_paths=None, sheet_blocks=None)`
+
+**Purpose:** Applies a reviewed plan, optionally to a `refs`/`units` subset
+and with per-symbol `overrides` keyed by `"REF"` or `"REF.UNIT"` (partial
+`x_mm`/`y_mm`/`rotation_deg`, snapped to 1.27 mm, rotations restricted to
+0/90/180/270). Refuses unknown references, non-finite numbers and malformed
+overrides without writing. Re-checks the file fingerprint (`stale_plan`),
+refuses movers whose current pins touch a wire/junction/label
+(`wired_symbols`), and re-validates the final merged layout for usable-page
+bounds, title-block intrusion, symbol/multi-unit bbox overlap, and selected
+destination pins landing within 0.01 mm of existing wires, junctions or
+labels belonging to another net or with an unresolved net, or of a
+no-connect flag not intentionally owned by that same pin (`pin_wire_collision`
+/ `pin_label_collision` / `pin_no_connect_collision`; any violation returns
+`legality_failed` and writes nothing). A no-connect flag is owned only when
+the destination pin already sat on it at its current position and remains the
+sole pin endpoint there, so unchanged own flags pass while a pin moved onto
+another pin's flag or a destination-only flag is refused. Multi-page plans
+accept `sheet_paths` page filters and
+`sheet_blocks` (`SHEET:<uuid>` or bare uuid) sheet-symbol selectors, plus
+`{"SHEET:<uuid>": {"x_mm": ..., "y_mm": ...}}` translation overrides (rotation
+is rejected). Explicit empty/unknown/duplicate selectors, ambiguous
+references across pages without `sheet_paths`, and selections matching no
+mover return `invalid_argument`. All page and project fingerprints are
+checked before any write (`stale_plan`); per-page revalidation and writes are
+transactional, and a multi-file write failure rolls already-written pages and
+`.bak` files back (`write_failed` with `rolled_back`/`pages_written`). Only
+selected symbols/sheet blocks move; each written page uses the shared atomic
+save plus its own byte-exact `.bak` backup and never changes electrical
+content or child files. Multi-page success adds per-page `pages[]` and
+`backup_paths`; single-page responses are unchanged.
 
 ---
 
@@ -631,28 +864,15 @@ All label tools write `.kicad_sch.bak` before saving.
 
 All tools in this group write `.kicad_sch.bak` before saving.
 
-#### `connect_pins_with_wire(schematic_path, from_ref, from_pin, to_ref, to_pin)`
+#### `schematic_plan_wiring(schematic_path, nets=None, cross_group="label", use_power_symbols=True, use_global_labels=False, wire_labeled_nets=False)`
 
-**Purpose:** Resolves pin schematic positions automatically (accounting for placement and rotation), then routes a smart orthogonal wire between them. Automatically places junction dots when either endpoint is already wired. Preferred for pin-to-pin connections.
-
-**Key parameters:**
-- `from_ref` / `to_ref` (`str`) — reference designators.
-- `from_pin` / `to_pin` (`str`) — pin numbers as strings (e.g. `"1"`, `"A2"`).
-
-**Success response:** `{"success": true, "wire": {"from": {...}, "to": {...}}, "collision_free": true, "auto_junctions_added": [...]}`
+**Purpose:** Strictly read-only net-based wiring plan on the 1.27 mm grid for a single-page schematic or any page of a hierarchical multi-sheet design. Returns a deterministic `plan_id` bound to the file/hierarchy fingerprint and sorted parameters, per-net pins/spans/edges/segments/junctions/labels/skipped/conflicts, aggregate metrics and flattened conflicts. Wires/junctions only stay within a page. Same-page local labels connect only on that page (same local name on different child pages stays separate); hierarchical labels join matching parent sheet-symbol pins; global labels and power symbols join design-wide. Parent sheet blocks/pins are routing obstacles; sheet reuse (`sheet_reuse`), cycles, missing children and contradictions return `unsupported` with `hierarchy_error`; bus objects remain `unsupported`. Recommended ordering is to place labels as net intent first, then call with `wire_labeled_nets=True` and `cross_group="wire"` to add real wires while keeping the labels; default `False` leaves label-defined nets as `existing_label` skips (`wire_labeled_nets=True` routes from wire-only clusters). Same-group pins use orthogonal wires while cross-group/ungrouped pins use one label per group-connected cluster by default (`cross_group="wire"` routes wires instead), avoiding obstacles, planned wires/labels and degenerate boxes. Nets containing power-symbol pins are skipped only when `use_power_symbols=True` (never by name substrings). Missing hierarchical endpoints and pending cross-page nets that need global labels are reported in `unresolved` (no fake local/global connectivity); `use_global_labels=True` generates safe global labels. Existing payload fields and behavior are preserved; `parameters.wire_labeled_nets` is additive for single-page and multi-page plans and is included in the plan-id hash, so deterministic/cached plan IDs are recomputed versus pre-#520 (clients must not compare old cached plan IDs). Multi-page adds `pages[]`, flattened `sheet_path`/`sheet_file` items, qualified design net names/`scope`/`sheet_paths`/per-page blocks, `parameters.sheet_paths`, top-level `unresolved` and `pages`.
 
 ---
 
-#### `connect_points_with_wire(schematic_path, start_x, start_y, end_x, end_y)`
+#### `schematic_apply_wiring_plan(plan_id, schematic_path, *, nets=None, items=None, net_strategies=None, label_names=None, sheet_paths=None)`
 
-**Purpose:** Routes a smart orthogonal wire between two raw schematic coordinates. Use it when the endpoints are known bare coordinates (e.g. a net label position or an existing wire tip); when both endpoints are symbol pins, prefer `connect_pins_with_wire`, which resolves pin positions itself.
-
-Routing is orthogonal (horizontal-vertical). If an endpoint lies on the interior of an existing wire, a junction is placed there and that wire is split at the endpoint, so KiCad ≥ 10 keeps the junction on reload; an endpoint that coincides with an existing wire endpoint or an already-wired pin also gets a junction automatically.
-
-**Key parameters:**
-- `start_x` / `start_y` / `end_x` / `end_y` (`float`) — mm in KiCad screen convention (**+Y is down**); align to the 1.27 mm grid.
-
-**Success response:** `{"success": true, "wire": {"start": {x, y}, "end": {x, y}}, "junctions_added": [...]}`
+**Purpose:** Applies a reviewed wiring plan inside fixed-order file locks after checking existence/expiry, canonical root-or-originally-supplied-child path, all page and project fingerprints, unchanged per-page pin geometry, valid non-empty selections/page filter, anonymous-only `label_names` overrides, selected-net conflicts and `unresolved` entries (`conflicts`/`unresolved` reasons reject without writing; unselected nets do not block), and pure-Python legality: per-page pin partitions plus existing named nets and design-level cross-page pin grouping under the hierarchy connectivity model must be preserved (no split, no unintended cross-page local-net merge). Apply re-plans in memory from the recorded plan parameters, including `wire_labeled_nets` (and any `net_strategies`/`label_names` overrides). Only selected new wire/junction/label nodes are appended per page atomically with each page's `.kicad_sch.bak`; any multi-file write failure rolls already-written pages/backups back (`write_failed`, `rolled_back`/`pages_written`). Existing objects, sheet symbols and child files are untouched. Multi-page success returns `applied.pages[]`/`backup_paths`/`fingerprints`; single-page responses are unchanged. See `docs/schematic-wiring.md`.
 
 ---
 
@@ -706,6 +926,276 @@ Everything else is kept. The rule is deliberately conservative because KiCad can
 **Pre-restore backup:** before extracting, the tool archives the current on-disk state of every safe file member of the selected archive (manifest, non-files, absolute paths, `..`, symlinked parents and members that resolve outside the project are refused). This is the archive's file set — including nested sheets such as `hardware/main_bus.kicad_sch` — not just the default project trio; safe members that no longer exist on disk are skipped. The backup's path and version id are returned as `backup_of_current` and `backup_version_id`, so restoring that backup rolls the edited nested file back too. Unsafe members are never extracted, cannot abort the restore, and are counted in `backup_skipped`. The source archive is excluded from retention pruning while it is being restored. Archives written before manifests existed are restored from their member list alone.
 
 **Success response:** `{"success": true, "restored_from": "...", "backup_of_current": "...", "backup_version_id": "...", "backup_skipped": 0, "files": [...]}`
+
+---
+
+#### `save_schematic_checkpoint(schematic_path, label=None, note=None, iteration=None, keep=None, storage_dir=None)`
+
+**Purpose:** Saves a whole-hierarchy schematic checkpoint: from the root (or
+the discovered root when a child `.kicad_sch` is passed) every reachable
+`.kicad_sch` file is stored in one JSON record with relative path, exact
+bytes and SHA-256. Uses the shared bounded store (default platform data root
+`kcaa/schematic_checkpoints`, `KCAA_SCHEMATIC_CHECKPOINT_DIR` override, or
+explicit `storage_dir`; path-hash subdir; atomic write; newest 20 kept by
+default; never inside the project). New records use `format_version` 2 with a
+`files` array plus legacy root fields; old `format_version` 1 single-file
+schematic records remain readable/restorable. Saving is read-only for all
+schematic files and creates no `.bak`.
+
+#### `list_schematic_checkpoints(schematic_path, storage_dir=None)`
+
+**Purpose:** Lists saved schematic hierarchy checkpoints newest-first with
+`checkpoint_id`, `created_at`, `label`, `note`, `iteration`, `sha256`,
+`size_bytes`, `format_version`, `root_file`, `file_count`, `sheet_files`,
+`sheets` (every sheet-symbol instance, including reused child files) and
+deduplicated per-file `files` metadata (`sheet_paths` lists all instances);
+read-only.
+
+#### `restore_schematic_checkpoint(schematic_path, checkpoint_id, storage_dir=None)`
+
+**Purpose:** Explicitly restores one whole-hierarchy checkpoint. Validates
+format version, checkpoint id/record id, hierarchy binding, every file's
+safe relative path and size/SHA-256 (including same-length corruption) before
+writing any file; unknown/invalid/corrupted/format-mismatched/hash-mismatched
+checkpoints return structured errors (`format_mismatch`, `hash_mismatch`, …)
+and write nothing (no `.bak`). On success all hierarchy files are written
+atomically under per-file locks with `<file>.bak` pre-restore backups; any
+write failure rolls back every file (never a half-restore). There is no
+automatic pick/best/restore. PCB checkpoint behavior remains
+`format_version` 1 and validates that version on restore too.
+
+---
+
+### 3.7 Project Tools
+
+#### `create_project(project_dir, name, *, board_layers=2, create_lib_tables=False, overwrite=False)`
+
+**Purpose:** Creates a minimal KiCad 10 project skeleton so a design can start from an empty directory without the GUI: `<name>.kicad_pro` (meta record, default design-rule minimums, `Default` net class 0.2 mm clearance / 0.25 mm track width, and the root `schematic.top_level_sheets` entry with the root schematic filename and matching top-level UUID), `<name>.kicad_sch` (empty root sheet with a fresh UUID, empty `lib_symbols`, `sheet_instances` page 1) and `<name>.kicad_pcb` (empty two-copper-layer board, F.Cu/B.Cu plus the standard user layers, no footprints or tracks). Every file is replaced atomically.
+
+**Key parameters:**
+- `project_dir` (`str`) — destination directory; created when missing and validated against the path trust roots.
+- `name` (`str`) — file stem; must be a single path component (no `/`, `\` or NUL; not the special names `.` or `..`).
+- `board_layers` (`int`) — only `2` is accepted; other copper stacks are tracked in issue #457 (`set_board_layer_count`).
+- `create_lib_tables` (`bool`) — also write empty project `sym-lib-table` / `fp-lib-table`.
+- `overwrite` (`bool`) — copy each existing target to `<file>.bak` before writing.
+
+**Policy:** bare `file_mutation` — no framework auto-snapshot and no dirty marking, because the tool creates a brand-new file set (nothing to snapshot, no open document to reload). The per-file `.bak` copies taken under `overwrite=True` are its safety mechanism, matching the `create_symbol` / `create_symbol_library` precedent.
+
+**Idempotency / conflict:** when every target already exists *as a file* and `overwrite=False`, nothing is written and the files are reported under `skipped` (identical bytes, no `.bak`). A partially present skeleton returns `{"success": false, "error": ..., "existing": [...]}` without writing anything. A target path that exists as a directory (or any non-file) is refused the same way before anything is written, with or without `overwrite`.
+
+**Success response:** `{"success": true, "project_path": "...", "files": {"project", "schematic", "board"}, "created": [...], "skipped": [...]}` — `backups` is added when `overwrite=True`.
+
+---
+
+### 3.8 PCB route plan / preflight / replan / execute (soft-corridor default, issues #540/#543)
+
+**Board format policy (issue #550):** KiCad-AI-Assistant supports **KiCad 10
+boards only** and does not convert legacy formats.  `pcb_route_plan`,
+`pcb_route_preflight`, `pcb_route_replan`, `pcb_route_execute` and the shared
+query/zone tools (`list_nets`, `get_ratsnest`, `list_zones`, `add_zone`,
+`delete_zone`) detect the board version and dialect markers before using the
+board: pre-KiCad-10 version headers (`< 20251028`), numbered net references
+(`(net 0 "")`, `(net 1 "GND")`, etc. in pads/footprints/nets), and
+board/object-level `(tstamp ...)` ids outside footprints (zone tstamps are
+`zone_tstamp_id`) are unsupported even when the header claims a KiCad 10
+version; legacy `(tstamp ...)` tokens local to a footprint from an allowed
+`.kicad_mod` seed are ignored.  Such calls return a structured error with `success: false`,
+`reason: "unsupported_board_format"`, `board_version`/`detected_version`,
+`format_dialect`, `detected_dialects`, `error` and `suggestion`, and write no
+board/`.bak`/checkpoint.  A board that contains pads/nets but whose net
+extraction yields zero nets fails the same way instead of returning an empty
+`all_routed`/`fully_routed` success.  `list_zones` returns only zones with a
+valid non-empty stable `(uuid "...")` id (zones without one are omitted, never
+reported as `uuid: ""`); `delete_zone` rejects empty/whitespace `zone_uuid`
+with `reason: "invalid_argument"`, duplicate/ambiguous ids with
+`reason: "ambiguous_zone_uuid"`, and unknown ids with `reason: "not_found"`,
+deleting and writing nothing on any rejection.  A zero-subnet plan executes as
+a no-op (`written: false`, `checkpoint_id: null`) and creates no checkpoint.
+
+`pcb_route_plan(pcb_path, nets=None, options=None, include_congestion_map=False, include_detailed_guide=False, max_hotspots=5)` is read-only (no board/schematic writes, no `.bak`) and returns:
+
+- top level: `success`, `plan_id`, `pcb_path`, `net_selection`, `options`, `detail` (`"soft"` default / `"full"` with `include_detailed_guide=True`), `summary`, `nets`, `subnets`, `unrouted` (plus `congestion_map` only when `include_congestion_map=True`).  `include_congestion_map` and `include_detailed_guide` are strict JSON booleans: only `true`/`false` are accepted; strings (`"yes"`/`"true"`/`"false"`/`"1"`), ints (`1`/`0`), floats, `null` and lists are rejected at the MCP schema boundary before planning (no plan stored, board untouched); direct calls return `{"error": "include_... must be a JSON boolean (true/false); ..."}`.
+- `summary`: `iterations`, `converged`, `stopped_reason` (`converged`/`max_iterations`/`stagnant`), `overflow_trend`, `iteration_history`, `max_iterations`, `stagnation_patience`, effective `options`, `total_overflow`, `assigned`, `unassigned`, `all_routed`, `nets`, `pitch_mm`, `origin_mm`, `layers`, `routing_order`, and `hotspots` (`layer`, `region`, `mm`, `overflow`, `usage`, `capacity`, `affected_nets`, `pads`, `nearby_refs`; capped at `max_hotspots`);
+- `nets`: per-net soft intent (`net`, `status`, `priority`, `difficulty`, `estimated_cost`, `allowed_layers` ordered board-stack union of planned corridor layers, `preferred_layers` corridor traversal order, `via_budget` planned transition sum, `via_preference`, `subnets`, `pads`, `topology{edges,steiner_points}`, `corridors`, `hotspots` all matching overflow edges, `unrouted`);
+- `subnets`: per-subnet soft intent (`subnet_id`, `net`, `from`, `to`, `status`, `steiner_branch`, `priority`, `difficulty`, `estimated_cost`, `corridor{pitch_mm,origin_mm,regions,soft_margin_mm}`, `allowed_layers` ordered board-stack corridor layer subset, `preferred_layers`, `via_budget` planned corridor transitions, `via_preference`); unrouted entries have empty corridor/allowed/preferred layers and zero via budget;
+- `unrouted`: soft intent fields plus `reason`, machine-readable `reason_code` (`no_region`, `pad_isolated`, `steiner_branch_incomplete`, `no_path` or `unrouted`), `pads`, `nearby_pads`, `nearby_refs`, `hotspots` (all matching overflow edges), `failure_category`, `failure_group`, `suggested_action` selected from the reason code/refined taxonomy, and `failure_context{nets,pads,refs,hotspots}`.  Pad access uses every region cell overlapped by the pad's own copper when the centre cell is isolated by its clearance-buffered obstacle (large SMD / THT connector pads on grid lines).  Synthetic Steiner legs are planned all-or-nothing per connected branch group: if any leg is unrouted, all sibling legs are reported unrouted with `reason_code="steiner_branch_incomplete"` and withheld from execution (even when explicit waypoint overrides are supplied), so `pcb_route_execute` returns `status: "unrouted"` and writes no dangling partial branch.
+
+The default response intentionally has **no** dense per-node `anchors`, `layer_sequence`, `via_points` or legacy `cost`.  `include_detailed_guide=True` adds those legacy fields for debug/backward inspection.  `options` accepts only `track_width_mm` and `clearance_mm` (required) plus `pitch_mm`, `via_diameter_mm`, `via_penalty_mm`, `history_growth`, `max_iterations` (default **10**), `stagnation_patience` (default **4**; positive int, bool/<=0 rejected), `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`; unknown keys/values return `{"error": ...}`.  `track_width_mm` and `clearance_mm` propagate into every Stage-C `RouteRequest` built by `pcb_route_preflight`/`pcb_route_execute` (soft corridor, explicit overrides, selectors, replanned plans) as `width`/`clearance`: resolvable project rules combine with the explicit value as `max(project_clearance, explicit_clearance)`, a board with no `.kicad_pro` or no design-rules section uses the explicit plan clearance directly (reference `.kicad_pcb`-only boards route), a malformed `.kicad_pro` (unreadable/non-UTF-8, invalid JSON, explicit `null`/non-object nested sections, or non-numeric known design-rule values) still fails loudly, and the absence of both project rules and explicit clearance returns an actionable error naming `clearance=` and `options.clearance_mm`.  Deterministic ordering: `subnets`/`unrouted` by `(net, from, to)`; `priority` ranks planned subnets by `(-difficulty, -estimated_cost, subnet_id)`; `difficulty = round(estimated_cost / max(1, (len(path)-1)+len(vias)), 6)`.  Iteration control is deterministic and read-only: small-budget `plan -> review -> adjust -> plan` loops work by re-calling the tool with adjusted options.  Failure taxonomy: every planning `unrouted` entry and every actionable execution/preflight failure carries specific `failure_category` plus a normalized `failure_group` (only when evidence supports a geometric/routing cause; operational `postcheck_failed`, `write_failed`, `external_conflict` and cancelled/rolled-back `cancelled` keep `failure_group: null` with operational suggested actions) in `pad_escape_blocked`, `planner_region_graph_gap`, `obstacle_blocked`, `clearance_violation`, `layer_via_restriction` or `corridor_exhausted` (unknown fallbacks `planning_unrouted` / `route_failure`); clearance (final DRC audit/clearance/spacing) and obstacle (`No obstacle-avoiding path`, blockers/keepouts/board edge) evidence is classified before any layer/via heuristic so generic layer names like `on layer F.Cu`/`layer=F.Cu` do not become `layer_via_restriction`; execute and preflight pass the same `RouteFailure.detail` evidence; existing specific execution categories are preserved (`outside_corridor` -> `corridor_exhausted`; `layer_not_allowed`/`via_budget_exceeded`/`via_site_unavailable`/`via_transition_not_allowed`/`via_violation` -> `layer_via_restriction`; `waypoint_violation` -> `corridor_exhausted`), with linked hotspots/pads/refs in `failure_context` and a specific `suggested_action`.
+
+`pcb_route_preflight(plan_id, pcb_path, selector=None, overrides=None)` is read-only (query policy; no snapshot/dirty): it is a **per-entry dry run** using the same plan/board binding, selector/override schema and per-entry Stage-C request/soft-corridor gates as `pcb_route_execute`, holds the per-board route lock, and writes nothing (no board bytes/mtime change, `.bak`, checkpoint, or plan mutation/pruning; expired entries are unavailable without eviction).  Preflight does not enforce execute's Steiner branch-group all-or-nothing rules (partial selection, group-leg `skip`, mixed executed/non-executed groups) or branch-level atomic commit/postcheck, so one leg of a complete branch may preflight `feasible` while `pcb_route_execute` refuses the partial selection or stages the whole group atomically; execute enforces those group rules.  Per result: `subnet_id`, `net`, `feasible`, `status` (`feasible`/`blocked`/`skipped`), `blocking_class` (`planning_unrouted`/`not_realizable_by_pns`/`actionable_constraint` or `None`), `blocking_reason`, `reason_code` (where applicable), `failure_category`, `failure_group`, `suggested_action`, `corridor`, `allowed_layers`, `preferred_layers`, `via_budget`, `pads`, `refs`/`nearby_refs`, `hotspots`, `failure_context` and route evidence when available.  Top level: `success: true`, `plan_id`, `pcb_path`, `dry_run: true`, `written: false`, `board_sha256_before`, `board_sha256_after`, `board_unchanged: true`, `summary` counts (`total`, `feasible`, `blocked`, `skipped`, `planning_unrouted`, `not_realizable_by_pns`, `actionable_constraint`) and `results`.  Invalid args/unknown plan/selector/stale/board-changed return `success: false` with stable reason (`invalid_argument`/`plan_not_found`/`stale_plan`/`board_changed`) and no writes.  Cancellation during the PNS dry-run or a gate returns structured `success: false`, `reason: "cancelled"`, `dry_run: true`, empty results and unchanged board hashes (protocol `asyncio.CancelledError` still propagates).
+
+`pcb_route_replan(plan_id, pcb_path, subnet_ids=None, options=None)` is read-only (query policy; no copper/`.bak`/checkpoint writes): `subnet_ids=None` selects all remaining non-executed entries; an explicit list must be non-empty strings known to the plan and may not contain executed ids (rejected with `invalid_argument`); duplicate requested ids are deduped in plan order.  Steiner branch groups are all-or-nothing: an explicit selection intersecting a group must include all non-executed sibling legs together, and a mixed executed/non-executed group is refused with `invalid_argument` (no partial group can be replanned; create a fresh `pcb_route_plan` after review), leaving the plan/board unchanged.  Existing and rebuilt plan entries are validated as a full list before selection/dict conversion: duplicate `subnet_id`s fail with `reason: "replan_failed"`, an actionable error naming the duplicate id/count, and structured `validation_errors`/`duplicate_subnet_ids`/`duplicate_subnet_id_counts`/`duplicate_entry_count` (never collapsed into an empty `missing:` inconsistency), leaving plan/board/registry unchanged.  Valid unique-ID solo non-Steiner subnets and complete Steiner groups replan normally while preserving executed copper and never auto-executing.  `options` is a partial dict merged over `plan.options` and validated before any mutation; only Stage-B negotiation keys may change (`max_iterations`, `stagnation_patience`, `pres_fac_init`, `pres_fac_mult`, `pres_fac_cap`, `history_growth`, `via_penalty_mm`), while structural Stage-A keys (`pitch_mm`, `track_width_mm`, `clearance_mm`, `via_diameter_mm`) and unknown keys are rejected with `invalid_argument` and actionable guidance to create a fresh `pcb_route_plan`.  Reuses the existing Stage-A grid/map and recomputes Stage B only for selected remaining entries (structural Stage-A options are rejected rather than shifting unselected corridors), preserves `plan_id`/board binding/`created_at`/executed set/successful copper/unselected entries, and returns `success`, `plan_id`, `pcb_path`, `replanned_subnet_ids`, `superseded_subnet_ids`, `superseded_entries` (`subnet_id`, `old_status`/`new_status`, `old_failure_category`/`new_failure_category`), updated `options`/`summary`/`nets`/selected `subnets`/`unrouted`, `executed_subnet_ids`, `written_ids` (`[]`), `failed_ids`, `remaining_ids` and aliases `written_subnets`/`failed_subnets`/`remaining_subnet_ids`.  Unmatched new decomposition returns `reason: "replan_failed"` with the plan unchanged; no automatic execute or DRC loop.  Replan never prunes the plan registry: error paths and expired plans (`plan_not_found`) leave every entry unchanged, and successful replan mutates only the target plan after validation.
+
+Plan subnet IDs, pad resolution and validation (#553): a logical pin is one `(footprint, pad_number)` pair.  Pad deduplication is scoped per footprint and consumes only a net-connected candidate with a valid center and copper on board layers; a netless/malformed first same-number pad never shadows a later connected pad.  Empty/whitespace net names (`(net "")`, e.g. netless NPTH mounting-hole pads) are parsed as netless for plan scope, pad decomposition, reference connectivity and net selection, so they never produce plan entries; their physical pad/drill obstacles remain in the world model but carry `net=None` and are not matched or filtered by a net filter, so they still block foreign-net routing.  Explicit `nets` must contain real non-empty net names (`nets=[""]` returns the existing unknown-net error and creates no plan).  Multi-pad same-number footprints (mounting-hole thermal pads, connector shields, edge-connector fingers) collapse to the first valid same-net pad *instance*, whose exact center/layers are used by Stage B while Stage C net-aware center/size/rotation/net/raw-node and candidate lookups prefer the same net-matching pads (net preference precedes layer filtering) and skip malformed pads without a resolvable center consistently, so Stage B and Stage C agree and never emit a degenerate self-pair (`net:X.Y->X.Y`) or duplicate `subnet_id`.  A net whose pads collapse to one logical pin is not planned; `summary.assigned`/`unassigned` and per-net `subnets`/`pads` count the unique logical subnets/pins.  Same-number pads assigned to different nets in one footprint (KiCad jumper duplicate-pad pattern) are not disambiguated end-to-end: `pcb_route_plan` fails explicitly with `success: false`, `reason: "conflicting_duplicate_pad_numbers"`, actionable `error`, `conflicts` (`ref`/`pad`/`nets`) and `conflict_count` (never silently dropping a net or reporting `all_routed: true`).  Reference tracking covers all footprints with non-empty references, including padless footprints: duplicate references fail when any group member has a net-connected pad (all-netless groups remain allowed), and missing/empty references fail for net-connected footprints, with `success: false`, `reason: "ambiguous_footprint_reference"`, `footprint_reference_errors` (`code` `missing_reference`/`empty_reference`/`duplicate_reference`, `reference`, footprint index/indices) and `footprint_reference_error_count`.  Duplicate `subnet_id`s are rejected before dict conversion: `pcb_route_plan` returns `success: false`, `reason: "duplicate_subnet_id"`, `error`, `validation_errors` (`code: "duplicate_subnet_id"`, `subnet_id`, `count`, `message`), `duplicate_subnet_ids`, `duplicate_subnet_id_counts` and `duplicate_entry_count`.  Malformed raw assignment entries return `success: false`, `reason: "invalid_plan_entry"`, `error`, structured `validation_errors` (`code`, `section`, `index`, `issues`, `message`) instead of a raw exception.  All these error paths create no plan and leave the board untouched.
+
+`pcb_route_execute(plan_id, pcb_path, selector=None, overrides=None)` executes Stage C from the plan registry.  Default execution hands each subnet's **soft region corridor** to PNS as sparse tolerant waypoint gates plus one required via gate per corridor layer change.  PNS owns the actual path geometry, local detours, waypoint-gate tolerance and via-site micro-shift within tolerance; the corridor fixes the layer sequence and via count (`via_budget` = planned transitions), while extra layer/via freedom remains out of scope.  The route must stay within the corridor tube (`soft_margin_mm`, one grid pitch), the corridor's `allowed_layers` set and `via_budget`.  Missed waypoint gates are informational; a via gate with no DRC-clean site or a transition excluded by `via_pairs` returns `route-failure` with `failure_category` `via_site_unavailable` or `via_transition_not_allowed`, `failure_group` `layer_via_restriction` and `suggested_action`.  There is no automatic re-negotiation/retry/rework or automatic restore.  `overrides` accepts `skip`, explicit `waypoints` (replaces the soft corridor for that subnet with the legacy anchor-chain contract), `layer_hint` (only together with explicit `waypoints`; otherwise `invalid_argument` because the soft corridor fixes layer sequence) and `via_pairs` (restricts transitions; cannot rewrite corridor sequence); unknown keys/ids/kinds/values return `{"success": false, "error": ..., "reason": "invalid_argument"}` without writing.  Per-subnet failure records keep the existing `status`/`reason`/evidence shape and add `failure_category`, evidence-backed `failure_group` (or `null` for operational `postcheck_failed`/`write_failed`/`external_conflict`/`cancelled`), `suggested_action` and linked `failure_context`/`hotspots`; corridor/layer/via-budget failures add `outside_point` or `disallowed_layers` / `via_count` / `via_budget` plus `route`.  After validation and the stale check, execute captures `board_sha256_before` from the pre-call board bytes and lazily saves a byte-exact automatic checkpoint under the route lock immediately before the first actual copper write (`save_checkpoint`, label `pcb_route_execute`, default storage outside project); save failure aborts before the write with `reason: "checkpoint_failed"` and no board/`.bak` change; calls that write no copper create no checkpoint and report `checkpoint_id: null` with no-checkpoint guidance.  Completed/partial/cancelled/error/external-conflict responses with a write carry `checkpoint_id`, `checkpoint_sha256`, `board_sha256_before`/`board_sha256_after` (plus `board_hash_*` aliases), `restore_tool: "restore_pcb_checkpoint"` and `restore_guidance` (early validation/stale failures return `checkpoint_id: null` and no-checkpoint guidance; external conflicts warn to review the external save first and never auto-restore over it).  All return paths include consistent `written_subnets`/`written_ids`, `failed_subnets`/`failed_ids`, `remaining_subnet_ids`/`remaining_ids` aliases.  `pcb_route_pad_to_pad`, `pcb_route_points` and `pcb_route_diff_pair` contracts are unchanged.  P2 placement-routing feedback/evaluation metrics remain out of scope; the merged baseline already includes the THT/Steiner planning fixes, strict boolean option validation (`StrictBool`) and version `0.2.17`, with no automatic DRC→rework loop or one-shot convergence requirement.
+
+Atomic Steiner branch group execution (issue #559): all legs of each
+connected synthetic `#steiner` branch group (the same grouping used by
+plan/replan) are routed sequentially against one working in-memory board
+snapshot (base board plus earlier legs' staged copper/shove displacements,
+visible to later via placement and via-check validation), staged together
+(segments/arcs/vias and displaced tracks) and committed in
+one `_commit_board_with_postcheck` call (one save, one backup path, one
+branch-level postcheck) — intermediate `#steiner->#steiner` legs are never
+written alone.  Complete shared-root branch topology is valid: sibling legs
+launching from the same synthetic `#steiner` root on the same net/layer
+(matching width for track copper) have their shared initial trunk
+segments/arcs and identical same-net vias along the trimmed prefix
+(matching position, diameter, drill and layer set) trimmed/deduplicated
+from later legs and written once before staging; later-leg result geometry
+lists carry only their remaining unique copper, with logical start/end
+points preserved and deterministic ordering, and `via_sites`/`layers_used`
+are recomputed to match the retained copper.  A group leg with no usable
+copper left after dropping zero-length/sub-tolerance geometry is rejected
+atomically (`steiner_branch_aborted` with
+`failure_kind: "steiner-branch-empty-leg"`) rather than reported written.
+Before commit a
+defense-in-depth combined-board audit checks staged group copper against
+final-board foreign-net obstacles (including displaced foreign tracks) with
+the plan clearance and rejects positive-length collinear same-net track/arc
+overlap (self-overlap, divergence overlap, duplicate injected copper or
+pre-existing base copper) and duplicate identical same-net vias; zero-length
+point contacts such as crossings/T-junctions are outside this overlap
+audit.  Clearance failure returns `route-failure` with
+`reason_code`/`failure_category`/`failure_group: "clearance_violation"` and
+staged coverage mismatch returns `route-failure` with
+`steiner_branch_aborted`, both writing nothing.  The
+branch postcheck verifies the staged leg ID set equals the expected complete
+group, copper-island partitioning for each involved net
+(`copper_components`/`_connectivity_error`: no split, no island increase,
+no isolated new island; zero-initial-copper nets may form one island), and
+that every resolved real plan pad centre and synthetic `#steiner` point is
+connected to one common anchor per net, with no dangling new track/arc
+endpoint and layer-aware expected endpoints (multilayer pads accept their
+copper layers, a via may join a layer it spans, and a wrong-layer free
+endpoint at a planned point is rejected precommit); per-leg
+corridor/layer/via/waypoint checks remain.  Groups are
+all-or-nothing:
+partial selector selection returns per-selected-leg `route-failure` with
+`reason_code`/`failure_category: "steiner_branch_partial_selection"`;
+`skip: true` on a leg returns that leg `skipped`/`skipped_by_override` and
+siblings `route-failure`/`steiner_branch_aborted`; a malformed leg keeps
+`invalid_plan_entry` with siblings `steiner_branch_aborted`; a mixed
+executed/non-executed group returns selected executed legs
+`skipped`/`already_executed` and non-executed legs `route-failure`/
+`steiner_branch_mixed_executed`; withheld/unrouted incomplete groups keep
+`unrouted`/`steiner_branch_incomplete`; any leg routing/corridor/via/waypoint
+failure keeps that leg's real status/reason and marks siblings
+`route-failure`/`steiner_branch_aborted`; group commit/postcheck failure
+restores pre-branch bytes and reports all selected group legs
+`postcheck-failed` (or `write-failed`), never `written`; a postcheck restore
+failure reports `partial_write: true` with the surviving backup path/warning.  These
+`steiner_branch_*` codes are operational (`failure_group: null`) with
+`suggested_action`; `clearance_violation` maps to `failure_group:
+clearance_violation`.  Results are one per selected entry in canonical
+selection/plan order.  No partial/dangling branch remains and no checkpoint
+is created when failure occurs before a commit; previously committed
+non-group entries stay written and later selected entries continue.  A full
+group commit records all its legs in `written_ids`/`plan.executed` and
+advances the board identity once; selecting/replanning remaining non-group
+entries afterwards succeeds normally (no false mixed-group refusal), while
+a mixed executed/non-executed group remains refused by `pcb_route_replan`
+with `invalid_argument` and unchanged plan/board.  Execute responses include
+the `skipped_ids` alias (`= skipped_subnets`) alongside `written_ids`,
+`failed_ids` and `remaining_ids`.
+
+Malformed-entry and no-write clarifications (issue #548): malformed or
+incomplete route-plan entries (including non-finite/huge numeric path/via
+cells or endpoint coordinates) never leak a raw `IndexError`/traceback or
+abort selected sibling subnets.  `pcb_route_preflight` returns a per-subnet
+`blocked` record and `pcb_route_execute` a per-subnet `route-failure` record
+with `reason_code`/`failure_category: "invalid_plan_entry"`, `failure_group:
+null` and actionable `suggested_action`; unexpected router exceptions return
+per-subnet records with `failure_kind: "internal-error"`.  `pcb_route_execute`
+creates no checkpoint when no copper write occurs (reporting
+`checkpoint_id: null` and no-checkpoint `restore_guidance`), creates the
+byte-exact checkpoint lazily immediately before the first actual write, and
+aborts before any write with `reason: "checkpoint_failed"` if that save fails.
+The board identity is re-checked immediately before checkpoint creation; a
+foreign change before/during the checkpoint read discards any just-created
+checkpoint file and returns `reason: "external_conflict"` with
+`checkpoint_id: null` and no-checkpoint/external-save guidance.
+`pcb_route_replan` validates existing entries before selection/filter building
+and every rebuilt plan entry, and returns `reason: "replan_failed"` with the
+plan unchanged (entries, options, executed set, assignment, map payload,
+`created_at`, identity) if existing/selected entries are missing,
+incomplete/malformed, duplicated or inconsistent.
+
+### 3.9 Manual PCB routing primitives (issue #561)
+
+`pcb_route_pad_to_pad(..., clearance=None)` and
+`pcb_route_points(..., clearance=None)` accept an optional top-level
+`clearance` (`number | null`, default `null`) propagated to
+`RouteRequest.clearance`; the parameter is appended after existing
+parameters so positional/keyword callers stay compatible.  The schema is
+strict: MCP schema validation rejects booleans and strings (for example
+`true` or `"0.2"`) before the handler with an MCP validation error
+(`ToolError`), not the structured error payload.  Admitted numeric values
+such as `0` or negative numbers reach the handler and return the
+structured `{"error": "clearance must be a positive finite number, got
+..."}` before any board lock/lookup/write, leaving the board
+byte-identical (no `.bak`/checkpoint).  Direct calls bypass MCP schema
+coercion and return that same structured error for all invalid values
+(booleans, `<= 0`, NaN/inf, non-numeric/string); standard JSON cannot
+represent NaN/inf, and the FastMCP client sends `null` for them.  `None`/
+omitted (default) is accepted and preserves the existing design-rule-only
+lookup and actionable `Cannot determine clearance` error.  With resolvable
+project design rules the effective clearance is
+`max(project_clearance, explicit_clearance)` (never smaller than either);
+when project rules are unavailable (no `.kicad_pro` or no design-rules
+section) the explicit value is used directly; a malformed/corrupt
+`.kicad_pro` still fails loudly.  The missing-clearance error names
+`clearance=` on both manual tools, `options.clearance_mm` when creating a
+plan with `pcb_route_plan` (`pcb_route_preflight`/`pcb_route_execute` use
+the plan's stored options, and `pcb_route_replan` cannot change Stage-A
+options), and `RouteRequest.clearance` for direct router use.  Both tools
+also resolve and enforce effective board-edge copper clearance (see 3.10).
+The explicit clearance gate covers actual round-capped track copper
+(including foreign track endpoints) for PNS placement, shove displacement
+and the final audit; an unsatisfiable route returns the existing structured
+`{"error": ...}` failure (with `failed_path` when available) and writes
+nothing (#568).
+The `options` contract (`via_pairs`, `turn_penalty`, `layer_hint`),
+connectivity guards, waypoint/dry-run behavior and write/backup semantics
+are unchanged.  `pcb_route_diff_pair` is unchanged: its `gap`/`via_gap` are
+coupled pair spacing, not board clearance, and its board clearance still
+resolves only from project design rules (no explicit fallback; no-project
+boards remain unsupported for pair routing).
+
+### 3.10 Board-edge copper clearance (issue #560)
+
+`options.edge_clearance_mm` is an optional finite non-negative non-boolean
+Stage-C plan option (also accepted by `pcb_route_replan`; unknown
+keys/invalid values still return `{"error": ...}`).  Required options remain
+only `track_width_mm` and `clearance_mm`.  Effective edge clearance is
+`max(project_copper_edge_clearance, edge_clearance_mm)` when project design
+rules resolve; project rules alone use the project value; when project rules
+are unavailable (no `.kicad_pro` or no rules section) the explicit value
+applies, otherwise KiCad's default 0.5 mm.  Malformed `.kicad_pro` fails
+loudly.  The effective value is reported as `edge_clearance_mm` at the plan
+top level and summary, on every preflight result and execute result/top
+level (and via `RouteResult.edge_clearance`); `pcb_route_replan` reports it
+and allows changing it.  Stage-C tracks, arcs, waypoint/branch junctions and
+vias keep their copper edge (`width / 2 + edge_clearance`; via radius plus
+edge clearance) inside the Edge.Cuts outline and away from cutouts, while
+endpoint pad-zone exemptions for edge-mounted pads are preserved; `check_vias`
+uses `max(project_edge, edge_clearance_mm)`.  Unavoidable edge constraints
+fail per subnet with `failure_category: "board_edge"`,
+`failure_group: "clearance_violation"`, `failure_kind: "board-edge"` and
+`constraint: "board_edge"` (preflight `blocking_class:
+"actionable_constraint"`), write no violating copper, preserve checkpoint and
+rollback semantics, and trigger no automatic retry/rework loop.
+`pcb_route_pad_to_pad` and `pcb_route_points` route through
+`auto_route_pair`, so they resolve and enforce this same effective board-edge
+rule (project `copper_edge_clearance` or default 0.5 mm; malformed
+`.kicad_pro` fails loudly).  **Out-of-scope limitation:**
+`pcb_route_diff_pair` remains outside #560's Stage-C edge enforcement — its
+corridor tracks are confined only by the pair envelope against the board
+outline (no additional project/default edge clearance), and paired-via
+validation uses project `copper_edge_clearance` only (no 0.5 mm fallback or
+explicit edge rule).  Use `pcb_route_pad_to_pad`/`pcb_route_points` or Stage-C
+plan/execute when strict board-edge clearance is required.
 
 ---
 

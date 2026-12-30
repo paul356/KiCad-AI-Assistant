@@ -126,6 +126,38 @@ def board_project(tmp_path, monkeypatch):
     return str(pcb), str(pro)
 
 
+@pytest.fixture()
+def schematic_project(tmp_path, monkeypatch):
+    """Create a minimal schematic-only project and publish its state record."""
+    sch = tmp_path / "board.kicad_sch"
+    pro = tmp_path / "board.kicad_pro"
+    sch.write_text("(kicad_sch)\n")
+    pro.write_text("{}\n")
+    state_file = tmp_path / "project_state.json"
+    record = pstate.build_record(str(pro))
+    assert record is not None
+    assert pstate.write_state(str(state_file), record)
+    monkeypatch.setenv(pstate.PROJECT_STATE_ENV, str(state_file))
+    return str(sch), str(pro)
+
+
+@pytest.fixture()
+def mixed_project(tmp_path, monkeypatch):
+    """Create a project with both a schematic and a PCB."""
+    pcb = tmp_path / "board.kicad_pcb"
+    sch = tmp_path / "board.kicad_sch"
+    pro = tmp_path / "board.kicad_pro"
+    pcb.write_text("(kicad_pcb)\n")
+    sch.write_text("(kicad_sch)\n")
+    pro.write_text("{}\n")
+    state_file = tmp_path / "project_state.json"
+    record = pstate.build_record(str(pro))
+    assert record is not None
+    assert pstate.write_state(str(state_file), record)
+    monkeypatch.setenv(pstate.PROJECT_STATE_ENV, str(state_file))
+    return str(pcb), str(sch), str(pro)
+
+
 def _user(content="hello"):
     return {"role": "user", "content": content}
 
@@ -1242,6 +1274,339 @@ class TestRunIntegration:
         assert mock_call_tool.call_args_list[-1][0][1] == "reload_kicad"
         assert mock_call_tool.call_args_list[-1][0][2] == {"paths": [pcb]}
 
+    def test_auto_reload_skips_schematic_and_clears_dirty(self, tmp_path):
+        sch = str(tmp_path / "board.kicad_sch")
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={sch})
+        on_tool_call = MagicMock()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            warning = client._auto_reload_modified_files(state, on_tool_call)
+
+        assert warning is None
+        mock_call.assert_not_called()
+        on_tool_call.assert_not_called()
+        assert state.dirty_paths == set()
+
+    def test_schematic_only_turn_has_no_reload_call_or_warning(self, schematic_project):
+        sch, _pro = schematic_project
+        client = _make_client()
+        tool_response = {
+            "finish_reason": "tool_calls",
+            "message": {
+                "content": "",
+                "tool_calls": [_tool_call("tc1", "set_symbol_property", {"schematic_path": sch})],
+            },
+        }
+        final_response = {"finish_reason": "stop", "message": {"content": "done"}}
+        client._call_llm = MagicMock(side_effect=[tool_response, final_response])
+        on_tool_call = MagicMock()
+        calls = []
+
+        def _server(base_url, name, args, timeout=None):
+            calls.append(name)
+            if name == "reload_kicad":
+                return {
+                    "success": False,
+                    "failed": args["paths"],
+                    "errors": dict.fromkeys(args["paths"], "should not be called"),
+                }
+            return {"success": True}
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool", side_effect=_server):
+            result = client.run("update value", context_block="", on_tool_call=on_tool_call)
+
+        assert result == "done"
+        assert "reload_kicad" not in calls
+        assert "reload_kicad" not in [call.args[0] for call in on_tool_call.call_args_list]
+        assert "[Framework warning]" not in result
+        assert "KiCad reload failed" not in result
+
+    def test_schematic_edit_on_iteration_cap_does_not_warn(self, schematic_project):
+        sch, _pro = schematic_project
+        client = _make_client()
+        tool_response = {
+            "finish_reason": "tool_calls",
+            "message": {
+                "content": "",
+                "tool_calls": [_tool_call("tc1", "set_symbol_property", {"schematic_path": sch})],
+            },
+        }
+        client._call_llm = MagicMock(return_value=tool_response)
+        calls = []
+
+        def _server(base_url, name, args, timeout=None):
+            calls.append(name)
+            if name == "reload_kicad":
+                return {
+                    "success": False,
+                    "failed": args["paths"],
+                    "errors": dict.fromkeys(args["paths"], "should not be called"),
+                }
+            return {"success": True}
+
+        failures = []
+        with patch("kicad_plugin.llm_client.call_mcp_tool", side_effect=_server):
+            result = client.run("update value", context_block="", on_turn_failure=failures.append)
+
+        assert result == (
+            "[Error] Maximum tool-call iterations reached. Please try a simpler request."
+        )
+        assert failures == [LLMTurnFailure.ITERATION_CAP]
+        assert "reload_kicad" not in calls
+        assert "[Framework warning]" not in result
+
+    def test_schematic_edit_on_llm_error_does_not_warn(self, schematic_project):
+        sch, _pro = schematic_project
+        client = _make_client()
+        tool_response = {
+            "finish_reason": "tool_calls",
+            "message": {
+                "content": "",
+                "tool_calls": [_tool_call("tc1", "set_symbol_property", {"schematic_path": sch})],
+            },
+        }
+        client._call_llm = MagicMock(side_effect=[tool_response, {"error": "API down"}])
+        calls = []
+
+        def _server(base_url, name, args, timeout=None):
+            calls.append(name)
+            if name == "reload_kicad":
+                return {
+                    "success": False,
+                    "failed": args["paths"],
+                    "errors": dict.fromkeys(args["paths"], "should not be called"),
+                }
+            return {"success": True}
+
+        failures = []
+        with patch("kicad_plugin.llm_client.call_mcp_tool", side_effect=_server):
+            result = client.run("update value", context_block="", on_turn_failure=failures.append)
+
+        assert result == "[LLM error] API down"
+        assert failures == [LLMTurnFailure.LLM_ERROR]
+        assert "reload_kicad" not in calls
+        assert "[Framework warning]" not in result
+
+    def test_mixed_turn_reloads_only_pcb(self, mixed_project):
+        pcb, sch, _pro = mixed_project
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={pcb, sch})
+        on_tool_call = MagicMock()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "reloaded": [pcb], "failed": []}
+            warning = client._auto_reload_modified_files(state, on_tool_call)
+
+        assert warning is None
+        mock_call.assert_called_once()
+        assert mock_call.call_args.args[1] == "reload_kicad"
+        assert mock_call.call_args.args[2] == {"paths": [pcb]}
+        assert on_tool_call.call_args.args[:2] == ("reload_kicad", {"paths": [pcb]})
+        assert state.dirty_paths == set()
+
+    def test_mixed_turn_pcb_failure_warns_only_for_pcb(self, mixed_project):
+        pcb, sch, _pro = mixed_project
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={pcb, sch})
+        on_tool_call = MagicMock()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {
+                "success": False,
+                "reloaded": [],
+                "failed": [pcb],
+                "errors": {pcb: "IPC error"},
+            }
+            warning = client._auto_reload_modified_files(state, on_tool_call)
+
+        assert warning == f"KiCad reload failed: {pcb}: IPC error"
+        assert sch not in warning
+        mock_call.assert_called_once()
+        assert mock_call.call_args.args[2] == {"paths": [pcb]}
+        assert state.dirty_paths == {pcb}
+
+    def test_project_only_dirty_path_skips_reload_and_clears(self, tmp_path):
+        pro = str(tmp_path / "board.kicad_pro")
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={pro})
+        on_tool_call = MagicMock()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            warning = client._auto_reload_modified_files(state, on_tool_call)
+
+        assert warning is None
+        mock_call.assert_not_called()
+        on_tool_call.assert_not_called()
+        assert state.dirty_paths == set()
+
+    def test_unknown_dirty_extension_skips_reload_and_clears(self, tmp_path):
+        notes = str(tmp_path / "notes.txt")
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={notes})
+        on_tool_call = MagicMock()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            warning = client._auto_reload_modified_files(state, on_tool_call)
+
+        assert warning is None
+        mock_call.assert_not_called()
+        on_tool_call.assert_not_called()
+        assert state.dirty_paths == set()
+
+    def test_mixed_project_and_pcb_reloads_only_pcb(self, tmp_path):
+        pro = str(tmp_path / "board.kicad_pro")
+        pcb = str(tmp_path / "board.kicad_pcb")
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={pro, pcb})
+        on_tool_call = MagicMock()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "reloaded": [pcb], "failed": []}
+            warning = client._auto_reload_modified_files(state, on_tool_call)
+
+        assert warning is None
+        mock_call.assert_called_once()
+        assert mock_call.call_args.args[2] == {"paths": [pcb]}
+        assert on_tool_call.call_args.args[:2] == ("reload_kicad", {"paths": [pcb]})
+        assert state.dirty_paths == set()
+
+    def test_pcb_extension_match_is_case_insensitive(self, tmp_path):
+        pcb = str(tmp_path / "board.KICAD_PCB")
+        client = _make_client()
+        state = llm_client._ToolExecutionState(dirty_paths={pcb})
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "reloaded": [pcb], "failed": []}
+            warning = client._auto_reload_modified_files(state, MagicMock())
+
+        assert warning is None
+        assert mock_call.call_args.args[2] == {"paths": [pcb]}
+        assert state.dirty_paths == set()
+
+    @staticmethod
+    def _failing_response(call_id="tc1", name="get_board_info", args=None):
+        return {
+            "finish_reason": "tool_calls",
+            "message": {
+                "content": "",
+                "tool_calls": [_tool_call(call_id, name, args if args is not None else {})],
+            },
+        }
+
+    def test_same_failed_call_stops_turn_and_skips_batch_tail(self):
+        client = _make_client()
+        client._call_llm = MagicMock(
+            side_effect=[
+                self._failing_response("tc1", "get_board_info", {"x": 1}),
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            _tool_call("tc2", "get_board_info", {"x": 1}),
+                            _tool_call("tc3", "get_schematic_components", {}),
+                        ],
+                    },
+                },
+            ]
+        )
+        failures = []
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": False, "error": "MCP down"}
+            result = client.run("do it", context_block="", on_turn_failure=failures.append)
+
+        assert client._call_llm.call_count == 2
+        assert "Tool 'get_board_info' failed repeatedly" in result
+        assert "MCP down" in result
+        assert "Maximum tool-call iterations" not in result
+        assert failures == [LLMTurnFailure.REPEATED_TOOL_FAILURE]
+        assert mock_call.call_count == 2  # tc3 was skipped; no reload call
+        tool_results = [m for m in client._history if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in tool_results] == ["tc1", "tc2", "tc3"]
+        skipped = json.loads(tool_results[2]["content"])
+        assert skipped["success"] is False
+        assert skipped["skipped"] is True
+        assert "not executed" in skipped["error"]
+        assistant_ids = {
+            tc["id"]
+            for message in client._history
+            if message.get("tool_calls")
+            for tc in message["tool_calls"]
+        }
+        assert {m["tool_call_id"] for m in tool_results} == assistant_ids
+
+    def test_different_arguments_reset_failure_streak(self):
+        client = _make_client()
+        client._call_llm = MagicMock(
+            side_effect=[
+                self._failing_response("tc1", "get_board_info", {"x": 1}),
+                self._failing_response("tc2", "get_board_info", {"x": 2}),
+                self._failing_response("tc3", "get_board_info", {"x": 1}),
+                {"finish_reason": "stop", "message": {"content": "done"}},
+            ]
+        )
+        failures = []
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": False, "error": "bad args"}
+            result = client.run("do it", context_block="", on_turn_failure=failures.append)
+
+        assert result == "done"
+        assert failures == []
+        assert client._call_llm.call_count == 4
+
+    def test_successful_call_resets_failure_streak(self):
+        client = _make_client()
+        client._call_llm = MagicMock(
+            side_effect=[
+                self._failing_response("tc1", "get_board_info", {"x": 1}),
+                self._failing_response("tc2", "get_board_info", {"x": 1}),
+                self._failing_response("tc3", "get_board_info", {"x": 1}),
+                {"finish_reason": "stop", "message": {"content": "done"}},
+            ]
+        )
+        failures = []
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.side_effect = [
+                {"success": False, "error": "bad"},
+                {"success": True},
+                {"success": False, "error": "bad"},
+            ]
+            result = client.run("do it", context_block="", on_turn_failure=failures.append)
+
+        assert result == "done"
+        assert failures == []
+        assert client._call_llm.call_count == 4
+
+    def test_different_tool_resets_failure_streak(self):
+        client = _make_client()
+        client._call_llm = MagicMock(
+            side_effect=[
+                self._failing_response("tc1", "get_board_info", {"x": 1}),
+                self._failing_response("tc2", "get_schematic_components", {"x": 1}),
+                self._failing_response("tc3", "get_board_info", {"x": 1}),
+                {"finish_reason": "stop", "message": {"content": "done"}},
+            ]
+        )
+        failures = []
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": False, "error": "bad"}
+            result = client.run("do it", context_block="", on_turn_failure=failures.append)
+
+        assert result == "done"
+        assert failures == []
+        assert client._call_llm.call_count == 4
+
+    def test_prompt_forbids_schematic_reload_and_identical_retries(self):
+        prompt = llm_client.build_system_prompt("")
+        assert "Never call `reload_kicad` for schematics" in prompt
+        assert "Never retry a failed tool call with identical arguments" in prompt
+        assert "File → Revert" in prompt
+
     def test_compaction_error_fires_failure_callback(self):
         """A compaction failure reports COMPACTION_ERROR through
         on_turn_failure before any LLM call (issue #191, Plan A)."""
@@ -2009,7 +2374,9 @@ class TestMCPToolTimeoutAndInterrupt:
         mock_call_tool.assert_not_called()
         tool_results = [m for m in client._history if m["role"] == "tool"]
         assert len(tool_results) == 1
-        assert json.loads(tool_results[0]["content"])["interrupted"] is True
+        recorded = json.loads(tool_results[0]["content"])
+        assert recorded["interrupted"] is True
+        assert recorded["skipped"] is True
 
     def test_failed_call_result_written_into_session_payload(self, board_project):
         """A failed tool call must write a result entry carrying the
@@ -2101,6 +2468,7 @@ class TestMCPToolTimeoutAndInterrupt:
             recorded = json.loads(m["content"])
             assert recorded["success"] is False
             assert recorded["interrupted"] is True
+            assert recorded["skipped"] is True
         client._call_llm.assert_called_once()
 
     def test_timeout_batch_records_skip_results_for_remaining_calls(self):
@@ -2127,6 +2495,7 @@ class TestMCPToolTimeoutAndInterrupt:
         assert timed_out["timed_out"] is True
         skipped = json.loads(tool_results[1]["content"])
         assert skipped["success"] is False
+        assert skipped["skipped"] is True
         assert "not executed" in skipped["error"]
         assert "interrupted" not in skipped
 
@@ -2201,6 +2570,7 @@ class TestMCPToolTimeoutAndInterrupt:
         assert json.loads(tool_results[1]["content"])["timed_out"] is True
         skipped = json.loads(tool_results[2]["content"])
         assert skipped["success"] is False
+        assert skipped["skipped"] is True
         assert "not executed" in skipped["error"]
 
     def test_image_result_relayed_when_aborting_call_times_out(self):
@@ -2780,6 +3150,263 @@ class TestDryRunPolicy:
         assert llm_client.tool_call_is_dry_run(policy, {"dry_run": True}) is True
         for value in ("true", "false", False, 0, 1, None):
             assert llm_client.tool_call_is_dry_run(policy, {"dry_run": value}) is False
+
+
+class TestWriteArgPolicy:
+    """``write_arg`` is the inverse of ``dry_run_arg``: default is read-only."""
+
+    @staticmethod
+    def _project(tmp_path, monkeypatch):
+        pro = tmp_path / "board.kicad_pro"
+        pro.write_text("{}\n")
+        sch = tmp_path / "board.kicad_sch"
+        sch.write_text("(kicad_sch)\n")
+        state_file = tmp_path / "project_state.json"
+        record = pstate.build_record(str(pro))
+        assert record is not None
+        assert pstate.write_state(str(state_file), record)
+        monkeypatch.setenv(pstate.PROJECT_STATE_ENV, str(state_file))
+        return str(pro), str(sch)
+
+    def test_default_call_skips_snapshot_and_dirty(self, tmp_path, monkeypatch):
+        pro, _ = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "violations": []}
+            result = client._execute_tool_with_policy(
+                "run_drc_check", {"project_path": pro}, state, None
+            )
+
+        assert result["success"] is True
+        assert [c.args[1] for c in mock_call.call_args_list] == ["run_drc_check"]
+        assert state.dirty_paths == set()
+        assert state.snapshotted_paths == set()
+
+    def test_persist_refill_true_snapshots_and_marks_dirty(self, tmp_path, monkeypatch):
+        pro, _ = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.side_effect = [
+                {"success": True},  # save_document
+                {"success": True, "version_id": "v1"},  # save_project_version
+                {"success": True, "board_written": True},
+            ]
+            result = client._execute_tool_with_policy(
+                "run_drc_check",
+                {"project_path": pro, "persist_refill": True},
+                state,
+                None,
+            )
+
+        assert result["success"] is True
+        assert [c.args[1] for c in mock_call.call_args_list] == [
+            "save_document",
+            "save_project_version",
+            "run_drc_check",
+        ]
+        assert state.dirty_paths == {pro}
+        assert (pro, os.path.abspath(pro)) in state.snapshotted_paths
+
+    def test_persist_refill_false_is_a_dry_run(self, tmp_path, monkeypatch):
+        pro, _ = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.return_value = {"success": True, "violations": []}
+            client._execute_tool_with_policy(
+                "run_drc_check",
+                {"project_path": pro, "persist_refill": False},
+                state,
+                None,
+            )
+
+        assert [c.args[1] for c in mock_call.call_args_list] == ["run_drc_check"]
+        assert state.dirty_paths == set()
+        assert state.snapshotted_paths == set()
+
+    def test_string_false_persist_refill_is_a_real_write(self, tmp_path, monkeypatch):
+        # pydantic coerces "false" to False at the MCP layer, so the client
+        # must not skip the snapshot for it.
+        pro, _ = self._project(tmp_path, monkeypatch)
+        client = _make_client()
+        state = llm_client._ToolExecutionState()
+
+        with patch("kicad_plugin.llm_client.call_mcp_tool") as mock_call:
+            mock_call.side_effect = [
+                {"success": True},  # save_document
+                {"success": True, "version_id": "v1"},  # save_project_version
+                {"success": True, "board_written": True},
+            ]
+            client._execute_tool_with_policy(
+                "run_drc_check",
+                {"project_path": pro, "persist_refill": "false"},
+                state,
+                None,
+            )
+
+        assert [c.args[1] for c in mock_call.call_args_list] == [
+            "save_document",
+            "save_project_version",
+            "run_drc_check",
+        ]
+        assert state.dirty_paths == {pro}
+        assert (pro, os.path.abspath(pro)) in state.snapshotted_paths
+
+    def test_write_arg_polarity(self):
+        policy = TOOL_POLICIES["run_drc_check"]
+        assert policy.write_arg == "persist_refill"
+        assert llm_client.tool_call_is_dry_run(policy, {}) is True
+        assert llm_client.tool_call_is_dry_run(policy, {"persist_refill": False}) is True
+        for value in (True, "true", "false", 0, 1, None):
+            assert llm_client.tool_call_is_dry_run(policy, {"persist_refill": value}) is False
+
+        # dry_run_arg family keeps its opposite polarity.
+        dry = TOOL_POLICIES["prune_orphan_junctions"]
+        assert llm_client.tool_call_is_dry_run(dry, {}) is True
+        assert llm_client.tool_call_is_dry_run(dry, {"dry_run": True}) is True
+        assert llm_client.tool_call_is_dry_run(dry, {"dry_run": False}) is False
+
+
+# ---------------------------------------------------------------------------
+# create_project policy execution (issue #454 F1)
+# ---------------------------------------------------------------------------
+
+
+class _ProjectToolMCP:
+    """FastMCP stand-in that captures the tools ``register_project_tools`` registers."""
+
+    def __init__(self):
+        self.tools: dict = {}
+
+    def tool(self):
+        def decorator(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+
+def _create_project_real_tool():
+    """Return the real ``create_project`` closure registered by the server code."""
+    from kcaa.tools.project_tools import register_project_tools
+
+    mock = _ProjectToolMCP()
+    register_project_tools(mock)
+    return mock.tools["create_project"]
+
+
+class TestCreateProjectPolicy:
+    """``create_project`` is a bare file_mutation: no snapshot, no dirty path.
+
+    These tests drive the real policy executor, patch only the HTTP transport
+    (``call_mcp_tool``), and dispatch the ``create_project`` call to the real
+    tool function registered by ``register_project_tools``.  A published
+    project record is only used to prove the executor takes no snapshot even
+    when one is resolvable.
+    """
+
+    @staticmethod
+    def _trust_validator(monkeypatch, root):
+        import kcaa.utils.path_validator as path_validator_mod
+
+        monkeypatch.setattr(
+            path_validator_mod,
+            "_default_validator",
+            path_validator_mod.PathValidator(trusted_roots={str(root)}),
+        )
+
+    @staticmethod
+    def _transport(real_tool, calls):
+        def _call(base_url, tool_name, arguments, timeout=30.0):
+            calls.append(tool_name)
+            if tool_name == "create_project":
+                return real_tool(**arguments)
+            if tool_name in ("save_document", "save_project_version"):
+                return {"success": True, "version_id": "v1"}
+            return {"success": False, "error": f"unexpected tool {tool_name}"}
+
+        return _call
+
+    def test_empty_directory_creates_without_snapshot_or_dirty(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(pstate.PROJECT_STATE_ENV, raising=False)
+        self._trust_validator(monkeypatch, tmp_path)
+        client = _make_client()
+        assert client._state_file is None
+        state = llm_client._ToolExecutionState()
+        calls = []
+
+        with patch(
+            "kicad_plugin.llm_client.call_mcp_tool",
+            side_effect=self._transport(_create_project_real_tool(), calls),
+        ):
+            result = client._execute_tool_with_policy(
+                "create_project",
+                {"project_dir": str(tmp_path), "name": "demo"},
+                state,
+                None,
+            )
+
+        assert result["success"] is True, result
+        assert calls == ["create_project"]
+        assert "save_document" not in calls
+        assert "save_project_version" not in calls
+        assert state.dirty_paths == set()
+        assert state.snapshotted_paths == set()
+
+        project = tmp_path / "demo.kicad_pro"
+        for path in (project, tmp_path / "demo.kicad_sch", tmp_path / "demo.kicad_pcb"):
+            assert path.is_file(), path
+        data = json.loads(project.read_text(encoding="utf-8"))
+        assert data["meta"]["filename"] == "demo.kicad_pro"
+
+    def test_published_project_subdirectory_creates_without_snapshot_or_dirty(
+        self, tmp_path, monkeypatch
+    ):
+        sch = tmp_path / "board.kicad_sch"
+        pro = tmp_path / "board.kicad_pro"
+        sch.write_text("(kicad_sch)\n", encoding="utf-8")
+        pro.write_text("{}\n", encoding="utf-8")
+        state_file = tmp_path / "project_state.json"
+        record = pstate.build_record(str(pro))
+        assert record is not None
+        assert pstate.write_state(str(state_file), record)
+        monkeypatch.setenv(pstate.PROJECT_STATE_ENV, str(state_file))
+        self._trust_validator(monkeypatch, tmp_path)
+        client = _make_client()
+        assert client._state_file is not None
+        project_dir = tmp_path / "sub"
+        project_dir.mkdir()
+        state = llm_client._ToolExecutionState()
+        calls = []
+
+        with patch(
+            "kicad_plugin.llm_client.call_mcp_tool",
+            side_effect=self._transport(_create_project_real_tool(), calls),
+        ):
+            result = client._execute_tool_with_policy(
+                "create_project",
+                {"project_dir": str(project_dir), "name": "demo"},
+                state,
+                None,
+            )
+
+        assert result["success"] is True, result
+        assert calls == ["create_project"]
+        assert "save_project_version" not in calls
+        assert state.snapshotted_paths == set()
+        assert state.dirty_paths == set()
+
+        for path in (
+            project_dir / "demo.kicad_pro",
+            project_dir / "demo.kicad_sch",
+            project_dir / "demo.kicad_pcb",
+        ):
+            assert path.is_file(), path
 
 
 # ---------------------------------------------------------------------------
@@ -5998,7 +6625,10 @@ class TestPruneRollbackHistory:
                 ),
                 ("tool", "tcA", '{"uuid": "A"}'),
                 # Turn B – also touches file
-                ("assistant+tc", [_tool_call("tcB", "move_component", {"file_path": "f.sch"})]),
+                (
+                    "assistant+tc",
+                    [_tool_call("tcB", "set_symbol_property", {"file_path": "f.sch"})],
+                ),
                 ("tool", "tcB", '{"ok": true}'),
                 # Turn C – restore
                 (
@@ -7970,7 +8600,7 @@ def _make_bedrock_client(**overrides):
 
 
 class TestAwsSigV4Headers:
-    _NOW = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    _NOW = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
 
     def _sign(self, payload=b'{"a":1}', token="", now=None):
         return llm_client._aws_sigv4_headers(

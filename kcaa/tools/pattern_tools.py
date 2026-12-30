@@ -2,6 +2,7 @@
 Circuit pattern recognition tools for KiCad schematics.
 """
 
+from collections.abc import Sequence
 import os
 from typing import Any
 
@@ -19,14 +20,23 @@ from kcaa.utils.pattern_recognition import (
 )
 
 
-def register_pattern_tools(mcp: FastMCP) -> None:
+def register_pattern_tools(
+    mcp: FastMCP,
+    tools: Sequence[str] = ("identify_circuit_patterns",),
+) -> None:
     """Register circuit pattern recognition tools with the MCP server.
 
     Args:
         mcp: The FastMCP server instance
-    """
+        tools: Names of the pattern tools to register.  Defaults to all
+            of them; pass a subset (e.g. ``("identify_circuit_patterns",)``)
+            to expose individual tools on profiles that should stay lean.
 
-    @mcp.tool()
+    Raises:
+        ValueError: if a name in ``tools`` is not a known pattern tool.
+    """
+    registry: dict[str, Any] = {}
+
     async def identify_circuit_patterns(schematic_path: str, ctx: Context | None) -> dict[str, Any]:
         """Identify common circuit patterns in a KiCad schematic.
 
@@ -154,3 +164,10 @@ def register_pattern_tools(mcp: FastMCP) -> None:
             if ctx:
                 ctx.info(f"Error identifying circuit patterns: {str(e)}")
             return {"success": False, "error": str(e)}
+
+    registry["identify_circuit_patterns"] = identify_circuit_patterns
+
+    for name in tools:
+        if name not in registry:
+            raise ValueError(f"Unknown pattern tool: {name!r}")
+        mcp.tool()(registry[name])

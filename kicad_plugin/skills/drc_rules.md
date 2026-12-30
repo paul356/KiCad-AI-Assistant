@@ -13,7 +13,7 @@ tools: [get_effective_design_rules, set_design_rules, set_net_class_rules, assig
 - **delete_net_class** — Delete a net class definition entirely. Associated net_patterns are cleaned up (nets revert to Default). The Default class cannot be deleted.
 - **add_custom_rule** — Add a conditional DRC rule using KiCad's constraint DSL (e.g. `"A.NetClass == 'HV'"`).
 - **del_custom_rule** — Remove a custom DRC rule by name.
-- **run_drc_check** — Open the DRC checker dialog in KiCad via IPC. The user must click **Run DRC** to execute.
+- **run_drc_check** — Run Design Rules Check headlessly with `kicad-cli pcb drc` and return the structured violations. No GUI or IPC connection is needed. The board is not written by default; `persist_refill=True` (KiCad 10+) implies the zone refill and writes the refilled board back, with `board_written`/`refill_applied` reporting what actually happened.
 
 # Three-layer DRC model
 KiCad checks **all three layers independently** during DRC — violating ANY one triggers an error:
@@ -33,7 +33,10 @@ Call **get_effective_design_rules(project_path)** first. It returns:
 - `design_rules` — dict of board-level minimums (mm).
 - `net_classes` — list of `{name, clearance, track_width, via_diameter, ..., nets: [...]}`.
   The `nets` field shows which nets are assigned to each class.
-- `custom_rules` — list of `{name, condition, constraint_type, value, severity}`.
+- `custom_rules` — list of `{name, condition, constraints: [{type, min?, max?, opt?, args?}], severity}`.
+  Every constraint declared by a rule is listed, in file order. Each of
+  `min`/`max`/`opt` is optional and independent; `args` lists constraint
+  arguments that are not bounds (e.g. `["track", "via"]` for `disallow`).
 
 Read this output before making any changes so you understand the current state.
 
@@ -96,8 +99,20 @@ add_custom_rule(project_path, "HV clearance", "A.NetClass == 'HV'", "clearance",
 Severity: `"error"` (default), `"warning"`, `"ignore"`, or `"exclusion"`.
 
 ## 8. Run DRC
-Call **run_drc_check(project_path)** to open the DRC dialog. The user clicks **Run DRC**
-to execute and sees results in the dialog list view.
+Call **run_drc_check(project_path)** to run the check headlessly. Read the returned
+`violations` (each has `type`, `severity`, `description`, `pos` — the marker location
+as `{x, y}` in `coordinate_units`, or `None` — and `items` with descriptions, UUIDs,
+and `x`/`y` when the report provides item positions; `pos` is the fallback location
+when `items` is empty), fix the issues, then call the tool again until it reports no
+errors.
+
+Optional parameters: `severity` (`"default"`, `"all"`, `"error"`, `"warning"`),
+`schematic_parity` (compare against the schematic), `all_track_errors`,
+`refill_zones` (requires KiCad 10+), and `persist_refill` (requires KiCad 10+;
+implies the refill and writes the refilled board back to the board file). The
+board is not modified by default; `persist_refill=True` is the explicit write
+switch, and the older CLI returns a structured error instead of degrading
+silently. The result reports `board_written` and `refill_applied`.
 
 ## 9. Reopen after .kicad_pro changes
 After `set_net_class_rules` or `assign_nets_to_class`, tell the user to reopen the
@@ -105,7 +120,12 @@ project in KiCad for the changes to take effect. The `.bak` backup is created
 automatically.
 
 # Caveats & gotchas
-- All mutation tools create a `.bak` backup before writing.
+- The in-process rule writers in this skill (`set_design_rules`, `set_net_class_rules`,
+  `assign_nets_to_class`, `remove_nets_from_class`, `delete_net_class`,
+  `add_custom_rule`, `del_custom_rule`) create a `.bak` backup before writing.
+- `run_drc_check` is read-only unless `persist_refill=True`. When it writes the board
+  through `kicad-cli`, it does **not** create a `.bak`; the plugin takes a
+  project-version snapshot instead.
 - `set_design_rules` and `set_net_class_rules` operate on the `.kicad_pro` project file.
   `add_custom_rule` and `del_custom_rule` operate on the `.kicad_pcb` file.
 - Net class values can be **stricter** than board minimums, but not **looser**.

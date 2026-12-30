@@ -9,6 +9,7 @@ or kicad-cli is required.
 
 import json as _json
 import logging
+import math
 import os
 from typing import Any
 
@@ -113,6 +114,17 @@ def _dru_path(pcb_file: str) -> str:
     return pcb_file.replace(".kicad_pcb", ".kicad_dru")
 
 
+# A malformed .kicad_dru fails with a sexpdata syntax error; those three
+# exceptions derive straight from ``Exception``, not from ``ValueError``.
+_DRU_PARSE_ERRORS = (
+    OSError,
+    ValueError,
+    sexpdata.ExpectClosingBracket,
+    sexpdata.ExpectNothing,
+    sexpdata.ExpectSExp,
+)
+
+
 def _load_dru(dru_file: str) -> list[Any]:
     """Parse a .kicad_dru file and return its S-expression tree.
 
@@ -174,8 +186,11 @@ def get_effective_design_rules_from_file(pcb_file: str) -> dict[str, Any]:
     * ``net_classes`` — per-netclass working values from the project's
       ``net_settings.classes``. Each entry has a ``nets`` list of
       assigned net names.
-    * ``custom_rules`` — additional conditional constraints from the
-      PCB file's ``(custom_rules ...)`` sexp section.
+    * ``custom_rules`` — additional conditional constraints read from the
+      board's ``.kicad_dru`` file. Each rule is
+      ``{name, condition?, constraints: [{type, min?, max?, opt?, args?}],
+      severity?}`` and lists every constraint the rule declares, in file
+      order.
 
     All three layers are checked independently during DRC — violating
     any one of them triggers an error.
@@ -189,7 +204,9 @@ def get_effective_design_rules_from_file(pcb_file: str) -> dict[str, Any]:
 
     Returns:
         ``{"success": True, "design_rules": {...},
-          "net_classes": [...], "custom_rules": [...]}`` on success.
+          "net_classes": [...], "custom_rules": [...]}`` on success. When the
+        ``.kicad_dru`` file cannot be parsed, ``custom_rules`` is empty and
+        ``note`` explains why; the project-derived sections are still returned.
     """
     result: dict[str, Any] = {"success": True}
     notes: list[str] = []
@@ -241,9 +258,13 @@ def get_effective_design_rules_from_file(pcb_file: str) -> dict[str, Any]:
         result["net_classes"] = []
         notes.append(f"Cannot read net classes: {exc}")
 
-    # 3. Custom rules from .kicad_pcb sexp
+    # 3. Custom rules from the board's .kicad_dru file
     cr_result = get_custom_rules_from_file(pcb_file)
-    result["custom_rules"] = cr_result.get("rules", [])
+    if cr_result.get("success"):
+        result["custom_rules"] = cr_result.get("rules", [])
+    else:
+        result["custom_rules"] = []
+        notes.append(f"Cannot read custom rules: {cr_result.get('error')}")
 
     # Add rule-layer semantics note (static, not per-file)
     notes.insert(
@@ -396,17 +417,41 @@ def get_custom_rules_from_file(pcb_file: str) -> dict[str, Any]:
 
     try:
         tree = _load_dru(dru_file)
-    except (FileNotFoundError, ValueError) as exc:
+    except _DRU_PARSE_ERRORS as exc:
         return {"success": False, "error": str(exc)}
 
     rules: list[dict[str, Any]] = []
     for item in tree:
         if isinstance(item, list) and len(item) >= 2 and _str_symbol(item[0]) == "rule":
-            rule = _parse_custom_rule(item)
-            if rule:
-                rules.append(rule)
+            try:
+                rules.append(_parse_custom_rule(item))
+            except (ValueError, TypeError, IndexError) as exc:
+                # A half-parsed rule set would silently drop DRC checks.
+                return {
+                    "success": False,
+                    "error": f"Cannot parse custom rule '{_str_symbol(item[1])}': {exc}",
+                }
 
     return {"success": True, "rules": rules}
+
+
+def _coerce_rule_number(label: str, value: Any) -> tuple[float | None, str | None]:
+    """Validate one numeric rule slot.
+
+    ``bool`` is rejected even though it is an ``int`` subclass: ``True``
+    would otherwise silently write ``1mm``.  Non-finite values are
+    rejected too — ``nanmm``/``infmm`` would corrupt the file.
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        return None, f"{label} must be a number, not a boolean."
+    if not isinstance(value, int | float):
+        return None, f"{label} must be a number, got {type(value).__name__}."
+    number = float(value)
+    if not math.isfinite(number):
+        return None, f"{label} must be a finite number."
+    return number, None
 
 
 def add_custom_rule_to_file(
@@ -414,13 +459,26 @@ def add_custom_rule_to_file(
     name: str,
     condition: str,
     constraint_type: str,
-    value: float,
+    value: float | None = None,
     severity: str = "error",
+    min: float | None = None,
+    max: float | None = None,
 ) -> dict[str, Any]:
     """Append a custom design rule to the ``.kicad_dru`` file.
 
     KiCad 10.0 stores custom DRC rules in .kicad_dru.  If the file does
     not exist yet, it is created with a ``(version 1)`` header.
+
+    Two mutually exclusive shapes are written:
+
+    * ``value`` alone — ``(constraint <type> (min <value>mm))``, byte-identical
+      to the single-value form this writer has always produced.
+    * ``min`` and/or ``max`` — ``(constraint <type> (min <v>mm) (max <v>mm))``,
+      omitting whichever bound was not given.  Both together are the
+      length-tuning shape.
+
+    Passing both ``value`` and a bound, or none of them, is a hard error and
+    nothing is written.
 
     Args:
         pcb_file: Absolute path to the ``.kicad_pcb`` file (used to
@@ -429,9 +487,12 @@ def add_custom_rule_to_file(
         condition: Lisp-style condition expression (e.g.
                    ``"A.NetClass == 'HV'"``).
         constraint_type: One of ``clearance``, ``track_width``, ``hole_size``,
-                         ``annular_width``, ``courtyard_clearance``, etc.
-        value: Constraint value in millimeters.
-        severity: ``"error"``, ``"warning"``, or ``"ignore"``.
+                         ``annular_width``, ``length``, ``skew``, etc.
+        value: Single constraint value in millimeters.  Mutually exclusive
+            with ``min``/``max``.
+        severity: ``"error"``, ``"warning"``, ``"ignore"``, or ``"exclusion"``.
+        min: Lower bound in millimeters.
+        max: Upper bound in millimeters.
 
     Returns:
         ``{"success": True, "rule": {...}, ...}`` or an error dict.
@@ -443,28 +504,67 @@ def add_custom_rule_to_file(
             "error": f"Invalid severity '{severity}'. Must be one of {sorted(valid_severities)}.",
         }
 
+    single_value, err = _coerce_rule_number("value", value)
+    if err:
+        return {"success": False, "error": err}
+    lower, err = _coerce_rule_number("min", min)
+    if err:
+        return {"success": False, "error": err}
+    upper, err = _coerce_rule_number("max", max)
+    if err:
+        return {"success": False, "error": err}
+
+    has_value = single_value is not None
+    has_bounds = lower is not None or upper is not None
+    if has_value and has_bounds:
+        return {
+            "success": False,
+            "error": (
+                "Provide either 'value' or 'min'/'max', not both: "
+                "a rule constraint carries one single value or explicit bounds."
+            ),
+        }
+    if not has_value and not has_bounds:
+        return {
+            "success": False,
+            "error": "Provide 'value', or at least one of 'min'/'max'.",
+        }
+
     dru_file = _dru_path(pcb_file)
 
     # Load existing dru or create new tree
     if os.path.exists(dru_file):
         try:
             tree = _load_dru(dru_file)
-        except (FileNotFoundError, ValueError) as exc:
+        except _DRU_PARSE_ERRORS as exc:
             return {"success": False, "error": str(exc)}
     else:
         tree = [sexpdata.Symbol("version"), 1]
 
     # Build the new rule sexp in dru format:
     # (rule Name (condition "...") (constraint type (min 0.4mm)) (severity error))
+    if has_bounds:
+        bounds: list[Any] = []
+        if lower is not None:
+            bounds.append([sexpdata.Symbol("min"), _format_dru_value(lower)])
+        if upper is not None:
+            bounds.append([sexpdata.Symbol("max"), _format_dru_value(upper)])
+        constraint_node: list[Any] = [
+            sexpdata.Symbol("constraint"),
+            sexpdata.Symbol(constraint_type),
+            *bounds,
+        ]
+    else:
+        constraint_node = [
+            sexpdata.Symbol("constraint"),
+            sexpdata.Symbol(constraint_type),
+            [sexpdata.Symbol("min"), _format_dru_value(single_value)],
+        ]
     rule_sexp: list[Any] = [
         sexpdata.Symbol("rule"),
         sexpdata.Symbol(name),
         [sexpdata.Symbol("condition"), condition],
-        [
-            sexpdata.Symbol("constraint"),
-            sexpdata.Symbol(constraint_type),
-            [sexpdata.Symbol("min"), _format_dru_value(value)],
-        ],
+        constraint_node,
         [sexpdata.Symbol("severity"), sexpdata.Symbol(severity)],
     ]
     tree.append(rule_sexp)
@@ -474,10 +574,18 @@ def add_custom_rule_to_file(
     except OSError as exc:
         return {"success": False, "error": f"Failed to save dru file: {exc}"}
 
+    constraint: dict[str, Any] = {"type": constraint_type}
+    if has_bounds:
+        if lower is not None:
+            constraint["min"] = lower
+        if upper is not None:
+            constraint["max"] = upper
+    else:
+        constraint["min"] = single_value
     rule_dict = {
         "name": name,
         "condition": condition,
-        "constraint": {"type": constraint_type, "min": value},
+        "constraint": constraint,
         "severity": severity,
     }
     return {"success": True, "rule": rule_dict, "backup_path": bak_path}
@@ -504,7 +612,7 @@ def remove_custom_rule_from_file(pcb_file: str, rule_name: str) -> dict[str, Any
 
     try:
         tree = _load_dru(dru_file)
-    except (FileNotFoundError, ValueError) as exc:
+    except _DRU_PARSE_ERRORS as exc:
         return {"success": False, "error": str(exc)}
 
     removed = None
@@ -532,43 +640,59 @@ def remove_custom_rule_from_file(pcb_file: str, rule_name: str) -> dict[str, Any
     return {"success": True, "removed": rule_name, "backup_path": bak_path}
 
 
-def _parse_custom_rule(rule_sexp: list[Any]) -> dict[str, Any] | None:
+# Constraint bound keys in a dru ``(constraint <type> (min|max|opt <val>))``.
+_BOUND_KEYS = frozenset({"min", "max", "opt"})
+
+
+def _parse_constraint(item: list[Any]) -> dict[str, Any]:
+    """Parse a ``(constraint <type> ...)`` sexp into a dict.
+
+    Handles the dru form ``(constraint clearance (min 0.4mm) (max 0.5mm))``
+    where a constraint may carry any number of bounds, and the legacy flat
+    form ``(constraint clearance min 0.4)``.  Every other element is kept
+    under ``args``, rendered as a string, in file order.
+    """
+    con: dict[str, Any] = {"type": _str_symbol(item[1])}
+    elems = item[2:]
+    i = 0
+    while i < len(elems):
+        elem = elems[i]
+        if isinstance(elem, list) and len(elem) >= 2 and _str_symbol(elem[0]) in _BOUND_KEYS:
+            key = _str_symbol(elem[0])
+            con[key] = _parse_dru_value(elem[1])
+            i += 1
+            continue
+        key = _str_symbol(elem)
+        if key in _BOUND_KEYS and i + 1 < len(elems):
+            # Legacy flat form: ``min 0.4`` → key, value as siblings.
+            con[key] = _parse_dru_value(elems[i + 1])
+            i += 2
+            continue
+        con.setdefault("args", []).append(_str_symbol(elem))
+        i += 1
+    return con
+
+
+def _parse_custom_rule(rule_sexp: list[Any]) -> dict[str, Any]:
     """Parse a single ``(rule ...)`` sexp into a dict.
 
-    Handles both the dru format ``(constraint type (min 0.4mm))`` and
-    the legacy PCB format ``(constraint type min 0.4)``.
+    Every ``(constraint ...)`` child is parsed and kept, in file order, under
+    ``constraints`` — a rule may declare more than one constraint.
     """
-    if len(rule_sexp) < 2:
-        return None
     rule: dict[str, Any] = {"name": _str_symbol(rule_sexp[1])}
+    constraints: list[dict[str, Any]] = []
 
     for item in rule_sexp[2:]:
         if not isinstance(item, list) or len(item) < 2:
             continue
         tag = _str_symbol(item[0])
-        if tag == "condition" and len(item) >= 2:
+        if tag == "condition":
             rule["condition"] = item[1]
-        elif tag == "constraint":
-            # Dru format:   (constraint <type> (min 0.4mm))  → 3 top-level items
-            # Legacy format: (constraint <type> min <value>)  → 4 top-level items
-            if len(item) >= 4:
-                rule["constraint"] = {
-                    "type": _str_symbol(item[1]),
-                    _str_symbol(item[2]): _parse_dru_value(item[3]),
-                }
-            elif len(item) >= 3 and isinstance(item[2], list) and len(item[2]) >= 2:
-                # Dru format: third element is (min|max|opt <val_mm>)
-                sub = item[2]
-                rule["constraint"] = {
-                    "type": _str_symbol(item[1]),
-                    _str_symbol(sub[0]): _parse_dru_value(sub[1]),
-                }
-            elif len(item) >= 3:
-                rule["constraint"] = {
-                    "type": _str_symbol(item[1]),
-                    "value": item[2],
-                }
-        elif tag == "severity" and len(item) >= 2:
+        elif tag == "severity":
             rule["severity"] = _str_symbol(item[1])
+        elif tag == "constraint":
+            constraints.append(_parse_constraint(item))
 
+    if constraints:
+        rule["constraints"] = constraints
     return rule

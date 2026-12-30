@@ -11,18 +11,41 @@ import contextlib
 import fnmatch
 import logging
 import math
-import re
 from typing import Any
 
 from fastmcp import Context, FastMCP
 
+from kcaa.placement.legality import (
+    BLOCKING_RULES,
+    legality_payload,
+    measure_violations,
+    outline_geometry,
+    resolve_edge_clearance_mm,
+)
+from kcaa.placement.objective import (
+    ObjectiveBaseline,
+    ObjectiveWeights,
+    PlacementObjective,
+    decap_proximity_mm,
+    hpwl_mm,
+    hpwl_weighted_mm,
+    net_weights_for_board,
+    netclass_report_for_board,
+    peak_density,
+    worst_contributors,
+)
+from kcaa.router.length import pour_connected_pads
 from kcaa.tools.pcb_placement_helpers import (
     _TIER_NAMES,
     _classify_footprint,
-    _compute_hpwl,
-    _get_all_footprint_bboxes,
-    _get_board_bounds_or_fallback,
-    _get_fp_pads_world,
+    board_net_names,
+)
+from kcaa.utils.board_format import (
+    board_net_coverage,
+    format_issue_payload,
+    has_unresolvable_net_refs,
+    load_supported_pcb,
+    net_coverage_issue,
 )
 from kcaa.utils.pcb_board_utils import get_fp_courtyard_bbox, get_fp_edge_cuts_items
 from kcaa.utils.pcb_footprint_utils import (
@@ -124,6 +147,572 @@ def _resolve_excluded_nets(patterns: list[str], board_nets: set[str]) -> tuple[s
         if not hits and pattern not in unmatched:
             unmatched.append(pattern)
     return matched, unmatched
+
+
+def _ratsnest_error_payload(issue: dict[str, Any], *, get_connected_pads: bool) -> dict[str, Any]:
+    extra: dict[str, Any] = {
+        "unconnected": [],
+        "unconnected_count": None,
+        "fully_routed": False,
+    }
+    if get_connected_pads:
+        extra["connected_pads"] = []
+        extra["connected_count"] = None
+    return format_issue_payload(issue, **extra)
+
+
+def compute_ratsnest(
+    pcb_path: str,
+    *,
+    get_connected_pads: bool = False,
+    exclude_nets: list[str] | None = None,
+) -> dict[str, Any]:
+    """Get unconnected pads (ratsnest) for a KiCad PCB board.
+
+    Identifies pads that share a net but are not yet connected by
+    copper tracks, vias, or a same-net copper pour.  Every unconnected
+    pad produces exactly one directed record: ``from`` is the
+    unconnected pad, ``to`` is the nearest connected pad on the same
+    net — one that already has a track/via endpoint or sits in a
+    same-net copper pour; only when the net has no connected pad does
+    ``to`` fall back to the nearest other pad.  An empty list means
+    the board is fully routed.
+
+    Pad ``x``/``y`` in the result are **world coordinates** (mm,
+    +Y down) — the footprint rotation has already been applied, so
+    you can feed them straight into routing/placement reasoning.
+    Contrast with ``get_footprint`` which returns *local* pad coords.
+
+    Note: This is an approximation based on net membership and track
+    endpoint proximity, not a full topological connectivity analysis.
+
+    Args:
+        pcb_path: Absolute path to the .kicad_pcb file.
+        get_connected_pads: When ``True``, also return ``connected_pads``
+            — pads that already have a track or via endpoint at their
+            centre (or whose copper a same-net filled zone overlaps).
+            Default ``False`` for efficiency.
+        exclude_nets: Optional list of net names (or ``fnmatch`` globs,
+            e.g. ``"GND*"``) to skip entirely.  An excluded net yields
+            no ``unconnected`` or ``connected_pads`` record, and
+            ``unconnected_count`` / ``connected_count`` /
+            ``fully_routed`` all describe the filtered set.  Matching is
+            case-sensitive: a pattern with no ``*``, ``?`` or ``[`` must
+            equal the net name exactly, and one containing any of them
+            is matched only with ``fnmatch.fnmatchcase``.  Patterns are
+            resolved against every net that owns pads on the board, so
+            a typo is reported in ``exclude_nets_unmatched``.  Default
+            ``None`` leaves the output unchanged.
+
+    Returns:
+        dict with:
+            unconnected: list of {net, from: {ref, pad, x, y}, to: {ref, pad, x, y}}
+                where x/y are world mm.  ``from`` is the unconnected pad,
+                ``to`` is the nearest connected pad on the same net
+                (or the nearest other pad when the net has none).
+            connected_pads: list of {net, ref, pad, x, y} (only when
+                *get_connected_pads* is ``True``).
+            unconnected_count: number of unconnected pads
+            connected_count: number of connected pads (only when
+                *get_connected_pads* is ``True``).
+            fully_routed: True if no unconnected pads were found
+            excluded_nets: sorted names of the nets this call dropped
+                (only when *exclude_nets* is given).
+            exclude_nets_unmatched: patterns that matched no net on the
+                board, in input order without duplicates (only when
+                *exclude_nets* is given).
+
+        Nets with a single pad have no connection target, so they
+        appear in neither ``unconnected`` nor ``connected_pads``.
+    """
+    data, issue = load_supported_pcb(pcb_path)
+    if issue is not None:
+        return _ratsnest_error_payload(issue, get_connected_pads=get_connected_pads)
+
+    net_id_to_name, net_name_to_id = _collect_top_level_nets(data)
+
+    # Collect all pads grouped by net key with correct world coordinates.
+    # (apply footprint rotation using KiCad's CCW-positive convention)
+    import math
+
+    pads_by_net: dict[str, list[tuple]] = defaultdict(list)
+    for item in data:
+        if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
+            continue
+        ref = get_fp_property(item, "Reference") or "?"
+        fp_x, fp_y, fp_rot_deg = get_fp_at(item)
+        theta = math.radians(fp_rot_deg)
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        for sub in item:
+            if not (isinstance(sub, list) and len(sub) >= 4 and _sym(sub[0]) == "pad"):
+                continue
+            pad_num = _sym(sub[1])
+            rel_x, rel_y = 0.0, 0.0
+            net_key = ""
+            for psub in sub:
+                if isinstance(psub, list) and len(psub) >= 3 and _sym(psub[0]) == "at":
+                    with contextlib.suppress(ValueError, TypeError):
+                        rel_x, rel_y = float(psub[1]), float(psub[2])
+                elif isinstance(psub, list) and len(psub) >= 2 and _sym(psub[0]) == "net":
+                    net_id, net_name = _parse_net_ref(psub, net_name_to_id, net_id_to_name)
+                    if net_id == 0 and not net_name:
+                        net_key = ""
+                    else:
+                        net_key = net_name or (str(net_id) if net_id is not None else "")
+            if net_key:
+                # KiCad rotation is CCW-positive on screen; transform to world coords
+                abs_x = fp_x + rel_x * cos_t + rel_y * sin_t
+                abs_y = fp_y - rel_x * sin_t + rel_y * cos_t
+                pads_by_net[net_key].append((ref, str(pad_num), abs_x, abs_y))
+
+    if not pads_by_net:
+        coverage = board_net_coverage(data)
+        if has_unresolvable_net_refs(coverage):
+            return _ratsnest_error_payload(
+                net_coverage_issue(data), get_connected_pads=get_connected_pads
+            )
+
+    # Drop whole excluded nets before any connectivity analysis: they
+    # produce no ``unconnected``/``connected_pads`` record and the
+    # counts below describe the filtered set.  Patterns resolve against
+    # every net that owns pads (pads_by_net keys), so typos are still
+    # reported for a net that would otherwise be irrelevant here.
+    excluded_nets_dropped: list[str] = []
+    exclude_nets_unmatched: list[str] = []
+    if exclude_nets is not None:
+        excluded, exclude_nets_unmatched = _resolve_excluded_nets(exclude_nets, set(pads_by_net))
+        excluded_nets_dropped = sorted(net for net in pads_by_net if net in excluded)
+        pads_by_net = {net: pads for net, pads in pads_by_net.items() if net not in excluded}
+
+    # Build track endpoint set keyed by (net_key, rounded_x, rounded_y)
+    # so track endpoints from one net cannot falsely mark another net connected.
+    track_endpoints: set = set()
+    _TOLERANCE = 0.01  # mm
+
+    def _rounded(v: float) -> int:
+        return round(v / _TOLERANCE)
+
+    for item in data:
+        if not (isinstance(item, list) and len(item) > 0):
+            continue
+        key = _sym(item[0])
+        if key in ("segment", "via"):
+            # Read the net reference for this segment/via.
+            seg_net_key = ""
+            for sub in item:
+                if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "net":
+                    seg_net_id, seg_net_name = _parse_net_ref(sub, net_name_to_id, net_id_to_name)
+                    if seg_net_id == 0 and not seg_net_name:
+                        seg_net_key = ""
+                    else:
+                        seg_net_key = seg_net_name or (
+                            str(seg_net_id) if seg_net_id is not None else ""
+                        )
+            for sub in item:
+                if (
+                    isinstance(sub, list)
+                    and len(sub) >= 3
+                    and _sym(sub[0]) in ("start", "end", "at")
+                ):
+                    with contextlib.suppress(ValueError, TypeError):
+                        track_endpoints.add(
+                            (seg_net_key, _rounded(float(sub[1])), _rounded(float(sub[2])))
+                        )
+
+    # ── Zone coverage: a pad whose copper a same-net filled zone
+    #     overlaps on one of the pad's layers is connected.  The rule is
+    #     kcaa.router.length's (fill geometry only, the fill's own layer,
+    #     real pad outline), not a second parser kept in step by hand. ──
+    for pour_net, pour_pads in pour_connected_pads(pcb_path, data=data).items():
+        for pad in pour_pads:
+            track_endpoints.add((pour_net, _rounded(pad.x), _rounded(pad.y)))
+
+    # For each net with ≥2 pads, report every pad that has no same-net
+    # copper at its centre (simple heuristic).  Each disconnected pad
+    # yields exactly one record whose ``to`` is the nearest
+    # already-connected pad on the same net — or the nearest other pad
+    # when the net has no connected pad at all.
+    unconnected = []
+    connected_pads: list[dict[str, Any]] = []
+    for net_name, pad_list in sorted(pads_by_net.items()):
+        if len(pad_list) < 2:
+            continue
+        connected_indices = {
+            i
+            for i, (_, _, px, py) in enumerate(pad_list)
+            if (net_name, _rounded(px), _rounded(py)) in track_endpoints
+        }
+        if get_connected_pads:
+            for i in connected_indices:
+                ref, pad_num, px, py = pad_list[i]
+                connected_pads.append(
+                    {
+                        "net": net_name,
+                        "ref": ref,
+                        "pad": pad_num,
+                        "x": px,
+                        "y": py,
+                    }
+                )
+        # Anchors for ``to``: connected pads are the most meaningful
+        # reference point; when the net has none, use its other pads.
+        anchors = [pad_list[i] for i in sorted(connected_indices)]
+        for pad_idx, pad in enumerate(pad_list):
+            if pad_idx in connected_indices:
+                continue
+            pool = anchors or [p for i, p in enumerate(pad_list) if i != pad_idx]
+            nearest = min(
+                pool,
+                key=lambda p: (
+                    math.hypot(p[2] - pad[2], p[3] - pad[3]),
+                    p[0],
+                    p[1],
+                ),
+            )
+            unconnected.append(
+                {
+                    "net": net_name,
+                    "from": {"ref": pad[0], "pad": pad[1], "x": pad[2], "y": pad[3]},
+                    "to": {
+                        "ref": nearest[0],
+                        "pad": nearest[1],
+                        "x": nearest[2],
+                        "y": nearest[3],
+                    },
+                }
+            )
+
+    result: dict[str, Any]
+    if get_connected_pads:
+        result = {
+            "unconnected": unconnected,
+            "connected_pads": connected_pads,
+            "unconnected_count": len(unconnected),
+            "connected_count": len(connected_pads),
+            "fully_routed": len(unconnected) == 0,
+        }
+    else:
+        result = {
+            "unconnected": unconnected,
+            "unconnected_count": len(unconnected),
+            "fully_routed": len(unconnected) == 0,
+        }
+    if exclude_nets is not None:
+        # Opt-in keys only: callers that never pass `exclude_nets` get
+        # the exact same dict as before.
+        result["excluded_nets"] = excluded_nets_dropped
+        result["exclude_nets_unmatched"] = exclude_nets_unmatched
+    return result
+
+
+async def build_indicators(pcb_path: str, *, data: list | None = None) -> dict[str, Any]:
+    """Compute the opt-in deterministic downstream indicators (issue #474).
+
+    Reuses the existing in-repo measurement paths: ``run_drc_check_impl``
+    with the plan §2.2 stage-4 argument policy, ``compute_ratsnest``,
+    ``compute_length_report`` (board and pair scopes) and
+    ``detect_board_pairs``.  These are deterministic evidence only — no
+    threshold is applied and no value is fabricated (§2.5).  A failing
+    sub-measurement is recorded honestly without failing the placement panel.
+    ``data`` may carry the caller's pre-parsed board tree so the length and
+    pair measurements do not re-read the PCB file.
+    """
+    from kcaa.tools import drc_tools, pcb_length_tools
+
+    drc: dict[str, Any]
+    try:
+        drc_raw = await drc_tools.run_drc_check_impl(
+            project_path=pcb_path,
+            severity="all",
+            schematic_parity=False,
+            all_track_errors=True,
+            refill_zones=True,
+            persist_refill=False,
+        )
+        if drc_raw.get("success") is True:
+            drc = {
+                "success": True,
+                "violation_count": drc_raw.get("violation_count"),
+                "error_count": drc_raw.get("error_count"),
+                "warning_count": drc_raw.get("warning_count"),
+                "exclusion_count": drc_raw.get("exclusion_count"),
+                "kicad_version": drc_raw.get("kicad_version", ""),
+                "refill_applied": bool(drc_raw.get("refill_applied")),
+                "board_written": bool(drc_raw.get("board_written")),
+            }
+        else:
+            drc = {
+                "success": False,
+                "error": drc_raw.get("error", "DRC check failed"),
+            }
+    except Exception as exc:  # noqa: BLE001 — one failed indicator must not fail the panel
+        drc = {"success": False, "error": str(exc)}
+
+    routing_completion: dict[str, Any]
+    try:
+        ratsnest = compute_ratsnest(pcb_path, get_connected_pads=True)
+        if ratsnest.get("success") is False:
+            routing_completion = {
+                "unconnected_count": None,
+                "fully_routed": None,
+                "connected_count": None,
+                "applicability": "unavailable",
+                "error": ratsnest.get("error", "ratsnest unavailable"),
+            }
+        else:
+            routing_completion = {
+                "unconnected_count": ratsnest.get("unconnected_count"),
+                "fully_routed": ratsnest.get("fully_routed"),
+                "connected_count": ratsnest.get("connected_count"),
+                "applicability": "measured",
+            }
+    except Exception as exc:  # noqa: BLE001
+        routing_completion = {
+            "unconnected_count": None,
+            "fully_routed": None,
+            "connected_count": None,
+            "applicability": "unavailable",
+            "error": str(exc),
+        }
+
+    copper_quantity: dict[str, Any]
+    try:
+        board_report = pcb_length_tools.compute_length_report(
+            pcb_path,
+            "board",
+            options={"pad_to_pad": True, "per_layer": True},
+            data=data,
+        )
+        if not isinstance(board_report, dict) or not board_report.get("success"):
+            error = (
+                board_report.get("error", "length report failed")
+                if isinstance(board_report, dict)
+                else "length report returned an image"
+            )
+            raise ValueError(error)
+        totals = board_report["totals"]
+        nets = board_report["nets"]
+        copper_quantity = {
+            "via_count": sum(int(net.get("via_count", 0)) for net in nets),
+            "length_mm": totals.get("length_mm"),
+            "copper_length_mm": totals.get("copper_length_mm"),
+            "track_length_mm": round(
+                math.fsum(float(net.get("track_length_mm", 0.0)) for net in nets), 6
+            ),
+            "arc_length_mm": round(
+                math.fsum(float(net.get("arc_length_mm", 0.0)) for net in nets), 6
+            ),
+            "via_length_mm": round(
+                math.fsum(float(net.get("via_length_mm", 0.0)) for net in nets), 6
+            ),
+            "delay_ps": totals.get("delay_ps"),
+            "routed_nets": totals.get("routed_nets"),
+            "unrouted_nets": totals.get("unrouted_nets"),
+            "applicability": "measured",
+        }
+    except Exception as exc:  # noqa: BLE001
+        copper_quantity = {
+            "via_count": None,
+            "length_mm": None,
+            "copper_length_mm": None,
+            "track_length_mm": None,
+            "arc_length_mm": None,
+            "via_length_mm": None,
+            "delay_ps": None,
+            "routed_nets": None,
+            "unrouted_nets": None,
+            "applicability": "unavailable",
+            "error": str(exc),
+        }
+
+    pairs: dict[str, Any]
+    try:
+        pair_names = pcb_length_tools.detect_board_pairs(pcb_path, data=data)
+        if not pair_names:
+            pairs = {
+                "applicability": "no_pairs",
+                "skew_mm": None,
+                "uncoupled_mm": None,
+                "coupled_ratio": None,
+                "pair_count": 0,
+                "measured_pair_count": 0,
+            }
+        else:
+            pair_report = pcb_length_tools.compute_length_report(
+                pcb_path,
+                "pair",
+                names=pair_names,
+                options={"pad_to_pad": True},
+                data=data,
+            )
+            if not isinstance(pair_report, dict) or not pair_report.get("success"):
+                error = (
+                    pair_report.get("error", "pair report failed")
+                    if isinstance(pair_report, dict)
+                    else "pair report returned an image"
+                )
+                raise ValueError(error)
+            pair_rows = pair_report.get("pairs", [])
+            # A pair row is measured only when both written net lengths were
+            # measured.  For an unrouted pair ``pair_skew_from_file`` leaves
+            # skew/lengths null but couple_metrics still returns 0.0 for empty
+            # polylines; exclude those rows so null is never coerced to 0.0.
+            measured_rows = [
+                row
+                for row in pair_rows
+                if isinstance(row.get("length_p_mm"), int | float)
+                and not isinstance(row.get("length_p_mm"), bool)
+                and isinstance(row.get("length_n_mm"), int | float)
+                and not isinstance(row.get("length_n_mm"), bool)
+            ]
+            if not measured_rows:
+                pairs = {
+                    "applicability": "unrouted",
+                    "skew_mm": None,
+                    "uncoupled_mm": None,
+                    "coupled_ratio": None,
+                    "pair_count": len(pair_rows),
+                    "measured_pair_count": 0,
+                }
+            else:
+                skew_values = [
+                    row["skew_mm"]
+                    for row in measured_rows
+                    if isinstance(row.get("skew_mm"), int | float)
+                    and not isinstance(row.get("skew_mm"), bool)
+                ]
+                uncoupled_values = [
+                    row["uncoupled_mm"]
+                    for row in measured_rows
+                    if isinstance(row.get("uncoupled_mm"), int | float)
+                    and not isinstance(row.get("uncoupled_mm"), bool)
+                ]
+                ratio_values = [
+                    row["coupled_ratio"]
+                    for row in measured_rows
+                    if isinstance(row.get("coupled_ratio"), int | float)
+                    and not isinstance(row.get("coupled_ratio"), bool)
+                ]
+                pairs = {
+                    "applicability": "measured",
+                    "skew_mm": max(skew_values) if skew_values else None,
+                    "uncoupled_mm": max(uncoupled_values) if uncoupled_values else None,
+                    "coupled_ratio": min(ratio_values) if ratio_values else None,
+                    "pair_count": len(pair_rows),
+                    "measured_pair_count": len(measured_rows),
+                }
+    except Exception as exc:  # noqa: BLE001
+        pairs = {
+            "applicability": "unavailable",
+            "skew_mm": None,
+            "uncoupled_mm": None,
+            "coupled_ratio": None,
+            "pair_count": None,
+            "measured_pair_count": None,
+            "error": str(exc),
+        }
+
+    return {
+        "drc": drc,
+        "routing_completion": routing_completion,
+        "copper_quantity": copper_quantity,
+        "pairs": pairs,
+    }
+
+
+async def _build_placement_report(
+    pcb_path: str,
+    baseline: dict[str, float | None] | None = None,
+    weights: dict[str, float | None] | None = None,
+    *,
+    edge_clearance_mm: float | None = None,
+    include_indicators: bool = False,
+) -> dict[str, Any]:
+    """Build the placement score report shared by ``score_placement`` and review."""
+    clearance = resolve_edge_clearance_mm(pcb_path, edge_clearance_mm)
+    data = load_pcb(pcb_path)
+
+    hpwl_value = hpwl_mm(data)
+    density = peak_density(data)
+    decap_value = decap_proximity_mm(data)
+    contributors = worst_contributors(data)
+
+    # Diagnostic only: these findings never enter J or objective_basis.
+    geometry = outline_geometry(data)
+    violations = measure_violations(
+        data,
+        {},
+        edge_clearance_mm=clearance,
+    )
+    legality = legality_payload(
+        violations,
+        # Score gate semantics: any reference can fail the gate.
+        gate_passed=not any(violation.rule in BLOCKING_RULES for violation in violations),
+        edge_clearance_mm=clearance,
+        outline_mode=geometry.mode,
+    )
+
+    weights_used = ObjectiveWeights.from_mapping(weights)
+    net_names = board_net_names(data)
+    net_weights = net_weights_for_board(pcb_path, net_names, weights_used)
+    netclass_hpwl = netclass_report_for_board(pcb_path, net_names, weights_used)
+    weighted_hpwl_value = hpwl_weighted_mm(data, net_weights)
+    baseline_used: ObjectiveBaseline | None = None
+    objective: float | None = None
+    objective_terms: dict[str, float | None] = {
+        "hpwl": None,
+        "density": None,
+        "decap": None,
+    }
+    effective_weight_sum: float | None = None
+    if baseline is not None:
+        baseline_used = ObjectiveBaseline.from_mapping(baseline)
+        evaluated = PlacementObjective(
+            weights_used, baseline_used, net_weights=net_weights
+        ).evaluate(data)
+        objective = None if evaluated.j is None else round(evaluated.j, 6)
+        objective_terms = {
+            "hpwl": evaluated.hpwl_term,
+            "density": evaluated.density_term,
+            "decap": evaluated.decap_term,
+        }
+        effective_weight_sum = evaluated.effective_weight_sum
+
+    report = {
+        "hpwl_mm": round(hpwl_value, 2),
+        "hpwl_weighted_mm": round(weighted_hpwl_value, 2),
+        "netclass_hpwl": netclass_hpwl,
+        "congestion": {
+            "peak_density": round(density.peak, 6),
+            "mean_density": round(density.mean, 6),
+            "peak_component_count": density.peak_component_count,
+            "hotspot_x": round(density.hotspot_x, 2),
+            "hotspot_y": round(density.hotspot_y, 2),
+            "grid_size_mm": density.grid_size_mm,
+        },
+        "decap_proximity_mm": None if decap_value is None else round(decap_value, 2),
+        "worst_contributors": [
+            {
+                "reference": contributor.reference,
+                "avg_displacement_mm": round(contributor.avg_displacement_mm, 2),
+            }
+            for contributor in contributors
+        ],
+        "objective": objective,
+        "objective_terms": objective_terms,
+        "objective_basis": {
+            "baseline": baseline_used.as_dict() if baseline_used is not None else None,
+            "weights": weights_used.as_dict(),
+            "effective_weight_sum": effective_weight_sum,
+            "baseline_supplied": baseline is not None,
+            "netclass_hpwl": netclass_hpwl,
+        },
+        "legality": legality,
+    }
+    if include_indicators:
+        report["indicators"] = await build_indicators(pcb_path, data=data)
+    return report
 
 
 def register_pcb_query_tools(mcp: FastMCP) -> None:
@@ -657,6 +1246,7 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         pcb_path: str,
         ctx: Context | None,
         classify: bool = False,
+        pairs: bool = False,
     ) -> dict[str, Any]:
         """List all nets in a KiCad PCB board.
 
@@ -665,18 +1255,34 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         ``netclass_patterns``) and **type** (``"power"`` /
         ``"ground"`` / ``"signal"``).
 
+        When *pairs* is ``True``, each net also includes its
+        differential-pair membership: ``pair`` (partner net name or
+        ``None``), ``role`` (``"P"`` / ``"N"`` / ``None``), and the
+        resolved netclass ``diff_pair_gap`` / ``diff_pair_width`` as
+        ``gap`` / ``width`` (``None`` when the class leaves them unset).
+        Pairs are recognised from the ``_P`` / ``_N`` net-name suffix and
+        from explicit netclass marking (two ``<base>_P``/``<base>_N``
+        netclasses, or one ``DIFF``/``PAIR`` netclass holding exactly two
+        nets).  A suffix with no partner is not a pair — no partner is
+        invented.  ``classify`` and ``pairs`` are independent.
+
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
             ctx: MCP context for progress reporting.
             classify: When ``True``, also resolve netclass and type.
                 Requires a ``.kicad_pro`` next to the ``.kicad_pcb``.
                 Default ``False`` for efficiency.
+            pairs: When ``True``, also resolve differential-pair
+                membership and netclass pair dimensions.
 
         Returns:
             dict with nets: list of {net_id, name, pad_count,
-             netclass (str or None), type (str or None)}.
+             netclass (str or None), type (str or None), pair, role,
+             gap, width, pair_source}.
         """
-        data = load_pcb(pcb_path)
+        data, issue = load_supported_pcb(pcb_path)
+        if issue is not None:
+            return format_issue_payload(issue, nets=[], count=0)
 
         net_id_to_name, net_name_to_id = _collect_top_level_nets(data)
         nets_by_name: dict[str, dict[str, Any]] = {}
@@ -705,9 +1311,18 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
                             entry["net_id"] = net_id
                         entry["pad_count"] += 1
 
+        if not nets_by_name:
+            coverage = board_net_coverage(data)
+            if has_unresolvable_net_refs(coverage):
+                return format_issue_payload(net_coverage_issue(data), nets=[], count=0)
+
         # Optional: resolve netclass & type from .kicad_pro
         if classify:
             _resolve_net_data(nets_by_name, pcb_path)
+
+        # Optional: resolve differential-pair membership (independent flag)
+        if pairs:
+            _resolve_pair_data(nets_by_name, pcb_path)
 
         nets = sorted(nets_by_name.values(), key=_net_sort_key)
 
@@ -744,8 +1359,8 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             ctx: MCP context for progress reporting.
             get_connected_pads: When ``True``, also return ``connected_pads``
                 — pads that already have a track or via endpoint at their
-                centre (or are covered by a same-net zone).  Default
-                ``False`` for efficiency.
+                centre (or whose copper a same-net filled zone overlaps).
+                Default ``False`` for efficiency.
             exclude_nets: Optional list of net names (or ``fnmatch`` globs,
                 e.g. ``"GND*"``) to skip entirely.  An excluded net yields
                 no ``unconnected`` or ``connected_pads`` record, and
@@ -779,226 +1394,20 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
             Nets with a single pad have no connection target, so they
             appear in neither ``unconnected`` nor ``connected_pads``.
         """
-        data = load_pcb(pcb_path)
-
-        net_id_to_name, net_name_to_id = _collect_top_level_nets(data)
-
-        # Collect all pads grouped by net key with correct world coordinates.
-        # (apply footprint rotation using KiCad's CCW-positive convention)
-        import math
-
-        pads_by_net: dict[str, list[tuple]] = defaultdict(list)
-        for item in data:
-            if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
-                continue
-            ref = get_fp_property(item, "Reference") or "?"
-            fp_x, fp_y, fp_rot_deg = get_fp_at(item)
-            theta = math.radians(fp_rot_deg)
-            cos_t = math.cos(theta)
-            sin_t = math.sin(theta)
-            for sub in item:
-                if not (isinstance(sub, list) and len(sub) >= 4 and _sym(sub[0]) == "pad"):
-                    continue
-                pad_num = _sym(sub[1])
-                rel_x, rel_y = 0.0, 0.0
-                net_key = ""
-                for psub in sub:
-                    if isinstance(psub, list) and len(psub) >= 3 and _sym(psub[0]) == "at":
-                        with contextlib.suppress(ValueError, TypeError):
-                            rel_x, rel_y = float(psub[1]), float(psub[2])
-                    elif isinstance(psub, list) and len(psub) >= 2 and _sym(psub[0]) == "net":
-                        net_id, net_name = _parse_net_ref(psub, net_name_to_id, net_id_to_name)
-                        if net_id == 0 and not net_name:
-                            net_key = ""
-                        else:
-                            net_key = net_name or (str(net_id) if net_id is not None else "")
-                if net_key:
-                    # KiCad rotation is CCW-positive on screen; transform to world coords
-                    abs_x = fp_x + rel_x * cos_t + rel_y * sin_t
-                    abs_y = fp_y - rel_x * sin_t + rel_y * cos_t
-                    pads_by_net[net_key].append((ref, str(pad_num), abs_x, abs_y))
-
-        # Drop whole excluded nets before any connectivity analysis: they
-        # produce no ``unconnected``/``connected_pads`` record and the
-        # counts below describe the filtered set.  Patterns resolve against
-        # every net that owns pads (pads_by_net keys), so typos are still
-        # reported for a net that would otherwise be irrelevant here.
-        excluded_nets_dropped: list[str] = []
-        exclude_nets_unmatched: list[str] = []
-        if exclude_nets is not None:
-            excluded, exclude_nets_unmatched = _resolve_excluded_nets(
-                exclude_nets, set(pads_by_net)
-            )
-            excluded_nets_dropped = sorted(net for net in pads_by_net if net in excluded)
-            pads_by_net = {net: pads for net, pads in pads_by_net.items() if net not in excluded}
-
-        # Build track endpoint set keyed by (net_key, rounded_x, rounded_y)
-        # so track endpoints from one net cannot falsely mark another net connected.
-        track_endpoints: set = set()
-        _TOLERANCE = 0.01  # mm
-
-        def _rounded(v: float) -> int:
-            return round(v / _TOLERANCE)
-
-        for item in data:
-            if not (isinstance(item, list) and len(item) > 0):
-                continue
-            key = _sym(item[0])
-            if key in ("segment", "via"):
-                # Read the net reference for this segment/via.
-                seg_net_key = ""
-                for sub in item:
-                    if isinstance(sub, list) and len(sub) >= 2 and _sym(sub[0]) == "net":
-                        seg_net_id, seg_net_name = _parse_net_ref(
-                            sub, net_name_to_id, net_id_to_name
-                        )
-                        if seg_net_id == 0 and not seg_net_name:
-                            seg_net_key = ""
-                        else:
-                            seg_net_key = seg_net_name or (
-                                str(seg_net_id) if seg_net_id is not None else ""
-                            )
-                for sub in item:
-                    if (
-                        isinstance(sub, list)
-                        and len(sub) >= 3
-                        and _sym(sub[0]) in ("start", "end", "at")
-                    ):
-                        with contextlib.suppress(ValueError, TypeError):
-                            track_endpoints.add(
-                                (seg_net_key, _rounded(float(sub[1])), _rounded(float(sub[2])))
-                            )
-
-        # ── Zone coverage: pads inside a filled copper pour on the same
-        #     net+layer are considered connected (zone acts as a plane). ──
-        try:
-            from shapely.geometry import Point as ShapelyPoint
-            from shapely.geometry import Polygon as ShapelyPolygon
-        except ImportError:
-            ShapelyPoint = ShapelyPolygon = None  # type: ignore[assignment]
-
-        if ShapelyPoint is not None:
-            for item in data:
-                if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "zone"):
-                    continue
-                zone_net = ""
-                polygon_pts: list[tuple[float, float]] = []
-                is_keepout = False
-                for sub in item:
-                    if not isinstance(sub, list) or len(sub) < 2:
-                        continue
-                    zk = _sym(sub[0])
-                    if zk == "net":
-                        zone_net = _sym(sub[1]) if isinstance(sub[1], str) else ""
-                    elif zk == "keepout":
-                        is_keepout = True
-                    elif zk == "polygon":
-                        # First polygon only — the outline
-                        for psub in sub[1:]:
-                            if isinstance(psub, list) and _sym(psub[0]) == "pts":
-                                pts = []
-                                for pt in psub[1:]:
-                                    if (
-                                        isinstance(pt, list)
-                                        and len(pt) >= 3
-                                        and _sym(pt[0]) == "xy"
-                                    ):
-                                        pts.append((float(pt[1]), float(pt[2])))
-                                polygon_pts = pts
-                                break
-                if is_keepout or not zone_net or len(polygon_pts) < 3:
-                    continue
-                try:
-                    zone_poly = ShapelyPolygon(polygon_pts)
-                except (ValueError, TypeError):
-                    continue
-                # Mark any pad on the same net that falls inside the zone
-                # polygon as connected (copper pour acts as a plane).
-                for pad_idx, (ref, pad_num, px, py) in enumerate(pads_by_net.get(zone_net, [])):
-                    pt = ShapelyPoint(px, py)
-                    if zone_poly.covers(pt):
-                        track_endpoints.add((zone_net, _rounded(px), _rounded(py)))
-
-        # For each net with ≥2 pads, report every pad that has no same-net
-        # copper at its centre (simple heuristic).  Each disconnected pad
-        # yields exactly one record whose ``to`` is the nearest
-        # already-connected pad on the same net — or the nearest other pad
-        # when the net has no connected pad at all.
-        unconnected = []
-        connected_pads: list[dict[str, Any]] = []
-        for net_name, pad_list in sorted(pads_by_net.items()):
-            if len(pad_list) < 2:
-                continue
-            connected_indices = {
-                i
-                for i, (_, _, px, py) in enumerate(pad_list)
-                if (net_name, _rounded(px), _rounded(py)) in track_endpoints
-            }
-            if get_connected_pads:
-                for i in connected_indices:
-                    ref, pad_num, px, py = pad_list[i]
-                    connected_pads.append(
-                        {
-                            "net": net_name,
-                            "ref": ref,
-                            "pad": pad_num,
-                            "x": px,
-                            "y": py,
-                        }
-                    )
-            # Anchors for ``to``: connected pads are the most meaningful
-            # reference point; when the net has none, use its other pads.
-            anchors = [pad_list[i] for i in sorted(connected_indices)]
-            for pad_idx, pad in enumerate(pad_list):
-                if pad_idx in connected_indices:
-                    continue
-                pool = anchors or [p for i, p in enumerate(pad_list) if i != pad_idx]
-                nearest = min(
-                    pool,
-                    key=lambda p: (
-                        math.hypot(p[2] - pad[2], p[3] - pad[3]),
-                        p[0],
-                        p[1],
-                    ),
-                )
-                unconnected.append(
-                    {
-                        "net": net_name,
-                        "from": {"ref": pad[0], "pad": pad[1], "x": pad[2], "y": pad[3]},
-                        "to": {
-                            "ref": nearest[0],
-                            "pad": nearest[1],
-                            "x": nearest[2],
-                            "y": nearest[3],
-                        },
-                    }
-                )
-
-        result: dict[str, Any]
-        if get_connected_pads:
-            result = {
-                "unconnected": unconnected,
-                "connected_pads": connected_pads,
-                "unconnected_count": len(unconnected),
-                "connected_count": len(connected_pads),
-                "fully_routed": len(unconnected) == 0,
-            }
-        else:
-            result = {
-                "unconnected": unconnected,
-                "unconnected_count": len(unconnected),
-                "fully_routed": len(unconnected) == 0,
-            }
-        if exclude_nets is not None:
-            # Opt-in keys only: callers that never pass `exclude_nets` get
-            # the exact same dict as before.
-            result["excluded_nets"] = excluded_nets_dropped
-            result["exclude_nets_unmatched"] = exclude_nets_unmatched
-        return result
+        return compute_ratsnest(
+            pcb_path,
+            get_connected_pads=get_connected_pads,
+            exclude_nets=exclude_nets,
+        )
 
     @mcp.tool()
     async def score_placement(
         pcb_path: str,
+        baseline: dict[str, float | None] | None = None,
+        weights: dict[str, float | None] | None = None,
+        *,
+        edge_clearance_mm: float | None = None,
+        include_indicators: bool = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Score the current PCB component placement quality.
@@ -1009,160 +1418,164 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
         Metrics:
           - **hpwl_mm**: Total Half-Perimeter Wirelength.  Sum of per-net
             bounding-box half-perimeters across all nets.  Estimates the
-            minimum copper length needed to route the board.
-          - **congestion**: Peak component density in a 5 mm grid.
-            ``peak_density`` is the number of components in the most crowded
-            cell; ``hotspot_x/y`` locates that cell in board coordinates.
+            minimum copper length needed to route the board.  This stays the
+            **unweighted** diagnostic; the objective uses
+            ``hpwl_weighted_mm``.
+          - **hpwl_weighted_mm**: ``Σ_net w(netclass(net)) * hpwl(net)``
+            (issue #434).  Weights come from the project netclasses: power /
+            ground 2.0, high-speed 3.0, differential 2.0, everything else 1.0.
+            Both nets of a confirmed differential pair share the weight of the
+            lexicographically smaller net name.  ``netclass_hpwl`` explains
+            every weight and its source.  On a board whose nets all weigh 1.0
+            this equals ``hpwl_mm`` exactly.
+          - **congestion**: Courtyard area-fraction density on the fixed
+            5 mm reporting grid (``grid_size_mm``, anchored at the board
+            bounds minimum; not configurable).  ``peak_density`` is the peak
+            cell fraction — the summed area of
+            ``courtyard_bbox ∩ cell`` divided by the cell area (25 mm²),
+            dimensionless.  **Semantic change (issue #433): this is no longer
+            a component count.**  A value above 1.0 means courtyards overlap
+            (an illegal placement); it is never clamped.  ``mean_density``
+            averages the fraction over *all* ``nx * ny`` cells — total
+            clipped courtyard area / total grid area — not only occupied
+            cells.  ``peak_component_count`` keeps the legacy diagnostic:
+            courtyard centres in the most crowded cell (a 0402 and a BGA
+            each count 1).  ``hotspot_x/y`` locates the area-peak cell's
+            centre.  Courtyard area left/above the origin or beyond the last
+            cell is clipped and not counted.
           - **decap_proximity_mm**: Mean distance between each decoupling
             capacitor and the nearest power-pad on an IC that shares its net.
             ``null`` when no decoupling capacitors are detected.
           - **worst_contributors**: Top-5 footprints whose connections
             contribute most to HPWL — the best candidates to reposition first.
+            Diagnostic only; not part of the objective.
+          - **legality**: Structured hard-legality findings for every
+            footprint at its current position: same-side courtyard overlap,
+            outline containment, keepout intrusion, internal openings and
+            tier-1 anchor edge clearance.  Diagnostic only — it is **never**
+            part of ``J``.  ``gate_passed`` is false when any blocking rule
+            (everything except ``edge_clearance``) fires for any footprint.
+          - **indicators** (opt-in, ``include_indicators=True`` only):
+            deterministic downstream indicator block — post-route-style DRC
+            counts, routing completion, copper quantity and differential-pair
+            evidence — computed with the existing in-repo tools and recorded
+            as evidence only.  No threshold is applied and no new scalar score
+            is produced (plan §3.3 metric set; §2.5 instrumentation boundary:
+            no copper-area, SI-beyond, EMC, IR-drop, loop-inductance, thermal
+            or assembly metrics are invented).  Blocks:
+            ``drc`` (``success``, ``violation_count``, ``error_count``,
+            ``warning_count``, ``exclusion_count``, ``kicad_version``,
+            ``refill_applied``, ``board_written``; read-only call with
+            ``severity="all"``, ``all_track_errors=True``,
+            ``refill_zones=True``, ``persist_refill=False``),
+            ``routing_completion`` (``unconnected_count``, ``fully_routed``,
+            ``connected_count``, ``applicability``),
+            ``copper_quantity`` (``via_count``, ``length_mm``,
+            ``copper_length_mm``, ``track_length_mm``, ``arc_length_mm``,
+            ``via_length_mm``, ``delay_ps``, ``routed_nets``,
+            ``unrouted_nets``, ``applicability``) and ``pairs``
+            (``applicability``, ``skew_mm``, ``uncoupled_mm``,
+            ``coupled_ratio``, ``pair_count``, ``measured_pair_count``;
+            board aggregate is the worst measured pair — max skew, max
+            uncoupled, min coupled ratio; no pairs gives
+            ``applicability="no_pairs"``, detected pairs with neither net
+            routed give ``applicability="unrouted"``, and both report
+            ``null`` metrics, never 0).
+            A value that can be ``null`` carries applicability per plan §3.4;
+            a failed sub-measurement is recorded honestly (``success=False``
+            or ``applicability="unavailable"``) without failing the panel.
+
+        The reported metrics come from :mod:`kcaa.placement.objective` — the
+        same unrounded values the placement optimizer consumes.
+
+        Objective (``objective`` key)::
+
+            J = w_hpwl    * hpwl_weighted_mm / HPWL_0
+              + w_density * peak_density     / peak_0
+              + w_decap   * decap_proximity_mm / decap_0
+
+        ``HPWL_0`` must be the **weighted** baseline (the
+        ``hpwl_weighted_mm`` of the untouched board); on an all-default board
+        it equals ``hpwl_mm``.  The reference values (``HPWL_0``, ``peak_0``,
+        ``decap_0``) must be captured *before* optimization and supplied via
+        *baseline* — typically ``ObjectiveBaseline.from_board(data,
+        net_weights)`` on the pre-optimization board.  A count-era ``peak_0``
+        is semantically stale under the area-fraction caliber.
+        Without a baseline ``objective`` is ``None``: deriving one from the
+        current board would make J a constant equal to the weight sum.  It is
+        also ``None`` when no term contributes at all (every metric/baseline
+        unavailable or zero): an undefined objective is not reported as
+        ``0.0``, which would read as a perfect placement.  The corresponding
+        ``effective_weight_sum`` is ``0.0`` in that case.
+
+        A term is omitted (not treated as zero) when its current value or its
+        baseline is ``None`` or non-positive.  ``objective_terms`` exposes the
+        three normalized components (``hpwl``, ``density``, ``decap``): each is
+        ``metric / baseline`` or ``None`` when the term was omitted.
+        ``objective_basis`` echoes the baseline, the weights,
+        ``effective_weight_sum`` — the sum of the weights that actually
+        contributed — and ``netclass_hpwl`` (the same report as the top-level
+        key), so a caller can reproduce J exactly.  It always reports
+        the weights and whether a basis was supplied, even when ``objective``
+        is ``None``.  Without a baseline no normalized component exists, so all
+        three ``objective_terms`` values are ``None``.
 
         Args:
             pcb_path: Absolute path to the .kicad_pcb file.
+            baseline: Optional reference metrics keyed
+                ``hpwl_mm``/``peak_density``/``decap_proximity_mm``; values may
+                be ``None``.  When netclass weighting is active, ``hpwl_mm``
+                must carry the weighted value (use ``hpwl_weighted_mm`` from
+                the untouched board).  ``peak_density`` is a courtyard area
+                fraction (issue #433), so a count-era value is stale.  When
+                omitted, ``objective`` is ``None``.
+            weights: Optional objective weights keyed ``hpwl``/``density``/
+                ``decap``, plus optional per-category per-net HPWL overrides
+                ``netclass_power``/``netclass_high_speed``/
+                ``netclass_differential``/``netclass_default``.  Term defaults
+                are 1.0/0.3/0.2; omitting a ``netclass_*`` key leaves that
+                category on its convention (2.0/3.0/2.0/1.0).  A null value
+                for a ``netclass_*`` key means "no override" (same as
+                omitting it); null for a term key is rejected.  Negative or
+                all-zero term weights are rejected.  See
+                ``docs/pcb-placement.md`` for the conventions and rationale.
+            edge_clearance_mm: Optional tier-1 anchor-to-edge diagnostic
+                limit.  Must be a non-negative finite number when given
+                (``bool`` is rejected).  ``None`` reads the board's project
+                ``min_copper_edge_clearance`` (KiCad default 0.5 mm).
+            include_indicators: When ``True``, add the opt-in top-level
+                ``indicators`` block of deterministic downstream evidence
+                (DRC counts, routing completion, copper quantity, differential
+                pair skew/uncoupling).  Default ``False`` keeps the payload
+                and work identical to the placement-only report.  No threshold
+                is applied; values that can be ``null`` carry an
+                ``applicability`` record (plan §3.3, §3.4, §2.5).
+            ctx: MCP context (unused).
 
         Returns:
-            dict with hpwl_mm, congestion, decap_proximity_mm,
-            worst_contributors.
+            dict with the legacy report keys (hpwl_mm, congestion,
+            decap_proximity_mm, worst_contributors), the unweighted diagnostic
+            ``hpwl_mm`` plus ``hpwl_weighted_mm``, ``netclass_hpwl`` (the
+            per-class/per-net weight audit), ``objective`` (J rounded to 6
+            decimals, or ``None``), ``objective_terms`` (the three unrounded
+            normalized components, ``None`` when omitted),
+            ``objective_basis`` and, only when *include_indicators* is
+            ``True``, ``indicators`` (``drc``, ``routing_completion``,
+            ``copper_quantity``, ``pairs``).
+
+        Raises:
+            ValueError: *weights* or *baseline* has an unknown key or a
+                non-numeric value, a weight is negative, all weights are
+                zero, or *edge_clearance_mm* is not a non-negative finite
+                number.
         """
-        data = load_pcb(pcb_path)
-
-        # --- HPWL ----------------------------------------------------------------
-        hpwl = _compute_hpwl(data)
-
-        # Per-net HPWL contributions (for worst_contributors)
-        net_pads: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
-        fp_position: dict[str, tuple[float, float]] = {}
-        fp_pad_count: dict[str, int] = defaultdict(int)
-
-        for item in data:
-            if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
-                continue
-            ref = get_fp_property(item, "Reference") or ""
-            x, y, _ = get_fp_at(item)
-            fp_position[ref] = (x, y)
-            for pad in _get_fp_pads_world(item):
-                if pad["net"]:
-                    net_pads[pad["net"]].append((ref, pad["x"], pad["y"]))
-                    fp_pad_count[ref] += 1
-
-        # Per-net HPWL
-        net_hpwl: dict[str, float] = {}
-        for net_name, pads in net_pads.items():
-            if len(pads) < 2:
-                continue
-            xs = [p[1] for p in pads]
-            ys = [p[2] for p in pads]
-            net_hpwl[net_name] = (max(xs) - min(xs)) + (max(ys) - min(ys))
-
-        # Per-footprint displacement: distance from component to its net centroids
-        fp_displacement: dict[str, float] = {}
-        for ref, (fx, fy) in fp_position.items():
-            connected_nets = [n for n, pads in net_pads.items() if any(p[0] == ref for p in pads)]
-            if not connected_nets:
-                continue
-            total_dist = 0.0
-            for net_name in connected_nets:
-                pads = net_pads[net_name]
-                cx = sum(p[1] for p in pads) / len(pads)
-                cy = sum(p[2] for p in pads) / len(pads)
-                total_dist += math.hypot(fx - cx, fy - cy)
-            fp_displacement[ref] = total_dist / len(connected_nets)
-
-        worst = sorted(fp_displacement.items(), key=lambda kv: kv[1], reverse=True)[:5]
-        worst_contributors = [
-            {"reference": ref, "avg_displacement_mm": round(dist, 2)} for ref, dist in worst
-        ]
-
-        # --- Congestion grid (5 mm cells) ----------------------------------------
-        GRID = 5.0
-        bounds = _get_board_bounds_or_fallback(data)
-        cell_counts: dict[tuple[int, int], int] = defaultdict(int)
-
-        for fp_bbox in _get_all_footprint_bboxes(data):
-            cx = (fp_bbox["min_x"] + fp_bbox["max_x"]) / 2
-            cy = (fp_bbox["min_y"] + fp_bbox["max_y"]) / 2
-            cell = (
-                int((cx - bounds["min_x"]) / GRID),
-                int((cy - bounds["min_y"]) / GRID),
-            )
-            cell_counts[cell] += 1
-
-        if cell_counts:
-            peak_cell = max(cell_counts, key=lambda k: cell_counts[k])
-            peak_density = cell_counts[peak_cell]
-            hotspot_x = round(bounds["min_x"] + (peak_cell[0] + 0.5) * GRID, 2)
-            hotspot_y = round(bounds["min_y"] + (peak_cell[1] + 0.5) * GRID, 2)
-        else:
-            peak_density, hotspot_x, hotspot_y = 0, 0.0, 0.0
-
-        # --- Decap proximity -----------------------------------------------------
-        _POWER_NET_RE = re.compile(
-            r"VCC|VDD|VEE|VSS|VBAT|3V3|3\.3V|5V|12V|\bPWR\b|AVCC|DVCC", re.IGNORECASE
+        return await _build_placement_report(
+            pcb_path,
+            baseline,
+            weights,
+            edge_clearance_mm=edge_clearance_mm,
+            include_indicators=include_indicators,
         )
-        # Ground-return nets connect to a copper plane, so their physical
-        # proximity to IC pads is irrelevant for decoupling effectiveness.
-        # VSS and VEE match _POWER_NET_RE but must be excluded when recording
-        # decap supply pads to avoid measuring GND-plane distance instead of
-        # supply-trace distance.  The pad ordering in the S-expression is not
-        # guaranteed, so a ground-pad-first footprint would silently record the
-        # wrong pad if we relied on _POWER_NET_RE alone.
-        _GROUND_NET_RE = re.compile(r"VSS|VEE|GND|AGND|DGND|PGND", re.IGNORECASE)
-
-        # Collect IC power pads: U/IC prefix, on a power net
-        ic_power_pads: list[tuple[str, str, float, float]] = []  # (ref, net, x, y)
-        decap_positions: list[tuple[str, float, float]] = []  # (net, x, y)
-
-        for item in data:
-            if not (isinstance(item, list) and len(item) > 0 and _sym(item[0]) == "footprint"):
-                continue
-            ref = get_fp_property(item, "Reference") or ""
-            m = re.match(r"[A-Za-z]+", ref)
-            prefix = m.group(0).upper() if m else ""
-            pads = _get_fp_pads_world(item)
-            pad_count = len(pads)
-
-            if prefix in ("U", "IC") or pad_count > 8:
-                for pad in pads:
-                    if pad["net"] and _POWER_NET_RE.search(pad["net"]):
-                        ic_power_pads.append((ref, pad["net"], pad["x"], pad["y"]))
-            elif prefix == "C" and pad_count <= 2:
-                # Record the supply-rail pad of the decoupling cap (not the GND
-                # return pad — that connects to a copper plane and its proximity
-                # to IC GND pins is irrelevant).  break after the first supply
-                # pad because a decap typically has exactly one supply net.
-                for pad in pads:
-                    if (
-                        pad["net"]
-                        and _POWER_NET_RE.search(pad["net"])
-                        and not _GROUND_NET_RE.search(pad["net"])
-                    ):
-                        decap_positions.append((pad["net"], pad["x"], pad["y"]))
-                        break
-
-        decap_proximity_mm: float | None = None
-        if decap_positions and ic_power_pads:
-            distances = []
-            for cap_net, cap_x, cap_y in decap_positions:
-                same_net_pads = [(px, py) for _, pnet, px, py in ic_power_pads if pnet == cap_net]
-                if same_net_pads:
-                    min_dist = min(math.hypot(cap_x - px, cap_y - py) for px, py in same_net_pads)
-                    distances.append(min_dist)
-            if distances:
-                decap_proximity_mm = round(sum(distances) / len(distances), 2)
-
-        return {
-            "hpwl_mm": round(hpwl, 2),
-            "congestion": {
-                "peak_density": peak_density,
-                "hotspot_x": hotspot_x,
-                "hotspot_y": hotspot_y,
-                "grid_size_mm": GRID,
-            },
-            "decap_proximity_mm": decap_proximity_mm,
-            "worst_contributors": worst_contributors,
-        }
 
     @mcp.tool()
     async def suggest_placement_order(
@@ -1178,8 +1591,8 @@ def register_pcb_query_tools(mcp: FastMCP) -> None:
 
         Tier definitions:
           1 ``anchor``    — connectors, mounting holes, test points.
-          2 ``semi-fixed``— ICs, transistors, voltage regulators.
-          3 ``flexible``  — crystals, relays, larger passives.
+          2 ``semi-fixed``— ICs, transistors, voltage regulators, relays.
+          3 ``flexible``  — crystals, larger passives (relays are tier 2).
           4 ``free``      — resistors, small capacitors, inductors, diodes.
 
         Args:
@@ -1666,62 +2079,32 @@ def _resolve_net_data(
 ) -> None:
     """Augment each net in *nets_by_name* with ``netclass`` and ``type``.
 
-    Reads the matching ``.kicad_pro`` JSON, resolves net→netclass via
-    ``netclass_patterns``, and classifies each net as power/ground/signal.
+    Reads the matching ``.kicad_pro`` JSON, resolves net→netclass via the
+    explicit per-net table and ``netclass_patterns``, and classifies each
+    net as power/ground/signal.
 
-    If the ``.kicad_pro`` cannot be found or parsed, the helper silently
-    returns (the extra fields remain as ``None``).
+    If the ``.kicad_pro`` cannot be found or parsed, the extra fields remain
+    as ``None``.
     """
-    import json
     import os
     import re
 
-    pro_path = find_project_file(pcb_path)
+    from kcaa.utils.net_pairs import load_net_settings, resolve_net_classes
 
     # Always set netclass/type (to None if .kicad_pro unavailable)
     for net_name in nets_by_name:
         nets_by_name[net_name].setdefault("netclass", None)
         nets_by_name[net_name].setdefault("type", None)
 
+    pro_path = find_project_file(pcb_path)
     if pro_path is None or not os.path.isfile(pro_path):
         return
 
-    try:
-        with open(pro_path, encoding="utf-8") as fh:
-            pro_data = json.load(fh)
-    except (json.JSONDecodeError, OSError):
+    net_settings = load_net_settings(pro_path)
+    if net_settings is None:
         return
 
-    ns = pro_data.get("net_settings", {}) if isinstance(pro_data, dict) else {}
-    if not isinstance(ns, dict):
-        return
-
-    # Build net→netclass map (explicit table + pattern matching)
-    net_to_class: dict[str, str | None] = {}
-    for net_name in nets_by_name:
-        net_to_class[net_name] = None
-
-    # Explicit per-net assignments
-    for n in ns.get("nets", []):
-        if isinstance(n, dict):
-            name = n.get("name")
-            nc = n.get("netclass") or n.get("class")
-            if isinstance(name, str) and isinstance(nc, str) and name in net_to_class:
-                net_to_class[name] = nc
-
-    # Pattern-based assignments (first match wins)
-    import fnmatch
-
-    for p in ns.get("netclass_patterns", []):
-        if not isinstance(p, dict):
-            continue
-        pat = p.get("pattern")
-        nc = p.get("netclass")
-        if not isinstance(pat, str) or not isinstance(nc, str):
-            continue
-        for net_name in net_to_class:
-            if net_to_class[net_name] is None and fnmatch.fnmatchcase(net_name, pat):
-                net_to_class[net_name] = nc
+    net_to_class = resolve_net_classes(net_settings, list(nets_by_name))
 
     # Regex for signal integrity type
     _POWER_RE = re.compile(
@@ -1738,6 +2121,36 @@ def _resolve_net_data(
             entry["type"] = "power"
         else:
             entry["type"] = "signal"
+
+
+def _resolve_pair_data(
+    nets_by_name: dict[str, dict[str, Any]],
+    pcb_path: str,
+) -> None:
+    """Augment each net in *nets_by_name* with differential-pair fields.
+
+    Every entry gains ``pair``, ``role``, ``gap``, ``width`` and
+    ``pair_source``.  Without a readable project file only the net-name
+    convention can apply and the netclass dimensions stay ``None``.
+    """
+    import os
+
+    from kcaa.utils.net_pairs import load_net_settings, pair_infos, resolve_net_classes
+
+    net_names = list(nets_by_name)
+    net_to_class: dict[str, str] = {}
+    classes: dict[str, dict[str, Any]] = {}
+
+    pro_path = find_project_file(pcb_path)
+    if pro_path is not None and os.path.isfile(pro_path):
+        net_settings = load_net_settings(pro_path) or {}
+        net_to_class = resolve_net_classes(net_settings, net_names)
+        for entry in net_settings.get("classes", []):
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                classes[entry["name"]] = entry
+
+    for net_name, info in pair_infos(net_names, net_to_class, classes).items():
+        nets_by_name[net_name].update(info)
 
 
 # ---------------------------------------------------------------------------

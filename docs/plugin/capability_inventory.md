@@ -6,9 +6,9 @@ This document records the **keep / defer / remove** classification for the tools
 
 ## 1. Tools
 
-### 1.1 Keep — plugin-facing surface (37 tools)
+### 1.1 Keep — plugin-facing surface (36 tools)
 
-Every tool listed here is registered by the plugin profile, grouped by area; the profile's other areas (e.g. PCB, sheets, no-connect, versioning, skills, ERC, KiCad IPC) are out of scope for this document and documented in the README. `run_drc_check` uses the IPC bridge to open KiCad's dialog rather than editing files directly; the rest edit files directly (skip or `sexpdata`; no `kicad-cli`).
+Every tool listed here is registered by the plugin profile, grouped by area; the profile's other areas (e.g. PCB, sheets, no-connect, versioning, skills, ERC, KiCad IPC) are out of scope for this document and documented in the README. `run_drc_check` runs headless `kicad-cli pcb drc` (read-only by default; `persist_refill=True` on KiCad 10+ writes the refilled board); the rest edit files directly (skip or `sexpdata`; no `kicad-cli`).
 
 #### Netlist / Inspection (`netlist_tools.py`)
 
@@ -46,7 +46,6 @@ These are read-only tools. They must be used when the LLM is asked to add a comp
 | `update_schematic_symbol_from_library` | Replace a schematic's cached `lib_symbols` definition with the current library version (definition only) |
 | `list_symbol_properties` | Read all properties and the DNP/BOM/board/simulation flags of one or more components (batch) |
 | `delete_symbol_property` | Remove a custom property |
-| `move_component` | Shift a component by a delta, optionally per unit |
 | `add_label_to_schematic` | Add a local, global, or hierarchical net label at a position; justify follows the angle |
 | `list_labels_in_schematic` | Enumerate all labels in a schematic |
 | `delete_label_from_schematic` | Remove a label by text and position |
@@ -68,12 +67,15 @@ All write operations create a `.bak` backup before writing.
 
 Empty-only deletion refuses to remove a library that still holds definitions. Only the library file/directory, its lib-table entry and its index rows are touched — never the schematic or board.
 
-#### Wire Editing (`wire_edit_tools.py`)
+#### Wiring Plan / Wire Editing (`schematic_wiring_plan_tools.py`, `wire_edit_tools.py`)
 
 | Tool | Purpose |
 |------|---------|
-| `connect_pins_with_wire` | Auto-route a wire between two named component pins |
-| `connect_points_with_wire` | Route an orthogonal wire between two raw coordinates, adding junctions where needed |
+| `schematic_plan_wiring` | Read-only net-based wiring plan for single-page or hierarchical multi-sheet schematics (per-page orthogonal routes, junctions, labels, local/global/hierarchical rules, conflicts and unresolved cross-page links) |
+| `schematic_apply_wiring_plan` | Apply reviewed plan subsets/overrides/page filters with conflict, unresolved and hierarchy netlist-equivalence checks; transactional per-page atomic writes with rollback |
+| `schematic_review_placement` | Read-only hierarchy placement review with hard violations, opaque sheet-symbol checks, readability metrics and overlays |
+| `schematic_review_wiring` | Read-only hierarchy wiring review (full profile): per-sheet connectivity, label scope/sheet-pin checks, aesthetics and ERC summary |
+| `save_schematic_checkpoint` / `list_schematic_checkpoints` / `restore_schematic_checkpoint` | Explicit whole-hierarchy byte-exact schematic checkpoints sharing the bounded checkpoint store/atomic restore system |
 | `delete_wire_from_schematic` | Remove a wire segment by start/end coordinates |
 | `delete_junctions_from_schematic` | Remove junction dots at the given coordinates |
 | `prune_orphan_junctions` | Delete unreferenced junction dots — no pin or label and at most one wire or bus (dry run by default) |
@@ -88,9 +90,27 @@ Empty-only deletion refuses to remove a library that still holds definitions. On
 
 | Tool | Purpose |
 |------|---------|
-| `run_drc_check` | Open the Design Rules Checker dialog in the running KiCad editor via IPC |
+| `run_drc_check` | Run Design Rules Check headlessly via `kicad-cli` and return structured violations (read-only by default; `persist_refill=True` on KiCad 10+ writes the refilled board) |
 
 ---
+
+### 1.1.1 Agent-guided batch routing surface
+
+The route planning and detail execution tools — `pcb_route_plan` (read-only
+Stage A/B report with iteration control/stopped_reason/trend and failure
+taxonomy), `pcb_route_preflight` (read-only **per-entry** PNS dry-run
+feasibility/gate report; it does not enforce execute's Steiner branch-group
+selection/atomic-postcheck rules), `pcb_route_replan` (read-only selective
+replan of remaining/failed subnets) and `pcb_route_execute` (Stage C
+per-subnet execution with working-snapshot-staged atomic Steiner branch
+groups, branch-level postcheck and lazy pre-write checkpoint/restore
+guidance) — are part of the
+PCB routing surface, not the schematic/symbol inventory counted above.
+Their contract (plan handle, coarse soft-corridor intent report, corridor
+layer coverage and planned transition/via budget, opt-in detailed guide,
+selector/overrides, corridor/layer/via-budget checks, atomic writes,
+stale-plan refusal, checkpoint/hash reporting and independent DRC review)
+is documented in `README.md` and `docs/pcb-routing.md`.
 
 ### 1.2 Defer — valid tools outside the plugin profile (1 tool)
 
@@ -122,7 +142,7 @@ These tools are excluded from the plugin profile: they depend on `kicad-cli` sub
 
 | Category | Keep | Defer | Remove |
 |----------|------|-------|--------|
-| Tools | 37 | 1 | 7 |
-| **Total** | **37** | **1** | **7** |
+| Tools | 36 | 1 | 7 |
+| **Total** | **36** | **1** | **7** |
 
-Section 1.1 holds 37 tools: 21 come from the original milestone-1 list — 18 keep their names and 3 were renamed in `820c1b9` (`set_symbol_property`, `list_symbol_properties`, `delete_symbol_property`). `create_symbol` and `connect_points_with_wire` came later (making 23 from that surface), as did the seven symbol- and footprint-library tools, the two pin-editing tools `update_library_symbol_pin` and `update_schematic_symbol_pin`, the definition-refresh tool `update_schematic_symbol_from_library`, the junction-cleanup tools `delete_junctions_from_schematic` and `prune_orphan_junctions`, and `get_project_structure` and `run_drc_check` were reclassified from §1.2/§1.3 once the plugin profile started exposing them.
+Section 1.1 holds 36 tools: 21 come from the original milestone-1 list — 18 keep their names and 3 were renamed in `820c1b9` (`set_symbol_property`, `list_symbol_properties`, `delete_symbol_property`). `create_symbol` and the schematic wiring plan/apply pair `schematic_plan_wiring` / `schematic_apply_wiring_plan` (superseding the removed pair-wire helpers) came later (making 24 from that surface), as did the seven symbol- and footprint-library tools, the two pin-editing tools `update_library_symbol_pin` and `update_schematic_symbol_pin`, the definition-refresh tool `update_schematic_symbol_from_library`, the junction-cleanup tools `delete_junctions_from_schematic` and `prune_orphan_junctions`, and `get_project_structure` and `run_drc_check` were reclassified from §1.2/§1.3 once the plugin profile started exposing them.

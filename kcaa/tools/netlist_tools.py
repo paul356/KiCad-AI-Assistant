@@ -73,7 +73,7 @@ def register_netlist_tools(mcp: FastMCP) -> None:
           ``{min_x, min_y, max_x, max_y}`` world-space bounding box of that
           unit's footprint. Units carry no ``mirror``, ``lib_id``, or
           ``footprint`` keys. Use ``body_bbox`` to check overlaps before
-          calling ``move_component`` / ``add_symbol_to_schematic``. May be
+          calling ``schematic_apply_placement_plan`` / ``add_symbol_to_schematic``. May be
           absent for graphics-less symbols (e.g. PWR_FLAG).
         - ``pins``: **per-unit** list of
           ``{num, name, electrical, x, y, direction, net}``. ``net`` is the

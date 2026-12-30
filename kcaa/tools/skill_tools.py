@@ -5,7 +5,7 @@ Skills are Markdown files with YAML front matter::
     ---
     name: schematic-placement
     priority: 50
-    description: "Symbol placement workflow, find_free_area, bbox geometry"
+    description: "Group symbols, plan flow-aware placement, review/adjust, apply"
     ---
     # Recommended Placement Workflow
     ...

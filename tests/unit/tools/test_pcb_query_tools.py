@@ -5,11 +5,14 @@ Unit tests for kcaa/tools/pcb_query_tools.py
 import asyncio
 import math
 import os
+from pathlib import Path
 import re
 import shutil
 
 import pytest
 import sexpdata
+
+from kcaa.router.length import measure_net
 
 FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
 BOARD_FIXTURE = os.path.join(FIXTURE_DIR, "test_board.kicad_pcb")
@@ -866,122 +869,162 @@ class TestListNetsClassify:
 
 
 class TestGetRatsnestZoneCoverage:
+    """Zone connectivity is `kcaa.router.length`'s fill rule, not a copy.
+
+    ``get_ratsnest`` delegates pour parsing and pad attachment to
+    :func:`kcaa.router.length.pour_connected_pads`, so the two tools cannot
+    disagree about what a zone connects: fill geometry only (an outline is
+    not copper), the fill's own layer, and the pad's real copper outline.
+    """
+
     @pytest.fixture
-    def board_with_zone_and_tracks(self, tmp_path):
-        """board_with_tracks plus a GND zone covering R1 pad2."""
-        import shutil
+    def router_fixture(self):
+        def load(name: str) -> str:
+            return str(Path(__file__).parent.parent / "router" / "fixtures" / name)
 
-        dest = tmp_path / "board_with_zone.kicad_pcb"
-        shutil.copy(BOARD_FIXTURE, dest)
-        text = dest.read_text(encoding="utf-8")
-        # Insert tracks + zone before final paren
-        idx = text.rstrip().rfind(")")
-        snippet = """
-\t(segment
-\t\t(start 10.0 20.0)
-\t\t(end 20.0 20.0)
-\t\t(width 0.25)
-\t\t(layer "F.Cu")
-\t\t(net "VCC")
-\t)
-\t(segment
-\t\t(start 30.0 10.0)
-\t\t(end 40.0 10.0)
-\t\t(width 0.50)
-\t\t(layer "F.Cu")
-\t\t(net "GND")
-\t)
-\t(zone
-\t\t(net "GND")
-\t\t(net_name "GND")
-\t\t(layer "F.Cu")
-\t\t(hatch edge 0.508)
-\t\t(connect_pads (clearance 0.5))
-\t\t(min_thickness 0.25)
-\t\t(fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))
-\t\t(polygon
-\t\t\t(pts
-\t\t\t\t(xy 5.0 5.0)
-\t\t\t\t(xy 60.0 5.0)
-\t\t\t\t(xy 60.0 60.0)
-\t\t\t\t(xy 5.0 60.0)
-\t\t\t)
-\t\t)
-\t)
-"""
-        text = text[:idx] + snippet + text[idx:]
-        dest.write_text(text, encoding="utf-8")
-        return str(dest)
+        return load
 
-    def test_zone_covered_pad_marked_connected(self, tools, board_with_zone_and_tracks):
-        """GND pad inside GND zone should be treated as connected."""
-        result = _run(
-            tools["get_ratsnest"](
-                pcb_path=board_with_zone_and_tracks,
-                ctx=None,
-                get_connected_pads=True,
-            )
-        )
-        gnd_connected = [p for p in result["connected_pads"] if p["net"] == "GND"]
-        assert len(gnd_connected) > 0, "GND pad should be zone-connected"
-        # R1/2 is GND and inside the zone polygon (5,5)→(60,5)→(60,60)→(5,60)
-        assert any(p["ref"] == "R1" and p["pad"] == "2" for p in gnd_connected)
-        # The whole GND net is covered by the pour, so nothing is unconnected.
-        assert [r for r in result["unconnected"] if r["net"] == "GND"] == []
+    def test_pads_over_a_filled_zone_are_marked_connected(self, tools, router_fixture):
+        """Real c4puter extract: one fill joins Q101.3 and F101.1."""
+        path = router_fixture("zone_pour_only.kicad_pcb")
 
-    def test_numeric_zone_net_is_not_attributed(self, tools, tmp_path):
-        """A legacy ``(net 1 "GND")`` zone net is not resolved; the pads keep
-        their own name-only net attribution and stay unconnected."""
-        board = tmp_path / "numeric_zone.kicad_pcb"
-        board.write_text(
-            "(kicad_pcb\n"
-            "\t(version 20260206)\n"
-            '\t(generator "pcbnew")\n'
-            "\t(layers\n"
-            '\t\t(0 "F.Cu" signal)\n'
-            '\t\t(31 "B.Cu" signal)\n'
-            "\t)\n"
-            '\t(footprint "Test:R1"\n'
-            '\t\t(layer "F.Cu")\n'
-            "\t\t(at 10 10)\n"
-            '\t\t(property "Reference" "R1")\n'
-            '\t\t(pad "1" smd rect\n'
-            "\t\t\t(at 0 0)\n"
-            "\t\t\t(size 1 1)\n"
-            '\t\t\t(layers "F.Cu" "F.Mask")\n'
-            '\t\t\t(net "GND")\n'
-            "\t\t)\n"
-            "\t)\n"
-            '\t(footprint "Test:R2"\n'
-            '\t\t(layer "F.Cu")\n'
-            "\t\t(at 20 10)\n"
-            '\t\t(property "Reference" "R2")\n'
-            '\t\t(pad "1" smd rect\n'
-            "\t\t\t(at 0 0)\n"
-            "\t\t\t(size 1 1)\n"
-            '\t\t\t(layers "F.Cu" "F.Mask")\n'
-            '\t\t\t(net "GND")\n'
-            "\t\t)\n"
-            "\t)\n"
-            "\t(zone\n"
-            '\t\t(net 1 "GND")\n'
-            '\t\t(layer "F.Cu")\n'
-            "\t\t(fill yes)\n"
-            "\t\t(polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n"
-            "\t)\n"
-            ")\n",
-            encoding="utf-8",
-        )
-        result = _run(
-            tools["get_ratsnest"](
-                pcb_path=str(board),
-                ctx=None,
-                get_connected_pads=True,
-            )
-        )
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        connected = [(p["ref"], p["pad"]) for p in result["connected_pads"]]
+        assert connected == [("Q101", "3"), ("F101", "1")]
+        assert result["unconnected"] == []
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+        measured = measure_net(path, "/12VIN_LIM")
+        assert measured["unrouted"] is False
+        assert measured["unconnected_pads"] == []
+        assert measured["length_unavailable_reason"] == "pour_only_connection"
+
+    def test_unfilled_zone_keeps_the_pads_unconnected(self, tools, router_fixture):
+        """Same extract with the fill removed: an outline is not copper, and
+        the ratsnest now agrees with measure_net instead of claiming
+        ``fully_routed``."""
+        path = router_fixture("zone_unfilled.kicad_pcb")
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
         assert result["connected_pads"] == []
-        assert {r["net"] for r in result["unconnected"]} == {"GND"}
-        assert len(result["unconnected"]) == 2
+        assert result["unconnected_count"] == 2
+        assert result["fully_routed"] is False
+        assert [r["net"] for r in result["unconnected"]] == ["/12VIN_LIM", "/12VIN_LIM"]
+        measured = measure_net(path, "/12VIN_LIM")
+        assert measured["unrouted"] is True
+        assert measured["unrouted_reason"] == "no_copper"
+
+    def test_name_only_zone_net_with_fill_is_attributed(self, tools, router_fixture):
+        """A KiCad 10 ``(net "GND")`` zone resolves to the pads' net name,
+        exactly as ``kcaa.router.length`` resolves it."""
+        path = router_fixture("zone_name_only_net.kicad_pcb")
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        assert [(p["ref"], p["pad"]) for p in result["connected_pads"]] == [
+            ("NA", "1"),
+            ("NB", "1"),
+        ]
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+        assert measure_net(path, "GND")["unrouted"] is False
+
+    def test_name_only_zone_net_without_fill_stays_unconnected(
+        self, tools, tmp_path, router_fixture
+    ):
+        """The same name-only-net zone stripped of its fill geometry: same net
+        resolution, no copper, so the pads stay unconnected."""
+        source = Path(router_fixture("zone_name_only_net.kicad_pcb"))
+        text = source.read_text(encoding="utf-8")
+        start = text.index("\t\t(filled_polygon")
+        end = text.index("\t\t)\n", start) + len("\t\t)\n")
+        stripped = text[:start] + text[end:]
+        board = tmp_path / "name_only_zone_unfilled.kicad_pcb"
+        board.write_text(stripped, encoding="utf-8")
+        assert "(filled_polygon" not in stripped
+
+        result = _run(tools["get_ratsnest"](pcb_path=str(board), ctx=None, get_connected_pads=True))
+
+        assert result["connected_pads"] == []
+        assert result["unconnected_count"] == 2
+        assert result["fully_routed"] is False
+        assert measure_net(str(board), "GND")["unrouted"] is True
+
+    def test_pads_whose_centres_are_outside_the_fill_are_connected(self, tools, router_fixture):
+        """Attachment is pad-copper overlap, not centre coverage.
+
+        ``zone_thermal_relief`` is the glasgow fill between two 0402 pads:
+        both pad centres sit *on* the fill's boundary (so neither is inside
+        it) and both pads' copper overlaps it.  A centre rule reports the net
+        unconnected; the shared rule must not.
+        """
+        from shapely.geometry import Point, Polygon
+
+        from kcaa.router.length import _build_geometry
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        path = router_fixture("zone_thermal_relief.kicad_pcb")
+        geom = _build_geometry(path, load_pcb(path))
+        fill = Polygon(geom.pours["GND"][0].points)
+        pads = [(pad.ref, pad.number, pad.x, pad.y) for pad in geom.pads["GND"]]
+        assert [(ref, number) for ref, number, _x, _y in pads] == [("C72", "2"), ("C73", "2")]
+        for _ref, _number, x, y in pads:
+            assert not fill.contains(Point(x, y)), "fixture must keep the centres outside the fill"
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        assert [(p["ref"], p["pad"]) for p in result["connected_pads"]] == [
+            ("C72", "2"),
+            ("C73", "2"),
+        ]
+        assert result["unconnected"] == []
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+
+    def test_pad_copper_overlap_connects_a_centre_outside_the_fill(self, tools, router_fixture):
+        """A centre 0.9 mm clear of the fill, copper overlapping it.
+
+        ``zone_thermal_relief`` cannot pin this: its pad centres sit exactly
+        *on* the fill boundary, so a boundary-inclusive centre test still
+        passes there.  This fixture's centre is strictly outside, so any
+        centre rule loses the connection.
+        """
+        from shapely.geometry import Point, Polygon
+
+        from kcaa.router.length import _build_geometry
+        from kcaa.utils.pcb_sexp_utils import load_pcb
+
+        path = router_fixture("pad_edge_overlap.kicad_pcb")
+        geom = _build_geometry(path, load_pcb(path))
+        fill = Polygon(geom.pours["EDGEOVERLAP"][0].points)
+        pad = next(candidate for candidate in geom.pads["EDGEOVERLAP"] if candidate.ref == "EA")
+        centre = Point(pad.x, pad.y)
+        assert fill.distance(centre) == 0.9
+        assert fill.covers(centre) is False
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        assert [(p["ref"], p["pad"]) for p in result["connected_pads"]] == [
+            ("ES", "1"),
+            ("EA", "1"),
+        ]
+        assert result["unconnected"] == []
+        assert result["unconnected_count"] == 0
+        assert result["fully_routed"] is True
+
+    def test_fill_on_another_layer_does_not_attach(self, tools, router_fixture):
+        """An F.Cu fill must not mark B.Cu-only pads connected."""
+        path = router_fixture("zone_layer_mismatch.kicad_pcb")
+
+        result = _run(tools["get_ratsnest"](pcb_path=path, ctx=None, get_connected_pads=True))
+
+        assert result["connected_pads"] == []
+        assert result["unconnected_count"] == 2
+        assert result["fully_routed"] is False
+        assert [r["net"] for r in result["unconnected"]] == ["LAYER", "LAYER"]
+        assert measure_net(path, "LAYER")["unrouted"] is True
 
 
 class TestBareSymbolAtoms:
@@ -1169,7 +1212,7 @@ class TestGetFootprintText:
         assert item["size_width_mm"] == pytest.approx(1.27)
         assert item["thickness_mm"] == pytest.approx(0.1)
 
-    def test_reads_property_and_fp_text_user_ignores_legacy_reference(self, tools, tmp_path):
+    def test_reads_property_and_normalizes_legacy_value(self, tools, tmp_path):
         board = _write_text_board(
             tmp_path / "mixed_text.kicad_pcb",
             "10 20",
@@ -1191,7 +1234,187 @@ class TestGetFootprintText:
             "\t\t)\n",
         )
         result = _run(tools["get_footprint_text"](pcb_path=board, references=["R1"], ctx=None))
+        assert len(result["items"]) == 3
         by_field = {item["field"]: item for item in result["items"]}
-        assert set(by_field) == {"Reference", "NAME"}
+        assert set(by_field) == {"Reference", "Value", "NAME"}
+        # Existing property wins over the duplicate legacy reference; the
+        # legacy value has no property and is normalized so readers see it.
         assert by_field["Reference"]["text"] == "R1"
+        assert by_field["Value"]["text"] == "10k"
         assert by_field["NAME"]["text"] == "NAME"
+
+
+# ---------------------------------------------------------------------------
+# list_nets(pairs=True)
+# ---------------------------------------------------------------------------
+
+
+def _write_multi_net_board(path, nets):
+    """Write a minimal board with one single-pad footprint per net."""
+    pads = "".join(
+        f'\t\t(pad "{index + 1}" smd rect\n'
+        f"\t\t\t(at {index * 2} 0)\n"
+        "\t\t\t(size 0.5 0.5)\n"
+        '\t\t\t(layers "F.Cu")\n'
+        f'\t\t\t(net "{net}")\n'
+        "\t\t)\n"
+        for index, net in enumerate(nets)
+    )
+    net_sexps = "".join(f'\t(net "{net}")\n' for net in nets)
+    path.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "pcbnew")\n'
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(31 "B.Cu" signal)\n'
+        "\t)\n"
+        f"{net_sexps}"
+        '\t(footprint "Test:PAIR"\n'
+        '\t\t(layer "F.Cu")\n'
+        "\t\t(at 0 0)\n"
+        '\t\t(property "Reference" "J1")\n'
+        f"{pads}"
+        "\t)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def _write_net_settings(tmp_path, stem, classes, patterns):
+    import json
+
+    pro = {
+        "net_settings": {
+            "classes": classes,
+            "netclass_patterns": [
+                {"netclass": netclass, "pattern": pattern} for netclass, pattern in patterns
+            ],
+        }
+    }
+    (tmp_path / f"{stem}.kicad_pro").write_text(json.dumps(pro), encoding="utf-8")
+
+
+class TestListNetsPairs:
+    def test_pairs_false_adds_no_pair_fields(self, tools):
+        result = _run(tools["list_nets"](pcb_path=BOARD_FIXTURE, ctx=None))
+        for net in result["nets"]:
+            assert "pair" not in net
+            assert "role" not in net
+
+    def test_name_suffix_pair_with_netclass_dimensions(self, tools, tmp_path):
+        board = _write_multi_net_board(tmp_path / "pairs.kicad_pcb", ["USB_P", "USB_N"])
+        _write_net_settings(
+            tmp_path,
+            "pairs",
+            [{"name": "Default", "diff_pair_gap": 0.2, "diff_pair_width": 0.15}],
+            [],
+        )
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["USB_P"]["pair"] == "USB_N"
+        assert nets["USB_P"]["role"] == "P"
+        assert nets["USB_P"]["pair_source"] == "name"
+        assert nets["USB_N"]["pair"] == "USB_P"
+        assert nets["USB_N"]["role"] == "N"
+        # Unassigned nets live in the Default netclass in KiCad.
+        assert nets["USB_P"]["gap"] == pytest.approx(0.2)
+        assert nets["USB_P"]["width"] == pytest.approx(0.15)
+
+    def test_suffix_without_partner_is_not_a_pair(self, tools, tmp_path, isolated_project_search):
+        board = _write_multi_net_board(tmp_path / "lonely.kicad_pcb", ["CLK_P", "CLK"])
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["CLK_P"]["pair"] is None
+        assert nets["CLK_P"]["role"] is None
+        assert nets["CLK"]["pair"] is None
+        assert nets["CLK_P"]["gap"] is None
+        assert nets["CLK_P"]["width"] is None
+
+    def test_split_netclasses_mark_a_pair(self, tools, tmp_path):
+        board = _write_multi_net_board(tmp_path / "split.kicad_pcb", ["TXP", "TXN"])
+        _write_net_settings(
+            tmp_path,
+            "split",
+            [
+                {"name": "Default"},
+                {"name": "USB_P", "diff_pair_gap": 0.1, "diff_pair_width": 0.2},
+                {"name": "USB_N", "diff_pair_gap": 0.1, "diff_pair_width": 0.2},
+            ],
+            [("USB_P", "TXP"), ("USB_N", "TXN")],
+        )
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["TXP"]["pair"] == "TXN"
+        assert nets["TXP"]["role"] == "P"
+        assert nets["TXP"]["pair_source"] == "netclass"
+        assert nets["TXN"]["pair"] == "TXP"
+        assert nets["TXN"]["role"] == "N"
+        assert nets["TXP"]["gap"] == pytest.approx(0.1)
+        assert nets["TXP"]["width"] == pytest.approx(0.2)
+
+    def test_single_diff_netclass_holding_two_nets_marks_a_pair(self, tools, tmp_path):
+        board = _write_multi_net_board(tmp_path / "diff.kicad_pcb", ["USB_DP", "USB_DM"])
+        _write_net_settings(
+            tmp_path,
+            "diff",
+            [
+                {"name": "Default"},
+                {
+                    "name": "USB_DIFF",
+                    "diff_pair_gap": 0.15,
+                    "diff_pair_width": 0.25,
+                },
+            ],
+            [("USB_DIFF", "USB_DP"), ("USB_DIFF", "USB_DM")],
+        )
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["USB_DP"]["pair"] == "USB_DM"
+        assert nets["USB_DP"]["role"] is None
+        assert nets["USB_DP"]["pair_source"] == "netclass"
+        assert nets["USB_DP"]["gap"] == pytest.approx(0.15)
+        assert nets["USB_DP"]["width"] == pytest.approx(0.25)
+
+    def test_both_conventions_agree(self, tools, tmp_path):
+        board = _write_multi_net_board(tmp_path / "agree.kicad_pcb", ["USB_P", "USB_N"])
+        _write_net_settings(
+            tmp_path,
+            "agree",
+            [{"name": "Default"}, {"name": "USB_DIFF"}],
+            [("USB_DIFF", "USB_P"), ("USB_DIFF", "USB_N")],
+        )
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["USB_P"]["pair"] == "USB_N"
+        assert nets["USB_P"]["role"] == "P"
+        assert nets["USB_P"]["pair_source"] == "name+netclass"
+        assert "pair_conflict" not in nets["USB_P"]
+
+    def test_classify_and_pairs_are_independent(self, tools, tmp_path):
+        board = _write_multi_net_board(tmp_path / "both.kicad_pcb", ["USB_P", "USB_N"])
+        _write_net_settings(
+            tmp_path,
+            "both",
+            [{"name": "Default"}, {"name": "USB_DIFF", "diff_pair_gap": 0.1}],
+            [("USB_DIFF", "USB_P"), ("USB_DIFF", "USB_N")],
+        )
+
+        result = _run(tools["list_nets"](pcb_path=board, ctx=None, classify=True, pairs=True))
+
+        nets = {net["name"]: net for net in result["nets"]}
+        assert nets["USB_P"]["netclass"] == "USB_DIFF"
+        assert nets["USB_P"]["type"] == "signal"
+        assert nets["USB_P"]["pair"] == "USB_N"
+        assert nets["USB_P"]["gap"] == pytest.approx(0.1)

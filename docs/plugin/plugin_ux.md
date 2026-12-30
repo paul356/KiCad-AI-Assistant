@@ -23,7 +23,7 @@ The plugin opens as a KiCad action panel (docked or floating) with three zones:
 │    ↳ extract_schematic_netlist  ✓ 32 nets                    │
 │    ↳ search_library_symbols  ✓ "C" → Device:C                │
 │    ↳ add_symbol_to_schematic  ✓ C3 placed at (120, 95)       │
-│    ↳ connect_pins_with_wire  ✓ C3.1 → U1.4                   │
+│    ↳ schematic_apply_wiring_plan ✓ C3.1 → U1.4               │
 │    ↳ add_label_to_schematic   ✓ C3.2 → GND net               │
 │  I added C3 (100nF, Device:C) connected to U1 pin 4 and GND. │
 │  Please review the change in the schematic editor.           │
@@ -33,7 +33,7 @@ The plugin opens as a KiCad action panel (docked or floating) with three zones:
 │  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄    │
 │  14:02:31 extract_schematic_netlist → 32 nets, 8 components  │
 │  14:02:32 add_symbol_to_schematic → C3 at (120, 95)          │
-│  14:02:33 connect_pins_with_wire → C3.1–U1.4                 │
+│  14:02:33 schematic_apply_wiring_plan → C3.1–U1.4           │
 ├──────────────────────────────────────────────────────────────┤
 │  [Reload Schematic]         [Ask something…]  [Send ↩]       │
 └──────────────────────────────────────────────────────────────┘
