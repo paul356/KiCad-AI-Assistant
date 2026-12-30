@@ -217,6 +217,69 @@ def _no_pro_two_pad_board(tmp_path, *, name: str) -> str:
     return board
 
 
+_ROUND_CAP_TRACK_START = (40.0, 30.42338834764832)
+_ROUND_CAP_TRACK_END = (41.0, 31.42338834764832)
+
+
+def _round_cap_points_board(tmp_path, *, name: str, wall: bool = False) -> str:
+    """No-pro board with a round-capped foreign track endpoint near the
+    direct route (or a full-height foreign pad wall when ``wall=True``)."""
+    if wall:
+        extra = [
+            _footprint("WALL", 40.0, 30.0, [_pad("1", 0.0, 0.0, "OBS", size=(2.0, 30.0))]),
+        ]
+    else:
+        extra = [
+            _footprint(
+                "ANCHOR",
+                40.0,
+                30.42338834764832,
+                [_pad("1", 0.0, 0.0, "OBS", size=(0.02, 0.02))],
+            ),
+            _segment(
+                40.0,
+                30.42338834764832,
+                41.0,
+                31.42338834764832,
+                "OBS",
+                width=0.25,
+            ),
+        ]
+    board = _board(
+        tmp_path,
+        nets=[],
+        body=[
+            _footprint("A", 30.0, 30.0, [_pad("1", 0.0, 0.0, "N")]),
+            _footprint("B", 50.0, 30.0, [_pad("1", 0.0, 0.0, "N")]),
+            *extra,
+        ],
+        name=name,
+        edge=(20.0, 20.0, 60.0, 40.0),
+    )
+    Path(board).with_suffix(".kicad_pro").unlink()
+    return board
+
+
+def _min_clearance_to_round_track(
+    result: dict,
+    start: tuple[float, float],
+    end: tuple[float, float],
+    width: float,
+) -> float:
+    """Edge-to-edge distance from result copper to a round-capped track."""
+    from shapely.geometry import LineString
+
+    obstacle = LineString([start, end]).buffer(width / 2.0, cap_style="round", quad_segs=512)
+    distances = [
+        LineString([(seg["x1"], seg["y1"]), (seg["x2"], seg["y2"])])
+        .buffer(seg["width"] / 2.0, cap_style="round", quad_segs=512)
+        .distance(obstacle)
+        for seg in result["segments"]
+    ]
+    assert distances
+    return min(distances)
+
+
 def _set_project_clearance(board: str, clearance: float) -> None:
     pro = Path(board).with_suffix(".kicad_pro")
     data = json.loads(pro.read_text(encoding="utf-8"))
@@ -637,6 +700,53 @@ class TestManualPointsExplicitClearance:
         )
         assert "error" in result, result
         assert "clearance must be a positive finite number" in result["error"]
+        assert _bytes(board) == before
+        assert not os.path.exists(board + ".bak")
+
+
+class TestManualPointsExplicitClearanceRoundCap:
+    """Issue #568: pcb_route_points explicit clearance covers round caps."""
+
+    def test_no_pro_explicit_clearance_enforced_against_track_round_cap(
+        self, tools, tmp_path, isolated_project_search
+    ):
+        board = _round_cap_points_board(tmp_path, name="points_round_cap")
+        assert not Path(board).with_suffix(".kicad_pro").exists()
+        before = _bytes(board)
+        result = _call_points(
+            tools,
+            board,
+            _point(30.0, 30.0),
+            _point(50.0, 30.0),
+            width=0.25,
+            algorithm="pns",
+            clearance=0.2,
+        )
+        assert "error" not in result, result
+        assert result.get("shoved") == []
+        clearance = _min_clearance_to_round_track(
+            result, _ROUND_CAP_TRACK_START, _ROUND_CAP_TRACK_END, 0.25
+        )
+        assert clearance >= 0.2 - 1e-6, result
+        assert _bytes(board) != before
+        assert result["backup_path"] is not None
+
+    def test_impossible_route_fails_structured_and_writes_nothing(
+        self, tools, tmp_path, isolated_project_search
+    ):
+        board = _round_cap_points_board(tmp_path, name="points_round_cap_wall", wall=True)
+        before = _bytes(board)
+        result = _call_points(
+            tools,
+            board,
+            _point(30.0, 30.0),
+            _point(50.0, 30.0),
+            width=0.25,
+            algorithm="pns",
+            clearance=0.2,
+        )
+        assert "error" in result, result
+        assert "No obstacle-avoiding path" in result["error"]
         assert _bytes(board) == before
         assert not os.path.exists(board + ".bak")
 

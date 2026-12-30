@@ -53,6 +53,98 @@ def _track_obs(x: float, y0: float, y1: float, net: str) -> Obstacle:
     )
 
 
+def _expected_round_stadium(x1: float, y1: float, x2: float, y2: float, width: float) -> Polygon:
+    """Independent high-resolution KiCad track capsule for assertions."""
+    return LineString([(x1, y1), (x2, y2)]).buffer(width / 2.0, cap_style="round", quad_segs=512)
+
+
+class TestRoundCappedTrackEndpointClearance:
+    """Issue #568: track obstacles are round-capped stadiums."""
+
+    @staticmethod
+    def _round_track() -> Obstacle:
+        from kcaa.router.world_model import _segment_copper_shape
+
+        return Obstacle(
+            shape=_segment_copper_shape(0.0, 0.43, 1.0, 1.43, 0.25),
+            layers=frozenset({"F.Cu"}),
+            net="N2",
+            kind="track",
+            track_centerline=((0.0, 0.43), (1.0, 1.43)),
+            track_width=0.25,
+        )
+
+    @staticmethod
+    def _expected_round_track() -> Polygon:
+        return _expected_round_stadium(0.0, 0.43, 1.0, 1.43, 0.25)
+
+    def test_engine_routes_clear_of_round_cap_endpoint(self):
+        track = self._round_track()
+        res = route_engine(
+            (-5.0, 0.0),
+            (5.0, 0.0),
+            [track],
+            track_width=0.25,
+            clearance=0.2,
+            max_shove_depth=0,
+            net="N1",
+        )
+        route_copper = LineString(res.path).buffer(0.125, cap_style="round", quad_segs=512)
+        assert route_copper.distance(self._expected_round_track()) >= 0.2 - 1e-6
+
+    def test_shoved_track_clears_round_capped_fixed_track(self):
+        from kcaa.router.world_model import _segment_copper_shape
+
+        # Short segment (length < width) is a fixed solid, parked near the
+        # route endpoint so its round cap constrains the route/pushed copper.
+        fixed_x1, fixed_y1, fixed_x2, fixed_y2 = 8.13, 0.28, 8.27, 0.42
+        fixed = Obstacle(
+            shape=_segment_copper_shape(fixed_x1, fixed_y1, fixed_x2, fixed_y2, 0.25),
+            layers=frozenset({"F.Cu"}),
+            net="N9",
+            kind="track",
+        )
+        expected_fixed = _expected_round_stadium(fixed_x1, fixed_y1, fixed_x2, fixed_y2, 0.25)
+        movable = _track_obs(0, -4, 4, "N2")
+        res = route_engine((-8, 0), (8, 0), [fixed, movable], W, CLR)
+        assert len(res.shoved_tracks) == 1
+        pushed = res.shoved_tracks[0]
+        pushed_copper = LineString(pushed.points).buffer(
+            pushed.width / 2.0, cap_style="round", quad_segs=512
+        )
+        assert pushed_copper.distance(expected_fixed) >= CLR - 1e-6
+        route_copper = LineString(res.path).buffer(W / 2.0, cap_style="round", quad_segs=512)
+        assert route_copper.distance(expected_fixed) >= CLR - 1e-6
+
+    def test_final_copper_audit_rejects_round_cap_violation(self):
+        track = self._round_track()
+        route_copper = LineString([(-5.0, 0.0), (5.0, 0.0)]).buffer(
+            0.125, cap_style="round", quad_segs=512
+        )
+        assert route_copper.distance(self._expected_round_track()) < 0.2
+        with pytest.raises(PnsFailure, match="final DRC audit"):
+            _audit_final_copper(
+                [(-5.0, 0.0), (5.0, 0.0)],
+                0.25,
+                "N1",
+                [track],
+                [],
+                [],
+                set(),
+                0.2,
+            )
+        _audit_final_copper(
+            [(-5.0, 0.0), (5.0, 0.0)],
+            0.25,
+            "N1",
+            [track],
+            [],
+            [],
+            set(),
+            0.15,
+        )
+
+
 class TestRectExtraction:
     def test_horizontal_rect_centerline(self):
         poly = Polygon([(0, -0.1), (20, -0.1), (20, 0.1), (0, 0.1)])
@@ -76,9 +168,16 @@ class TestRectExtraction:
         # 45-degree track from (0,0) to (10,10), width 1: axis-aligned
         # bbox is a square so the original long axis must be recovered
         # from the oriented rect's vertex order.
-        from kcaa.router.world_model import _oriented_rect
-
-        poly = _oriented_rect(0, 0, 10, 10, 1.0)
+        half = 0.5
+        px, py = -half / math.sqrt(2.0), half / math.sqrt(2.0)
+        poly = Polygon(
+            [
+                (px, py),
+                (10.0 + px, 10.0 + py),
+                (10.0 - px, 10.0 - py),
+                (-px, -py),
+            ]
+        )
         med = _rect_medians(poly)
         assert med is not None
         a_long, b_long, long_len, short_len = med

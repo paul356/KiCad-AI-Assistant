@@ -498,6 +498,78 @@ def test_auto_route_pair_routes_without_pro_using_explicit_clearance(
     assert result.segments
 
 
+def _write_round_cap_board(tmp_path: Path) -> str:
+    board = tmp_path / "round_cap_router.kicad_pcb"
+    board.write_text(
+        "(kicad_pcb\n"
+        "\t(version 20260206)\n"
+        '\t(generator "test")\n'
+        "\t(layers\n"
+        '\t\t(0 "F.Cu" signal)\n'
+        '\t\t(31 "B.Cu" signal)\n'
+        '\t\t(44 "Edge.Cuts" user)\n'
+        "\t)\n"
+        '\t(footprint "R" (layer "F.Cu") (at 30.0 30.0 0.0) '
+        '(property "Reference" "R1")\n'
+        '\t\t(pad "1" smd rect (at 0.0 0.0) (size 0.5 0.5) '
+        '(layers "F.Cu" "F.Mask") (net "SIG"))\n'
+        "\t)\n"
+        '\t(footprint "C" (layer "F.Cu") (at 50.0 30.0 0.0) '
+        '(property "Reference" "C1")\n'
+        '\t\t(pad "1" smd rect (at 0.0 0.0) (size 0.5 0.5) '
+        '(layers "F.Cu" "F.Mask") (net "SIG"))\n'
+        "\t)\n"
+        '\t(footprint "ANCHOR" (layer "F.Cu") (at 40.0 30.42338834764832 0.0) '
+        '(property "Reference" "U1")\n'
+        '\t\t(pad "1" smd rect (at 0.0 0.0) (size 0.02 0.02) '
+        '(layers "F.Cu" "F.Mask") (net "OBS"))\n'
+        "\t)\n"
+        "\t(segment (start 40.0 30.42338834764832) "
+        "(end 41.0 31.42338834764832) "
+        '(width 0.25) (layer "F.Cu") (net "OBS"))\n'
+        "\t(gr_rect (start 20.0 20.0) (end 60.0 40.0) "
+        '(stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))\n'
+        ")\n",
+        encoding="utf-8",
+    )
+    return str(board)
+
+
+def test_auto_route_pair_pns_clearance_covers_track_round_cap(
+    tmp_path: Path, isolated_project_search
+) -> None:
+    """Issue #568: the PNS engine and final audit must use round-capped
+    track copper, not a flat-ended rectangle, so a 45-degree track endpoint
+    keeps the full explicit clearance from the new route."""
+    from shapely.geometry import LineString
+
+    board = _write_round_cap_board(tmp_path)
+    req = RouteRequest(
+        pcb_path=board,
+        ref_a="R1",
+        pad_a="1",
+        ref_b="C1",
+        pad_b="1",
+        net="SIG",
+        width=0.25,
+        clearance=0.2,
+        algorithm="pns",
+    )
+    result = auto_route_pair(req)
+    obstacle = LineString([(40.0, 30.42338834764832), (41.0, 31.42338834764832)]).buffer(
+        0.125, cap_style="round", quad_segs=512
+    )
+    clearances = [
+        LineString([(seg.x1, seg.y1), (seg.x2, seg.y2)])
+        .buffer(seg.width / 2.0, cap_style="round", quad_segs=512)
+        .distance(obstacle)
+        for seg in result.segments
+    ]
+    assert result.shoved_tracks == []
+    assert clearances
+    assert min(clearances) >= 0.2 - 1e-6
+
+
 def test_auto_route_pair_uses_explicit_clearance_when_design_rules_section_missing(
     tmp_path: Path, isolated_project_search
 ) -> None:
