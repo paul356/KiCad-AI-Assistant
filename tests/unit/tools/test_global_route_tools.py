@@ -19,7 +19,7 @@ import sexpdata
 from shapely.geometry import LineString, box
 
 from kcaa.router.global_route import _collect_pads, guide_to_waypoints
-from kcaa.router.path_postprocess import OutputSegment, OutputVia
+from kcaa.router.path_postprocess import OutputArc, OutputSegment, OutputVia
 import kcaa.router.router as router_module
 from kcaa.router.router import (
     RouteFailure,
@@ -37,6 +37,7 @@ from tests.unit.router.test_global_route import _write_oversubscribed
 from tests.unit.router.test_steiner_rsmt import (
     _write_branch_steiner_board,
     _write_multilayer_branch_steiner_board,
+    _write_shared_root_steiner_board,
     _write_shove_before_via_branch_steiner_board,
     _write_shove_branch_steiner_board,
     _write_steiner_board,
@@ -2266,6 +2267,135 @@ def _assert_branch_copper_connected(board: str) -> None:
         assert endpoints.count(point) >= 2, f"dangling BR segment endpoint at {point}"
 
 
+def _assert_shared_root_branch_connected(board: str) -> None:
+    root = (68.7, 25.0)
+    assert len(routing_tools.copper_components(board, "TH1_SENSE")) == 1
+    for pad_point in ((62.7, 30.0), (60.0, 25.0), (68.7, 22.0)):
+        assert routing_tools.points_connected(
+            board,
+            "TH1_SENSE",
+            root,
+            pad_point,
+            start_layer="F.Cu",
+            end_layer="F.Cu",
+        )
+    segments = _segments_for_net(load_pcb(board), "TH1_SENSE")
+    assert segments
+    lines = [
+        LineString(
+            [
+                (float(segment["start"][0]), float(segment["start"][1])),
+                (float(segment["end"][0]), float(segment["end"][1])),
+            ]
+        )
+        for segment in segments
+    ]
+    for index, first in enumerate(lines):
+        for second in lines[index + 1 :]:
+            assert first.intersection(second).length <= 1e-3, (
+                f"duplicate/overlapping TH1_SENSE copper: {first.wkt} vs {second.wkt}"
+            )
+    trunk_endpoints = {(68.7, 25.0), (66.0, 25.0)}
+    trunk_hits = 0
+    for segment in segments:
+        endpoints = {
+            (
+                round(float(segment["start"][0]), 6),
+                round(float(segment["start"][1]), 6),
+            ),
+            (
+                round(float(segment["end"][0]), 6),
+                round(float(segment["end"][1]), 6),
+            ),
+        }
+        if endpoints == trunk_endpoints:
+            trunk_hits += 1
+    assert trunk_hits == 1
+
+
+def _stub_staged_leg(
+    sid: str,
+    *,
+    segments=(),
+    arcs=(),
+    vias=(),
+    start=(0.0, 0.0),
+    end=(1.0, 0.0),
+    start_layer: str = "F.Cu",
+    end_layer: str = "F.Cu",
+    via_sites=None,
+    layers_used=None,
+):
+    route_result = SimpleNamespace(
+        segments=list(segments),
+        arcs=list(arcs),
+        vias=list(vias),
+    )
+    if via_sites is not None:
+        route_result.via_sites = via_sites
+    if layers_used is not None:
+        route_result.layers_used = layers_used
+    return SimpleNamespace(
+        sid=sid,
+        route_result=route_result,
+        start_xy=start,
+        end_xy=end,
+        start_layer=start_layer,
+        end_layer=end_layer,
+        layers_used=list(layers_used or ()),
+    )
+
+
+def _arc_xyz(start_deg: float, sweep_deg: float, radius: float = 1.0):
+    def point(angle_deg: float) -> tuple[float, float]:
+        angle = math.radians(angle_deg)
+        return (radius * math.cos(angle), radius * math.sin(angle))
+
+    return point(start_deg), point(start_deg + sweep_deg / 2.0), point(start_deg + sweep_deg)
+
+
+def _clean_board_data_with_legs(board: str, legs) -> list:
+    data = load_pcb(board)
+    clean = [data[0]]
+    for item in data[1:]:
+        if (
+            isinstance(item, list)
+            and item
+            and str(item[0]) in {"footprint", "segment", "arc", "via", "zone"}
+        ):
+            continue
+        clean.append(item)
+    for leg in legs:
+        clean.extend(routing_tools._segment_to_sexp(seg) for seg in leg.route_result.segments)
+        clean.extend(routing_tools._arc_to_sexp(arc) for arc in leg.route_result.arcs)
+        clean.extend(routing_tools._via_to_sexp(via) for via in leg.route_result.vias)
+    return clean
+
+
+def _direct_group_clearance_error(board: str, legs) -> str | None:
+    final_data = _clean_board_data_with_legs(board, legs)
+    return routing_tools._steiner_group_clearance_error(board, legs, final_data, None, 0.2)
+
+
+def _remove_hole_to_hole_rule(board: str) -> None:
+    project_path = Path(board).with_suffix(".kicad_pro")
+    project = json.loads(project_path.read_text(encoding="utf-8"))
+    rules = project["board"]["design_settings"]["rules"]
+    rules.pop("min_hole_to_hole", None)
+    project_path.write_text(json.dumps(project, indent=2) + "\n", encoding="utf-8")
+
+
+def _append_board_nodes(board: str, nodes: str) -> None:
+    path = Path(board)
+    text = path.read_text(encoding="utf-8").rstrip()
+    assert text.endswith(")")
+    path.write_text(text[:-1] + nodes + ")\n", encoding="utf-8")
+
+
+def _append_board_segment(board: str, segment: str) -> None:
+    _append_board_nodes(board, segment)
+
+
 def _stage_group_against_base(
     board: str, plan_id: str
 ) -> tuple[dict, list[str], list[dict], list, list, list]:
@@ -3203,6 +3333,1221 @@ def test_execute_steiner_group_duplicate_same_net_copper_rejected(monkeypatch, t
     assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
     assert _segments_for_net(load_pcb(board), "BR") == []
     assert plan_obj.executed == set()
+
+
+def test_execute_shared_root_steiner_group_writes_trunk_once_and_connects_branch(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    before_bytes = Path(board).read_bytes()
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    assert plan["unrouted"] == []
+    assert len(plan["subnets"]) == 3
+    assert plan["nets"][0]["topology"]["steiner_points"] == [[68.7, 25.0]]
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    expected_ids = [
+        "TH1_SENSE:#steiner.68.7,25.0->J1.2",
+        "TH1_SENSE:#steiner.68.7,25.0->J2.6",
+        "TH1_SENSE:#steiner.68.7,25.0->TH1.2",
+    ]
+    assert group_ids == expected_ids
+    assert [entry["subnet_id"] for entry in plan_obj.entries] == expected_ids
+
+    # The fixture routes two legs through the same 2.7 mm root trunk, which
+    # the pre-#567 combined same-net audit rejected as group overlap.
+    _, _, _, base_data, raw_legs, raw_combined = _stage_group_against_base(board, plan["plan_id"])
+    raw_error = routing_tools._steiner_group_clearance_error(
+        board, raw_legs, raw_combined, base_data, 0.2
+    )
+    assert raw_error is not None
+    assert "combined group clearance check failed" in raw_error
+    assert "duplicate/overlapping same-net track copper" in raw_error
+    assert "overlap 2.7000 mm" in raw_error
+    assert "group legs" in raw_error
+    assert Path(board).read_bytes() == before_bytes
+
+    preflight = _preflight(tools, plan["plan_id"], board)
+    assert preflight["success"] is True, preflight
+    assert preflight["summary"]["total"] == 3
+    assert preflight["summary"]["feasible"] == 3
+    assert preflight["summary"]["blocked"] == 0
+    assert Path(board).read_bytes() == before_bytes
+    assert not Path(board + ".bak").exists()
+
+    save_calls: list[str] = []
+    real_save = routing_tools.save_pcb
+
+    def counted_save(path, data, *args, **kwargs):
+        save_calls.append(str(path))
+        return real_save(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(routing_tools, "save_pcb", counted_save)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is True, result
+    assert result["written"] is True
+    assert result["written_ids"] == result["written_subnets"] == group_ids
+    assert result["failed_ids"] == result["failed_subnets"] == []
+    assert result["skipped_ids"] == result["skipped_subnets"] == []
+    assert [record["subnet_id"] for record in result["results"]] == group_ids
+    assert all(record["status"] == "written" for record in result["results"])
+    assert all(record["segments"] for record in result["results"])
+    assert save_calls == [board]
+    assert plan_obj.executed == set(group_ids)
+    assert result["remaining_ids"] == result["remaining_subnet_ids"] == []
+    assert result["executed_subnet_ids"] == sorted(group_ids)
+    assert result["checkpoint_id"]
+    assert result["board_sha256_before"] == hashlib.sha256(before_bytes).hexdigest()
+    assert result["board_sha256_after"] == _sha256(board)
+    assert result["checkpoint_sha256"] == result["board_sha256_before"]
+    checkpoint_files = list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert len(checkpoint_files) == 1
+
+    _assert_shared_root_branch_connected(board)
+    final_data = load_pcb(board)
+    final_segments = _segments_for_net(final_data, "TH1_SENSE")
+    assert len(final_segments) == 10
+    by_id = {record["subnet_id"]: record for record in result["results"]}
+    assert len(by_id[group_ids[0]]["segments"]) == 7
+    assert len(by_id[group_ids[1]]["segments"]) == 2
+    assert len(by_id[group_ids[2]]["segments"]) == 1
+    trunk_endpoints = {(68.7, 25.0), (66.0, 25.0)}
+
+    def _segment_endpoints(segment: dict) -> set[tuple[float, float]]:
+        return {
+            (round(float(segment["x1"]), 6), round(float(segment["y1"]), 6)),
+            (round(float(segment["x2"]), 6), round(float(segment["y2"]), 6)),
+        }
+
+    assert any(
+        _segment_endpoints(segment) == trunk_endpoints
+        for segment in by_id[group_ids[0]]["segments"]
+    )
+    assert all(
+        (68.7, 25.0) not in _segment_endpoints(segment)
+        for segment in by_id[group_ids[1]]["segments"]
+    )
+    assert sum(len(record["segments"]) for record in result["results"]) == len(final_segments)
+    grouped_drc = _kicad_drc_violations(board, tmp_path)
+    if grouped_drc:
+        for serious in ("clearance", "shorting_items", "tracks_crossing", "copper_clearance"):
+            assert not grouped_drc.get(serious), grouped_drc[serious]
+        for violation in grouped_drc.get("track_dangling", []):
+            descriptions = " ".join(
+                str(item.get("description", "")) for item in violation.get("items", [])
+            )
+            assert "[TH1_SENSE]" not in descriptions, violation
+
+
+def test_execute_shared_root_group_replan_group_and_remaining_execute(tools, tmp_path):
+    board = str(_write_shared_root_steiner_board(tmp_path, solo_nets=True))
+    plan = _plan(
+        board,
+        nets=["TH1_SENSE", "AA_SOLO", "ZZ_SOLO"],
+        options=_options(max_iterations=5),
+    )
+    assert plan["success"] is True, plan
+    assert plan["unrouted"] == []
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    aa_id = "AA_SOLO:SA1.1->SA2.1"
+    zz_id = "ZZ_SOLO:SZ1.1->SZ2.1"
+    assert [entry["subnet_id"] for entry in plan_obj.entries] == [aa_id, *group_ids, zz_id]
+
+    replanned_group = _replan(tools, plan["plan_id"], board, subnet_ids=list(group_ids))
+    assert replanned_group["success"] is True, replanned_group
+    assert set(replanned_group["replanned_subnet_ids"]) == set(group_ids)
+    assert replanned_group["written_ids"] == []
+    assert sorted(replanned_group["remaining_ids"]) == sorted([aa_id, *group_ids, zz_id])
+    preflight_group = _preflight(
+        tools,
+        plan["plan_id"],
+        board,
+        selector={"subnet_ids": list(group_ids)},
+    )
+    assert preflight_group["success"] is True
+    assert preflight_group["summary"]["feasible"] == 3
+
+    group_result = _execute(
+        tools,
+        plan["plan_id"],
+        board,
+        selector={"subnet_ids": list(group_ids)},
+    )
+    assert group_result["success"] is True, group_result
+    assert group_result["written_ids"] == group_result["written_subnets"] == group_ids
+    assert group_result["failed_ids"] == []
+    assert group_result["remaining_ids"] == group_result["remaining_subnet_ids"] == [aa_id, zz_id]
+    assert plan_obj.executed == set(group_ids)
+    _assert_shared_root_branch_connected(board)
+    after_group = load_pcb(board)
+    assert _segments_for_net(after_group, "AA_SOLO") == []
+    assert _segments_for_net(after_group, "ZZ_SOLO") == []
+    board_bytes = Path(board).read_bytes()
+
+    replanned_remaining = _replan(tools, plan["plan_id"], board)
+    assert replanned_remaining["success"] is True, replanned_remaining
+    assert set(replanned_remaining["replanned_subnet_ids"]) == {aa_id, zz_id}
+    assert replanned_remaining["written_ids"] == []
+    assert Path(board).read_bytes() == board_bytes
+    preflight_remaining = _preflight(
+        tools,
+        plan["plan_id"],
+        board,
+        selector={"subnet_ids": [aa_id, zz_id]},
+    )
+    assert preflight_remaining["success"] is True
+    assert preflight_remaining["summary"]["feasible"] == 2
+    remaining = _execute(
+        tools,
+        plan["plan_id"],
+        board,
+        selector={"subnet_ids": [aa_id, zz_id]},
+    )
+    assert remaining["success"] is True, remaining
+    assert remaining["written_ids"] == remaining["written_subnets"] == [aa_id, zz_id]
+    assert remaining["failed_ids"] == []
+    assert remaining["remaining_ids"] == remaining["remaining_subnet_ids"] == []
+    assert plan_obj.executed == set(group_ids) | {aa_id, zz_id}
+    _assert_shared_root_branch_connected(board)
+    after_all = load_pcb(board)
+    assert _segments_for_net(after_all, "AA_SOLO")
+    assert _segments_for_net(after_all, "ZZ_SOLO")
+
+
+def test_execute_shared_root_group_rejects_doubling_back_same_net_overlap(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_backtrack(req, data=None, *, cancel=None):
+        res = real_route(req, data=data, cancel=cancel)
+        if req.ref_b == "J1" and req.pad_b == "2":
+            res.segments = list(res.segments) + [
+                OutputSegment(
+                    x1=66.0,
+                    y1=25.0,
+                    x2=67.0,
+                    y2=25.0,
+                    width=req.width or 0.25,
+                    layer="F.Cu",
+                    net=req.net,
+                )
+            ]
+        return res
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_backtrack)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    assert [record["subnet_id"] for record in result["results"]] == group_ids
+    for record in result["results"]:
+        assert record["status"] == "route-failure"
+        assert record["reason_code"] == "clearance_violation"
+        assert record["failure_category"] == "clearance_violation"
+        assert record["failure_group"] == "clearance_violation"
+        assert record["failure_kind"] == "group-clearance-violation"
+        assert "duplicate/overlapping same-net track copper" in record["reason"]
+        assert "no leg of this branch was written" in record["reason"]
+        assert record["suggested_action"]
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+    assert result["checkpoint_id"] is None
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
+def test_execute_shared_root_group_rejects_injected_duplicate_same_net_copper(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_duplicate_segment(req, data=None, *, cancel=None):
+        res = real_route(req, data=data, cancel=cancel)
+        if req.ref_b == "TH1" and req.pad_b == "2" and res.segments:
+            res.segments = list(res.segments) + [res.segments[-1]]
+        return res
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_duplicate_segment)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    assert [record["subnet_id"] for record in result["results"]] == group_ids
+    for record in result["results"]:
+        assert record["status"] == "route-failure"
+        assert record["reason_code"] == "clearance_violation"
+        assert record["failure_kind"] == "group-clearance-violation"
+        assert "duplicate/overlapping same-net track copper" in record["reason"]
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+    assert result["checkpoint_id"] is None
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
+def test_execute_shared_root_group_rejects_foreign_net_collision(monkeypatch, tools, tmp_path):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_foreign_collision(req, data=None, *, cancel=None):
+        res = real_route(req, data=data, cancel=cancel)
+        if req.ref_b == "TH1" and req.pad_b == "2":
+            res.segments = list(res.segments) + [
+                OutputSegment(
+                    x1=68.7,
+                    y1=25.0,
+                    x2=68.7,
+                    y2=22.0,
+                    width=0.25,
+                    layer="F.Cu",
+                    net="FOREIGN_INJECTED",
+                )
+            ]
+        return res
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_foreign_collision)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    for record in result["results"]:
+        assert record["status"] == "route-failure"
+        assert record["reason_code"] == "clearance_violation"
+        assert record["failure_kind"] == "group-clearance-violation"
+        assert "foreign track (net FOREIGN_INJECTED)" in record["reason"]
+    assert Path(board).read_bytes() == before
+    assert not Path(board + ".bak").exists()
+    assert result["checkpoint_id"] is None
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
+def test_execute_shared_root_group_trims_despite_degenerate_route_segments(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_degenerate_segments(req, data=None, *, cancel=None):
+        res = real_route(req, data=data, cancel=cancel)
+        if (req.ref_b, req.pad_b) in {("J2", "6"), ("TH1", "2")}:
+            width = req.width or 0.25
+            res.segments = list(res.segments) + [
+                OutputSegment(
+                    68.7,
+                    25.0,
+                    68.7,
+                    25.0,
+                    width,
+                    "F.Cu",
+                    req.net,
+                ),
+                OutputSegment(
+                    68.7,
+                    25.0,
+                    68.7005,
+                    25.0,
+                    width,
+                    "F.Cu",
+                    req.net,
+                ),
+            ]
+        return res
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_degenerate_segments)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is True, result
+    assert result["written_ids"] == group_ids
+    assert plan_obj.executed == set(group_ids)
+    by_id = {record["subnet_id"]: record for record in result["results"]}
+    assert len(by_id[group_ids[1]]["segments"]) == 2
+    for record in result["results"]:
+        for segment in record["segments"]:
+            assert (
+                math.hypot(
+                    float(segment["x2"]) - float(segment["x1"]),
+                    float(segment["y2"]) - float(segment["y1"]),
+                )
+                > 1e-3
+            )
+    final_segments = _segments_for_net(load_pcb(board), "TH1_SENSE")
+    assert len(final_segments) == 10
+    for segment in final_segments:
+        assert (
+            math.hypot(
+                float(segment["end"][0]) - float(segment["start"][0]),
+                float(segment["end"][1]) - float(segment["start"][1]),
+            )
+            > 1e-3
+        )
+    _assert_shared_root_branch_connected(board)
+
+
+def test_execute_shared_root_group_rejects_duplicate_via_on_shared_trunk(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    _remove_hole_to_hole_rule(board)
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    target_sid = group_ids[0]
+    real_corridor = routing_tools._safe_soft_corridor_payload
+
+    def allow_two_vias(entry, map_payload):
+        payload = real_corridor(entry, map_payload)
+        if payload is not None and str(entry.get("subnet_id")) == target_sid:
+            payload = dict(payload)
+            payload["via_budget"] = 2
+        return payload
+
+    monkeypatch.setattr(routing_tools, "_safe_soft_corridor_payload", allow_two_vias)
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_duplicate_via(req, data=None, *, cancel=None):
+        res = real_route(req, data=data, cancel=cancel)
+        if req.ref_b == "J1" and req.pad_b == "2":
+            res.vias = [
+                OutputVia(
+                    x=68.7,
+                    y=25.0,
+                    diameter=0.6,
+                    drill=0.3,
+                    layers=("F.Cu", "B.Cu"),
+                    net=req.net,
+                ),
+                OutputVia(
+                    x=68.7,
+                    y=25.0,
+                    diameter=0.6,
+                    drill=0.3,
+                    layers=("F.Cu", "B.Cu"),
+                    net=req.net,
+                ),
+            ]
+        return res
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_duplicate_via)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    for record in result["results"]:
+        assert record["status"] == "route-failure"
+        assert record["reason_code"] == "clearance_violation"
+        assert record["failure_kind"] == "group-clearance-violation"
+        assert "duplicate same-net via copper" in record["reason"]
+        assert "no leg of this branch was written" in record["reason"]
+    assert result["checkpoint_id"] is None
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
+def test_execute_shared_root_group_rejects_fully_covered_duplicate_leg(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    before = Path(board).read_bytes()
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_duplicate_leg(req, data=None, *, cancel=None):
+        res = real_route(req, data=data, cancel=cancel)
+        if req.ref_b == "J2" and req.pad_b == "6":
+            width = req.width or 0.25
+            res.segments = [
+                OutputSegment(
+                    68.7,
+                    25.0,
+                    66.0,
+                    25.0,
+                    width,
+                    "F.Cu",
+                    req.net,
+                )
+            ]
+            res.arcs = []
+            res.vias = []
+            res.start = (68.7, 25.0)
+            res.end = (66.0, 25.0)
+            res.moved_pairs = []
+        return res
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_duplicate_leg)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    for record in result["results"]:
+        assert record["status"] == "route-failure"
+        assert record["reason_code"] == "clearance_violation"
+        assert record["failure_kind"] == "group-clearance-violation"
+        assert "overlap 2.7000 mm" in record["reason"]
+    assert Path(board).read_bytes() == before
+    assert result["checkpoint_id"] is None
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
+def test_execute_shared_root_group_rejects_base_same_net_overlap(tools, tmp_path):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    _append_board_segment(
+        board,
+        '\t(segment (start 68.7 23) (end 68.7 24) (width 0.25) (layer "F.Cu") (net "TH1_SENSE"))\n',
+    )
+    before = Path(board).read_bytes()
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    for record in result["results"]:
+        assert record["status"] == "route-failure"
+        assert record["reason_code"] == "clearance_violation"
+        assert record["failure_kind"] == "group-clearance-violation"
+        assert "group leg vs existing copper" in record["reason"]
+        assert "overlap 1.0000 mm" in record["reason"]
+    assert Path(board).read_bytes() == before
+    assert result["checkpoint_id"] is None
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+
+
+@pytest.mark.parametrize("with_base_copper", [False, True])
+def test_execute_shared_root_group_rejects_leg_emptied_by_degenerate_pruning(
+    monkeypatch, tools, tmp_path, with_base_copper
+):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    if with_base_copper:
+        _append_board_nodes(
+            board,
+            "".join(
+                [
+                    "\t(segment (start 68.7 25.0) (end 62.7 30.0) (width 0.25) "
+                    '(layer "B.Cu") (net "TH1_SENSE"))\n',
+                    "\t(via (at 68.7 25.0) (size 0.6) (drill 0.3) "
+                    '(layers "F.Cu" "B.Cu") (net "TH1_SENSE"))\n',
+                    "\t(via (at 62.7 30.0) (size 0.6) (drill 0.3) "
+                    '(layers "F.Cu" "B.Cu") (net "TH1_SENSE"))\n',
+                ]
+            ),
+        )
+    before = Path(board).read_bytes()
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_empty_j1(req, data=None, *, cancel=None):
+        width = req.width or 0.25
+        if req.ref_b == "J1" and req.pad_b == "2":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 68.7, 25.0, width, "F.Cu", req.net),
+                ],
+                start=(68.7, 25.0),
+                end=(62.7, 30.0),
+                layers_used=["F.Cu"],
+                algorithm="pns",
+            )
+        if req.ref_b == "J2" and req.pad_b == "6":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 60.0, 25.0, width, "F.Cu", req.net),
+                ],
+                start=(68.7, 25.0),
+                end=(60.0, 25.0),
+                layers_used=["F.Cu"],
+                algorithm="pns",
+            )
+        if req.ref_b == "TH1" and req.pad_b == "2":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 68.7, 22.0, width, "F.Cu", req.net),
+                ],
+                start=(68.7, 25.0),
+                end=(68.7, 22.0),
+                layers_used=["F.Cu"],
+                algorithm="pns",
+            )
+        return real_route(req, data=data, cancel=cancel)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_empty_j1)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is False
+    assert result["written"] is False
+    assert result["written_ids"] == result["written_subnets"] == []
+    assert result["failed_ids"] == result["failed_subnets"] == group_ids
+    assert result["checkpoint_id"] is None
+    assert Path(board).read_bytes() == before
+    assert not list(Path(board).with_name("route-checkpoints").rglob("*.json"))
+    assert plan_obj.executed == set()
+    by_id = {record["subnet_id"]: record for record in result["results"]}
+    primary = by_id[group_ids[0]]
+    assert primary["status"] == "route-failure"
+    assert primary["reason_code"] == "steiner_branch_aborted"
+    assert primary["failure_kind"] == "steiner-branch-empty-leg"
+    assert "produced no usable copper" in primary["reason"]
+    assert "no leg of this branch was written" in primary["reason"]
+    for sibling_id in group_ids[1:]:
+        sibling = by_id[sibling_id]
+        assert sibling["status"] == "route-failure"
+        assert sibling["reason_code"] == "steiner_branch_aborted"
+        assert sibling["failure_kind"] == "steiner-branch-aborted"
+        assert group_ids[0] in sibling["reason"]
+
+
+def test_execute_shared_root_group_trimmed_via_metadata_stays_consistent(
+    monkeypatch, tools, tmp_path
+):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    plan = _plan(board, nets=["TH1_SENSE"], options=_options(max_iterations=5))
+    assert plan["success"] is True, plan
+    plan_obj, group_ids = _branch_group_details(plan["plan_id"])
+    real_corridor = routing_tools._safe_soft_corridor_payload
+
+    def allow_b_cu(entry, map_payload):
+        payload = real_corridor(entry, map_payload)
+        if payload is not None:
+            payload = dict(payload)
+            allowed = list(payload.get("allowed_layers", []))
+            if "B.Cu" not in allowed:
+                allowed.append("B.Cu")
+            payload["allowed_layers"] = allowed
+            payload["via_budget"] = max(int(payload.get("via_budget", 0)), 2)
+        return payload
+
+    monkeypatch.setattr(routing_tools, "_safe_soft_corridor_payload", allow_b_cu)
+    monkeypatch.setattr(routing_tools, "_route_outside_guide", lambda *args, **kwargs: None)
+
+    def fake_check_vias(pcb_path, vias, *, edge_clearance_mm=None, cancel=None, data=None):
+        return []
+
+    monkeypatch.setattr(routing_tools, "check_vias", fake_check_vias)
+    root = (68.7, 25.0)
+    root_via = OutputVia(68.7, 25.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "TH1_SENSE")
+    root_site = {"pos": [68.7, 25.0], "to_layer": "B.Cu"}
+    real_route = routing_tools.auto_route_pair
+
+    def route_with_root_via(req, data=None, *, cancel=None):
+        width = req.width or 0.25
+        if req.ref_b == "J1" and req.pad_b == "2":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 66.0, 25.0, width, "B.Cu", req.net),
+                    OutputSegment(66.0, 25.0, 65.5, 25.5, width, "B.Cu", req.net),
+                    OutputSegment(65.5, 25.5, 64.5, 26.5, width, "B.Cu", req.net),
+                    OutputSegment(64.5, 26.5, 63.5, 27.5, width, "F.Cu", req.net),
+                    OutputSegment(63.5, 27.5, 63.5, 30.2, width, "F.Cu", req.net),
+                    OutputSegment(63.5, 30.2, 63.2, 30.5, width, "F.Cu", req.net),
+                    OutputSegment(63.2, 30.5, 62.7, 30.0, width, "F.Cu", req.net),
+                ],
+                vias=[
+                    root_via,
+                    OutputVia(64.5, 26.5, 0.6, 0.3, ("F.Cu", "B.Cu"), req.net),
+                ],
+                via_sites=[
+                    root_site,
+                    {"pos": [64.5, 26.5], "to_layer": "F.Cu"},
+                ],
+                start=root,
+                end=(62.7, 30.0),
+                layers_used=["F.Cu", "B.Cu", "F.Cu"],
+                algorithm="pns",
+            )
+        if req.ref_b == "J2" and req.pad_b == "6":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 66.0, 25.0, width, "B.Cu", req.net),
+                    OutputSegment(66.0, 25.0, 65.5, 25.5, width, "B.Cu", req.net),
+                    OutputSegment(65.5, 25.5, 60.5, 25.5, width, "B.Cu", req.net),
+                    OutputSegment(60.5, 25.5, 60.0, 25.0, width, "F.Cu", req.net),
+                ],
+                vias=[
+                    OutputVia(68.7, 25.0, 0.6, 0.3, ("F.Cu", "B.Cu"), req.net),
+                    OutputVia(60.5, 25.5, 0.6, 0.3, ("F.Cu", "B.Cu"), req.net),
+                ],
+                via_sites=[
+                    {"pos": [68.7, 25.0], "to_layer": "B.Cu"},
+                    {"pos": [60.5, 25.5], "to_layer": "F.Cu"},
+                ],
+                start=root,
+                end=(60.0, 25.0),
+                layers_used=["F.Cu", "B.Cu", "F.Cu"],
+                algorithm="pns",
+            )
+        if req.ref_b == "TH1" and req.pad_b == "2":
+            return RouteResult(
+                segments=[
+                    OutputSegment(68.7, 25.0, 68.7, 22.0, width, "F.Cu", req.net),
+                ],
+                start=root,
+                end=(68.7, 22.0),
+                layers_used=["F.Cu"],
+                algorithm="pns",
+            )
+        return real_route(req, data=data, cancel=cancel)
+
+    monkeypatch.setattr(routing_tools, "auto_route_pair", route_with_root_via)
+    result = _execute(tools, plan["plan_id"], board)
+    assert result["success"] is True, result
+    assert result["written_ids"] == result["written_subnets"] == group_ids
+    assert plan_obj.executed == set(group_ids)
+    by_id = {record["subnet_id"]: record for record in result["results"]}
+    j1 = by_id[group_ids[0]]
+    j2 = by_id[group_ids[1]]
+    th1 = by_id[group_ids[2]]
+    assert j1["layers_used"] == ["F.Cu", "B.Cu", "F.Cu"]
+    assert len(j1["vias"]) == 2
+    assert j1["via_sites"] == [
+        {"pos": [68.7, 25.0], "to_layer": "B.Cu"},
+        {"pos": [64.5, 26.5], "to_layer": "F.Cu"},
+    ]
+    assert len(j2["segments"]) == 2
+    assert [(via["x"], via["y"]) for via in j2["vias"]] == [(60.5, 25.5)]
+    assert j2["via_sites"] == [{"pos": [60.5, 25.5], "to_layer": "F.Cu"}]
+    assert j2["layers_used"] == ["B.Cu", "F.Cu"]
+    assert th1["layers_used"] == ["F.Cu"]
+    assert th1["vias"] == []
+    assert th1["via_sites"] == []
+    for record in result["results"]:
+        assert len(record["vias"]) == len(record["via_sites"])
+    assert len(_vias_for_net(load_pcb(board), "TH1_SENSE")) == 3
+
+
+def test_steiner_route_path_steps_skips_degenerate_steps_and_rejects_ambiguous_graphs():
+    route = SimpleNamespace(
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N"),
+            OutputSegment(2.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N"),
+            OutputSegment(2.0, 0.0, 2.0005, 0.0, 0.25, "F.Cu", "N"),
+            OutputSegment(2.0005, 0.0, 2.0, 2.0, 0.25, "F.Cu", "N"),
+        ],
+        arcs=[OutputArc((2.0, 2.0), (2.0, 2.0), (2.0, 2.0), 0.25, "F.Cu", "N")],
+        vias=[],
+    )
+    steps = routing_tools._steiner_route_path_steps(route, (0.0, 0.0), (2.0, 2.0), "F.Cu", "F.Cu")
+    assert steps is not None
+    assert len(steps) == 2
+    assert all(step.kind == "segment" and step.length > 1e-3 for step in steps)
+
+    all_degenerate = SimpleNamespace(
+        segments=[OutputSegment(0.0, 0.0, 0.0, 0.0, 0.25, "F.Cu", "N")],
+        arcs=[OutputArc((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), 0.25, "F.Cu", "N")],
+        vias=[],
+    )
+    assert (
+        routing_tools._steiner_route_path_steps(
+            all_degenerate, (0.0, 0.0), (4.0, 0.0), "F.Cu", "F.Cu"
+        )
+        is None
+    )
+
+    branched = SimpleNamespace(
+        segments=[
+            OutputSegment(0.0, 0.0, 1.0, 0.0, 0.25, "F.Cu", "N"),
+            OutputSegment(1.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N"),
+            OutputSegment(1.0, 0.0, 1.0, 2.0, 0.25, "F.Cu", "N"),
+        ],
+        arcs=[],
+        vias=[],
+    )
+    assert (
+        routing_tools._steiner_route_path_steps(branched, (0.0, 0.0), (2.0, 0.0), "F.Cu", "F.Cu")
+        is None
+    )
+
+    self_overlap = SimpleNamespace(
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N"),
+            OutputSegment(2.0, 0.0, 1.0, 0.0, 0.25, "F.Cu", "N"),
+            OutputSegment(1.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N"),
+        ],
+        arcs=[],
+        vias=[],
+    )
+    assert (
+        routing_tools._steiner_route_path_steps(
+            self_overlap, (0.0, 0.0), (2.0, 0.0), "F.Cu", "F.Cu"
+        )
+        is None
+    )
+
+    ambiguous = SimpleNamespace(
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N"),
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N"),
+        ],
+        arcs=[],
+        vias=[],
+    )
+    assert (
+        routing_tools._steiner_route_path_steps(ambiguous, (0.0, 0.0), (2.0, 0.0), "F.Cu", "F.Cu")
+        is None
+    )
+
+
+def test_shared_root_trimmer_crops_partial_reverse_and_wrapped_arcs():
+    new_start, new_mid, new_end = _arc_xyz(0.0, 90.0)
+    root = ("N_ARC", "F.Cu", new_start[0], new_start[1])
+    existing_start, existing_mid, existing_end = _arc_xyz(45.0, -45.0)
+    existing = _stub_staged_leg(
+        "existing",
+        arcs=[OutputArc(existing_start, existing_mid, existing_end, 0.25, "F.Cu", "N_ARC")],
+        start=existing_start,
+        end=existing_end,
+    )
+    new = _stub_staged_leg(
+        "new",
+        arcs=[OutputArc(new_start, new_mid, new_end, 0.25, "F.Cu", "N_ARC")],
+        start=new_start,
+        end=new_end,
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        new,
+        [existing],
+        {"new": [(root, "from")], "existing": [(root, "from")]},
+        {root: {"new", "existing"}},
+    )
+    assert len(new.route_result.arcs) == 1
+    cropped = new.route_result.arcs[0]
+    expected_start, expected_mid, expected_end = _arc_xyz(45.0, 45.0)
+    assert cropped.start == pytest.approx(expected_start, abs=1e-6)
+    assert cropped.mid == pytest.approx(expected_mid, abs=1e-6)
+    assert cropped.end == pytest.approx(expected_end, abs=1e-6)
+
+    wrap_start, wrap_mid, wrap_end = _arc_xyz(350.0, 60.0)
+    wrap_root = ("N_WRAP", "F.Cu", wrap_start[0], wrap_start[1])
+    existing_arcs = []
+    for arc_start_deg, arc_sweep_deg in ((340.0, 20.0), (0.0, 10.0)):
+        arc_start, arc_mid, arc_end = _arc_xyz(arc_start_deg, arc_sweep_deg)
+        existing_arcs.append(OutputArc(arc_start, arc_mid, arc_end, 0.25, "F.Cu", "N_WRAP"))
+    existing_wrap = _stub_staged_leg(
+        "existing_wrap",
+        arcs=existing_arcs,
+        start=wrap_start,
+        end=wrap_end,
+    )
+    new_wrap = _stub_staged_leg(
+        "new_wrap",
+        arcs=[OutputArc(wrap_start, wrap_mid, wrap_end, 0.25, "F.Cu", "N_WRAP")],
+        start=wrap_start,
+        end=wrap_end,
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        new_wrap,
+        [existing_wrap],
+        {
+            "new_wrap": [(wrap_root, "from")],
+            "existing_wrap": [(wrap_root, "from")],
+        },
+        {wrap_root: {"new_wrap", "existing_wrap"}},
+    )
+    assert len(new_wrap.route_result.arcs) == 1
+    cropped_wrap = new_wrap.route_result.arcs[0]
+    expected_start, expected_mid, expected_end = _arc_xyz(10.0, 40.0)
+    assert cropped_wrap.start == pytest.approx(expected_start, abs=1e-6)
+    assert cropped_wrap.mid == pytest.approx(expected_mid, abs=1e-6)
+    assert cropped_wrap.end == pytest.approx(expected_end, abs=1e-6)
+
+
+def test_shared_root_trimmer_does_not_trim_width_mismatch_or_non_shared_roots(tmp_path):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    root = ("N_WIDTH", "F.Cu", 0.0, 0.0)
+    existing = _stub_staged_leg(
+        "existing",
+        segments=[OutputSegment(0.0, 0.0, 4.0, 0.0, 0.3, "F.Cu", "N_WIDTH")],
+        start=(0.0, 0.0),
+        end=(4.0, 0.0),
+    )
+    new = _stub_staged_leg(
+        "new",
+        segments=[
+            OutputSegment(0.0, 0.0, 4.0, 0.0, 0.25, "F.Cu", "N_WIDTH"),
+            OutputSegment(4.0, 0.0, 4.0, 3.0, 0.25, "F.Cu", "N_WIDTH"),
+        ],
+        start=(0.0, 0.0),
+        end=(4.0, 3.0),
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        new,
+        [existing],
+        {"new": [(root, "from")], "existing": [(root, "from")]},
+        {root: {"new", "existing"}},
+    )
+    assert len(new.route_result.segments) == 2
+    error = _direct_group_clearance_error(board, [existing, new])
+    assert error is not None
+    assert "group legs" in error
+    assert "overlap 4.0000 mm" in error
+
+    non_shared_existing = _stub_staged_leg(
+        "non_shared_existing",
+        segments=[OutputSegment(10.0, 0.0, 14.0, 0.0, 0.25, "F.Cu", "N_NS")],
+        start=(10.0, 0.0),
+        end=(14.0, 0.0),
+    )
+    non_shared_new = _stub_staged_leg(
+        "non_shared_new",
+        segments=[
+            OutputSegment(10.0, 0.0, 14.0, 0.0, 0.25, "F.Cu", "N_NS"),
+            OutputSegment(14.0, 0.0, 14.0, 3.0, 0.25, "F.Cu", "N_NS"),
+        ],
+        start=(10.0, 0.0),
+        end=(14.0, 3.0),
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        non_shared_new, [non_shared_existing], {}, {}
+    )
+    assert len(non_shared_new.route_result.segments) == 2
+    error = _direct_group_clearance_error(board, [non_shared_existing, non_shared_new])
+    assert error is not None
+    assert "overlap 4.0000 mm" in error
+
+
+def test_shared_root_trimmer_rejects_partial_divergence_and_full_duplicate_overlaps(tmp_path):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+
+    part_root = ("N_PART", "F.Cu", 0.0, 0.0)
+    part_existing = _stub_staged_leg(
+        "part_existing",
+        segments=[OutputSegment(2.0, 0.0, 5.0, 0.0, 0.25, "F.Cu", "N_PART")],
+        start=(2.0, 0.0),
+        end=(5.0, 0.0),
+    )
+    part_new = _stub_staged_leg(
+        "part_new",
+        segments=[
+            OutputSegment(0.0, 0.0, 1.0, 0.0, 0.25, "F.Cu", "N_PART"),
+            OutputSegment(1.0, 0.0, 5.0, 0.0, 0.25, "F.Cu", "N_PART"),
+        ],
+        start=(0.0, 0.0),
+        end=(5.0, 0.0),
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        part_new,
+        [part_existing],
+        {"part_new": [(part_root, "from")], "part_existing": [(part_root, "from")]},
+        {part_root: {"part_new", "part_existing"}},
+    )
+    assert len(part_new.route_result.segments) == 2
+    error = _direct_group_clearance_error(board, [part_existing, part_new])
+    assert error is not None
+    assert "overlap 3.0000 mm" in error
+
+    div_root = ("N_DIV", "F.Cu", 0.0, 0.0)
+    div_existing = _stub_staged_leg(
+        "div_existing",
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N_DIV"),
+            OutputSegment(2.0, 0.0, 4.0, 0.0, 0.25, "F.Cu", "N_DIV"),
+            OutputSegment(4.0, 0.0, 4.0, 2.0, 0.25, "F.Cu", "N_DIV"),
+            OutputSegment(4.0, 2.0, 6.0, 2.0, 0.25, "F.Cu", "N_DIV"),
+        ],
+        start=(0.0, 0.0),
+        end=(6.0, 2.0),
+    )
+    div_new = _stub_staged_leg(
+        "div_new",
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N_DIV"),
+            OutputSegment(2.0, 0.0, 2.0, 2.0, 0.25, "F.Cu", "N_DIV"),
+            OutputSegment(2.0, 2.0, 4.0, 2.0, 0.25, "F.Cu", "N_DIV"),
+            OutputSegment(4.0, 2.0, 6.0, 2.0, 0.25, "F.Cu", "N_DIV"),
+        ],
+        start=(0.0, 0.0),
+        end=(6.0, 2.0),
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        div_new,
+        [div_existing],
+        {"div_new": [(div_root, "from")], "div_existing": [(div_root, "from")]},
+        {div_root: {"div_new", "div_existing"}},
+    )
+    assert len(div_new.route_result.segments) == 3
+    assert all(
+        not (
+            round(seg.x1, 6) == 0.0
+            and round(seg.y1, 6) == 0.0
+            and round(seg.x2, 6) == 2.0
+            and round(seg.y2, 6) == 0.0
+        )
+        for seg in div_new.route_result.segments
+    )
+    error = _direct_group_clearance_error(board, [div_existing, div_new])
+    assert error is not None
+    assert "overlap 2.0000 mm" in error
+
+    full_root = ("N_FULL", "F.Cu", 0.0, 0.0)
+    full_segments = [
+        OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N_FULL"),
+        OutputSegment(2.0, 0.0, 2.0, 2.0, 0.25, "F.Cu", "N_FULL"),
+    ]
+    full_existing = _stub_staged_leg(
+        "full_existing",
+        segments=full_segments,
+        start=(0.0, 0.0),
+        end=(2.0, 2.0),
+    )
+    full_new = _stub_staged_leg(
+        "full_new",
+        segments=full_segments,
+        start=(0.0, 0.0),
+        end=(2.0, 2.0),
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        full_new,
+        [full_existing],
+        {"full_new": [(full_root, "from")], "full_existing": [(full_root, "from")]},
+        {full_root: {"full_new", "full_existing"}},
+    )
+    assert len(full_new.route_result.segments) == 2
+    error = _direct_group_clearance_error(board, [full_existing, full_new])
+    assert error is not None
+    assert "overlap 2.0000 mm" in error
+
+
+def test_steiner_group_clearance_audit_characterizes_point_contacts(tmp_path):
+    board = str(_write_shared_root_steiner_board(tmp_path))
+    point_contacts = _stub_staged_leg(
+        "point_contacts",
+        segments=[
+            OutputSegment(30.0, 30.0, 34.0, 30.0, 0.25, "F.Cu", "N_POINT"),
+            OutputSegment(32.0, 28.0, 32.0, 32.0, 0.25, "F.Cu", "N_POINT"),
+            OutputSegment(30.0, 40.0, 34.0, 40.0, 0.25, "F.Cu", "N_POINT"),
+            OutputSegment(32.0, 40.0, 32.0, 44.0, 0.25, "F.Cu", "N_POINT"),
+        ],
+        start=(30.0, 30.0),
+        end=(32.0, 44.0),
+    )
+    assert _direct_group_clearance_error(board, [point_contacts]) is None
+
+    collinear_overlap = _stub_staged_leg(
+        "collinear_overlap",
+        segments=[
+            OutputSegment(30.0, 30.0, 34.0, 30.0, 0.25, "F.Cu", "N_POINT"),
+            OutputSegment(32.0, 30.0, 36.0, 30.0, 0.25, "F.Cu", "N_POINT"),
+        ],
+        start=(30.0, 30.0),
+        end=(36.0, 30.0),
+    )
+    error = _direct_group_clearance_error(board, [collinear_overlap])
+    assert error is not None
+    assert "overlap 2.0000 mm" in error
+
+
+def test_steiner_vias_identical_requires_net_position_size_drill_and_layers():
+    base = OutputVia(0.0, 0.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "N")
+    assert routing_tools._steiner_vias_identical(
+        base, OutputVia(0.0, 0.0, 0.6, 0.3, ("B.Cu", "F.Cu"), "N")
+    )
+    for other in (
+        OutputVia(0.1, 0.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "N"),
+        OutputVia(0.0, 0.1, 0.6, 0.3, ("F.Cu", "B.Cu"), "N"),
+        OutputVia(0.0, 0.0, 0.7, 0.3, ("F.Cu", "B.Cu"), "N"),
+        OutputVia(0.0, 0.0, 0.6, 0.4, ("F.Cu", "B.Cu"), "N"),
+        OutputVia(0.0, 0.0, 0.6, 0.3, ("F.Cu", "In1.Cu"), "N"),
+        OutputVia(0.0, 0.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "M"),
+    ):
+        assert not routing_tools._steiner_vias_identical(base, other)
+
+
+def test_shared_root_trimmer_dedupes_root_via_and_shared_arc():
+    def _leg(
+        sid: str,
+        *,
+        segments,
+        arcs=(),
+        vias=(),
+        end,
+        end_layer: str = "F.Cu",
+    ):
+        return SimpleNamespace(
+            sid=sid,
+            route_result=SimpleNamespace(
+                segments=list(segments),
+                arcs=list(arcs),
+                vias=list(vias),
+            ),
+            start_xy=(0.0, 0.0),
+            end_xy=end,
+            start_layer="F.Cu",
+            end_layer=end_layer,
+        )
+
+    via_root = ("N_VIA", "F.Cu", 0.0, 0.0)
+    via_leg1 = _leg(
+        "via1",
+        segments=[
+            OutputSegment(0.0, 0.0, 4.0, 0.0, 0.25, "B.Cu", "N_VIA"),
+            OutputSegment(4.0, 0.0, 6.0, 1.0, 0.25, "B.Cu", "N_VIA"),
+        ],
+        vias=[OutputVia(0.0, 0.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "N_VIA")],
+        end=(6.0, 1.0),
+        end_layer="B.Cu",
+    )
+    via_leg2 = _leg(
+        "via2",
+        segments=[
+            OutputSegment(0.0, 0.0, 4.0, 0.0, 0.25, "B.Cu", "N_VIA"),
+            OutputSegment(4.0, 0.0, 4.0, 3.0, 0.25, "B.Cu", "N_VIA"),
+        ],
+        vias=[OutputVia(0.0, 0.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "N_VIA")],
+        end=(4.0, 3.0),
+        end_layer="B.Cu",
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        via_leg2,
+        [via_leg1],
+        {"via1": [(via_root, "from")], "via2": [(via_root, "from")]},
+        {via_root: {"via1", "via2"}},
+    )
+    assert via_leg2.route_result.vias == []
+    assert len(via_leg2.route_result.segments) == 1
+    remaining = via_leg2.route_result.segments[0]
+    assert (round(remaining.x1, 6), round(remaining.y1, 6)) == (4.0, 0.0)
+    assert (round(remaining.x2, 6), round(remaining.y2, 6)) == (4.0, 3.0)
+
+    arc_root = ("N_ARC", "F.Cu", 0.0, 0.0)
+    arc_leg1 = _leg(
+        "arc1",
+        segments=[
+            OutputSegment(0.0, 0.0, 1.0, 0.0, 0.25, "F.Cu", "N_ARC"),
+            OutputSegment(2.0, 0.0, 6.0, 1.0, 0.25, "F.Cu", "N_ARC"),
+        ],
+        arcs=[OutputArc((1.0, 0.0), (1.5, 0.5), (2.0, 0.0), 0.25, "F.Cu", "N_ARC")],
+        end=(6.0, 1.0),
+    )
+    arc_leg2 = _leg(
+        "arc2",
+        segments=[
+            OutputSegment(0.0, 0.0, 1.0, 0.0, 0.25, "F.Cu", "N_ARC"),
+            OutputSegment(2.0, 0.0, 2.0, 4.0, 0.25, "F.Cu", "N_ARC"),
+        ],
+        arcs=[OutputArc((1.0, 0.0), (1.5, 0.5), (2.0, 0.0), 0.25, "F.Cu", "N_ARC")],
+        end=(2.0, 4.0),
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        arc_leg2,
+        [arc_leg1],
+        {"arc1": [(arc_root, "from")], "arc2": [(arc_root, "from")]},
+        {arc_root: {"arc1", "arc2"}},
+    )
+    assert arc_leg2.route_result.arcs == []
+    assert len(arc_leg2.route_result.segments) == 1
+    remaining = arc_leg2.route_result.segments[0]
+    assert (round(remaining.x1, 6), round(remaining.y1, 6)) == (2.0, 0.0)
+    assert (round(remaining.x2, 6), round(remaining.y2, 6)) == (2.0, 4.0)
+
+
+def test_shared_root_trimmer_updates_via_sites_and_layers_for_mixed_vias():
+    root = ("N_MULTI", "F.Cu", 0.0, 0.0)
+    shared_sites = [
+        {"pos": [0.0, 0.0], "to_layer": "B.Cu"},
+        {"pos": [2.0, 0.0], "to_layer": "In1.Cu"},
+    ]
+    existing = _stub_staged_leg(
+        "existing",
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "B.Cu", "N_MULTI"),
+            OutputSegment(2.0, 0.0, 4.0, 0.0, 0.25, "In1.Cu", "N_MULTI"),
+        ],
+        vias=[
+            OutputVia(0.0, 0.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "N_MULTI"),
+            OutputVia(2.0, 0.0, 0.6, 0.3, ("B.Cu", "In1.Cu"), "N_MULTI"),
+        ],
+        via_sites=shared_sites,
+        layers_used=["F.Cu", "B.Cu", "In1.Cu"],
+        start=(0.0, 0.0),
+        end=(4.0, 0.0),
+        end_layer="In1.Cu",
+    )
+    retained_site = {"pos": [4.0, 0.0], "to_layer": "F.Cu"}
+    new = _stub_staged_leg(
+        "new",
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "B.Cu", "N_MULTI"),
+            OutputSegment(2.0, 0.0, 4.0, 0.0, 0.25, "In1.Cu", "N_MULTI"),
+            OutputSegment(4.0, 0.0, 6.0, 0.0, 0.25, "F.Cu", "N_MULTI"),
+        ],
+        vias=[
+            OutputVia(0.0, 0.0, 0.6, 0.3, ("F.Cu", "B.Cu"), "N_MULTI"),
+            OutputVia(2.0, 0.0, 0.6, 0.3, ("B.Cu", "In1.Cu"), "N_MULTI"),
+            OutputVia(4.0, 0.0, 0.6, 0.3, ("In1.Cu", "F.Cu"), "N_MULTI"),
+        ],
+        via_sites=[*shared_sites, retained_site],
+        layers_used=["F.Cu", "B.Cu", "In1.Cu", "F.Cu"],
+        start=(0.0, 0.0),
+        end=(6.0, 0.0),
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        new,
+        [existing],
+        {"new": [(root, "from")], "existing": [(root, "from")]},
+        {root: {"new", "existing"}},
+    )
+    assert len(new.route_result.segments) == 1
+    assert new.route_result.segments[0].layer == "F.Cu"
+    assert [(via.x, via.y) for via in new.route_result.vias] == [(4.0, 0.0)]
+    assert new.route_result.via_sites == [retained_site]
+    assert new.route_result.layers_used == ["In1.Cu", "F.Cu"]
+    assert new.layers_used == ["In1.Cu", "F.Cu"]
+
+    # Missing/empty via_sites metadata is normalized without crashing.
+    root_none = ("N_NONE", "F.Cu", 0.0, 0.0)
+    existing_none = _stub_staged_leg(
+        "existing_none",
+        segments=[OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N_NONE")],
+        start=(0.0, 0.0),
+        end=(2.0, 0.0),
+    )
+    new_none = _stub_staged_leg(
+        "new_none",
+        segments=[
+            OutputSegment(0.0, 0.0, 2.0, 0.0, 0.25, "F.Cu", "N_NONE"),
+            OutputSegment(2.0, 0.0, 4.0, 0.0, 0.25, "F.Cu", "N_NONE"),
+        ],
+        via_sites=None,
+        layers_used=["F.Cu"],
+        start=(0.0, 0.0),
+        end=(4.0, 0.0),
+    )
+    routing_tools._trim_steiner_group_shared_root_copper(
+        new_none,
+        [existing_none],
+        {"new_none": [(root_none, "from")], "existing_none": [(root_none, "from")]},
+        {root_none: {"new_none", "existing_none"}},
+    )
+    assert new_none.route_result.via_sites == []
+    assert new_none.route_result.layers_used == ["F.Cu"]
 
 
 def test_execute_steiner_group_via_after_shove_uses_working_snapshot(monkeypatch, tools, tmp_path):
