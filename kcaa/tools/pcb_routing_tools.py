@@ -39,10 +39,13 @@ Batch routing is split into agent-guided steps:
   all resolved plan pad/Steiner endpoints, layer-aware endpoint support,
   and dangling-endpoint rejection).  Complete shared-root Steiner groups
   are valid branch topology: sibling legs that share an initial trunk from
-  the same synthetic root have that trunk copper (and identical root vias)
-  trimmed/deduplicated and written once, while genuine same-net overlaps
-  and foreign-net clearance collisions still reject the branch atomically.
-  Successful subnets are written
+  the same synthetic root on the same net/layer (and, for track copper,
+  matching width) have that shared-prefix copper and identical same-net
+  vias along the trimmed prefix deduplicated and written once, while
+  residual positive-length collinear same-net track/arc overlaps, duplicate
+  identical same-net vias, and foreign-net clearance collisions still reject
+  the branch atomically; zero-length point contacts (crossings/T-junctions)
+  are outside this overlap audit.  Successful subnets are written
   atomically after an automatic pre-execute checkpoint; failures,
   corridor exits and via violations are returned as structured per-subnet
   evidence for the agent to review and repair.
@@ -3625,8 +3628,8 @@ def _steiner_group_shared_roots(
     A shared root is a synthetic endpoint coordinate on the same net and
     endpoint layer used by at least two legs of the group.  The returned
     mapping is deliberately topology-derived from plan entries, never from
-    geometry coincidences, so same-net copper that merely crosses or overlaps
-    away from a common root is not exempted from the clearance audit.
+    geometry coincidences, so same-net copper that merely overlaps away from
+    a common root is not exempted from the clearance audit.
     """
     root_legs: dict[tuple[str, str, float, float], set[str]] = {}
     rows: list[tuple[str, tuple[str, str, float, float], str]] = []
@@ -3682,9 +3685,11 @@ def _steiner_route_path_steps(
 ) -> list[_SteinerRouteStep] | None:
     """Linearize one route result from its start endpoint to its end endpoint.
 
-    Returns ``None`` for disconnected, branched, ambiguous or self-overlapping
+    Degenerate zero-length/sub-tolerance tracks and arcs are skipped rather
+    than disabling trimming for the whole leg.  Returns ``None`` for
+    disconnected, branched, ambiguous, self-overlapping or all-degenerate
     route geometry; those shapes are left untouched so the combined clearance
-    audit can reject them as genuine same-net overlaps.
+    audit can reject residual positive-length same-net overlaps.
     """
     if start_xy is None or end_xy is None:
         return None
@@ -3712,6 +3717,7 @@ def _steiner_route_path_steps(
         layer: str,
         length: float,
     ) -> bool:
+        """Add one usable track; return ``False`` for a degenerate skip."""
         if length <= tol:
             return False
         a = add_node(layer, start[0], start[1])
@@ -3736,24 +3742,32 @@ def _steiner_route_path_steps(
             str(segment.layer),
             length,
         ):
-            return None
+            continue
     for arc in route_result.arcs:
         if arc.width <= 0:
             return None
-        geom = _steiner_arc_geometry(arc.start, arc.mid, arc.end)
+        arc_start = (float(arc.start[0]), float(arc.start[1]))
+        arc_mid = (float(arc.mid[0]), float(arc.mid[1]))
+        arc_end = (float(arc.end[0]), float(arc.end[1]))
+        geom = _steiner_arc_geometry(arc_start, arc_mid, arc_end)
         if geom is None:
+            if (
+                math.hypot(arc_mid[0] - arc_start[0], arc_mid[1] - arc_start[1]) <= tol
+                and math.hypot(arc_end[0] - arc_start[0], arc_end[1] - arc_start[1]) <= tol
+            ):
+                continue
             return None
         _center, radius, _angle, sweep = geom
         length = abs(sweep) * radius
         if not add_track(
             "arc",
             arc,
-            (float(arc.start[0]), float(arc.start[1])),
-            (float(arc.end[0]), float(arc.end[1])),
+            arc_start,
+            arc_end,
             str(arc.layer),
             length,
         ):
-            return None
+            continue
     for via in route_result.vias:
         layers = [str(layer) for layer in dict.fromkeys(via.layers)]
         if via.diameter <= 0 or len(layers) < 2:
@@ -3835,6 +3849,39 @@ def _steiner_route_path_steps(
     return steps
 
 
+def _prune_degenerate_steiner_route_copper(route_result: Any) -> None:
+    """Drop degenerate/sub-tolerance segments and arcs from staged copper.
+
+    Zero-length or numerically tiny route pieces contribute no path coverage;
+    removing them keeps path linearization working and keeps them out of the
+    committed board and per-leg written result metadata.  Non-degenerate
+    invalid geometry is left in place for the clearance/validation audits.
+    """
+    tol = _STEINER_SHARED_TRUNK_TOL_MM
+    route_result.segments = [
+        segment
+        for segment in route_result.segments
+        if math.hypot(segment.x2 - segment.x1, segment.y2 - segment.y1) > tol
+    ]
+    arcs: list[Any] = []
+    for arc in route_result.arcs:
+        arc_start = (float(arc.start[0]), float(arc.start[1]))
+        arc_mid = (float(arc.mid[0]), float(arc.mid[1]))
+        arc_end = (float(arc.end[0]), float(arc.end[1]))
+        if (
+            math.hypot(arc_mid[0] - arc_start[0], arc_mid[1] - arc_start[1]) <= tol
+            and math.hypot(arc_end[0] - arc_start[0], arc_end[1] - arc_start[1]) <= tol
+        ):
+            continue
+        geom = _steiner_arc_geometry(arc_start, arc_mid, arc_end)
+        if geom is not None:
+            _center, radius, _angle, sweep = geom
+            if abs(sweep) * radius <= tol:
+                continue
+        arcs.append(arc)
+    route_result.arcs = arcs
+
+
 def _reverse_steiner_route_steps(
     steps: Sequence[_SteinerRouteStep],
 ) -> list[_SteinerRouteStep]:
@@ -3865,6 +3912,7 @@ def _reverse_steiner_route_steps(
 
 
 def _steiner_vias_identical(first: Any, second: Any) -> bool:
+    """Return True when two staged vias have identical same-net geometry."""
     tol = _STEINER_SHARED_TRUNK_TOL_MM
     return (
         first.net == second.net
@@ -4080,11 +4128,12 @@ def _trim_steiner_group_shared_root_copper(
 
     Only a prefix starting at a synthetic ``#steiner`` root shared by
     distinct group legs (same net and layer) is removed, and only while
-    previously staged sibling copper on the same net/layer/width covers it
-    from that root.  Any overlap beyond the divergence point, within one leg,
-    with base-board copper, or between legs without a shared root stays in
-    place for ``_steiner_group_clearance_error`` to reject.  Identical vias
-    on the shared trunk are dropped from the later leg too.
+    previously staged sibling track copper on the same net/layer/width
+    covers it from that root.  Any overlap beyond the divergence point,
+    within one leg, with base-board copper, or between legs without a shared
+    root stays in place for ``_steiner_group_clearance_error`` to reject.
+    Identical same-net vias (same position, diameter, drill and layer set)
+    along the trimmed shared prefix are dropped from the later leg too.
     """
     if not prior_legs:
         return
@@ -4248,6 +4297,7 @@ def _stage_steiner_group_legs(
             return staged_legs, working_data, leg_failure, member_sid
         if staged is None:  # pragma: no cover - guarded above; explicit for type narrowing
             return staged_legs, working_data, None, member_sid
+        _prune_degenerate_steiner_route_copper(staged.route_result)
         _trim_steiner_group_shared_root_copper(
             staged,
             staged_legs,
@@ -4382,9 +4432,13 @@ def _steiner_group_clearance_error(
     """Defense-in-depth combined clearance/overlap audit of group copper.
 
     Shared-root trunk copper was already trimmed/deduplicated from later
-    sibling legs during staging, so any residual same-net overlap here is a
-    genuine defect (self-overlap, divergence crossing, duplicate injected
-    copper, or overlap with base-board copper) and is rejected atomically.
+    sibling legs during staging, so residual positive-length collinear
+    same-net track/arc overlap here is a genuine defect (self-overlap or
+    doubling-back, overlap after divergence, duplicate injected copper, or
+    overlap with base-board copper) and is rejected atomically.  Duplicate
+    identical same-net vias in staged group copper are rejected too.
+    Zero-length point contacts (perpendicular crossings or T-junctions) are
+    not positive-length overlaps and are outside this overlap audit.
     Foreign-net clearance obstacles are audited unchanged.
     """
     segments: list[Any] = []
@@ -4825,8 +4879,10 @@ def _steiner_group_validation_error(
     """Complete branch validation: staged coverage, connectivity, dangling, clearance.
 
     Shared-root branch topology is valid: the shared trunk appears once in
-    the staged geometry (trimmed before commit), while genuine same-net
-    overlaps and foreign-net clearance failures still reject the branch.
+    the staged geometry (trimmed before commit), while residual positive-length
+    collinear same-net track/arc overlaps, duplicate identical same-net vias
+    and foreign-net clearance failures still reject the branch; zero-length
+    point contacts are outside the combined overlap audit.
     """
     expected_sids = [str(entry.get("subnet_id", "")) for entry in plan_entries]
     coverage = _steiner_group_staged_ids_error(expected_sids, staged_legs)
@@ -10371,8 +10427,10 @@ def register_pcb_routing_tools(mcp: FastMCP) -> None:
         ``#steiner->#steiner`` legs are never written or connectivity-checked
         alone.  Before commit a combined-board audit checks the final staged
         copper against final-board foreign-net obstacles using the plan
-        clearance and rejects duplicate/overlapping collinear same-net group
-        copper; clearance failure returns ``route-failure`` with
+        clearance and rejects positive-length collinear same-net track/arc
+        overlap and duplicate identical same-net vias (zero-length point
+        contacts are outside this overlap audit); clearance failure returns
+        ``route-failure`` with
         ``reason_code``/``failure_category``/``failure_group``
         ``"clearance_violation"`` and staged-leg coverage failure returns
         ``route-failure``/``steiner_branch_aborted``, both writing nothing.

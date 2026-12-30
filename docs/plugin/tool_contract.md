@@ -1040,16 +1040,19 @@ one `_commit_board_with_postcheck` call (one save, one backup path, one
 branch-level postcheck) — intermediate `#steiner->#steiner` legs are never
 written alone.  Complete shared-root branch topology is valid: sibling legs
 launching from the same synthetic `#steiner` root on the same net/layer
-have the shared initial trunk copper (segments, arcs and identical root
-vias) trimmed/deduplicated from later legs and written once before staging;
-later-leg result geometry lists carry only their remaining unique copper,
-with logical start/end points preserved and deterministic ordering.  Before
-commit a defense-in-depth combined-board audit checks staged group copper
-against final-board foreign-net obstacles (including displaced foreign
-tracks) with the plan clearance and rejects residual duplicate/overlapping
-same-net group copper (self-overlap, divergence overlap, crossings,
-duplicate vias, injected duplicate copper or pre-existing base copper);
-clearance failure returns `route-failure` with
+(matching width for track copper) have their shared initial trunk
+segments/arcs and identical same-net vias along the trimmed prefix
+(matching position, diameter, drill and layer set) trimmed/deduplicated
+from later legs and written once before staging; later-leg result geometry
+lists carry only their remaining unique copper, with logical start/end
+points preserved and deterministic ordering.  Before commit a
+defense-in-depth combined-board audit checks staged group copper against
+final-board foreign-net obstacles (including displaced foreign tracks) with
+the plan clearance and rejects positive-length collinear same-net track/arc
+overlap (self-overlap, divergence overlap, duplicate injected copper or
+pre-existing base copper) and duplicate identical same-net vias; zero-length
+point contacts such as crossings/T-junctions are outside this overlap
+audit.  Clearance failure returns `route-failure` with
 `reason_code`/`failure_category`/`failure_group: "clearance_violation"` and
 staged coverage mismatch returns `route-failure` with
 `steiner_branch_aborted`, both writing nothing.  The

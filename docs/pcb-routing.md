@@ -607,15 +607,20 @@ never as a dangling stub.
 Complete shared-root Steiner branch groups are valid branch topology:
 sibling legs that launch from the same synthetic `#steiner` root on the
 same net/layer may share an initial trunk before diverging.  Execution
-trims/deduplicates that shared trunk copper (straight segments, arcs and
-identical root vias) from the later sibling legs so the trunk is written
-exactly once while preserving coverage from the root to every pad and the
-per-leg result contract; only overlap along the shared initial prefix from
-a common root is allowed.  Genuine same-net overlaps (self-overlap or
-doubling-back within one leg, overlap between legs after they diverge,
-crossings/tee overlaps off the shared root, duplicated full legs, injected
-duplicate copper, or overlap with pre-existing base copper) remain rejected,
-as do foreign-net clearance collisions (#567).
+trims/deduplicates that shared-prefix copper from the later sibling legs
+so the trunk is written exactly once while preserving coverage from the
+root to every pad and the per-leg result contract; only overlap along the
+shared initial prefix from a common root is allowed.  Trimming matches
+straight segments and arcs on the same net/layer/width and identical
+same-net vias (same position, diameter, drill and layer set) anywhere along
+the trimmed prefix.  Residual positive-length collinear same-net track/arc
+overlap (self-overlap or doubling-back within one leg, overlap between
+legs after they diverge, duplicated full legs, injected duplicate copper,
+or overlap with pre-existing base copper) and duplicate identical same-net
+vias remain rejected, as do foreign-net clearance collisions.  Zero-length
+point contacts such as perpendicular same-net crossings or T-junctions are
+not rejected by this overlap audit, and there is no blanket same-net skip
+(#567).
 
 ### Region-graph pad access (through-hole and large SMD pads)
 
@@ -784,17 +789,21 @@ result = await pcb_route_execute(
   `#steiner->#steiner` legs are never written or connectivity-checked
   alone.  Complete shared-root branch topology is supported: when several
   legs launch from the same synthetic `#steiner` root on the same net and
-  layer, the shared initial trunk copper (segments, arcs and identical root
-  vias) is trimmed/deduplicated from later sibling legs before staging and
-  written once; later-leg result geometry lists carry only their remaining
-  unique copper while their logical start/end points stay unchanged.  Only
-  overlap along that common initial prefix from a shared root is allowed.
-  Before the commit, a defense-in-depth combined-board audit checks the
-  final staged copper against final-board foreign-net obstacles (including
-  displaced foreign tracks) using the plan clearance and rejects any
-  residual duplicate/overlapping same-net group copper (self-overlap,
-  divergence overlap, crossings, duplicate vias, injected duplicate copper
-  or overlap with base copper); a combined clearance failure returns
+  layer, the shared initial trunk copper (segments and arcs on matching
+  net/layer/width, and identical same-net vias matching position, diameter,
+  drill and layer set along the trimmed prefix) is trimmed/deduplicated from
+  later sibling legs before staging and written once; later-leg result
+  geometry lists carry only their remaining unique copper while their
+  logical start/end points stay unchanged.  Only overlap along that common
+  initial prefix from a shared root is allowed.  Before the commit, a
+  defense-in-depth combined-board audit checks the final staged copper
+  against final-board foreign-net obstacles (including displaced foreign
+  tracks) using the plan clearance and rejects positive-length collinear
+  same-net track/arc overlap (self-overlap, overlap after divergence,
+  duplicate injected copper or overlap with base copper) and duplicate
+  identical same-net vias; zero-length point contacts such as perpendicular
+  crossings or T-junctions are outside this overlap audit.  A combined
+  clearance failure returns
   `route-failure` with
   `reason_code`/`failure_category`/`failure_group: "clearance_violation"`
   and writes nothing, while a staged-leg coverage mismatch returns

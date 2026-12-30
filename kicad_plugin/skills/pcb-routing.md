@@ -403,11 +403,15 @@ instead of relying on any automatic repair:
    precommit); intermediate `#steiner->#steiner` legs are never
    written alone.  Complete shared-root Steiner groups are valid branch
    topology: sibling legs sharing a synthetic root on the same net/layer
-   have shared initial trunk copper (segments, arcs and identical root
-   vias) trimmed/deduplicated from later legs and written once, preserving
-   root-to-pad coverage; residual genuine same-net overlap (self-overlap,
-   overlap after divergence, crossing, duplicate injected copper or base
-   copper) and foreign-net clearance collisions still reject atomically.  Groups
+   (matching width for track copper) have shared initial trunk segments/
+   arcs and identical same-net vias along the trimmed prefix (matching
+   position, diameter, drill and layer set) trimmed/deduplicated from later
+   legs and written once, preserving root-to-pad coverage; residual
+   positive-length collinear same-net track/arc overlap (self-overlap,
+   overlap after divergence, duplicate injected copper or base copper),
+   duplicate identical same-net vias, and foreign-net clearance collisions
+   still reject atomically; zero-length point contacts such as
+   crossings/T-junctions are outside this overlap audit.  Groups
    are all-or-nothing: partial selection returns per-selected-leg
    `route-failure`/`steiner_branch_partial_selection`; a leg `skip: true`
    returns that leg `skipped`/`skipped_by_override` and siblings
