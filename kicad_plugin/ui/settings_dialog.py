@@ -22,6 +22,25 @@ if _WX_AVAILABLE:
         """Simple dialog for editing plugin settings."""
 
         _PROVIDERS = ["openai", "anthropic", "ollama", "bedrock"]
+        # Visible guidance shown at the top of the form, next to the Provider
+        # selector (issue #573). Keep the provider list, API formats, and
+        # limitations in sync with README.md / kicad_plugin/README.md.
+        _PROVIDER_GUIDANCE = (
+            "Supported API formats: openai = OpenAI Chat Completions API "
+            "(or any OpenAI-compatible endpoint); anthropic = Anthropic "
+            "Messages API; ollama = Ollama native API; bedrock = Amazon "
+            "Bedrock Runtime native InvokeModel API (Anthropic Messages "
+            "body).\n"
+            "The provider selects the wire format only: a custom endpoint URL "
+            "must speak the selected provider's format, and other "
+            "provider-native API formats are not supported (no translation or "
+            "auto-detection). The model name is passed through; it must exist "
+            "on the selected provider/endpoint and support tool calling (and "
+            "image input if vision is enabled)."
+        )
+        # Wrap width for the guidance text inside the 560 px dialog (minus
+        # margins and the scrollbar) so no line is clipped.
+        _GUIDANCE_WRAP = 500
         # Suggested default model per provider. Used only to pre-fill the Model
         # field when switching providers if it is empty or still holds another
         # provider's default — a custom entry is never overwritten. The Bedrock
@@ -57,6 +76,7 @@ if _WX_AVAILABLE:
 
         def _build_ui(self) -> None:
             vbox = wx.BoxSizer(wx.VERTICAL)
+            form = wx.BoxSizer(wx.VERTICAL)
             grid = wx.FlexGridSizer(cols=2, hgap=8, vgap=6)
             grid.AddGrowableCol(1, 1)
 
@@ -65,7 +85,15 @@ if _WX_AVAILABLE:
             # clipped. Buttons stay outside this container (see below).
             self._scrolled = wx.ScrolledWindow(self)
             self._scrolled.SetScrollRate(5, 5)
-            self._scrolled.SetSizer(grid)
+
+            # Provider/API-format guidance spans the full form width (both
+            # grid columns) and sits directly above the Provider selector so
+            # it is visible on open, before the form scrolls.
+            self._provider_guidance = wx.StaticText(self._scrolled, label=self._PROVIDER_GUIDANCE)
+            self._provider_guidance.Wrap(self._GUIDANCE_WRAP)
+            form.Add(self._provider_guidance, 0, wx.EXPAND | wx.BOTTOM, 8)
+            form.Add(grid, 0, wx.EXPAND)
+            self._scrolled.SetSizer(form)
 
             # Provider
             grid.Add(

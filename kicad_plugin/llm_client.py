@@ -2070,8 +2070,9 @@ class LLMClient:
       - provider="openai"    → OpenAI chat completions API (and compatible endpoints)
       - provider="anthropic" → Anthropic messages API
       - provider="ollama"    → Ollama native API
-      - provider="bedrock"   → Amazon Bedrock OpenAI-compatible endpoint
-                               (Bedrock API key bearer token, or AWS SigV4)
+      - provider="bedrock"   → Amazon Bedrock Runtime native InvokeModel API
+                               (Anthropic Messages body for Claude; Bedrock API
+                               key bearer token, or AWS SigV4)
     """
 
     def __init__(self, settings, mcp_base_url: str) -> None:

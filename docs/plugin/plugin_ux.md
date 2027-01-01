@@ -119,7 +119,14 @@ A per-tool approve/reject mode can be added in a later milestone. In that mode, 
 ## 7. Settings Panel
 
 Accessed via **Server → Settings**. Exposes:
-- LLM provider selector (OpenAI / Anthropic / Custom endpoint)
+- LLM provider selector with a visible guidance note next to it stating the
+  supported API formats: `openai` = OpenAI Chat Completions API (or an
+  OpenAI-compatible custom endpoint), `anthropic` = Anthropic Messages API,
+  `ollama` = Ollama native API, `bedrock` = Amazon Bedrock Runtime native
+  `InvokeModel` API with an Anthropic Messages body. A custom endpoint URL must
+  speak the selected provider's API format; other provider-native API formats
+  are not supported (no translation or auto-detection), and the model name is
+  passed through and must support tool calling (and vision when enabled)
 - API key input (stored securely in KiCad plugin settings)
 - Model selector
 - Show/hide tool log by default

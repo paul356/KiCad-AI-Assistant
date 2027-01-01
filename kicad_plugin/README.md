@@ -121,12 +121,44 @@ Settings are stored under `<config>/kicad/<ver>/kcaa/kicad_ai_assistant.json`:
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `llm_provider` | `openai`, `anthropic`, `ollama`, or `bedrock` | `openai` |
+| `llm_provider` | `openai`, `anthropic`, `ollama`, or `bedrock` (see supported API formats below) | `openai` |
 | `llm_api_key` | API key; optional for unauthenticated compatible endpoints | (empty) |
 | `llm_model` | Model name | `gpt-4o` |
-| `llm_base_url` | Custom OpenAI, Anthropic, or Ollama-compatible endpoint URL | (uses provider default) |
+| `llm_base_url` | Custom endpoint URL; must speak the selected provider's API format | (uses provider default) |
 | `server_port` | Fixed port for MCP server (0 = auto) | `0` |
 | `show_tool_log` | Show tool-call log by default | `true` |
+
+### Supported LLM providers and API formats
+
+The plugin implements four LLM API formats. Selecting a provider picks the API
+format (wire protocol) the plugin speaks; it does **not** automatically make
+every vendor work:
+
+| `llm_provider` | API format used by the plugin |
+|----------------|-------------------------------|
+| `openai` | OpenAI Chat Completions API (`/chat/completions`), including any OpenAI-compatible endpoint via `llm_base_url` |
+| `anthropic` | Anthropic Messages API |
+| `ollama` | Ollama native API (local or custom endpoint) |
+| `bedrock` | Amazon Bedrock Runtime native `InvokeModel` API with an Anthropic Messages body (Claude models) |
+
+- **Custom endpoints must speak the selected format.** The Custom endpoint URL
+  (in **Server → Settings**) is sent through the selected provider's code path,
+  so it must match that API format: `openai` expects OpenAI Chat Completions
+  (for example an OpenAI-compatible gateway), `anthropic` expects the Anthropic
+  Messages API, `ollama` expects the Ollama native API, and `bedrock` uses
+  Bedrock Runtime `InvokeModel`.
+- **Other provider-native API formats are not supported.** The plugin does not
+  translate between formats or auto-detect what an endpoint speaks. If a
+  service exposes an OpenAI Chat Completions-compatible endpoint, select
+  `openai` with its custom URL; a service whose native API is not one of the
+  four formats above cannot be used.
+- **Model names are passed through.** The plugin does not validate model names;
+  the model you enter must exist on the selected provider/endpoint and support
+  tool calling (function calling). If **Model supports vision** is enabled, the
+  model must also accept image input.
+
+The **Server → Settings** dialog shows the same summary next to the provider
+selector.
 
 ## Available Tools (Milestone 1)
 
