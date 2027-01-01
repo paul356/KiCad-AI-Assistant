@@ -2,8 +2,9 @@
 LLM client: drives the agentic tool-call loop between the engineer's message
 and the MCP server.
 
-Supports OpenAI-compatible and Anthropic APIs. The client is intentionally
-thin — it delegates all KiCad knowledge to the MCP tool surface.
+Supports OpenAI-compatible Chat Completions, Anthropic Messages, Ollama native,
+and Amazon Bedrock Runtime InvokeModel APIs. The client is intentionally thin —
+it delegates all KiCad knowledge to the MCP tool surface.
 """
 
 from __future__ import annotations

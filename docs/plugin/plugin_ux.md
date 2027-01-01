@@ -119,7 +119,7 @@ A per-tool approve/reject mode can be added in a later milestone. In that mode, 
 ## 7. Settings Panel
 
 Accessed via **Server → Settings**. Exposes:
-- LLM provider selector with a visible guidance note next to it stating the
+- LLM provider selector with a visible guidance note above it stating the
   supported API formats: `openai` = OpenAI Chat Completions API (or an
   OpenAI-compatible custom endpoint), `anthropic` = Anthropic Messages API,
   `ollama` = Ollama native API, `bedrock` = Amazon Bedrock Runtime native

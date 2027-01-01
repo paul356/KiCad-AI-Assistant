@@ -157,7 +157,7 @@ every vendor work:
   tool calling (function calling). If **Model supports vision** is enabled, the
   model must also accept image input.
 
-The **Server → Settings** dialog shows the same summary next to the provider
+The **Server → Settings** dialog shows the same summary above the provider
 selector.
 
 ## Available Tools (Milestone 1)

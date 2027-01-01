@@ -9,6 +9,7 @@ KiCad, no network.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import pytest
 
@@ -69,6 +70,31 @@ _PLUGIN_UX_TOKENS = (
     "vision",
 )
 
+# Each provider's table row (not merely the prose bullets) must pair the
+# provider with the API format it selects.
+_ENGLISH_ROW_TOKENS = {
+    "openai": ("chat completions",),
+    "anthropic": ("messages",),
+    "ollama": ("native",),
+    "bedrock": ("invokemodel",),
+}
+_CHINESE_ROW_TOKENS = {
+    "openai": ("chat completions",),
+    "anthropic": ("messages",),
+    "ollama": ("原生",),
+    "bedrock": ("invokemodel",),
+}
+_PROVIDER_ROW = re.compile(r"^\|\s*`(openai|anthropic|ollama|bedrock)`\s*\|\s*(.*?)\s*\|\s*$")
+
+
+def _provider_rows(section: str) -> dict[str, str]:
+    rows: dict[str, str] = {}
+    for line in section.splitlines():
+        match = _PROVIDER_ROW.match(line.strip())
+        if match:
+            rows[match.group(1)] = match.group(2)
+    return rows
+
 
 def _section(text: str, heading: str) -> str:
     """Return *heading* and its body, up to the next heading of same/higher level."""
@@ -102,11 +128,31 @@ def test_supported_providers_section_lists_formats_and_limits(
     for token in tokens:
         assert token in lowered, f"{path.name}: supported-provider section lacks {token!r}"
     assert "Server → Settings" in section
-    # Each provider row names its wire format.
-    assert "openai" in lowered and "chat completions" in lowered
-    assert "anthropic" in lowered and "messages" in lowered
-    assert "ollama" in lowered and ("native" in lowered or "原生" in lowered)
-    assert "bedrock" in lowered and "invokemodel" in lowered
+
+
+@pytest.mark.parametrize(
+    ("path", "heading", "row_tokens"),
+    [
+        (README, _PROVIDER_SECTION[README], _ENGLISH_ROW_TOKENS),
+        (README_CN, _PROVIDER_SECTION[README_CN], _CHINESE_ROW_TOKENS),
+        (PLUGIN_README, _PROVIDER_SECTION[PLUGIN_README], _ENGLISH_ROW_TOKENS),
+    ],
+    ids=["README", "README_CN", "PLUGIN_README"],
+)
+def test_supported_providers_table_maps_each_provider_to_its_api_format(
+    path: Path, heading: str, row_tokens: dict[str, tuple[str, ...]]
+) -> None:
+    section = _section(path.read_text(encoding="utf-8"), heading)
+    rows = _provider_rows(section)
+    assert set(rows) == set(row_tokens), (
+        f"{path.name}: supported-provider table rows drifted; got {sorted(rows)}"
+    )
+    for provider, tokens in row_tokens.items():
+        row = rows[provider].lower()
+        for token in tokens:
+            assert token in row, (
+                f"{path.name}: `{provider}` table row does not name {token!r}: {rows[provider]!r}"
+            )
 
 
 def test_plugin_ux_settings_panel_matches_supported_providers() -> None:

@@ -207,7 +207,7 @@ PCM 安装时，请在 `...\3rdparty\plugins\com_github_paul356_kicad-ai-assista
 - **不支持其他厂商的原生 API 格式。** 插件不会在格式之间转换，也不会自动探测端点使用哪种 API。如果某个服务提供 OpenAI Chat Completions 兼容端点，请选择 `openai` 并填写其自定义 URL；原生 API 不属于上述四种格式的服务无法使用。
 - **模型名称原样传递。** 插件不校验模型名；输入的模型必须存在于所选提供商/端点，并且支持工具调用（function calling）。若启用 **Model supports vision**，模型还必须支持图像输入。
 
-**Server → Settings** 设置对话框中的提供商选择器旁也会显示同样的说明。
+**Server → Settings** 设置对话框中的提供商选择器上方也会显示同样的说明。
 
 ### Amazon Bedrock
 

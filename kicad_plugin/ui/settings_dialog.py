@@ -22,7 +22,7 @@ if _WX_AVAILABLE:
         """Simple dialog for editing plugin settings."""
 
         _PROVIDERS = ["openai", "anthropic", "ollama", "bedrock"]
-        # Visible guidance shown at the top of the form, next to the Provider
+        # Visible guidance shown at the top of the form, above the Provider
         # selector (issue #573). Keep the provider list, API formats, and
         # limitations in sync with README.md / kicad_plugin/README.md.
         _PROVIDER_GUIDANCE = (
