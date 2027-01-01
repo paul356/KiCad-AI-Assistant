@@ -2,8 +2,9 @@
 LLM client: drives the agentic tool-call loop between the engineer's message
 and the MCP server.
 
-Supports OpenAI-compatible and Anthropic APIs. The client is intentionally
-thin — it delegates all KiCad knowledge to the MCP tool surface.
+Supports OpenAI-compatible Chat Completions, Anthropic Messages, Ollama native,
+and Amazon Bedrock Runtime InvokeModel APIs. The client is intentionally thin —
+it delegates all KiCad knowledge to the MCP tool surface.
 """
 
 from __future__ import annotations
@@ -2070,8 +2071,9 @@ class LLMClient:
       - provider="openai"    → OpenAI chat completions API (and compatible endpoints)
       - provider="anthropic" → Anthropic messages API
       - provider="ollama"    → Ollama native API
-      - provider="bedrock"   → Amazon Bedrock OpenAI-compatible endpoint
-                               (Bedrock API key bearer token, or AWS SigV4)
+      - provider="bedrock"   → Amazon Bedrock Runtime native InvokeModel API
+                               (Anthropic Messages body for Claude; Bedrock API
+                               key bearer token, or AWS SigV4)
     """
 
     def __init__(self, settings, mcp_base_url: str) -> None:

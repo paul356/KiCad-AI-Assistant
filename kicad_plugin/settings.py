@@ -94,8 +94,9 @@ class PluginSettings:
         ""  # custom API endpoint (overrides provider default, e.g. http://localhost:11434)
     )
 
-    # Amazon Bedrock (provider == "bedrock"). Calls go to the Bedrock
-    # OpenAI-compatible endpoint. Auth is auto-selected: if an AWS access
+    # Amazon Bedrock (provider == "bedrock"). Calls go to the Bedrock Runtime
+    # native InvokeModel API (Anthropic Messages body for Claude models), not
+    # the OpenAI-compatible endpoint. Auth is auto-selected: if an AWS access
     # key id + secret are set, requests are signed with AWS SigV4; otherwise
     # the API Key field (llm_api_key) is sent as a Bedrock API key (bearer).
     llm_aws_region: str = "us-east-1"  # region for the bedrock-runtime endpoint

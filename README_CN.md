@@ -50,7 +50,7 @@ KiCad AI Assistant 是一个 KiCad 动作插件，在 KiCad 内部直接嵌入�
 - [`uv`](https://github.com/astral-sh/uv) — 管理 Python 虚拟环境并自动安装所需 Python 版本
   - Linux/macOS：`curl -Lsf https://astral.sh/uv/install.sh | sh`
   - Windows：`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
-- OpenAI、Anthropic 或兼容 LLM 提供商的 API Key（Ollama 不需要）
+- OpenAI、Anthropic、Amazon Bedrock 或兼容 LLM 提供商的 API Key（Ollama 不需要）
 
 ## 安装
 
@@ -181,7 +181,7 @@ PCM 安装时，请在 `...\3rdparty\plugins\com_github_paul356_kicad-ai-assista
 | `llm_provider` | LLM 提供商：`openai`、`anthropic`、`ollama` 或 `bedrock` | `openai` |
 | `llm_api_key` | LLM API Key（以仅所有者可读权限存储）。`llm_provider` 为 `bedrock` 时，这里是作为 bearer token 使用的 Bedrock API key | *(空)* |
 | `llm_model` | 模型名称。`llm_provider` 为 `bedrock` 时填模型或 inference-profile id —— 较新的 Claude 模型要用跨区域 profile 形式，例如 `us.anthropic.claude-opus-5-5`（把 `us.` 换成你所在的区域） | `gpt-4o` |
-| `llm_base_url` | 自定义接口地址（覆盖提供商默认地址） | *(使用提供商默认值)* |
+| `llm_base_url` | 自定义接口地址（覆盖提供商默认地址）；必须使用所选提供商对应的 API 格式 | *(使用提供商默认值)* |
 | `llm_aws_region` | Bedrock 端点使用的 AWS region（同时用于 SigV4 签名） | `us-east-1` |
 | `llm_aws_access_key_id` | AWS access key id —— 同时设置它和 secret 即改用 SigV4，不再使用 Bedrock API key | *(空)* |
 | `llm_aws_secret_access_key` | SigV4 鉴权用的 AWS secret access key | *(空)* |
@@ -191,6 +191,23 @@ PCM 安装时，请在 `...\3rdparty\plugins\com_github_paul356_kicad-ai-assista
 | `show_tool_log` | 默认显示工具调用日志面板 | `true` |
 | `llm_context_tokens` | LLM 上下文窗口总 token 数 | `128000` |
 | `llm_compact_threshold` | 上下文使用率超过此比例时触发压缩 | `0.70` |
+
+### 支持的 LLM 提供商与 API 格式
+
+插件实现了四种 LLM API 格式。`llm_provider` 选择插件使用的格式（通信协议），并**不会**自动适配任意厂商：
+
+| `llm_provider` | 插件使用的 API 格式 |
+|----------------|-------------------|
+| `openai` | OpenAI Chat Completions API（`/chat/completions`），以及通过 `llm_base_url` 指定的任意 OpenAI 兼容端点 |
+| `anthropic` | Anthropic Messages API |
+| `ollama` | Ollama 原生 API（本地或自定义端点） |
+| `bedrock` | Amazon Bedrock Runtime 原生 `InvokeModel` API，使用 Anthropic Messages 请求体（Claude 模型） |
+
+- **自定义端点必须使用所选格式。** `llm_base_url`（**Server → Settings** 中的 Custom endpoint URL）会走所选提供商的代码路径，因此必须与该 API 格式匹配：`openai` 要求 OpenAI Chat Completions（例如 OpenAI 兼容网关），`anthropic` 要求 Anthropic Messages API，`ollama` 要求 Ollama 原生 API，`bedrock` 使用 Bedrock Runtime 的 `InvokeModel` API。
+- **不支持其他厂商的原生 API 格式。** 插件不会在格式之间转换，也不会自动探测端点使用哪种 API。如果某个服务提供 OpenAI Chat Completions 兼容端点，请选择 `openai` 并填写其自定义 URL；原生 API 不属于上述四种格式的服务无法使用。
+- **模型名称原样传递。** 插件不校验模型名；输入的模型必须存在于所选提供商/端点，并且支持工具调用（function calling）。若启用 **Model supports vision**，模型还必须支持图像输入。
+
+**Server → Settings** 设置对话框中的提供商选择器上方也会显示同样的说明。
 
 ### Amazon Bedrock
 

@@ -192,7 +192,7 @@ All settings can be changed through **Server → Settings** in the plugin panel:
 | `llm_provider` | LLM provider: `openai`, `anthropic`, `ollama`, or `bedrock` | `openai` |
 | `llm_api_key` | Your LLM API key (stored with owner-only permissions). For `bedrock`, a Bedrock API key used as a bearer token | *(empty)* |
 | `llm_model` | Model name. For `bedrock`, a Bedrock model or inference-profile id — newer Claude models need the cross-region profile form, e.g. `us.anthropic.claude-opus-5-5` (swap `us.` for your region) | `gpt-4o` |
-| `llm_base_url` | Custom endpoint URL (overrides the provider default) | *(provider default)* |
+| `llm_base_url` | Custom endpoint URL (overrides the provider default); must speak the selected provider's API format | *(provider default)* |
 | `llm_aws_region` | AWS region for the Bedrock endpoint (also used for SigV4 signing) | `us-east-1` |
 | `llm_aws_access_key_id` | AWS access key id — set this (plus the secret) to use SigV4 instead of a Bedrock API key | *(empty)* |
 | `llm_aws_secret_access_key` | AWS secret access key for SigV4 auth | *(empty)* |
@@ -202,6 +202,38 @@ All settings can be changed through **Server → Settings** in the plugin panel:
 | `show_tool_log` | Show tool-call log panel by default | `true` |
 | `llm_context_tokens` | Total context window size in tokens | `128000` |
 | `llm_compact_threshold` | Trigger context compaction at this usage fraction | `0.70` |
+
+### Supported LLM providers and API formats
+
+The plugin implements four LLM API formats. `llm_provider` selects the format
+(wire protocol) the plugin speaks; it does **not** automatically make every
+vendor work:
+
+| `llm_provider` | API format used by the plugin |
+|----------------|-------------------------------|
+| `openai` | OpenAI Chat Completions API (`/chat/completions`), including any OpenAI-compatible endpoint via `llm_base_url` |
+| `anthropic` | Anthropic Messages API |
+| `ollama` | Ollama native API (local or custom endpoint) |
+| `bedrock` | Amazon Bedrock Runtime native `InvokeModel` API with an Anthropic Messages body (Claude models) |
+
+- **Custom endpoints must speak the selected format.** `llm_base_url` (Custom
+  endpoint URL in **Server → Settings**) is sent through the selected
+  provider's code path, so it must match that API format: `openai` expects
+  OpenAI Chat Completions (for example an OpenAI-compatible gateway),
+  `anthropic` expects the Anthropic Messages API, `ollama` expects the Ollama
+  native API, and `bedrock` uses Bedrock Runtime `InvokeModel`.
+- **Other provider-native API formats are not supported.** The plugin does not
+  translate between formats or auto-detect what an endpoint speaks. If a
+  service exposes an OpenAI Chat Completions-compatible endpoint, select
+  `openai` with its custom URL; a service whose native API is not one of the
+  four formats above cannot be used.
+- **Model names are passed through.** The plugin does not validate model names;
+  the model you enter must exist on the selected provider/endpoint and support
+  tool calling (function calling). If **Model supports vision** is enabled, the
+  model must also accept image input.
+
+The **Server → Settings** dialog shows the same summary above the provider
+selector.
 
 ### Amazon Bedrock
 
